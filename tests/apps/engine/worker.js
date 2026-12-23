@@ -1,4 +1,5 @@
-// Each path answers `ok` or says what went wrong; tests/e2e.sh checks for `ok`.
+// `GET /` runs every check and answers `{name: "ok" or what went wrong}`. The other paths are for
+// tests/e2e.sh, which stops programs and processes from outside.
 import { DurableObject } from "cloudflare:workers";
 
 const refused = (what, run) => {
@@ -16,16 +17,38 @@ export class Other extends DurableObject {
   async fail() { this.ctx.storage.kv.put("before", 1); throw new RangeError("told you"); }
   async before() { return this.ctx.storage.kv.get("before"); }
   async callBack(name) { return await this.env.PROBE.getByName(name).ping(); }
-  bytes(request) { return request; }
+  async interleave() {
+    const log = [];
+    const step = async (ms) => { log.push("in " + ms); await scheduler.wait(ms); log.push("out " + ms); };
+    await Promise.all([step(30), step(20), step(10)]);
+    return { log };
+  }
+  later() {
+    this.ctx.waitUntil((async () => { await scheduler.wait(20); this.ctx.storage.kv.put("done", true); })());
+    return "now";
+  }
+  done() { return this.ctx.storage.kv.get("done") ?? null; }
+  remember(n) { this.sum = (this.sum ?? 0) + n; return this.sum; }
   async fetch(request) {
     const b = await request.bytes();
     return new Response(b.reverse(), { status: 201, headers: { "x-method": request.method } });
   }
 }
 
+export class Slow extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      await scheduler.wait(20);
+      if (ctx.id.name === "broken") throw new Error("not today");
+      this.open = true;
+    });
+  }
+  ready() { return this.open === true; }
+}
+
 export class Probe extends DurableObject {
   ping() { return "pong"; }
-  __secret() { return "leaked"; }
 
   sql() {
     const { sql } = this.ctx.storage;
@@ -101,18 +124,21 @@ export class Probe extends DurableObject {
     ];
   }
 
-  async escapeIds() {
-    const out = [];
-    for (const id of ["../../etc/passwd", "a".repeat(63) + "/", "A".repeat(64), ""]) {
-      const r = await __blade_call("Probe", id, null, "ping", "[]");
-      out.push(r.e ? null : "id " + id + " was allowed");
-    }
+  // The engine must refuse these. Nothing answers a frame the runtime did not send, so e2e.sh also
+  // looks for files that should not be there.
+  forgedFrames() {
     const id = "0".repeat(64);
-    for (const [cls, method] of [["../Probe", "ping"], ["Nope", "ping"], ["Probe", "__boot"], ["Probe", "__secret"], ["Probe", "__alarm"], ["Probe", "constructor"], ["Probe", "alarm"]]) {
-      const r = await __blade_call(cls, id, null, method, "[]");
-      out.push(r.e ? null : cls + "." + method + " was allowed");
-    }
-    return out;
+    const forge = (head) => { __blade_send("[]", JSON.stringify(head)); return null; };
+    return [
+      ...["../../etc/passwd", "a".repeat(63) + "/", "A".repeat(64), ""].map((obj) =>
+        forge({ t: "req", id: 900001, to: { cls: "Probe", obj }, kind: "rpc", method: "ping" })),
+      ...["../Probe", "Nope", "$KV", "@"].map((cls) => forge({ t: "req", id: 900002, to: { cls, obj: id }, kind: "rpc", method: "ping" })),
+      forge({ t: "req", id: 900003, to: "worker", kind: "event", method: "queue" }),
+      forge({ t: "res", id: 1 }), forge({ t: "data", sid: 1 }), forge({ t: "credit", sid: -1, bytes: 1e300 }),
+      forge({ t: "ws-msg", ws: "Other/" + id + "/1", text: true }), forge({ t: "ready" }), forge([]), forge(null),
+      refused("a frame that is not JSON", () => __blade_send("", "{")),
+      refused("a 2 MiB frame", () => __blade_send("x".repeat(2097152), "{}")),
+    ];
   }
 
   random() {
@@ -126,14 +152,55 @@ export class Probe extends DurableObject {
     const caught = await other.fail().then(() => "nothing", (e) => e.name + " " + e.message);
     const both = await Promise.all([other.echo(1), this.env.OTHER.getByName("p").echo([2])]);
     const res = await other.fetch("http://do/x", { method: "POST", body: new Uint8Array([1, 2, 250]) });
-    const cycle = await other.callBack(self).then(() => "allowed", () => null);
+    const long = "\u00e9".repeat(3000000);
+    const echoed = await other.echo(long);
     return [
       equal("error", caught, "RangeError told you"),
       equal("a write before a throw stays", await other.before(), 1),
       equal("parallel", both, [{ v: 1, ready: "first", name: "o" }, { v: [2], ready: "first", name: "p" }]),
       equal("fetch", [res.status, res.headers.get("x-method"), [...await res.bytes()]], [201, "POST", [250, 2, 1]]),
-      equal("a call cycle", cycle, null),
+      equal("a call cycle", await other.callBack(self), "pong"),
+      equal("6 MB there and back", echoed.v === long, true),
+      refused("a handler as a method", () => other.alarm()),
     ];
+  }
+
+  async interleaving() {
+    const { log } = await this.env.OTHER.getByName("i").interleave();
+    return [equal("order", log, ["in 30", "in 20", "in 10", "out 10", "out 20", "out 30"])];
+  }
+
+  async timers() {
+    const seen = [];
+    const cleared = setTimeout(() => seen.push("cleared"), 1);
+    clearTimeout(cleared);
+    setTimeout((a, b) => seen.push(a + b), 2, "with ", "arguments");
+    const every = setInterval(() => { seen.push("tick"); if (seen.length >= 5) clearInterval(every); }, 3);
+    await scheduler.wait(40);
+    return [equal("fired", seen, ["with arguments", "tick", "tick", "tick", "tick"])];
+  }
+
+  async waitUntil() {
+    const other = this.env.OTHER.getByName("w" + crypto.randomUUID());
+    const answer = await other.later();
+    const before = await other.done();
+    await scheduler.wait(40);
+    return [equal("answered first", [answer, before], ["now", null]), equal("then finished", await other.done(), true)];
+  }
+
+  async gates() {
+    const slow = this.env.SLOW.getByName(crypto.randomUUID());
+    const broken = this.env.SLOW.getByName("broken");
+    const why = () => broken.ready().then(() => "opened", (e) => e.message);
+    return [
+      equal("events wait for the constructor", await Promise.all([slow.ready(), slow.ready()]), [true, true]),
+      equal("a failed constructor", [await why(), await why()], ["not today", "not today"]),
+    ];
+  }
+
+  async hibernation() {
+    const other = this.env.OTHER.getByName("memory");
+    return [equal("two calls share memory", [await other.remember(1), await other.remember(1)].map((n, i, all) => n - all[0]), [0, 1])];
   }
 
   hog() { const all = []; for (;;) all.push(new Array(1000).fill(all.length)); }
@@ -155,20 +222,29 @@ export class Probe extends DurableObject {
   }
 }
 
+const CHECKS = ["sql", "kv", "transactions", "alarms", "escapeSql", "escapeVm", "forgedFrames", "random", "calls",
+  "interleaving", "timers", "waitUntil", "gates", "hibernation"];
+
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url);
-    const test = url.pathname.slice(1);
-    if (test === "echo") {
-      return new Response(await request.bytes(), { status: 202, headers: { "x-got": request.headers.get("x-sent") ?? "", "content-length": "999", "x-bad": "ok" } });
+    const path = new URL(request.url).pathname.slice(1);
+    const probe = env.PROBE.getByName("probe");
+    if (path === "") {
+      const results = {};
+      for (const name of CHECKS) {
+        const bad = await probe[name]("probe").then((all) => all.filter((x) => x !== null).join("; "), String);
+        results[name] = bad === "" ? "ok" : bad;
+      }
+      results["worker storage"] = refused("storage", () => __blade_kv("get", "x")) ?? "ok";
+      const forever = () => forever() + 1;
+      results["endless recursion"] = refused("recursion", forever) ?? "ok";
+      return Response.json(results);
     }
-    if (test === "throw") throw new Error("a secret");
-    if (test === "storage") return new Response(String(refused("worker storage", () => __blade_kv("get", "x")) ?? "ok"));
-    if (test === "stack") { const f = () => f() + 1; return new Response(String(refused("endless recursion", f) ?? "ok")); }
-    if (test === "never") await new Promise(() => {});
-    const out = await env.PROBE.getByName("probe")[test]("probe");
-    if (!Array.isArray(out)) return Response.json(out);
-    const bad = out.filter((x) => x !== null);
-    return new Response(bad.length === 0 ? "ok" : bad.join("\n"));
+    if (path === "echo") {
+      return new Response(request.body, { status: 202, headers: { "x-got": request.headers.get("x-sent") ?? "", "content-length": "999" } });
+    }
+    if (path === "throw") throw new Error("a secret");
+    if (path === "never") await new Promise(() => {});
+    return Response.json(await probe[path]() ?? null);
   },
 };

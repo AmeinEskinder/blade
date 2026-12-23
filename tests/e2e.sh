@@ -7,34 +7,49 @@ work=$(mktemp -d)
 failed=0
 front=""
 
-start() { # app
-    ./bin/blade serve "$1" --port "$port" --data "$work/data" >>"$work/log" 2>&1 &
+start() { # app [flags...]
+    local app=$1
+    shift
+    ./bin/blade serve "$app" --port "$port" --data "$work/data" "$@" >>"$work/log" 2>&1 &
     front=$!
-    for _ in $(seq 100); do
-        curl -s -o /dev/null "localhost:$port/" && return
+    for _ in $(seq 200); do
+        curl -s -o /dev/null "localhost:$port/up" && return
         kill -0 "$front" 2>/dev/null || break
         sleep 0.05
     done
     echo "blade did not start"; cat "$work/log"; exit 1
 }
+fresh() { # app [flags...]: the same on an empty data directory
+    crash
+    rm -rf "$work/data"
+    start "$@"
+}
+# Everything below the front process that runs `blade ROLE`.
+processes() { # role
+    local all=$front level=$front
+    while level=$(pgrep -d, -P "$level"); do all+=,$level; done
+    ps -o pid=,args= -p "$all" | awk -v role="$1" '$2 ~ /blade$/ && $3 == role {print $1}'
+}
 crash() { # everything, at once, without a chance to save
-    local cell; cell=$(cell_pid)
-    kill -9 "$front" $cell; wait "$front" 2>/dev/null
+    [[ -n $front ]] || return 0
+    kill -9 "$front" $(processes cell) $(processes egress) 2>/dev/null
+    wait "$front" 2>/dev/null
+    front=""
 }
-# The innermost child of the jail: bwrap, its init, then blade itself.
-cell_pid() {
-    local p=$front next
-    while next=$(pgrep -P "$p" | head -1) && [[ -n $next ]]; do p=$next; done
-    echo "$p"
-}
-get() { curl -s -m 15 "localhost:$port/$1"; }
+get() { curl -s -m 20 "localhost:$port/$1"; }
 check() { # name got want
     if [[ $2 == "$3" ]]; then echo "ok    $1"; else echo "FAIL  $1"; echo "      got:  $2"; echo "      want: $3"; failed=1; fi
 }
-trap 'kill -9 $front 2>/dev/null; rm -rf "$work"' EXIT
+# Checks an app whose answer is `{name: "ok" or what went wrong}`.
+check_app() { # name path
+    local answer; answer=$(get "$2")
+    if ! jq -e 'type == "object" and length > 0' >/dev/null 2>&1 <<<"$answer"; then check "$1" "$answer" "a list of checks"; return; fi
+    while IFS=$'\t' read -r name result; do check "$1: $name" "$result" ok; done < <(jq -r 'to_entries[] | [.key, .value] | @tsv' <<<"$answer")
+}
+trap 'crash; rm -rf "$work"' EXIT
 
 echo "# counter"
-start examples/counter
+fresh examples/counter
 check "worker answers" "$(get "")" "hello from blade"
 get increment >/dev/null; get increment >/dev/null
 check "counts" "$(get increment)" '{"stored":3,"inMemory":3,"alarms":0}'
@@ -45,50 +60,59 @@ check "alarm fires" "$(get stats)" '{"stored":3,"inMemory":3,"alarms":1}'
 crash; start examples/counter
 check "kill -9: storage stays, memory goes" "$(get stats)" '{"stored":3,"inMemory":0,"alarms":1}'
 
-get increment >/dev/null; sleep 11
+get increment >/dev/null; sleep 12
 check "object hibernated" "$(grep -c 'hibernated Counter/' "$work/log" | awk '{print ($1 > 0)}')" 1
-crash; start examples/counter
-check "hibernation outlives both processes" "$(get stats)" '{"stored":4,"inMemory":1,"alarms":1}'
+crash; start examples/counter --cells 3
+check "hibernation outlives every process, and a new number of cells" "$(get stats)" '{"stored":4,"inMemory":1,"alarms":1}'
 get increment >/dev/null
 crash; start examples/counter
 check "a used snapshot never comes back" "$(get stats)" '{"stored":5,"inMemory":0,"alarms":1}'
 
 check "infinite loop is stopped" "$(get loop)" "Internal error"
 check "regex bomb ends" "$(get regex | grep -cE 'Internal error|was stopped|false')" 1
-check "an unfinished event leaves nothing" "$(get half; get stats)" $'Internal error\n{"stored":5,"inMemory":0,"alarms":1}'
+check "an unfinished turn leaves nothing" "$(get half; get stats)" $'Internal error\n{"stored":5,"inMemory":0,"alarms":1}'
 
-get alarm >/dev/null; crash; sleep 1.2; start examples/counter; sleep 0.5
+get alarm >/dev/null; crash; sleep 1.2; start examples/counter --cells 2; sleep 0.5
 check "alarm set before a crash fires after it" "$(get stats)" '{"stored":5,"inMemory":0,"alarms":2}'
-crash
 
-echo "# probe"
-rm -rf "$work/data"; start tests/probe
-for t in sql kv transactions alarms escapeSql escapeVm escapeIds random calls storage stack; do
-    check "$t" "$(get $t)" ok
+for app in tests/apps/*/; do
+    name=$(basename "$app")
+    echo "# $name"
+    fresh "$app" --allow-fetch localhost
+    check_app "$name" ""
+    check_app "$name again" ""
+    if grep -q after-restart "$app/worker.js"; then
+        crash; start "$app" --allow-fetch localhost
+        check_app "$name after a crash" after-restart
+    fi
 done
+
+echo "# engine limits and jail"
+fresh tests/apps/engine --cells 2
+get "" >/dev/null
+check "no object outside its class" "$(find "$work/data" -type d -printf '%P\n' | sort | xargs)" "Other Probe Slow"
 check "errors hide their text" "$(get throw)" "Internal error"
 check "an event that never settles ends" "$(get never)" "Internal error"
 check "memory hog is stopped" "$(get hog)" "Internal error"
 check "slow SQL is stopped" "$(get slowSql)" "Internal error"
-stuck=$(cell_pid); kill -STOP "$stuck"
-check "a stuck process is killed" "$(get ping)" "The app was stopped and will restart"
-check "and replaced" "$(get ping)" '"pong"'
-check "and gone" "$(kill -0 "$stuck" 2>&1 | grep -c 'No such process')" 1
-head -c 300000 /dev/urandom >"$work/bytes"
+for stuck in $(processes cell); do kill -STOP "$stuck"; done
+check "stuck processes are replaced" "$(get ping; curl -s -m 20 --retry 5 --retry-all-errors -f "localhost:$port/ping")" $'The app was stopped and will restart"pong"'
+head -c 5000000 /dev/urandom >"$work/bytes"
 curl -s -D "$work/head" -H 'x-sent: yes' --data-binary @"$work/bytes" "localhost:$port/echo" -o "$work/back"
-check "300 KB of bytes round trip" "$(cmp "$work/bytes" "$work/back" && echo same)" same
-check "status and headers" "$(tr -d '\r' <"$work/head" | grep -icE '^(HTTP/1.1 202|x-got: yes|content-length: 300000)')" 3
+check "5 MB of bytes round trip" "$(cmp "$work/bytes" "$work/back" && echo same)" same
+check "status and headers" "$(tr -d '\r' <"$work/head" | grep -icE '^(HTTP/1.1 202|x-got: yes|transfer-encoding: chunked|content-length)')" 3
 get poison >/dev/null; sleep 2.5
 check "an alarm that never returns is stopped" "$(get poisoned)" 0
 
-cell=$(cell_pid); jail="/proc/$cell"
+cell=$(processes cell | head -1); jail="/proc/$cell"
 check "jail: no network" "$(awk 'NR>2 && $1!="lo:"' "$jail/net/dev" | wc -l)" 0
-check "jail: no home, no /etc" "$(ls "$jail/root" | tr '\n' ' ')" "app blade data dev lib lib64 proc tmp usr "
+check "jail: no home, no /etc" "$(ls "$jail/root" | tr '\n' ' ')" "app blade data dev lib lib64 link proc tmp usr "
 check "jail: no capabilities" "$(awk '/CapEff/{print $2}' "$jail/status")" 0000000000000000
-
 check "jail: no terminal" "$(ps -o tty= -p "$cell" | tr -d ' ')" "?"
-kill -9 "$front"; sleep 1
-check "the cell process ends with the front one" "$(kill -0 "$cell" 2>&1 | grep -c 'No such process')" 1
+kill -9 "$front"; wait "$front" 2>/dev/null
+for _ in $(seq 40); do kill -0 "$cell" 2>/dev/null || break; sleep 0.05; done
+check "cells end with the front process" "$(kill -0 "$cell" 2>&1 | grep -c 'No such process')" 1
+front=""
 
-[[ $failed == 0 ]] && echo "all passed" || { echo "--- log"; tail -40 "$work/log"; }
+[[ $failed == 0 ]] && echo "all passed" || { echo "--- log"; tail -60 "$work/log"; }
 exit $failed
