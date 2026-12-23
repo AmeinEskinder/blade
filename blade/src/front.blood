@@ -1,0 +1,234 @@
+/// The front process: HTTP in, one jailed cell process behind it. It never runs program code. It
+/// kills the cell process when an answer is late, and starts a new one for the next request.
+namespace blade
+
+/// The VM's own limit, with room for the calls between objects and for loading them.
+priv const DEADLINE_MS: u64 = 3000
+/// Loading and compiling the app.
+priv const START_MS: u64 = 10_000
+/// Address space of the cell process: well above what the VM limits allow a few objects.
+priv const CELL_MEMORY_BYTES: u64 = 2_147_483_648
+priv const MAX_ANSWER_BYTES: u64 = 33_554_432
+
+pub struct Options {
+    pub app: str
+    pub data: str
+    pub port: u16
+}
+
+priv linear struct Front {
+    command: std.sys.Command
+    /// At most one: the running cell process.
+    child: Vec<std.sys.IoChild>
+    /// Bytes read past the last answer.
+    input: std.bytes.Bytes
+    /// When the cell process next has work of its own, in epoch milliseconds.
+    wake: Option<i64>
+}
+
+/// Runs the cell process with no network, no other processes in sight and no files but the app
+/// (read-only), its data and the system libraries. PsychoScript already denies all of that; this
+/// is what remains if PsychoScript or Blood has a hole.
+priv fn cell_command(o: Options) -> std.sys.Command needs { std.sys.Process, std.sys.Fs } fails { AppError } {
+    let own = try { std.sys.Process.self_path()? } catch { _ => fail AppError { message: "Cannot find the blade binary" } }
+    let bwrap = "/usr/bin/bwrap"
+    let prlimit = "/usr/bin/prlimit"
+    if !(std.sys.Fs.exists(bwrap) ?? false) || !(std.sys.Fs.exists(prlimit) ?? false) {
+        fail AppError { message: "blade needs bwrap (bubblewrap) and prlimit (util-linux) in /usr/bin" }
+    }
+    let argv: Vec<str> = [bwrap, "--unshare-all", "--clearenv", "--cap-drop", "ALL",
+        "--ro-bind", "/usr", "/usr", "--ro-bind-try", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+        "--ro-bind", own, "/blade", "--ro-bind", o.app.clone(), "/app", "--bind", o.data.clone(), "/data",
+        prlimit, "--as=${CELL_MEMORY_BYTES}", "--core=0", "--nofile=4096", "--",
+        "/blade", "cell", "/app", "/data"]
+    std.sys.argv_command(argv)
+}
+
+priv fn stop_child(mut f: Front) needs { std.sys.Process } {
+    while !f.child.is_empty() {
+        match move (try f.child.pop()) { .Ok(c) => std.sys.IoChild.abort(move c), .Err(_) => return }
+    }
+    f.input.clear()
+}
+
+/// The next answer line, or `None` when none came in time or the process ended.
+priv fn read_answer(mut f: Front, timeout_ms: u64) -> Option<str> needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let scanned: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(f.input, scanned, f.input.len(), '\n')
+        if end < f.input.len() {
+            let line = std.text.from_utf8_lossy(f.input.view_of()[0..end])
+            f.input.consume(end + 1)
+            return .Some(line)
+        }
+        scanned = f.input.len()
+        if f.input.len() > MAX_ANSWER_BYTES { return .None }
+        let now = std.sys.Clock.now()
+        if now >= until { return .None }
+        let got = f.child[0].read_stdout_within(mut f.input, until - now) ?? 0
+        if got == 0 { return .None }
+    }
+    .None
+}
+
+/// Reads one answer and keeps its wake time. Its `answer` member is returned as JSON.
+priv fn take_answer(mut f: Front, timeout_ms: u64) -> Option<std.json.Value> needs { std.sys.Clock } {
+    let .Some(line) = read_answer(mut f, timeout_ms) else { return .None }
+    let v = try { std.json.Value.parse(line)? } catch { _ => return .None }
+    f.wake = match v.get_view("wake") { .Some(w) => w.as_i64(), .None => .None }
+    match v.get_view("answer") { .Some(a) => .Some(a.to_owned()), .None => .None }
+}
+
+/// Starts the cell process if none is running.
+priv fn ensure_child(mut f: Front) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if !f.child.is_empty() { return true }
+    // `detached` gives the jail a session of its own, so it has no terminal to type into and one
+    // kill of its process group reaches every process in it.
+    let options = std.sys.SpawnOptions { detached: true, stderr: std.sys.Stream.Inherit, ..std.sys.SpawnOptions.piped() }
+    match move (try std.sys.spawn_io(f.command, options)) {
+        .Ok(c) => f.child.push(move c),
+        .Err(_) => return false,
+    }
+    if take_answer(mut f, START_MS) is .Some(_) { return true }
+    stop_child(mut f)
+    false
+}
+
+/// Sends one line and waits for its answer. A process that is late or gone is killed; what its
+/// event had not committed is lost, and nothing else is.
+priv fn exchange(mut f: Front, line: str) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    // Until an answer says otherwise, look again in a second.
+    f.wake = .Some(std.sys.Clock.wall().ns / 1_000_000 + 1000)
+    if !ensure_child(mut f) { return .None }
+    let sent = try {
+        f.child[0].write_all(line)?
+        f.child[0].write_all("\n")?
+    }
+    if sent.is_ok() {
+        let answer = take_answer(mut f, DEADLINE_MS)
+        if answer.is_some() { return answer }
+    }
+    std.sys.Stdio.eprintln("[blade] cell process killed: no answer within ${DEADLINE_MS} ms")
+    stop_child(mut f)
+    .None
+}
+
+priv fn span_text(rx: [u8], s: std.bytes.Span) -> str {
+    let from = s.off.to_u64()
+    std.text.from_utf8_lossy(rx[from..from + s.len.to_u64()])
+}
+
+/// `req` as the JSON a worker's `Request` is made from.
+priv fn request_json(req: http.WireRequest, rx: [u8]) -> str {
+    let host = ""
+    let headers = ""
+    let lines = span_text(rx, req.head.headers)
+    for line in lines.lines() {
+        let colon = line.find(":") ?? continue
+        let name: str = std.text.ascii_lower_str(line[0..colon].clone())
+        let value: str = line[colon + 1..line.len()].trim().clone()
+        if name == "host" { host = value.clone() }
+        if !headers.is_empty() { headers.push(",") }
+        headers.push("[${std.json.encode<str>(name)},${std.json.encode<str>(value)}]")
+    }
+    let target = span_text(rx, req.head.target)
+    let url = if target.starts_with("/") { "http://${if host.is_empty() { "localhost" } else { host }}${target}" } else { target }
+    let from = req.body.off.to_u64()
+    let body = rx[from..from + req.body.len.to_u64()]
+    let payload = ""
+    if body.len() > 0 {
+        let text: Option<str> = try { .Some(std.text.from_utf8_slice(body)?) } catch { _ => .None }
+        payload = match text {
+            .Some(t) => ",\"text\":${std.json.encode<str>(t)}",
+            .None => ",\"b64\":\"${std.enc.base64_str(body, .Standard)}\"",
+        }
+    }
+    "{\"url\":${std.json.encode<str>(url)},\"method\":\"${http.method_name(req.head.method)}\",\"headers\":[${headers}]${payload}}"
+}
+
+priv fn plain(status: u16, text: str) -> http.Response {
+    http.Response { status, content_type: "", headers: "", body: .Text("${text}\n") }
+}
+
+/// The HTTP response a worker's answer describes. Errors stay in the log: their text is the
+/// program's, not the visitor's.
+priv fn to_response(answer: std.json.Value) -> http.Response {
+    let v = match answer.get_view("v") { .Some(v) => v.to_owned(), .None => return plain(500, "Internal error") }
+    let status = match v.get_view("status") { .Some(s) => s.as_u64() ?? 500, .None => 500 }
+    let content_type = "application/octet-stream"
+    let headers = ""
+    if v.get_view("headers") is .Some(list) {
+        for i in 0..list.len() {
+            let pair = match list.at_view(i) { .Some(p) => p.to_owned(), .None => continue }
+            let name = match pair.at_view(0) { .Some(n) => std.text.ascii_lower_str(n.as_str() ?? ""), .None => continue }
+            let value = match pair.at_view(1) { .Some(x) => x.as_str() ?? "", .None => continue }
+            if name.is_empty() || http.token_end(name, 0, name.len()) != name.len() { continue }
+            if http.field_value_end(value, 0, value.len()) != value.len() { continue }
+            // Framing belongs to this process.
+            if name == "content-length" || name == "transfer-encoding" || name == "connection" || name == "date" || name == "upgrade" { continue }
+            if name == "content-type" { content_type = value } else { headers.push("${name}: ${value}\r\n") }
+        }
+    }
+    let body: http.Body = if v.get_view("text") is .Some(t) { .Text(t.as_str() ?? "") }
+        else if v.get_view("b64") is .Some(b) { .Bytes(from_base64(b.as_str() ?? "") ?? []) }
+        else { .Empty }
+    http.Response { status: status.to_u16(), content_type, headers, body }
+}
+
+priv layer FrontHandler(front: std.sync.Shared<std.sync.Mutex<Front>>): http.ConnHandler needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    fn check_head(_head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
+    fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let line = request_json(req, rx)
+        let answer = std.sync.Shared.with_mutex<Front, Option<std.json.Value>>(front, |mut f: Front| -> Option<std.json.Value> { exchange(mut f, line) })
+        let response = match answer { .Some(a) => to_response(a), .None => plain(503, "The app was stopped and will restart") }
+        http.write_response(mut tx, move response, date, close, if req.head.method is .Head { .HeadOnly } else { .Full })
+    }
+}
+
+/// Serves `o.app` on 127.0.0.1 until the process is killed.
+pub fn serve(o: Options) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { AppError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(o.data)?
+    let command = cell_command(o)?
+    let front = Front { command, child: Vec.new_linear<std.sys.IoChild>(), input: std.bytes.Bytes.new(), wake: .None }
+    if !ensure_child(mut front) {
+        let Front { child, .. } = move front
+        std.Vec.drain_with<std.sys.IoChild>(move child) { move c => std.sys.IoChild.abort(move c) }
+        fail AppError { message: "The app did not start" }
+    }
+    let shared = std.sync.Shared.new_mutex<Front>(move front)
+    let result = try serve_http(o.port, shared)
+    std.sync.Shared.release_mutex_with<Front>(move shared) { move f =>
+        let Front { child, .. } = move f
+        std.Vec.drain_with<std.sys.IoChild>(move child) { move c => std.sys.IoChild.abort(move c) }
+    }
+    if result is .Err(e) { fail e }
+}
+
+priv fn serve_http(port: u16, front: std.sync.Shared<std.sync.Mutex<Front>>) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = http.listen(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let raw = listener.borrow().raw_fd()
+    let sockets = http.SocketTransport { listener: raw }
+    let reactor = http.Reactor.open(http.Config {}, raw, 1024)?
+    defer reactor.close_sockets(sockets)
+    std.sys.Stdio.eprintln("[blade] listening on http://127.0.0.1:${std.sys.Net.local_port(listener)?}")
+    let date = http.DateCache.new()
+    provide { FrontHandler(front) } {
+        while true {
+            let wall = std.sys.Clock.wall().ns / 1_000_000
+            let wake = std.sync.Shared.with_mutex<Front, Option<i64>>(front, |mut f: Front| -> Option<i64> { f.wake })
+            let sleep: Option<u64> = match wake {
+                .Some(at) => .Some(if at > wall { (at - wall).to_u64() } else { 0 }),
+                .None => .None,
+            }
+            reactor.wait_until(std.sys.Clock.now() / 1_000_000, sleep)?
+            reactor.dispatch_handler_service_sockets(sockets, date.now())?
+            if wake is .Some(at) && std.sys.Clock.wall().ns / 1_000_000 >= at {
+                std.sync.Shared.with_mutex<Front, ()>(front, |mut f: Front| { let _ = exchange(mut f, "tick") })
+            }
+        }
+    }
+}

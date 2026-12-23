@@ -1,0 +1,406 @@
+/// One object's durable state: its SQLite file, the open transaction and the alarm. Everything a
+/// program can reach through a storage call is checked here.
+namespace blade
+
+/// A storage call the program made wrong; the message reaches it as a thrown error.
+pub struct StoreError { pub message: str }
+
+/// Bytes of JSON one SQL result may take before the call fails.
+priv const MAX_RESULT_BYTES: u64 = 8_388_608
+
+/// The one table programs may not name. Its row holds the object's name, alarm and snapshot, and
+/// a forged snapshot would be restored as trusted VM state.
+priv const RESERVED: str = "_blade_"
+
+pub linear struct Store {
+    db: bsqlite.Database
+    in_tx: bool
+    /// The file holds a snapshot. The first write deletes it in the same
+    /// transaction, so a crash never pairs old memory with newer storage.
+    snapshot_stale: bool
+    /// An alarm is being delivered. Its retry is already on disk, and `getAlarm` hides it.
+    firing: bool
+    /// Whether the program set or deleted the alarm since it began firing.
+    alarm_changed: bool
+    /// The alarm the index must know about before this transaction commits.
+    hint: Option<i64>
+}
+
+priv fn store_fail(what: str, e: bsqlite.Error) -> StoreError {
+    StoreError { message: "${what}: ${bsqlite.error_text(e)}" }
+}
+
+/// Opens (or creates) the object's file. `None` means `path` does not hold a usable database.
+pub fn Store.open(path: str, name: Option<str>) -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_writer(path, std.path.parent(path) ?? ".")?
+    let ready: Result<bool, bsqlite.Error> = try {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_meta(id INTEGER PRIMARY KEY, name TEXT, alarm INTEGER, attempts INTEGER NOT NULL, build TEXT, snapshot BLOB)")?
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_kv(k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID")?
+        let known: bsqlite.OwnedVal = match name { .Some(n) => bsqlite.OwnedVal.text(n), .None => .Null }
+        let _ = db.exec_params("INSERT OR IGNORE INTO _blade_meta(id, name, attempts) VALUES (1, ?, 0)", [known])?
+        // Any build's: it could come back into use when that build is deployed again.
+        !db.query("SELECT 1 FROM _blade_meta WHERE build IS NOT NULL")?.is_empty()
+    }
+    let snapshot_stale = match ready {
+        .Ok(found) => found,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+    Store { db, in_tx: false, snapshot_stale, firing: false, alarm_changed: false, hint: .None }
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db, .. } = move s
+    bsqlite.Database.close(move db)
+}
+
+priv fn Store.begin(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if s.in_tx { return }
+    let _ = s.db.exec("BEGIN IMMEDIATE")?
+    s.in_tx = true
+    if s.snapshot_stale {
+        let _ = s.db.exec("UPDATE _blade_meta SET build = NULL, snapshot = NULL")?
+        s.snapshot_stale = false
+    }
+}
+
+pub fn Store.commit(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !s.in_tx { return }
+    let _ = s.db.exec("COMMIT")?
+    s.in_tx = false
+}
+
+/// Drops what the running event wrote since its last commit.
+pub fn Store.rollback(mut s: Store) needs { std.sys.Fs } {
+    if !s.in_tx { return }
+    let _ = try s.db.exec("ROLLBACK")
+    s.in_tx = false
+}
+
+priv fn Store.scalar(mut s: Store, sql: str) -> bsqlite.OwnedVal needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = s.db.query(sql)?
+    match rows.cell(0, 0) { .Some(v) => v.to_owned(), .None => .Null }
+}
+
+/// The name the object was first opened by.
+pub fn Store.name(mut s: Store) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.scalar("SELECT name FROM _blade_meta")?.as_str()
+}
+
+/// The alarm on disk, whether or not it is firing.
+pub fn Store.alarm(mut s: Store) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.scalar("SELECT alarm FROM _blade_meta")?.as_i64()
+}
+
+priv fn Store.set_alarm(mut s: Store, at: Option<i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.begin()?
+    let v: bsqlite.OwnedVal = match at { .Some(ms) => .Int(ms), .None => .Null }
+    let _ = s.db.exec_params("UPDATE _blade_meta SET alarm = ?, attempts = 0", [v])?
+    s.alarm_changed = true
+    s.hint = at
+}
+
+/// Starts delivering the alarm, or returns `false` when none is due by `now_ms`. The retry is
+/// scheduled first: a handler that takes the whole process down is still retried with backoff,
+/// and dropped after six retries. Commit before running the handler.
+pub fn Store.begin_alarm(mut s: Store, now_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(due) = s.alarm()? else { return false }
+    if due > now_ms { return false }
+    let tries = s.scalar("SELECT attempts FROM _blade_meta")?.as_i64() ?? 0
+    s.begin()?
+    if tries > 6 {
+        let _ = s.db.exec("UPDATE _blade_meta SET alarm = NULL, attempts = 0")?
+        return false
+    }
+    let retry: i64 = now_ms + (2000 << tries)
+    let _ = s.db.exec_params("UPDATE _blade_meta SET alarm = ?, attempts = ?", [.Int(retry), .Int(tries + 1)])?
+    s.hint = .Some(retry)
+    s.firing = true
+    s.alarm_changed = false
+    true
+}
+
+/// Ends a delivery: a success clears the retry unless the handler set an alarm of its own.
+pub fn Store.finish_alarm(mut s: Store, ok: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.firing = false
+    if !ok || s.alarm_changed { return }
+    s.begin()?
+    let _ = s.db.exec("UPDATE _blade_meta SET alarm = NULL, attempts = 0")?
+}
+
+/// Saves the VM beside the storage it matches.
+pub fn Store.save_snapshot(mut s: Store, build: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec_params("UPDATE _blade_meta SET build = ?, snapshot = ?", [bsqlite.OwnedVal.text(build), .Blob(move bytes)])?
+}
+
+/// The snapshot `build` wrote, if the file has one.
+pub fn Store.load_snapshot(mut s: Store, build: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = s.db.query_params("SELECT snapshot FROM _blade_meta WHERE build = ?", [bsqlite.OwnedVal.text(build)])?
+    match rows.cell(0, 0) {
+        .Some(v) => match v.as_blob() { .Some(b) => .Some(b.to_vec()), .None => .None },
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SQL
+// ---------------------------------------------------------------------------
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// Whether `sql` may write, or a refusal. Only plain data and schema statements pass: ATTACH and
+/// VACUUM INTO name files, PRAGMA changes durability, and the engine owns the transaction.
+priv fn check_sql(sql: str) -> bool fails { StoreError } {
+    let text = sql.trim()
+    let n: u64 = 0
+    while n < text.len() && is_letter(text.byte(n)) { n += 1 }
+    let word = std.text.ascii_upper_str(text[0..n].clone())
+    if std.text.ascii_lower_str(text).contains(RESERVED) {
+        fail StoreError { message: "SQL must not mention names starting with _blade_" }
+    }
+    if word == "SELECT" || word == "VALUES" { return false }
+    if word == "INSERT" || word == "UPDATE" || word == "DELETE" || word == "REPLACE" || word == "WITH"
+        || word == "CREATE" || word == "DROP" || word == "ALTER" { return true }
+    fail StoreError { message: "SQL statements must start with SELECT, VALUES, WITH, INSERT, UPDATE, DELETE, REPLACE, CREATE, DROP or ALTER" }
+}
+
+priv fn sql_param(v: std.json.Value) -> bsqlite.OwnedVal fails { StoreError } {
+    if v.is_null() { return .Null }
+    if v.as_str() is .Some(s) { return bsqlite.OwnedVal.text(s) }
+    if v.as_i64() is .Some(i) { return .Int(i) }
+    if v.as_f64() is .Some(f) { return .Real(f) }
+    if v.get_view("b") is .Some(b) {
+        return .Blob(from_base64(b.as_str() ?? "")?)
+    }
+    fail StoreError { message: "Unsupported SQL parameter" }
+}
+
+pub fn from_base64(s: str) -> Vec<u8> fails { StoreError } {
+    try { std.enc.base64_decode_vec(s, .Standard)? } catch {
+        std.Malformed { .. } => fail StoreError { message: "Invalid base64" }
+    }
+}
+
+priv fn push_cell(mut out: std.bytes.Bytes, v: bsqlite.OwnedVal) {
+    match v {
+        .Null => out.push_str("null"),
+        .Int(i) => out.push_i64(i),
+        .Real(f) => out.push_str(std.json.Value.from_f64(f).encode()),
+        .Text(t) => out.push_str(std.json.encode<str>(std.text.from_utf8_lossy(t))),
+        .Blob(b) => {
+            out.push_str("{\"b\":\"")
+            out.push_str(std.enc.base64_str(b, .Standard))
+            out.push_str("\"}")
+        },
+    }
+}
+
+priv fn read_rows(mut st: bsqlite.Statement, mut db: bsqlite.Database, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    if st.parameter_count().to_u64() != params.len() {
+        fail StoreError { message: "Wrong number of parameter bindings for SQL query" }
+    }
+    for i in 0..params.len() { st.bind(i.to_u32() + 1, sql_param(params[i])?)? }
+    let out = std.bytes.Bytes.new()
+    let columns = st.column_count()
+    out.push_str("{\"c\":[")
+    for i in 0..columns {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode<str>(std.text.from_utf8_lossy(st.column_name(i)?)))
+    }
+    out.push_str("],\"r\":[")
+    let first = true
+    while st.step(mut db)? is .Row {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_byte('[')
+        for i in 0..columns {
+            if i > 0 { out.push_byte(',') }
+            push_cell(mut out, st.column(i)?)
+        }
+        out.push_byte(']')
+        if out.len() > MAX_RESULT_BYTES { fail StoreError { message: "SQL result is too large" } }
+    }
+    out
+}
+
+/// Consumes a statement its database disowned, which cannot happen to one prepared there.
+priv fn drop_orphan(move st: bsqlite.Statement) {
+    loop (cur: bsqlite.Statement = move st) {
+        match move bsqlite.Statement.release_closed(move cur) {
+            .None => break,
+            .Some(still) => {
+                trap_disowned(true)
+                continue(move still)
+            },
+        }
+    }
+}
+
+priv fn trap_disowned(disowned: bool) requires !disowned { () }
+
+/// Reads every row; the statement stays open for the caller to finish.
+priv fn collect(mut st: bsqlite.Statement, mut db: bsqlite.Database, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { StoreError } {
+    try { read_rows(mut st, mut db, params)? } catch {
+        StoreError { message } => fail StoreError { message },
+        e => fail store_fail("SQL error", e),
+    }
+}
+
+priv fn Store.sql(mut s: Store, sql: str, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { StoreError } {
+    let writes = check_sql(sql)?
+    if writes { try { s.begin()? } catch { e => fail store_fail("SQL error", e) } }
+    let st = try { s.db.prepare(sql)? } catch { e => fail store_fail("SQL error", e) }
+    let rows = try collect(mut st, mut s.db, params)
+    let end: Option<bsqlite.Error> = match bsqlite.Statement.finish(move st, mut s.db) {
+        .Failed(e) => .Some(e),
+        .WrongOwner(orphan) => {
+            drop_orphan(move orphan)
+            .Some(.Usage)
+        },
+        .Closed => .None,
+    }
+    let out = match move rows { .Ok(b) => b, .Err(e) => fail e }
+    if end is .Some(e) { fail store_fail("SQL error", e) }
+    out.push_str("],\"w\":")
+    out.push_i64(if writes { s.db.changes() } else { 0 })
+    out.push_byte('}')
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Key-value storage, alarms and savepoints
+// ---------------------------------------------------------------------------
+
+/// The least string above every string with prefix `p`, or `None` when there is none.
+priv fn after_prefix(p: str) -> Vec<u8> {
+    // Keys are UTF-8, which has no 0xff byte.
+    let b: Vec<u8> = std.bytes.of_str(p)
+    b.push(0xff)
+    b
+}
+
+priv fn arg_text(args: [std.json.Value], i: u64) -> Option<str> {
+    if i < args.len() { args[i].as_str() } else { .None }
+}
+
+priv fn Store.kv(mut s: Store, args: [std.json.Value]) -> str needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let op = arg_text(args, 0) ?? ""
+    let key = bsqlite.OwnedVal.text(arg_text(args, 1) ?? "")
+    if op == "get" {
+        let rows = s.db.query_params("SELECT v FROM _blade_kv WHERE k = ?", [key])?
+        return match rows.cell(0, 0) {
+            .Some(v) => std.json.encode<str>(v.as_str() ?? "null"),
+            .None => "null",
+        }
+    }
+    if op == "put" {
+        s.begin()?
+        let _ = s.db.exec_params("INSERT INTO _blade_kv(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", [key, bsqlite.OwnedVal.text(arg_text(args, 2) ?? "null")])?
+        return "null"
+    }
+    if op == "delete" {
+        s.begin()?
+        let gone = s.db.exec_params("DELETE FROM _blade_kv WHERE k = ?", [key])?
+        return if gone > 0 { "true" } else { "false" }
+    }
+    if op == "list" {
+        let sql = "SELECT k, v FROM _blade_kv WHERE 1"
+        let params: Vec<bsqlite.OwnedVal> = []
+        if arg_text(args, 1) is .Some(prefix) {
+            sql.push(" AND k >= ? AND k < ?")
+            params.push(bsqlite.OwnedVal.text(prefix))
+            params.push(.Text(after_prefix(prefix)))
+        }
+        if arg_text(args, 2) is .Some(start) { sql.push(" AND k >= ?"); params.push(bsqlite.OwnedVal.text(start)) }
+        if arg_text(args, 3) is .Some(after) { sql.push(" AND k > ?"); params.push(bsqlite.OwnedVal.text(after)) }
+        if arg_text(args, 4) is .Some(end) { sql.push(" AND k < ?"); params.push(bsqlite.OwnedVal.text(end)) }
+        sql.push(if args.len() > 6 && (args[6].as_bool() ?? false) { " ORDER BY k DESC" } else { " ORDER BY k" })
+        if args.len() > 5 && args[5].as_u64() is .Some(limit) { sql.push(" LIMIT ${limit}") }
+        let rows = s.db.query_params(sql, params)?
+        let out = std.bytes.Bytes.new()
+        out.push_byte('[')
+        for i in 0..rows.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_byte('[')
+            if rows.cell(i, 0) is .Some(k) { push_cell(mut out, k) }
+            out.push_byte(',')
+            if rows.cell(i, 1) is .Some(v) { push_cell(mut out, v) }
+            out.push_byte(']')
+            if out.len() > MAX_RESULT_BYTES { fail StoreError { message: "list() result is too large; pass a limit" } }
+        }
+        out.push_byte(']')
+        return std.text.from_utf8_lossy(out)
+    }
+    if op == "deleteAll" {
+        s.begin()?
+        let _ = s.db.exec("DELETE FROM _blade_kv")?
+        let kinds: Vec<str> = ["trigger", "view", "table"]
+        for kind in kinds {
+            let rows = s.db.query("SELECT name FROM sqlite_schema WHERE type = '${kind}' AND substr(name, 1, 7) <> '_blade_' AND substr(name, 1, 7) <> 'sqlite_'")?
+            for i in 0..rows.len() {
+                let name = match rows.cell(i, 0) { .Some(v) => v.as_str() ?? "", .None => "" }
+                let _ = s.db.exec("DROP ${kind} IF EXISTS \"${name.replace("\"", "\"\"")}\"")?
+            }
+        }
+        s.set_alarm(.None)?
+        return "null"
+    }
+    fail StoreError { message: "Unknown storage operation" }
+}
+
+priv fn Store.alarm_op(mut s: Store, args: [std.json.Value]) -> str needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let op = if args.len() > 0 { args[0].as_str() ?? "" } else { "" }
+    if op == "get" {
+        if s.firing && !s.alarm_changed { return "null" }
+        return match s.alarm()? { .Some(ms) => "${ms}", .None => "null" }
+    }
+    if op == "delete" { s.set_alarm(.None)?; return "null" }
+    if op == "set" && args.len() > 1 && args[1].as_f64() is .Some(ms) {
+        if ms >= 0.0 && ms <= 8.64e15 { s.set_alarm(.Some(ms.to_i64()))?; return "null" }
+    }
+    fail StoreError { message: "setAlarm() takes a time in milliseconds or a Date" }
+}
+
+priv fn Store.savepoint(mut s: Store, args: [std.json.Value]) -> str needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let op = if args.len() > 0 { args[0].as_str() ?? "" } else { "" }
+    if op == "begin" {
+        s.begin()?
+        let _ = s.db.exec("SAVEPOINT blade_sp")?
+    } else if op == "release" {
+        let _ = s.db.exec("RELEASE blade_sp")?
+    } else if op == "rollback" {
+        let _ = s.db.exec("ROLLBACK TO blade_sp")?
+        let _ = s.db.exec("RELEASE blade_sp")?
+    } else {
+        fail StoreError { message: "Unknown savepoint operation" }
+    }
+    "null"
+}
+
+/// The host functions that need an open object.
+@derive(Copy, Eq)
+pub enum StoreOp { Sql, Kv, Alarm, Savepoint }
+
+/// Runs one storage call and returns its answer as JSON.
+pub fn Store.call(mut s: Store, op: StoreOp, args: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { StoreError } {
+    if op == .Sql {
+        if args.len() != 2 || !args[1].is_array() { fail StoreError { message: "Bad SQL call" } }
+        let params: Vec<std.json.Value> = []
+        for i in 0..args[1].len() {
+            if args[1].at_view(i) is .Some(v) { params.push(v.to_owned()) }
+        }
+        return s.sql(args[0].as_str() ?? "", params)?
+    }
+    let text = try {
+        if op == .Kv { s.kv(args)? } else if op == .Alarm { s.alarm_op(args)? } else { s.savepoint(args)? }
+    } catch {
+        StoreError { message } => fail StoreError { message },
+        e => fail store_fail("Storage error", e),
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}

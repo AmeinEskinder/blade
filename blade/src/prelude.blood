@@ -1,0 +1,384 @@
+/// The JavaScript half of the runtime: the Workers classes programs see, and the `event`/`take`
+/// pair the engine drives. It runs inside the sandbox, so nothing here is a security boundary:
+/// every host function checks its own arguments (`store.blood`, `engine.blood`).
+namespace blade
+
+/// Goes before the app's modules in the one program every VM runs.
+pub const PRELUDE_HEAD: str = """
+const __b64 = (u8) => u8.toBase64();
+const __unb64 = (s) => Uint8Array.fromBase64(s);
+
+// The VM's own generator is a clock-seeded xorshift; these bytes come from the OS.
+const crypto = {
+  getRandomValues(view) {
+    const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    if (bytes.length > 65536) throw new TypeError("getRandomValues fills at most 65536 bytes");
+    if (bytes.length > 0) bytes.set(__unb64(__blade_random(bytes.length)));
+    return view;
+  },
+  randomUUID() {
+    const b = crypto.getRandomValues(new Uint8Array(16));
+    b[6] = (b[6] & 15) | 64;
+    b[8] = (b[8] & 63) | 128;
+    const h = b.toHex();
+    return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
+  },
+};
+
+const __show = (v) => {
+  if (typeof v === "string") return v;
+  if (v instanceof Error) return v.stack || String(v);
+  try { return JSON.stringify(v) ?? String(v); } catch { return String(v); }
+};
+const __print = (level) => (...args) => { __blade_log(level, args.map(__show).join(" ")); };
+const console = {
+  log: __print("log"), info: __print("info"), debug: __print("debug"), warn: __print("warn"), error: __print("error"),
+};
+
+const fetch = async () => {
+  throw new Error("Outbound fetch is disabled: programs reach only their own Durable Objects");
+};
+
+class __Body {
+  constructor(body, headers) {
+    this.bodyUsed = false;
+    let type = null;
+    if (body === null || body === undefined) this.__data = null;
+    else if (typeof body === "string") { this.__data = body; type = "text/plain;charset=UTF-8"; }
+    else if (body instanceof ArrayBuffer) this.__data = new Uint8Array(body);
+    else if (ArrayBuffer.isView(body)) this.__data = new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
+    else if (body instanceof URLSearchParams) { this.__data = body.toString(); type = "application/x-www-form-urlencoded;charset=UTF-8"; }
+    else throw new TypeError("Unsupported body: use a string, bytes or URLSearchParams");
+    if (type !== null && !headers.has("content-type")) headers.set("content-type", type);
+  }
+  get body() {
+    if (this.__data === null) return null;
+    throw new Error("Streaming bodies are not supported");
+  }
+  __take() {
+    if (this.bodyUsed) throw new TypeError("Body has already been used");
+    this.bodyUsed = this.__data !== null;
+    return this.__data;
+  }
+  async bytes() {
+    const d = this.__take();
+    if (d === null) return new Uint8Array(0);
+    return typeof d === "string" ? new TextEncoder().encode(d) : d;
+  }
+  async arrayBuffer() { return (await this.bytes()).slice().buffer; }
+  async text() {
+    const d = this.__take();
+    if (d === null) return "";
+    return typeof d === "string" ? d : new TextDecoder().decode(d);
+  }
+  async json() { return JSON.parse(await this.text()); }
+}
+
+class Request extends __Body {
+  constructor(input, init) {
+    const from = input instanceof Request ? input : null;
+    const o = init ?? {};
+    const headers = new Headers(o.headers ?? (from ? from.headers : undefined));
+    const body = o.body !== undefined ? o.body : from ? from.__take() : null;
+    super(body, headers);
+    this.url = from ? from.url : new URL(String(input)).href;
+    this.method = (o.method ?? (from ? from.method : "GET")).toUpperCase();
+    this.headers = headers;
+    if (this.__data !== null && (this.method === "GET" || this.method === "HEAD")) {
+      throw new TypeError("A GET or HEAD request cannot have a body");
+    }
+  }
+  clone() {
+    if (this.bodyUsed) throw new TypeError("Body has already been used");
+    return new Request(this.url, { method: this.method, headers: this.headers, body: this.__data ?? undefined });
+  }
+}
+
+class Response extends __Body {
+  constructor(body, init) {
+    const o = init ?? {};
+    const headers = new Headers(o.headers);
+    super(body, headers);
+    this.status = o.status ?? 200;
+    if (!Number.isInteger(this.status) || this.status < 200 || this.status > 599) throw new RangeError("Invalid response status");
+    this.statusText = o.statusText ?? "";
+    this.headers = headers;
+  }
+  get ok() { return this.status >= 200 && this.status < 300; }
+  clone() {
+    if (this.bodyUsed) throw new TypeError("Body has already been used");
+    return new Response(this.__data, { status: this.status, statusText: this.statusText, headers: this.headers });
+  }
+  static json(data, init) {
+    const headers = new Headers(init?.headers);
+    if (!headers.has("content-type")) headers.set("content-type", "application/json");
+    return new Response(JSON.stringify(data), { status: init?.status, statusText: init?.statusText, headers });
+  }
+  static redirect(url, status) {
+    return new Response(null, { status: status ?? 302, headers: { location: new URL(String(url)).href } });
+  }
+}
+
+const __packBody = (m, out) => {
+  const d = m.__take();
+  if (typeof d === "string") out.text = d;
+  else if (d !== null) out.b64 = __b64(d);
+  return out;
+};
+const __unpackBody = (w) => w.text !== undefined ? w.text : w.b64 !== undefined ? __unb64(w.b64) : null;
+const __packRequest = (r) => __packBody(r, { url: r.url, method: r.method, headers: [...r.headers] });
+const __unpackRequest = (w) => {
+  // A GET with a body is legal on the wire but not in a Request; the body is dropped as Workers does.
+  const bare = w.method === "GET" || w.method === "HEAD";
+  return new Request(w.url, { method: w.method, headers: w.headers, body: bare ? undefined : __unpackBody(w) ?? undefined });
+};
+const __packResponse = (r) => {
+  if (!(r instanceof Response)) throw new TypeError("The handler did not return a Response");
+  return __packBody(r, { status: r.status, headers: [...r.headers] });
+};
+const __unpackResponse = (w) => new Response(__unpackBody(w), { status: w.status, headers: w.headers });
+
+const __sqlParam = (v) => {
+  if (v === null || v === undefined) return null;
+  if (typeof v === "string") return v;
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) throw new TypeError("SQL parameters must be finite numbers");
+    return v;
+  }
+  if (typeof v === "boolean") return v ? 1 : 0;
+  if (v instanceof ArrayBuffer) return { b: __b64(new Uint8Array(v)) };
+  if (ArrayBuffer.isView(v)) return { b: __b64(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)) };
+  throw new TypeError("SQL parameters must be null, strings, numbers, booleans or bytes");
+};
+const __sqlCell = (v) => v !== null && typeof v === "object" ? __unb64(v.b).buffer : v;
+
+class SqlStorageCursor {
+  constructor(res) {
+    this.columnNames = res.c;
+    this.rowsRead = res.r.length;
+    this.rowsWritten = res.w;
+    this.__rows = res.r;
+    this.__at = 0;
+  }
+  __object(row) {
+    const out = {};
+    for (let i = 0; i < row.length; i++) out[this.columnNames[i]] = __sqlCell(row[i]);
+    return out;
+  }
+  next() {
+    if (this.__at >= this.__rows.length) return { done: true, value: undefined };
+    return { done: false, value: this.__object(this.__rows[this.__at++]) };
+  }
+  [Symbol.iterator]() { return this; }
+  toArray() { return [...this]; }
+  one() {
+    const rows = this.toArray();
+    if (rows.length !== 1) throw new Error("Expected exactly one result from SQL query, but got " + rows.length);
+    return rows[0];
+  }
+  *raw() { while (this.__at < this.__rows.length) yield this.__rows[this.__at++].map(__sqlCell); }
+}
+
+const __kvKey = (k) => {
+  if (typeof k !== "string") throw new TypeError("Storage keys must be strings");
+  return k;
+};
+const __kvEncode = (v) => {
+  const s = JSON.stringify(v);
+  if (s === undefined) throw new TypeError("Storage values must be JSON data");
+  return s;
+};
+
+const __kv = {
+  get(key) {
+    const s = __blade_kv("get", __kvKey(key));
+    return s === null ? undefined : JSON.parse(s);
+  },
+  put(key, value) { __blade_kv("put", __kvKey(key), __kvEncode(value)); },
+  delete(key) { return __blade_kv("delete", __kvKey(key)); },
+  list(o) {
+    const opt = o ?? {};
+    const rows = __blade_kv("list", opt.prefix ?? null, opt.start ?? null, opt.startAfter ?? null, opt.end ?? null, opt.limit ?? null, opt.reverse === true);
+    return new Map(rows.map(([k, v]) => [k, JSON.parse(v)]));
+  },
+};
+
+const __transactionSync = (run) => {
+  __blade_savepoint("begin");
+  try {
+    const value = run();
+    if (value instanceof Promise) throw new TypeError("transactionSync callbacks must not return a promise");
+    __blade_savepoint("release");
+    return value;
+  } catch (e) {
+    __blade_savepoint("rollback");
+    throw e;
+  }
+};
+
+const __makeStorage = () => ({
+  sql: { exec: (query, ...params) => new SqlStorageCursor(__blade_sql(String(query), params.map(__sqlParam))) },
+  kv: __kv,
+  async get(key) {
+    if (!Array.isArray(key)) return __kv.get(key);
+    const out = new Map();
+    for (const k of key) { const v = __kv.get(k); if (v !== undefined) out.set(k, v); }
+    return out;
+  },
+  async put(key, value) {
+    if (typeof key === "string") __kv.put(key, value);
+    else __transactionSync(() => { for (const [k, v] of Object.entries(key)) __kv.put(k, v); });
+  },
+  async delete(key) {
+    if (!Array.isArray(key)) return __kv.delete(key);
+    return key.filter((k) => __kv.delete(k)).length;
+  },
+  async list(o) { return __kv.list(o); },
+  async deleteAll() { __blade_kv("deleteAll"); },
+  async setAlarm(at) { __blade_alarm("set", at instanceof Date ? at.getTime() : at); },
+  async getAlarm() { return __blade_alarm("get"); },
+  async deleteAlarm() { __blade_alarm("delete"); },
+  transactionSync: __transactionSync,
+  async sync() {},
+});
+
+class DurableObject {
+  constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+}
+class DurableObjectId {
+  constructor(hex, name) { this.__hex = hex; this.name = name; }
+  toString() { return this.__hex; }
+  equals(other) { return other instanceof DurableObjectId && other.__hex === this.__hex; }
+}
+
+const __logged = (p) => { Promise.resolve(p).catch((e) => console.error("waitUntil:", String(e))); };
+const __failure = (e) => e instanceof Error ? { name: e.name, message: e.message } : { name: "Error", message: String(e) };
+
+const __remote = async (cls, id, method, args) => {
+  const res = await __blade_call(cls, id.__hex, id.name ?? null, method, JSON.stringify(args));
+  if (res.e) {
+    const err = new Error(res.e.message);
+    err.name = res.e.name;
+    err.remote = true;
+    throw err;
+  }
+  return res.v;
+};
+
+// There is no Proxy, so a stub gets one method per method of the class it points at.
+const __rpcNames = (Class) => {
+  const names = new Set();
+  for (let p = Class.prototype; p && p !== DurableObject.prototype && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
+    for (const n of Object.getOwnPropertyNames(p)) {
+      const d = Object.getOwnPropertyDescriptor(p, n);
+      if (typeof d.value === "function" && !__reserved.includes(n)) names.add(n);
+    }
+  }
+  return [...names];
+};
+const __reserved = ["constructor", "fetch", "alarm"];
+
+const __makeNamespace = (cls, Class) => {
+  const names = __rpcNames(Class);
+  const get = (id) => {
+    if (!(id instanceof DurableObjectId)) throw new TypeError("get() takes a DurableObjectId");
+    const stub = {
+      id,
+      name: id.name,
+      async fetch(input, init) {
+        const req = input instanceof Request && init === undefined ? input : new Request(input, init);
+        return __unpackResponse(await __remote(cls, id, "fetch", [__packRequest(req)]));
+      },
+    };
+    for (const n of names) stub[n] = (...args) => __remote(cls, id, n, args);
+    return stub;
+  };
+  const idFromName = (name) => new DurableObjectId(__blade_id(cls, String(name)), String(name));
+  return {
+    idFromName,
+    idFromString(hex) {
+      if (!/^[0-9a-f]{64}$$/.test(hex)) throw new TypeError("Invalid Durable Object id");
+      return new DurableObjectId(hex, undefined);
+    },
+    newUniqueId: () => new DurableObjectId(crypto.getRandomValues(new Uint8Array(32)).toHex(), undefined),
+    get,
+    getByName: (name) => get(idFromName(name)),
+  };
+};
+
+const __modules = {};
+const __loaded = {};
+const __builtin = { "cloudflare:workers": { DurableObject } };
+const __require = (name) => {
+  if (Object.hasOwn(__builtin, name)) return __builtin[name];
+  if (Object.hasOwn(__loaded, name)) return __loaded[name].exports;
+  if (!Object.hasOwn(__modules, name)) throw new Error("Module not found: " + name);
+  const module = (__loaded[name] = { exports: {} });
+  __modules[name](module, module.exports, __require);
+  return module.exports;
+};
+"""
+
+/// Goes after the app's modules, `__config` and `__main`; its result is the session's exports.
+pub const PRELUDE_TAIL: str = """
+const __app = __require(__main);
+const __env = { ...__config.vars };
+for (const { name, class_name } of __config.objects) {
+  const Class = __app[class_name];
+  if (typeof Class !== "function" || !(Class.prototype instanceof DurableObject)) {
+    throw new Error("The main module does not export a Durable Object class " + class_name);
+  }
+  __env[name] = __makeNamespace(class_name, Class);
+}
+
+let __object = null;
+const __boot = async (cls, hex, name) => {
+  let ready = null;
+  const ctx = {
+    id: new DurableObjectId(hex, name ?? undefined),
+    storage: __makeStorage(),
+    waitUntil: __logged,
+    blockConcurrencyWhile(run) { ready = run(); return ready; },
+  };
+  const made = new __app[cls](ctx, __env);
+  if (ready !== null) await ready;
+  __object = made;
+};
+
+const __run = async (method, args) => {
+  if (method === "__boot") return __boot(...args);
+  if (__object === null) {
+    const handler = __app.default;
+    if (method !== "fetch" || typeof handler?.fetch !== "function") throw new Error("The main module has no fetch handler");
+    return __packResponse(await handler.fetch(__unpackRequest(args[0]), __env, { waitUntil: __logged, passThroughOnException() {} }));
+  }
+  if (method === "fetch") {
+    if (typeof __object.fetch !== "function") throw new Error("The Durable Object has no fetch handler");
+    return __packResponse(await __object.fetch(__unpackRequest(args[0])));
+  }
+  if (method === "__alarm") {
+    if (typeof __object.alarm !== "function") throw new Error("The Durable Object has no alarm handler");
+    await __object.alarm();
+    return;
+  }
+  if (!__rpcNames(__object.constructor).includes(method)) throw new TypeError("The Durable Object has no method " + method);
+  return await __object[method](...args);
+};
+
+let __result = null;
+return {
+  // `event` may outlive its answer (waitUntil), so the engine reads the answer with `take` once
+  // no host call is pending.
+  async event(method, args) {
+    __result = null;
+    try {
+      const v = await __run(method, args);
+      __result = JSON.stringify({ v });
+    } catch (e) {
+      console.error("Uncaught", e);
+      __result = JSON.stringify({ e: __failure(e) });
+    }
+  },
+  take() { const r = __result; __result = null; return r; },
+};
+"""

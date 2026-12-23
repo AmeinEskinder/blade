@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Stages the pinned sources that Blood cannot fetch as packages: PsychoScript lives below its
+# repository root, and its own `regex` dependency must be a member of the same workspace.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+ps_commit=430022e57b26604c9ea329e3c05abd0f8b3e83ba
+blood_commit=2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19, the version PsychoScript pins
+
+if [[ -f pkg/.pin && "$(cat pkg/.pin)" == "$ps_commit $blood_commit" ]]; then exit 0; fi
+
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+fetch() { # url commit dir
+    git init -q "$3"
+    git -C "$3" fetch -q --depth=1 "$1" "$2"
+    [[ "$(git -C "$3" rev-parse FETCH_HEAD)" == "$2" ]]
+}
+fetch https://github.com/anomalyco/psychoscript.git "$ps_commit" "$stage/ps"
+fetch https://github.com/anomalyco/blood.git "$blood_commit" "$stage/lang"
+
+# Blood matches a package's batches by path, so regex and verify must sit in pkg/.
+rm -rf pkg && mkdir -p pkg
+git -C "$stage/ps" archive "$ps_commit" blood/psychoscript | tar xf - -C "$stage"
+# Only the core, which has no capabilities: not `host` (files, processes, network) nor `ffi`.
+rm -rf "$stage/blood/psychoscript/host" "$stage/blood/psychoscript/ffi"
+mv "$stage/blood/psychoscript" pkg/psychoscript
+git -C "$stage/ps" show "$ps_commit:LICENSE" > pkg/psychoscript/LICENSE
+git -C "$stage/lang" archive "$blood_commit" pkg/regex pkg/verify | tar xf - -C .
+echo "$ps_commit $blood_commit" > pkg/.pin

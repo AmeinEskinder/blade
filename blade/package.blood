@@ -1,0 +1,13 @@
+/// `blade`: Durable Objects for untrusted code. A front process serves HTTP and supervises one
+/// jailed cell process, which runs PsychoScript programs over one SQLite file per object.
+Package {
+    name: "blade"
+    src: "src"
+    entry: "blade.main"
+    deps: [
+        Dep { name: "psychoscript", caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}

@@ -1,0 +1,42 @@
+/// `blade`: Durable Objects for untrusted code, in Blood.
+namespace blade
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: blade serve APP_DIR [--port N] [--data DIR]")
+    2
+}
+
+priv fn absolute(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+    std.sys.Fs.resolve(path)?
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { AppError, std.sys.IoError } {
+    if args.len() == 3 && args[0] == "cell" { return cell_main(args[1], args[2])? }
+    if args.len() < 2 || args[0] != "serve" { return usage() }
+    let port: u16 = 8787
+    let data = std.path.join(args[1], ".blade")
+    let i: u64 = 2
+    while i + 1 < args.len() {
+        if args[i] == "--port" {
+            let n = try { std.num.parse_u64(args[i + 1])? } catch { _ => return usage() }
+            if n > 65535 { return usage() }
+            port = n.to_u16()
+        } else if args[i] == "--data" {
+            data = args[i + 1].clone()
+        } else { return usage() }
+        i += 2
+    }
+    if i != args.len() { return usage() }
+    serve(Options { app: std.sys.Fs.resolve(args[1])?, data: absolute(data)?, port })?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.Random.Live, std.sys.SystemStdio } {
+        try { run(std.os.args())? } catch {
+            AppError { message } => { std.sys.Stdio.eprintln("blade: ${message}"); 1 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("blade: I/O error: ${path}"); 1 },
+        }
+    }
+}

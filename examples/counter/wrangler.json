@@ -1,0 +1,8 @@
+{
+  "name": "counter",
+  "main": "worker.js",
+  "vars": { "GREETING": "hello from blade" },
+  "durable_objects": {
+    "bindings": [{ "name": "COUNTER", "class_name": "Counter" }]
+  }
+}
