@@ -56,15 +56,18 @@ declare class Headers {
 }
 
 /// The cursor `__blade_sql` answers with: column names, rows of cells, how
-/// many rows it wrote, and how many statements ran.
+/// many rows it wrote, whether the database changed, and how many statements ran.
 interface SqlCursorData {
   c: string[];
   r: unknown[][];
   w: number;
+  d: boolean;
   n: number;
 }
-/// Runs `query` with `params` in the running object's database.
+/// Runs `query` with `params` in the running object's database, or answers its
+/// size in bytes when `params` is null.
 declare function __blade_sql(query: string, params: unknown[]): SqlCursorData;
+declare function __blade_sql(query: "", params: null): number;
 /// The running object's key-value storage: `get` answers the encoded value
 /// or null, `list` answers `[key, encoded][]`, the rest answer whether they
 /// changed anything.

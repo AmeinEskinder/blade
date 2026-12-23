@@ -35,9 +35,13 @@ chunk-shadow-response-dataview
 chunk-shadow-response-tight
 class WorkerEntrypoint default
 clone-both
+d1-meta
+d1-session
+d1-shape
 do-offpeak-hint-allowed
 do/alarm-handler
 do/nested-hold-crossfail
+do/sql
 do/storage-basics
 do/storage-delete
 do/storage-list
