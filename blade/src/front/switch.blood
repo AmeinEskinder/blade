@@ -1,0 +1,296 @@
+/// Routes frames between ports. A port is anything that speaks frames: a cell, the egress
+/// process, or a client's connection. Every port numbers its own requests and streams, so the
+/// switch gives each one that passes a number of its own and translates both ways.
+///
+/// It does no I/O. Whatever arrives may be hostile: `accept` refuses what no honest port sends,
+/// and drops what is merely late.
+namespace blade
+
+/// Ports below this are links: the cells, by shard, then the egress process.
+pub const FIRST_CLIENT: u64 = 1000
+/// How long frames wait for a cell that is starting.
+priv const MAX_HELD_MS: u64 = 5000
+priv const MAX_HELD_FRAMES: u64 = 10_000
+/// More credit than any reader has a use for.
+priv const MAX_CREDIT: u64 = 4_294_967_296
+
+pub const STOPPED: str = "The app was stopped and will restart"
+priv const NO_FETCH: str = "Outbound fetch is disabled; start blade with --allow-fetch HOST"
+
+/// A frame for `port`.
+pub struct Routed { port: u64, frame: Frame }
+
+/// A port that broke the protocol and has to be closed.
+@derive(Copy)
+pub struct Violation {}
+
+/// `from` waits for `to` to answer.
+@derive(Copy)
+priv struct Request { from: u64, from_id: u64, to: u64 }
+
+/// `from` sends a body to `to`, which allows it `credit` more bytes.
+@derive(Copy)
+priv struct Stream { from: u64, from_sid: u64, to: u64, credit: u64 }
+
+/// A stream by the number its sender gave it.
+@derive(Copy, Eq, Hash)
+priv struct Sender { port: u64, sid: u64 }
+
+priv struct Link {
+    ready: bool
+    /// Frames from before it was ready, and since when.
+    held: std.VecDeque<Frame>
+    held_since: u64
+}
+
+pub struct Switch {
+    /// The cells, then the egress process if there is one.
+    links: Vec<Link>
+    cells: u64
+    /// The cell that got the last request for a worker.
+    turn: u64
+    last_number: u64
+    /// By the switch's own numbers.
+    requests: Map<u64, Request>
+    streams: Map<u64, Stream>
+    senders: Map<Sender, u64>
+    /// The client of each open WebSocket, by the socket's name.
+    sockets: Map<str, u64>
+    /// Frames to deliver, in order.
+    out: std.VecDeque<Routed>
+}
+
+pub fn Switch.new(cells: u64, egress: bool) -> Switch requires cells > 0 && cells <= PARTITIONS {
+    let count = if egress { cells + 1 } else { cells }
+    Switch {
+        links: [Link { ready: false, held: std.VecDeque.new<Frame>(), held_since: 0 } for _ in 0..count], cells, turn: 0, last_number: 0,
+        requests: Map.new<u64, Request>(), streams: Map.new<u64, Stream>(), senders: Map.new<Sender, u64>(),
+        sockets: Map.new<str, u64>(), out: std.VecDeque.new<Routed>(),
+    }
+}
+
+priv fn Switch.send(mut s: Switch, port: u64, move frame: Frame, now_ms: u64) {
+    if port < s.links.len() && !s.links[port].ready {
+        if s.links[port].held.is_empty() { s.links[port].held_since = now_ms }
+        s.links[port].held.push_back(move frame)
+    } else {
+        s.out.push_back(Routed { port, frame: move frame })
+    }
+}
+
+/// Sends a frame made here. `head` is JSON.
+priv fn Switch.say(mut s: Switch, port: u64, head: str, now_ms: u64) {
+    // Every caller writes valid JSON.
+    let value = std.json.Value.parse(head) ?? return
+    s.send(port, Frame { head: value, payload: [] }, now_ms)
+}
+
+priv fn Switch.refuse(mut s: Switch, port: u64, id: u64, name: str, why: str, now_ms: u64) {
+    s.say(port, "{\"t\":\"res\",\"id\":${id},\"error\":{\"name\":\"${name}\",\"message\":${std.json.encode<str>(why)}}}", now_ms)
+}
+
+/// The link is up: what waited for it goes out.
+pub fn Switch.set_ready(mut s: Switch, port: u64) requires port < s.links.len() {
+    s.links[port].ready = true
+    while s.links[port].held.pop_front() is .Some(frame) { s.out.push_back(Routed { port, frame }) }
+}
+
+/// Gives up on links that have kept frames waiting too long.
+pub fn Switch.expire(mut s: Switch, now_ms: u64) {
+    for port in 0..s.links.len() {
+        let link = s.links[port]
+        if link.held.is_empty() { continue }
+        if link.held_since + MAX_HELD_MS <= now_ms || link.held.len() > MAX_HELD_FRAMES { s.drop_port(port, now_ms) }
+    }
+}
+
+/// Settles everything a port that is gone was part of.
+pub fn Switch.drop_port(mut s: Switch, port: u64, now_ms: u64) {
+    if port < s.links.len() {
+        s.links[port].ready = false
+        s.links[port].held.clear()
+    }
+    for number in s.requests.keys() {
+        if s.requests.lookup(number) is .Some(r) && (r.from == port || r.to == port) {
+            let _ = s.requests.remove(number)
+            if r.from != port { s.refuse(r.from, r.from_id, "Stopped", STOPPED, now_ms) }
+        }
+    }
+    for number in s.streams.keys() {
+        if s.streams.lookup(number) is .Some(stream) && (stream.from == port || stream.to == port) {
+            s.forget_stream(number, stream)
+            if stream.to != port { s.say(stream.to, "{\"t\":\"end\",\"sid\":${number},\"error\":\"The sender went away\"}", now_ms) }
+            if stream.from != port { s.say(stream.from, "{\"t\":\"cancel\",\"sid\":${stream.from_sid}}", now_ms) }
+        }
+    }
+    for ws in s.sockets.keys() {
+        let client = s.sockets.lookup(ws) ?? port
+        let owner = s.owner(ws) ?? port
+        if client == port {
+            let _ = s.sockets.remove(ws)
+            if owner != port { s.close_socket(owner, ws, 1006, "", now_ms) }
+        } else if owner == port {
+            let _ = s.sockets.remove(ws)
+            s.close_socket(client, ws, 1012, STOPPED, now_ms)
+        }
+    }
+}
+
+priv fn Switch.close_socket(mut s: Switch, port: u64, ws: str, code: u64, reason: str, now_ms: u64) {
+    s.say(port, "{\"t\":\"ws-close\",\"ws\":${std.json.encode<str>(ws)},\"code\":${code},\"reason\":${std.json.encode<str>(reason)}}", now_ms)
+}
+
+/// Takes one frame `port` sent. What it causes is in `out` afterwards.
+pub fn Switch.accept(mut s: Switch, port: u64, move f: Frame, now_ms: u64) fails { Violation } {
+    let t = f.text("t") ?? ""
+    if t == "req" { s.request(port, move f, now_ms)? }
+    else if t == "res" { s.answer(port, move f, now_ms)? }
+    else if t == "data" || t == "end" { s.body(port, move f, t == "end", now_ms)? }
+    else if t == "credit" || t == "cancel" { s.reader(port, move f, t == "cancel", now_ms)? }
+    else if t == "ws-msg" || t == "ws-close" { s.socket(port, move f, t == "ws-close", now_ms)? }
+    else { fail Violation {} }
+}
+
+// ---------------------------------------------------------------------------
+// Requests and answers
+// ---------------------------------------------------------------------------
+
+/// The port a request is for. `None` means there is no egress process.
+priv fn Switch.destination(mut s: Switch, f: Frame) -> Option<u64> fails { Violation } {
+    let .Some(to) = f.head.get_view("to") else { fail Violation {} }
+    if to.as_str() == .Some("worker") {
+        for _ in 0..s.cells {
+            s.turn = (s.turn + 1) % s.cells
+            if s.links[s.turn].ready { break }
+        }
+        return .Some(s.turn)
+    }
+    if to.as_str() == .Some("net") { return if s.links.len() > s.cells { .Some(s.cells) } else { .None } }
+    let obj = match to.get_view("obj") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if !valid_object_id(obj) { fail Violation {} }
+    .Some(partition_of(obj) % s.cells)
+}
+
+priv fn Switch.request(mut s: Switch, port: u64, move f: Frame, now_ms: u64) fails { Violation } {
+    let .Some(id) = f.number("id") else { fail Violation {} }
+    match s.destination(f)? {
+        .Some(to) => {
+            s.last_number += 1
+            let number = s.last_number
+            s.requests.insert(number, Request { from: port, from_id: id, to })
+            s.pass(port, to, number, move f, now_ms)?
+        },
+        .None => {
+            s.refuse(port, id, "TypeError", NO_FETCH, now_ms)
+            if f.number("body") is .Some(sid) { s.say(port, "{\"t\":\"cancel\",\"sid\":${sid}}", now_ms) }
+        },
+    }
+}
+
+priv fn Switch.answer(mut s: Switch, port: u64, move f: Frame, now_ms: u64) fails { Violation } {
+    let .Some(number) = f.number("id") else { fail Violation {} }
+    let ws = f.text("ws")
+    let request = s.requests.lookup(number)
+    if request is .Some(r) && r.to != port { fail Violation {} }
+    let .Some(r) = request else {
+        // Whoever asked is gone, and with it the reader of a body and the client of a socket.
+        if f.number("body") is .Some(sid) { s.say(port, "{\"t\":\"cancel\",\"sid\":${sid}}", now_ms) }
+        if ws is .Some(name) && s.owner(name) is .Some(owner) { s.close_socket(owner, name, 1006, "", now_ms) }
+        return
+    }
+    let _ = s.requests.remove(number)
+    // On its way through another VM a socket's name is only text.
+    let .Some(name) = ws else { return s.pass(port, r.from, r.from_id, move f, now_ms)? }
+    if r.from < FIRST_CLIENT { return s.pass(port, r.from, r.from_id, move f, now_ms)? }
+    // One name is one connection: a program could return the same one twice.
+    let owner: Option<u64> = if s.sockets.contains(name) { .None } else { s.owner(name) }
+    let .Some(owner_port) = owner else {
+        s.refuse(r.from, r.from_id, "TypeError", "The WebSocket is already in use", now_ms)
+        return
+    }
+    s.sockets.insert(name.clone(), r.from)
+    s.pass(port, r.from, r.from_id, move f, now_ms)?
+    s.say(owner_port, "{\"t\":\"ws-open\",\"ws\":${std.json.encode<str>(name)}}", now_ms)
+}
+
+/// Sends a request or an answer on, under the number the receiver knows it by, and starts the
+/// stream it announces.
+priv fn Switch.pass(mut s: Switch, from: u64, to: u64, id: u64, move f: Frame, now_ms: u64) fails { Violation } {
+    let head = renumber(f.head, "id", id)
+    if f.number("body") is .Some(sid) {
+        let sender = Sender { port: from, sid }
+        if s.senders.contains(sender) { fail Violation {} }
+        s.last_number += 1
+        s.senders.insert(sender, s.last_number)
+        s.streams.insert(s.last_number, Stream { from, from_sid: sid, to, credit: STREAM_CREDIT })
+        head = renumber(head, "body", s.last_number)
+    }
+    let payload: Vec<u8> = f.payload
+    s.send(to, Frame { head, payload }, now_ms)
+}
+
+// ---------------------------------------------------------------------------
+// Streams
+// ---------------------------------------------------------------------------
+
+priv fn Switch.forget_stream(mut s: Switch, number: u64, stream: Stream) {
+    let _ = s.streams.remove(number)
+    let _ = s.senders.remove(Sender { port: stream.from, sid: stream.from_sid })
+}
+
+/// A piece or the end of a body, from its sender.
+priv fn Switch.body(mut s: Switch, port: u64, move f: Frame, last: bool, now_ms: u64) fails { Violation } {
+    let .Some(sid) = f.number("sid") else { fail Violation {} }
+    let .Some(number) = s.senders.lookup(Sender { port, sid }) else { return }
+    let .Some(stream) = s.streams.lookup(number) else { return }
+    if last {
+        s.forget_stream(number, stream)
+    } else {
+        let size = f.payload.len()
+        if size == 0 || size > MAX_PIECE || size > stream.credit { fail Violation {} }
+        s.streams.insert(number, Stream { credit: stream.credit - size, ..stream })
+    }
+    let head = renumber(f.head, "sid", number)
+    let payload: Vec<u8> = f.payload
+    s.send(stream.to, Frame { head, payload }, now_ms)
+}
+
+/// Credit or a cancel, from a body's receiver.
+priv fn Switch.reader(mut s: Switch, port: u64, move f: Frame, cancel: bool, now_ms: u64) fails { Violation } {
+    let .Some(number) = f.number("sid") else { fail Violation {} }
+    let .Some(stream) = s.streams.lookup(number) else { return }
+    if stream.to != port { fail Violation {} }
+    if cancel {
+        s.forget_stream(number, stream)
+    } else {
+        let bytes = f.number("bytes") ?? 0
+        if bytes == 0 || bytes > MAX_CREDIT || stream.credit > MAX_CREDIT { fail Violation {} }
+        s.streams.insert(number, Stream { credit: stream.credit + bytes, ..stream })
+    }
+    s.send(stream.from, Frame { head: renumber(f.head, "sid", stream.from_sid), payload: [] }, now_ms)
+}
+
+// ---------------------------------------------------------------------------
+// WebSockets
+// ---------------------------------------------------------------------------
+
+/// The link whose VM owns the socket, by its name: `class/id/n`, or `@/shard/n` for a worker's.
+priv fn Switch.owner(s: Switch, ws: str) -> Option<u64> {
+    let parts = ws.split("/")
+    if parts.len() != 3 { return .None }
+    if parts[0] == WORKER_CLASS {
+        let shard = std.num.parse_u64(parts[1]) ?? s.cells
+        return if shard < s.cells { .Some(shard) } else { .None }
+    }
+    if valid_object_id(parts[1]) { .Some(partition_of(parts[1]) % s.cells) } else { .None }
+}
+
+/// A message or a close, from either end. One for a socket that is closed already is late.
+priv fn Switch.socket(mut s: Switch, port: u64, move f: Frame, close: bool, now_ms: u64) fails { Violation } {
+    let .Some(ws) = f.text("ws") else { fail Violation {} }
+    let .Some(client) = s.sockets.lookup(ws) else { return }
+    let .Some(owner) = s.owner(ws) else { return }
+    if port != client && port != owner { fail Violation {} }
+    if close { let _ = s.sockets.remove(ws) }
+    s.send(if port == client { owner } else { client }, move f, now_ms)
+}

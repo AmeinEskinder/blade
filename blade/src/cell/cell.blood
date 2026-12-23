@@ -6,8 +6,6 @@ namespace blade
 priv const IDLE_MS: u64 = 10_000
 /// Objects in memory at once. Past it, idle ones are hibernated early.
 priv const MAX_OBJECTS: u64 = 1000
-/// Objects are spread over this many partitions, whatever the number of cells.
-pub const PARTITIONS: u64 = 16
 /// Requests, streams or timers one VM may have under way. The runtime's own bookkeeping would hit
 /// the VM's memory limit first; this stops a program that calls the host functions directly.
 priv const MAX_UNDER_WAY: u64 = 10_000
@@ -15,8 +13,6 @@ priv const MAX_UNDER_WAY: u64 = 10_000
 priv const READ_BYTES: u64 = 1_048_576
 /// The longest timer: `setTimeout`'s own limit, a little over 24 days.
 priv const MAX_DELAY_MS: u64 = 2_147_483_647
-/// The class part of a worker's name, which no class can have.
-priv const WORKER_CLASS: str = "@"
 /// Where the worker's VM is in `Cell.vms`.
 priv const WORKER: u64 = 0
 /// One more than the largest `Vm.serial`: with a VM's own 32-bit numbers below it, a number on
@@ -436,20 +432,11 @@ priv fn Cell.open_worker(mut c: Cell) -> Result<u64, str> needs { CellServices }
     match c.vms[WORKER].dead { .Some(why) => .Err(why.clone()), .None => .Ok(WORKER) }
 }
 
-priv fn valid_id(id: str) -> bool {
-    if id.len() != 64 { return false }
-    for i in 0..64 {
-        let b = id.byte(i)
-        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
-    }
-    true
-}
-
 /// Where the object is, loading it if needed: from its snapshot when this program wrote one,
 /// else by running its constructor. `Err` says why it cannot be used.
 priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u64, str> needs { CellServices } {
     // Both become part of a path.
-    if !c.app.classes.contains(cls) || !valid_id(id) { return .Err("No such Durable Object") }
+    if !c.app.classes.contains(cls) || !valid_object_id(id) { return .Err("No such Durable Object") }
     for at in 1..c.vms.len() {
         if c.vms[at].obj == id && c.vms[at].cls == cls { return .Ok(at) }
     }
@@ -541,13 +528,6 @@ priv fn Host.index_alarm(mut h: Host, key: str, due: Option<i64>) -> bool needs 
         .None => try h.alarms[at].exec_params("DELETE FROM alarms WHERE k = ?", [k]),
     }
     done.is_ok()
-}
-
-/// The partition of an object: the first digit of its id.
-pub fn partition_of(id: str) -> u64 {
-    if id.is_empty() { return 0 }
-    let b = id.byte(0)
-    if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else if b >= '0' && b <= '9' { (b - '0').to_u64() } else { 0 }
 }
 
 /// Makes an object's writes durable. Runs before anyone outside it can see their effect.

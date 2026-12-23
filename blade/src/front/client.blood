@@ -1,0 +1,434 @@
+/// One client connection, without its socket: bytes in, bytes out, and frames on the other side.
+/// It serves one request at a time (the bytes of the next one wait), then perhaps a WebSocket.
+namespace blade
+
+/// The largest request body sent with its head instead of as a stream.
+priv const INLINE_BODY: u64 = 65_536
+/// Unread bytes to keep before the socket has to wait: a whole WebSocket message, and some.
+priv const MAX_INPUT: u64 = MAX_PAYLOAD + 65_536
+/// Output a WebSocket client may leave unread before it is cut off.
+priv const MAX_SOCKET_OUTPUT: u64 = 4_194_304
+priv const HEAD_MS: u64 = 10_000
+priv const IDLE_MS_HTTP: u64 = 60_000
+/// How long a client may take to accept output, or to send more of a body.
+priv const STALL_MS: u64 = 30_000
+
+/// The rest of the request's body.
+priv enum Upload {
+    Done,
+    Sized { left: u64 },
+    Chunked,
+}
+
+priv enum State {
+    /// Waiting for a request head.
+    Head,
+    /// Waiting for the answer to the current request, or for the rest of its body.
+    Asked,
+    /// The answer is a stream, `chunked` or up to the end of the connection.
+    Streaming { sid: u64, chunked: bool },
+    /// The answer is written.
+    Answered,
+    Socket { name: str },
+    /// Nothing more to read. Closes once the output is out.
+    Closing,
+}
+
+pub struct Client {
+    input: std.bytes.Bytes
+    /// How far `input` was searched for the end of a head.
+    scanned: u64
+    output: std.bytes.Bytes
+    /// Frames it wants routed.
+    frames: std.VecDeque<Frame>
+    state: State
+    /// The current request's number, and its body's. One of each at a time.
+    request: u64
+    upload: Upload
+    decoder: http.ChunkedDecoder
+    /// How much of the body may still be sent on. `None` once nobody wants it.
+    credit: Option<u64>
+    /// Bytes of a streamed answer the client has not taken yet, to be credited when it has.
+    uncredited: u64
+    head_only: bool
+    http10: bool
+    keep_alive: bool
+    /// The `Sec-WebSocket-Key` of an upgrade request.
+    key: Option<str>
+    /// What has arrived of a WebSocket message sent in fragments, and whether it is text.
+    message: Vec<u8>
+    fragmented: Option<bool>
+    /// When the client last did what `deadline` waits for.
+    active_ms: u64
+}
+
+pub fn Client.new(now_ms: u64) -> Client {
+    Client {
+        input: std.bytes.Bytes.new(), scanned: 0, output: std.bytes.Bytes.new(), frames: std.VecDeque.new<Frame>(),
+        state: .Head, request: 0, upload: .Done, decoder: http.ChunkedDecoder.new(), credit: .None, uncredited: 0, head_only: false, http10: false,
+        keep_alive: false, key: .None, message: [], fragmented: .None, active_ms: now_ms,
+    }
+}
+
+/// Whether to read more from the socket.
+pub fn Client.wants_input(c: Client) -> bool {
+    if c.input.len() >= MAX_INPUT || c.state is .Closing { return false }
+    // A body nobody reads yet stays in the kernel, and its sender waits.
+    c.upload is .Done || c.credit != .Some(0)
+}
+
+pub fn Client.is_socket(c: Client) -> bool { c.state is .Socket { .. } }
+
+/// Whether the connection has served its purpose.
+pub fn Client.is_finished(c: Client) -> bool { c.state is .Closing && c.output.is_empty() }
+
+/// When to give up on the client, if it owes something.
+pub fn Client.deadline(c: Client) -> Option<u64> {
+    if !c.output.is_empty() { return .Some(c.active_ms + STALL_MS) }
+    match c.state {
+        .Head => .Some(c.active_ms + if c.input.is_empty() { IDLE_MS_HTTP } else { HEAD_MS }),
+        .Asked | .Streaming { .. } | .Answered => if c.upload is .Done || c.credit == .Some(0) { .None } else { .Some(c.active_ms + STALL_MS) },
+        .Socket { .. } | .Closing => .None,
+    }
+}
+
+priv fn Client.say(mut c: Client, head: str, move payload: Vec<u8>) {
+    // Every caller writes valid JSON.
+    let value = std.json.Value.parse(head) ?? return
+    c.frames.push_back(Frame { head: value, payload })
+}
+
+/// The first `count` bytes of the output went to the socket.
+pub fn Client.sent(mut c: Client, count: u64, now_ms: u64) {
+    c.output.consume(count)
+    c.active_ms = now_ms
+    if c.state is .Streaming { sid, .. } && c.uncredited > 0 && c.output.is_empty() {
+        c.say("{\"t\":\"credit\",\"sid\":${sid},\"bytes\":${c.uncredited}}", [])
+        c.uncredited = 0
+    }
+}
+
+/// Works through `input` as far as it goes.
+pub fn Client.advance(mut c: Client, now: http.Now) {
+    while true {
+        let before = c.input.len()
+        match c.state {
+            .Head => {
+                c.read_head(now)
+                if c.state is .Head { return }
+            },
+            .Asked | .Streaming { .. } => {
+                c.read_body(now.date)
+                return
+            },
+            .Answered => {
+                c.read_body(now.date)
+                if !(c.upload is .Done) { return }
+                c.active_ms = now.ms
+                c.state = if c.keep_alive { .Head } else { .Closing }
+            },
+            .Socket { .. } => {
+                c.read_message()
+                if c.input.len() == before { return }
+            },
+            .Closing => return,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+/// Writes a whole response of this process's own.
+priv fn Client.write_plain(mut c: Client, status: u16, text: str, date: [u8]) {
+    let r = http.begin_response(mut c.output, status, date)
+    let _ = http.push_header(mut c.output, r, "content-type", "text/plain; charset=utf-8")
+    let _ = http.push_header(mut c.output, r, "content-length", "${text.len() + 1}")
+    if !c.keep_alive { let _ = http.push_header(mut c.output, r, "connection", "close") }
+    http.finish_headers(mut c.output, move r)
+    if !c.head_only { c.output.push_str("${text}\n") }
+}
+
+/// Answers a request that never becomes one.
+priv fn Client.reject(mut c: Client, status: u16, date: [u8]) {
+    c.keep_alive = false
+    c.head_only = false
+    c.write_plain(status, http.reason(status), date)
+    c.state = .Closing
+}
+
+priv fn Client.read_head(mut c: Client, now: http.Now) {
+    // Half the limit of a frame: as JSON, quotes and backslashes take two bytes.
+    let limits = http.ConnLimits { max_head: MAX_HEAD / 2 - 1024, max_headers: 100, ..http.ConnLimits {} }
+    let step = http.next_head(c.input.view_of(), mut c.scanned, limits)
+    match step {
+        .More => (),
+        .Refused { status, .. } => c.reject(status, now.date),
+        .Whole { head, end } => {
+            c.scanned = 0
+            c.active_ms = now.ms
+            c.start_request(head, end, now.date)
+        },
+    }
+}
+
+priv fn Client.start_request(mut c: Client, head: http.RequestHead, end: u64, date: [u8]) {
+    let rx = c.input.view_of()
+    let lines = std.text.from_utf8_lossy(rx[head.headers.off.to_u64()..head.headers.off.to_u64() + head.headers.len.to_u64()])
+    let host = "localhost"
+    let headers: Vec<str> = []
+    c.key = .None
+    for line in lines.lines() {
+        let colon = line.find(":") ?? continue
+        let name: str = std.text.ascii_lower_str(line[0..colon].clone())
+        let value: str = line[colon + 1..line.len()].trim().clone()
+        if name == "host" && !value.is_empty() { host = value.clone() }
+        if name == "sec-websocket-key" && head.is_upgrade() { c.key = .Some(value.clone()) }
+        headers.push("[${std.json.encode<str>(name)},${std.json.encode<str>(value)}]")
+    }
+    let target = http.target(rx, head)
+    let url = if target.starts_with("/") { "http://${host}${target}" } else { target.clone() }
+    c.head_only = head.method is .Head
+    c.http10 = head.minor == 0
+    c.keep_alive = head.keep_alive
+    c.request += 1
+    c.uncredited = 0
+    let size = head.content_length
+    let inline = !head.chunked && size <= INLINE_BODY && rx.len() - end >= size
+    let payload: Vec<u8> = if inline { rx[end..end + size].to_vec() } else { [] }
+    let body = if !inline { ",\"body\":${c.request}" } else if size > 0 { ",\"body\":true" } else { "" }
+    let frame = "{\"t\":\"req\",\"id\":${c.request},\"to\":\"worker\",\"kind\":\"http\",\"url\":${std.json.encode<str>(url)},\"method\":\"${http.method_name(head.method)}\",\"headers\":[${std.text.join(headers, ",")}]${body}}"
+    if frame.len() > MAX_HEAD { return c.reject(431, date) }
+    c.input.consume(if inline { end + size } else { end })
+    c.say(frame, payload)
+    c.state = .Asked
+    c.upload = if inline { .Done } else if head.chunked { .Chunked } else { .Sized { left: size } }
+    c.decoder = http.ChunkedDecoder.new()
+    c.credit = .Some(STREAM_CREDIT)
+    if !inline && head.expect_continue { c.output.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+}
+
+/// Sends on what has arrived of the body, as far as the credit goes, and drops it when nobody
+/// wants it any more: the next request comes after it.
+priv fn Client.read_body(mut c: Client, date: [u8]) {
+    while !(c.upload is .Done) {
+        let room = std.num.min(c.credit ?? MAX_PIECE, MAX_PIECE)
+        let count = std.num.min(c.input.len(), room)
+        if count == 0 && !(c.upload is .Sized { left: 0 }) { return }
+        let piece = std.bytes.Bytes.new()
+        let ended = false
+        match c.upload {
+            .Done => return,
+            .Sized { left } => {
+                let taken = std.num.min(count, left)
+                piece.push_bytes(c.input.view_of()[0..taken])
+                c.input.consume(taken)
+                c.upload = .Sized { left: left - taken }
+                ended = left == taken
+            },
+            .Chunked => {
+                // Decoding only shrinks, so the piece fits the credit too.
+                let taken = c.decoder.feed(c.input.view_of()[0..count], mut piece) ?? return c.break_off(date)
+                c.input.consume(taken)
+                ended = c.decoder.is_done()
+                if taken == 0 && !ended { return }
+            },
+        }
+        if c.credit is .Some(credit) && !piece.is_empty() {
+            c.credit = .Some(credit - piece.len())
+            c.say("{\"t\":\"data\",\"sid\":${c.request}}", piece.view_of().to_vec())
+        }
+        if ended {
+            c.upload = .Done
+            if c.credit is .Some(_) { c.say("{\"t\":\"end\",\"sid\":${c.request}}", []) }
+        }
+    }
+}
+
+/// The body is not what its head promised. There is no way to find the next request.
+priv fn Client.break_off(mut c: Client, date: [u8]) {
+    if c.credit is .Some(_) { c.say("{\"t\":\"end\",\"sid\":${c.request},\"error\":\"The request body is malformed\"}", []) }
+    c.upload = .Done
+    if c.state is .Asked { c.reject(400, date) } else { c.state = .Closing }
+}
+
+// ---------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------
+
+/// Takes a frame meant for this client.
+pub fn Client.receive(mut c: Client, f: Frame, now: http.Now) {
+    let t = f.text("t") ?? ""
+    if t == "res" {
+        c.answer(f, now.date)
+    } else if t == "data" {
+        if c.state is .Streaming { chunked, .. } {
+            c.uncredited += f.payload.len()
+            if chunked {
+                c.output.push_hex(f.payload.len(), 0, .Lower)
+                c.output.push_str("\r\n")
+            }
+            c.output.push_bytes(f.payload)
+            if chunked { c.output.push_str("\r\n") }
+        }
+    } else if t == "end" {
+        if c.state is .Streaming { chunked, .. } {
+            // Without the final chunk the client can tell that the answer is incomplete.
+            let whole = f.head.get_view("error") is .None
+            if whole && chunked { c.output.push_str("0\r\n\r\n") }
+            c.state = if whole { .Answered } else { .Closing }
+        }
+    } else if t == "credit" {
+        if c.credit is .Some(credit) { c.credit = .Some(credit + (f.number("bytes") ?? 0)) }
+    } else if t == "cancel" {
+        c.credit = .None
+    } else if t == "ws-msg" {
+        let text = match f.head.get_view("text") { .Some(v) => v.as_bool() ?? false, .None => false }
+        http.ws_encode_frame_into(mut c.output, true, if text { WS_TEXT } else { WS_BINARY }, f.payload, .None)
+        // Whatever it has not read by now, it is not going to read in time.
+        if c.output.len() > MAX_SOCKET_OUTPUT {
+            c.output.clear()
+            c.state = .Closing
+        }
+    } else if t == "ws-close" {
+        c.write_close(f.number("code") ?? 1000, f.text("reason") ?? "")
+        c.state = .Closing
+    }
+    c.active_ms = now.ms
+    c.advance(now)
+}
+
+/// Whether this process, not the program, decides about a header.
+priv fn is_framing(name: str) -> bool {
+    name == "content-length" || name == "transfer-encoding" || name == "connection" || name == "keep-alive"
+        || name == "date" || name == "upgrade" || name == "trailer"
+}
+
+/// The program's headers as header lines, without those that would break the response.
+priv fn header_lines(f: Frame) -> str {
+    let out = ""
+    let .Some(list) = f.head.get_view("headers") else { return out }
+    for i in 0..list.len() {
+        let pair = match list.at_view(i) { .Some(p) => p.to_owned(), .None => continue }
+        let name = match pair.at_view(0) { .Some(n) => std.text.ascii_lower_str(n.as_str() ?? ""), .None => continue }
+        let value = match pair.at_view(1) { .Some(x) => x.as_str() ?? "", .None => continue }
+        if name.is_empty() || http.token_end(name, 0, name.len()) != name.len() || is_framing(name) { continue }
+        if http.field_value_end(value, 0, value.len()) != value.len() { continue }
+        out.push("${name}: ${value}\r\n")
+    }
+    out
+}
+
+priv fn Client.answer(mut c: Client, f: Frame, date: [u8]) {
+    if f.head.get_view("error") is .Some(e) {
+        // The text of an error is the program's business, not the visitor's.
+        let stopped = match e.get_view("name") { .Some(n) => n.as_str() == .Some("Stopped"), .None => false }
+        if stopped { c.write_plain(503, STOPPED, date) } else { c.write_plain(500, "Internal error", date) }
+        c.state = .Answered
+        return
+    }
+    if f.text("ws") is .Some(name) { return c.upgrade(name, header_lines(f), date) }
+    let status = std.num.min(f.number("status") ?? 500, 599).to_u16()
+    let sid = f.number("body")
+    let empty = c.head_only || status == 204 || status == 304
+    let r = http.begin_response(mut c.output, status, date)
+    http.push_header_lines(mut c.output, r, header_lines(f))
+    if sid is .Some(_) && c.http10 { c.keep_alive = false }
+    if sid is .Some(_) && !c.http10 && status != 204 && status != 304 {
+        let _ = http.push_header(mut c.output, r, "transfer-encoding", "chunked")
+    } else if sid is .None && status != 204 && status != 304 {
+        let _ = http.push_header(mut c.output, r, "content-length", "${f.payload.len()}")
+    }
+    if !c.keep_alive { let _ = http.push_header(mut c.output, r, "connection", "close") }
+    http.finish_headers(mut c.output, move r)
+    c.state = .Answered
+    match sid {
+        .None => { if !empty { c.output.push_bytes(f.payload) } },
+        .Some(number) => {
+            if empty { c.say("{\"t\":\"cancel\",\"sid\":${number}}", []) }
+            else { c.state = .Streaming { sid: number, chunked: !c.http10 } }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebSockets
+// ---------------------------------------------------------------------------
+
+priv const WS_CONTINUATION: u8 = 0
+priv const WS_TEXT: u8 = 1
+priv const WS_BINARY: u8 = 2
+priv const WS_CLOSE: u8 = 8
+priv const WS_PING: u8 = 9
+
+priv fn Client.upgrade(mut c: Client, name: str, headers: str, date: [u8]) {
+    let done = match c.key { .Some(key) => http.write_websocket_upgrade(mut c.output, key, headers, date), .None => false }
+    if done {
+        c.state = .Socket { name: name.clone() }
+    } else {
+        c.close_socket(name, 1006, "")
+        c.write_plain(426, "This address speaks WebSocket", date)
+        c.state = .Answered
+    }
+}
+
+/// Tells the socket's owner that it is closed.
+priv fn Client.close_socket(mut c: Client, name: str, code: u64, reason: str) {
+    c.say("{\"t\":\"ws-close\",\"ws\":${std.json.encode<str>(name)},\"code\":${code},\"reason\":${std.json.encode<str>(reason)}}", [])
+}
+
+priv fn Client.write_close(mut c: Client, code: u64, reason: str) {
+    let payload = std.bytes.Bytes.new()
+    // These two only ever describe a close, they are never sent in one.
+    if code != 1005 && code != 1006 {
+        payload.push_u16_be(std.num.min(code, 4999).to_u16())
+        payload.push_bytes(std.bytes.of_str(reason)[0..std.num.min(reason.len(), 123)])
+    }
+    http.ws_encode_frame_into(mut c.output, true, WS_CLOSE, payload, .None)
+}
+
+/// Ends the connection over something the client must not do.
+priv fn Client.fail_socket(mut c: Client, name: str, code: u64) {
+    c.write_close(code, "")
+    c.close_socket(name, code, "")
+    c.state = .Closing
+}
+
+/// Handles the first WebSocket frame in `input`, if it is all there.
+priv fn Client.read_message(mut c: Client) {
+    let name = match c.state { .Socket { name } => name.clone(), _ => return }
+    let (frame, size) = match http.ws_decode_frame(c.input.view_of(), MAX_PAYLOAD) {
+        .Incomplete => return,
+        .Frame { frame, consumed } => (frame, consumed),
+        .TooLarge { .. } => return c.fail_socket(name, 1009),
+        .Malformed => return c.fail_socket(name, 1002),
+    }
+    c.input.consume(size)
+    if !frame.masked { return c.fail_socket(name, 1002) }
+    if frame.opcode == WS_PING {
+        http.ws_encode_frame_into(mut c.output, true, 10, frame.payload, .None)
+        if c.output.len() > MAX_SOCKET_OUTPUT { c.fail_socket(name, 1008) }
+    } else if frame.opcode == WS_CLOSE {
+        let code: u64 = if frame.payload.len() >= 2 { frame.payload[0].to_u64() * 256 + frame.payload[1].to_u64() } else { 1005 }
+        let reason = if frame.payload.len() > 2 { std.text.from_utf8_lossy(frame.payload[2..frame.payload.len()]) } else { "" }
+        c.write_close(code, reason)
+        c.close_socket(name, code, reason)
+        c.state = .Closing
+    } else if frame.opcode <= WS_BINARY {
+        c.read_fragment(name, frame.opcode, frame.fin, frame.payload)
+    }
+}
+
+/// Adds a data frame to the message it is part of, and sends the message on once it is whole.
+priv fn Client.read_fragment(mut c: Client, name: str, opcode: u8, last: bool, payload: [u8]) {
+    if (opcode == WS_CONTINUATION) != c.fragmented.is_some() { return c.fail_socket(name, 1002) }
+    let text = c.fragmented ?? (opcode == WS_TEXT)
+    if c.message.len() + payload.len() > MAX_PAYLOAD { return c.fail_socket(name, 1009) }
+    c.message.push_bytes(payload)
+    c.fragmented = if last { .None } else { .Some(text) }
+    if !last { return }
+    let whole = std.mem.replace(mut c.message, [])
+    if text && (try std.text.from_utf8_slice(whole)) is .Err(_) { return c.fail_socket(name, 1007) }
+    c.say("{\"t\":\"ws-msg\",\"ws\":${std.json.encode<str>(name)},\"text\":${text}}", whole)
+}

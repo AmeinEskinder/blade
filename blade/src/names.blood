@@ -1,0 +1,27 @@
+/// How the processes name objects and VMs to each other.
+namespace blade
+
+/// Objects are spread over this many partitions, whatever the number of cells.
+pub const PARTITIONS: u64 = 16
+
+/// The class part of a worker's name, which no class can have. The id part is its shard.
+pub const WORKER_CLASS: str = "@"
+
+/// Whether `id` is 64 lowercase hex digits. Everything else about it is free, but it becomes part
+/// of a path.
+pub fn valid_object_id(id: str) -> bool {
+    if id.len() != 64 { return false }
+    for i in 0..64 {
+        let b = id.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// The partition of a valid object id: its first digit. The cell that owns it is this modulo the
+/// number of cells.
+pub fn partition_of(id: str) -> u64 {
+    if id.is_empty() { return 0 }
+    let b = id.byte(0)
+    if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else if b >= '0' && b <= '9' { (b - '0').to_u64() } else { 0 }
+}

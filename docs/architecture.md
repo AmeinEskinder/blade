@@ -143,8 +143,8 @@ with 1012.
 | File | |
 |---|---|
 | `main.blood` | Command line |
-| `wire.blood` | Frames |
-| `front/` | `front.blood` main loop, `http.blood` connections, `switch.blood` routing, `spawn.blood` jails and watchdog |
-| `cell/` | `cell.blood` main loop and turns, `vm.blood` a VM and its host functions, `app.blood` loading an app, `store.blood` an object's file |
+| `wire.blood`, `names.blood` | Frames, and how objects are named in them |
+| `front/` | `front.blood` main loop, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `spawn.blood` jails and links |
+| `cell/` | `cell.blood` main loop and turns, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `store.blood` an object's file |
 | `egress.blood` | Outbound HTTP |
 | `js/` | The runtime every VM starts with, and in `js/system/` the built-in objects. `scripts/js.sh` embeds both in the binary |
