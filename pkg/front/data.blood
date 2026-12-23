@@ -1,0 +1,74 @@
+/// The data directory before any process starts: one directory per partition, and moving
+/// what 0.1.0-beta.1 wrote (`CLASS/ID...` and `alarms-N.sqlite`, each with their `-wal` and
+/// `-shm` files) into it.
+namespace front
+
+/// Makes all 16 partition directories, and without a bucket moves the files of 0.1.0-beta.1 into
+/// them by renaming. With a bucket the files are copies that the fleet process deletes at start,
+/// so only the directories are made. Runs before any process starts, and is safe to run again
+/// after a crash in the middle: a file that is already gone was moved by the run that did not
+/// finish. A file that would be overwritten fails instead, so nothing is ever lost quietly.
+pub fn prepare_data(data: str, replicated: bool) needs { std.sys.Fs } fails { StartError } {
+    for partition in 0..wire.PARTITIONS {
+        try { std.sys.Fs.make_dir_all(wire.part_dir(data, partition))? } catch { _ => fail StartError { message: "Cannot make the data directory ${data}" } }
+    }
+    if replicated { return }
+    move_alarms(data)?
+    move_classes(data)?
+}
+
+/// Moves the 16 alarm indexes of 0.1.0-beta.1, named by their decimal partition, into the
+/// partition directories. Missing files were never written, or moved already.
+priv fn move_alarms(data: str) needs { std.sys.Fs } fails { StartError } {
+    for partition in 0..wire.PARTITIONS {
+        move_trio("${data}/alarms-${partition}.sqlite", "${wire.part_dir(data, partition)}/alarms.sqlite")?
+    }
+}
+
+/// Moves one database with its `-wal` and `-shm` files. The logs move first, so a crash in the
+/// middle never leaves a database without its own log.
+priv fn move_trio(from: str, to: str) needs { std.sys.Fs } fails { StartError } {
+    for suffix in ["-wal", "-shm"] { move_one("${from}${suffix}", "${to}${suffix}")? }
+    move_one(from, to)?
+}
+
+/// Renames one file. One that is already gone was moved by a run that did not finish.
+priv fn move_one(from: str, to: str) needs { std.sys.Fs } fails { StartError } {
+    let gone = try { std.sys.Fs.exists(from)? } catch { _ => fail StartError { message: "Cannot read ${from}" } }
+    if !gone { return }
+    let taken = try { std.sys.Fs.exists(to)? } catch { _ => fail StartError { message: "Cannot read ${to}" } }
+    if taken { fail StartError { message: "Cannot move ${from}: ${to} is in the way" } }
+    try { std.sys.Fs.rename(from, to)? } catch { _ => fail StartError { message: "Cannot move ${from} to ${to}" } }
+}
+
+/// Moves every class directory of 0.1.0-beta.1 into the partition directories, and removes the
+/// emptied ones. Anything else (`lock`, the new directories, the alarm files) is left alone.
+priv fn move_classes(data: str) needs { std.sys.Fs } fails { StartError } {
+    let entries = try { std.sys.Fs.list(data)? } catch { _ => fail StartError { message: "Cannot list the data directory ${data}" } }
+    for entry in entries {
+        if entry.name == "lock" || entry.name.starts_with("part-") || entry.name.starts_with("alarms-") { continue }
+        move_class(data, entry.name)?
+    }
+}
+
+/// Moves one class directory's files to where their ids' partitions say, and removes it once it
+/// is empty. A file is not an object file unless it starts with a valid object id.
+priv fn move_class(data: str, cls: str) needs { std.sys.Fs } fails { StartError } {
+    let dir = "${data}/${cls}"
+    let found = try { std.sys.Fs.stat(dir)? } catch { _ => fail StartError { message: "Cannot use ${dir}" } }
+    if found.kind != std.sys.FileKind.Dir { return }
+    // The logs first, as in `move_trio`.
+    for pass in 0..2 {
+        let entries = try { std.sys.Fs.list(dir)? } catch { _ => fail StartError { message: "Cannot list ${dir}" } }
+        for entry in entries {
+            let log = entry.name.ends_with("-wal") || entry.name.ends_with("-shm")
+            if (pass == 0) != log { continue }
+            let id = entry.name.split(".")[0]
+            if !wire.valid_object_id(id) { fail StartError { message: "Cannot move ${dir}/${entry.name}: not an object file" } }
+            let at = "${wire.part_dir(data, wire.partition_of(id))}/${cls}"
+            try { std.sys.Fs.make_dir_all(at)? } catch { _ => fail StartError { message: "Cannot make ${at}" } }
+            move_one("${dir}/${entry.name}", "${at}/${entry.name}")?
+        }
+    }
+    let _ = try std.sys.Fs.remove_tree(dir)
+}

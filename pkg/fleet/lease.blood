@@ -112,10 +112,16 @@ priv fn fleet_secret(b: bucket.Bucket) -> str needs { FleetServices } fails { Ca
 }
 
 /// Deletes the copies of the last run, whose process has ended: this one has its lock. With that
-/// its lease has no meaning either, and what it owned need not wait for the lease to end.
+/// its lease has no meaning either, and what it owned need not wait for the lease to end. The
+/// partition directories stay, emptied: cells have them bound into their jails.
 priv fn clear_data(b: bucket.Bucket, data: str, node: str) needs { FleetServices } fails { bucket.Unavailable, std.sys.IoError } {
     let last = std.sys.Fs.read_text("${data}/node") ?? ""
-    for entry in std.sys.Fs.list(data)? { if entry.name != "lock" { std.sys.Fs.remove_tree("${data}/${entry.name}")? } }
+    for entry in std.sys.Fs.list(data)? {
+        if entry.name == "lock" { continue }
+        if entry.name.starts_with("part-") {
+            for inner in std.sys.Fs.list("${data}/${entry.name}")? { std.sys.Fs.remove_tree("${data}/${entry.name}/${inner.name}")? }
+        } else { std.sys.Fs.remove_tree("${data}/${entry.name}")? }
+    }
     if last.len() == NAME_BYTES * 2 { b.delete(lease_key(last))? }
     std.sys.Fs.write("${data}/node", std.bytes.of_str(node))?
 }

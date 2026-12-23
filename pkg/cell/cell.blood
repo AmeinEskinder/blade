@@ -519,7 +519,7 @@ priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u6
     let fresh = match move c.copy_program(cls) { .Ok(rt) => rt, .Err(why) => return .Err(why) }
     if c.vms.len() > MAX_OBJECTS && !c.make_room() { return .Err("Too many Durable Objects are busy") }
     // A failure here shows up as one to open the file.
-    let _ = try std.sys.Fs.make_dir_all("${c.data}/${cls}")
+    let _ = try std.sys.Fs.make_dir_all("${wire.part_dir(c.data, wire.partition_of(id))}/${cls}")
     let store = match move (try storage.Store.open(path, if name.is_empty() { .None } else { .Some(name.clone()) }, c.replicated)) {
         .Ok(s) => s,
         .Err(e) => return .Err("Storage could not be opened: ${bsqlite.error_text(e)}"),
@@ -759,7 +759,7 @@ priv fn Cell.serve(mut c: Cell) needs { CellServices, std.sys.Poll } fails { App
 
 /// Opens the index of one partition and adds what it holds to `alarms`.
 priv fn open_alarms(data: str, partition: u64, mut alarms: Map<str, i64>) -> bsqlite.Database needs { std.sys.Fs } fails { AppError } {
-    let path = "${data}/alarms-${partition}.sqlite"
+    let path = "${wire.part_dir(data, partition)}/alarms.sqlite"
     let db = try { bsqlite.Database.open_writer(path, data)? } catch { e => fail AppError { message: "Cannot open ${path}: ${bsqlite.error_text(e)}" } }
     let read = try {
         let _ = db.exec("PRAGMA journal_mode=WAL")?

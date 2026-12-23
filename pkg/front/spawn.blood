@@ -102,9 +102,16 @@ priv fn Jailed.command(j: Jailed, binary: Binary, socket: str) -> std.sys.Comman
     std.sys.argv_command(argv)
 }
 
+/// A cell sees only the partitions it owns: one bind per partition, and nothing else of the data
+/// directory, not even its names.
 priv fn cell_jail(o: Options, shard: u64) -> Jailed {
+    let binds: Vec<str> = ["--ro-bind", o.app.clone(), "/app"]
+    for partition in 0..wire.PARTITIONS {
+        if partition % o.cells != shard { continue }
+        binds.append_move(["--bind", wire.part_dir(o.data, partition), wire.part_dir("/data", partition)])
+    }
     Jailed {
-        role: .Cell, memory: CELL_MEMORY_BYTES, binds: ["--ro-bind", o.app.clone(), "/app", "--bind", o.data.clone(), "/data"],
+        role: .Cell, memory: CELL_MEMORY_BYTES, binds,
         args: ["cell", "/link", "/app", "/data", "${shard}", "${o.cells}", if o.bucket is .Some(_) { "replicated" } else { "local" }],
     }
 }

@@ -19,6 +19,24 @@ test "frames survive any split of the byte stream" {
     }
 }
 
+test "partitions name their directories" {
+    assert part_dir("/data", 0) == "/data/part-0"
+    assert part_dir("/data", 9) == "/data/part-9"
+    assert part_dir("/data", 10) == "/data/part-a"
+    assert part_dir("/data", 15) == "/data/part-f"
+    assert part_dir("/data", 16) == "/data/part-0"
+}
+
+test "object files live in their partition's directory" {
+    let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert partition_of(id) == 0
+    assert local_file("/data", "Thing", id, 3) == "/data/part-0/Thing/${id}.3.sqlite"
+    assert change_file("/data", "Thing", id, 3, 1, 2) == "/data/part-0/Thing/${id}.3.1-2.ltx"
+    let late = "f000000000000000000000000000000000000000000000000000000000000000"
+    assert partition_of(late) == 15
+    assert local_file("/data", "Thing", late, 1) == "/data/part-f/Thing/${late}.1.sqlite"
+}
+
 priv fn refused(rest: u32, head_len: u32, head: str) -> bool {
     let input = std.bytes.Bytes.new()
     input.push_u32_be(rest)

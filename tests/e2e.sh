@@ -50,7 +50,7 @@ server=
 trap 'crash; kill $server 2>/dev/null; rm -rf "$work"' EXIT
 
 echo "# units"
-check "blood test" "$(blood test --engine vm pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/cell pkg/front 2>&1 | grep -o 'passed=.*')" "passed=47 failed=0 skipped=0 refused=0"
+check "blood test" "$(blood test --engine vm pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/cell pkg/front 2>&1 | grep -o 'passed=.*')" "passed=49 failed=0 skipped=0 refused=0"
 
 echo "# config"
 tests/config.sh "$port" || failed=1
@@ -126,7 +126,13 @@ tests/escape.py || failed=1
 echo "# engine limits and jail"
 fresh tests/apps/engine --cells 2
 get "" >/dev/null
-check "no object outside its class" "$(find "$work/data" -type d -printf '%P\n' | sort | xargs)" "Other Plain Probe Slow"
+check "one directory per partition" "$(find "$work/data" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | tr '\n' ' ')" "part-0 part-1 part-2 part-3 part-4 part-5 part-6 part-7 part-8 part-9 part-a part-b part-c part-d part-e part-f "
+misplaced=""
+for f in $(find "$work/data" -name '*.sqlite' ! -name 'alarms.sqlite' -printf '%P\n'); do
+    id=$(basename "$f" | cut -d. -f1)
+    case $f in "part-${id:0:1}/"*) ;; *) misplaced="$misplaced $f";; esac
+done
+check "every object is in its partition's directory" "$misplaced" ""
 check "errors hide their text" "$(get throw)" "Internal error"
 check "an event that never settles ends" "$(get never)" "Internal error"
 check "memory hog is stopped" "$(get hog)" "Internal error"
@@ -151,6 +157,32 @@ kill -9 "$front"; wait "$front" 2>/dev/null
 for _ in $(seq 40); do kill -0 "$cell" 2>/dev/null || break; sleep 0.05; done
 check "cells end with the front process" "$(kill -0 "$cell" 2>&1 | grep -c 'No such process')" 1
 front=""
+
+echo "# the beta.1 layout"
+fresh examples/counter
+get increment >/dev/null
+get alarm >/dev/null
+crash
+check "a crash leaves its logs behind" "$(find "$work/data" -name '*-wal' | head -1 | grep -c wal)" 1
+# The beta.1 layout again, by moving the new one back.
+for d in "$work/data"/part-*; do
+    p=${d##*-}
+    for suffix in "" "-wal" "-shm"; do
+        [[ -e $d/alarms.sqlite$suffix ]] && mv "$d/alarms.sqlite$suffix" "$work/data/alarms-$((16#$p)).sqlite$suffix"
+    done
+    for c in "$d"/*/; do
+        [[ -d $c ]] || continue
+        mkdir -p "$work/data/$(basename "$c")"
+        mv "$c"* "$work/data/$(basename "$c")/"
+        rmdir "$c"
+    done
+    rmdir "$d"
+done
+check "nothing of the new layout is left" "$(find "$work/data" -maxdepth 1 -name 'part-*' | wc -l | tr -d ' ')" 0
+start examples/counter
+sleep 2
+check "storage and a due alarm survive the move" "$(get stats)" '{"stored":1,"inMemory":0,"alarms":1}'
+check "the move happened" "$(find "$work/data" -maxdepth 1 -name 'alarms-*.sqlite' | wc -l | tr -d ' ')" 0
 
 echo "# several nodes on one bucket"
 python3 tests/fleet.py || failed=1

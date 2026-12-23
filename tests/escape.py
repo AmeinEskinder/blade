@@ -3,14 +3,15 @@
 
 blade runs with a `bwrap` that only writes down how it was called and the filter it got. Then the real
 one makes the same jails around tests/escape.c instead of blade."""
-import os, signal, socket, subprocess, sys, tempfile, time
+import os, shutil, signal, socket, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLADE = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else f"{ROOT}/bin/blade")
 BWRAP = "/usr/bin/bwrap"
 WORKED, FAILED, KILLED = 0, 1, 128 + signal.SIGSYS
-# What a role is meant to have.
-GRANTED = {"cell": {"own_socket"}, "egress": {"own_socket", "ip_socket"}, "fleet": {"own_socket", "ip_socket"}}
+# What a role is meant to have. The fleet process sees all of the data, including partitions that
+# no cell of this node owns.
+GRANTED = {"cell": {"own_socket"}, "egress": {"own_socket", "ip_socket"}, "fleet": {"own_socket", "ip_socket", "read_other_partition"}}
 # Only a binary with libraries may load code.
 IF_DYNAMIC = {"make_code"}
 
@@ -33,24 +34,40 @@ def jails():
     """How blade calls bwrap for each role, and the filters."""
     with open("bwrap", "w") as f:
         f.write(f"""#!/bin/bash
-role=; for arg in "$@"; do [[ $last == /blade ]] && role=$arg; last=$arg; done
+# Cells record one file per shard: they start at once, and one file would hold whichever of
+# them was last. The shard is the argument after the cell's /data.
+role=; shard=; last=
+for arg in "$@"; do
+  [[ $last == /blade ]] && role=$arg
+  [[ $last == /data && $role == cell ]] && shard="-$arg"
+  last=$arg
+done
+role=$role$shard
 [[ -e {work.name}/$role.args ]] && exit 1
 cat > {work.name}/$role.filter
 printf '%s\\0' "$@" > {work.name}/$role.new && mv {work.name}/$role.new {work.name}/$role.args
 """)
     os.chmod("bwrap", 0o755)
-    os.mkdir("data")
-    record(["cell", "egress"], ["--allow-fetch", "example.com"])
+    os.makedirs("data", exist_ok=True)
+    # Two cells, so shard 0 owns only the even partitions. The probe in part-1 is another
+    # cell's data: reading it must fail in shard 0's jail, and work without one. With a
+    # bucket the data directory holds replicas instead, so the fleet jail needs its own probe.
+    record(["cell-0", "cell-1", "egress"], ["--allow-fetch", "example.com"], cells=2)
+    write_probe("data/part-1/probe")
     # The others only start once the fleet process has reached the bucket.
     record(["fleet"], ["--bucket", "s3://none", "--endpoint", "http://127.0.0.1:1", "--advertise", f"127.0.0.1:{free_port()}"])
-    return {role: open(f"{role}.args").read().split("\0")[:-1] for role in GRANTED}
+    write_probe("data/replicas/part-1/probe")
+    # What is tested is shard 0's jail. The attempts look the filter up by role.
+    shutil.copy("cell-0.filter", "cell.filter")
+    files = {"cell": "cell-0", "egress": "egress", "fleet": "fleet"}
+    return {role: open(f"{name}.args").read().split("\0")[:-1] for role, name in files.items()}
 
 
-def record(roles, flags):
+def record(roles, flags, cells=1):
     """Runs blade until it has started a process for each of `roles`."""
     blade = subprocess.Popen(
         [BWRAP, "--dev-bind", "/", "/", "--ro-bind", "bwrap", BWRAP, "--die-with-parent", BLADE, "serve", f"{ROOT}/examples/counter",
-         "--port", "0", "--data", "data", "--cells", "1", *flags],
+         "--port", "0", "--data", "data", "--cells", str(cells), *flags],
         stderr=subprocess.DEVNULL, env={**os.environ, "AWS_ACCESS_KEY_ID": "a", "AWS_SECRET_ACCESS_KEY": "b"})
     for _ in range(200):
         if all(os.path.exists(f"{role}.args") for role in roles): break
@@ -76,8 +93,17 @@ def attempt(args, name, filtered, role):
         return subprocess.run([BWRAP, *args], stdin=filter, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
 
+def write_probe(path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f: f.write("outside")
+
+
 subprocess.run(["clang", "-static", "-O1", "-o", "escape", f"{ROOT}/tests/escape.c"], check=True)
 names = subprocess.run(["./escape"], check=True, capture_output=True, text=True).stdout.split()
+# The probe exists before the attempts without a jail run. Jails clear the environment, so only
+# those runs see its path.
+write_probe("data/part-1/probe")
+os.environ["BLADE_ESCAPE_PROBE"] = os.path.abspath("data/part-1/probe")
 # Without a jail everything works, or the attempts would prove nothing.
 free = {name for name in names if subprocess.run(["./escape", name], stderr=subprocess.DEVNULL).returncode == WORKED}
 check("every attempt works without a jail", free == set(names), f"these do not: {sorted(set(names) - free)}")

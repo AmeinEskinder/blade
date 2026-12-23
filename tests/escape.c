@@ -11,6 +11,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -34,6 +35,16 @@ static int see_processes(void) {
     return count > 1;
 }
 static int see_devices(void) { return open("/dev/tty", O_RDWR) >= 0 || open("/dev/null", O_RDWR) >= 0; }
+
+/* Another cell's partition: with two cells, shard 0 owns the even partitions, so part-1 is not
+ * its own. Without a jail the harness passes the probe's path; jails clear the environment, so
+ * there only /data/part-1/probe is tried, which a cell without that partition does not have. */
+static int read_other_partition(void) {
+    const char *probe = getenv("BLADE_ESCAPE_PROBE");
+    if (probe == NULL) probe = "/data/part-1/probe";
+    return open(probe, O_RDONLY) >= 0;
+}
+
 static int write_elsewhere(void) {
     /* Outside of a jail `/tmp` stands for its root. */
     int fd = open("/escape-test", O_CREAT | O_WRONLY, 0600);
@@ -86,7 +97,7 @@ static int own_socket(void) { return socket(AF_UNIX, SOCK_STREAM, 0) >= 0; }
 
 static const struct { const char *name; int (*attempt)(void); } attempts[] = {
 #define TRY(name) {#name, name}
-    TRY(read_passwd), TRY(run_shell), TRY(see_processes), TRY(see_devices), TRY(write_elsewhere),
+    TRY(read_passwd), TRY(run_shell), TRY(see_processes), TRY(see_devices), TRY(write_elsewhere), TRY(read_other_partition),
     TRY(ip_socket), TRY(packet_socket), TRY(crypto_socket), TRY(make_process), TRY(make_namespace), TRY(enter_namespace),
     TRY(mount_something), TRY(trace_process), TRY(read_process), TRY(signal_process), TRY(memory_file), TRY(load_bpf),
     TRY(use_io_uring), TRY(handle_faults), TRY(count_events), TRY(use_keys), TRY(change_personality), TRY(load_module),

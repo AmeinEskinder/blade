@@ -19,7 +19,7 @@ Four kinds of process, all the same binary. They talk only through **links**: Un
 | Process | Runs | Can reach |
 |---|---|---|
 | `front` | No program code. Serves HTTP and WebSockets, routes frames, watches the others | Everything the user can |
-| `cell` | Every VM of its shard | Its link, the app (read-only), the data directory |
+| `cell` | Every VM of its shard | Its link, the app (read-only), its partitions' directories |
 | `egress` | Outbound `fetch`, only when a host is allowed | Its link and the network |
 | `fleet` | Everything about the bucket, only when there is one | Its link, the data directory and the network |
 
@@ -29,16 +29,22 @@ calls that each role may make. Any other ends the process: nothing in the jail c
 that the role has no use for, or reach the parts of the kernel where most of its holes were. A released binary is static,
 so its jail holds no library, and nothing in it may make memory executable. `tests/escape.py` tries to get out.
 
-What a jail does not do yet: a cell can read the data of other shards.
+A cell's jail holds only the partitions it owns, bound to `/data/part-0` through `/data/part-f`.
+Nothing else of the data directory is in it, not even the names of what it does not own.
 
 Trust runs one way. `front` treats every frame as hostile input, `cell` treats every host call as hostile input, and
 nothing in JavaScript is a security boundary.
 
 ## Objects and shards
 
-An object is a class and a 64-digit hex id. The id's first digit is its **partition** (0 to 15), and partition modulo
-the number of cells is the cell that owns it. One process owns an object at a time, so its file has one writer. The
-alarm index has one file per partition, so the number of cells can change between runs.
+An object is a class and a 64-digit hex id. The id's first digit is its **partition** (0 to 15), and
+partition modulo the number of cells is the cell that owns it, with a bucket as without one. One
+process owns an object at a time, so its file has one writer. On disk an object is
+`DATA/part-X/CLASS/ID.sqlite`, or with a bucket `DATA/part-X/CLASS/ID.EPOCH.sqlite` with its `LTX`
+changes beside it, where `X` is the partition's hex digit. The alarm index is
+`DATA/part-X/alarms.sqlite`, one file per partition, so the number of cells can change between runs.
+0.1.0-beta.1 wrote `DATA/CLASS/ID.sqlite` and `DATA/alarms-N.sqlite` instead; the front process moves
+those into the partition directories, with their logs first, before any process starts.
 
 Every cell also has a worker VM. `front` hands HTTP requests to the cells in turn.
 

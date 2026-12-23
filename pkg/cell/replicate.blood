@@ -22,7 +22,7 @@ priv struct Gated { after: u64, head: std.json.Value, payload: Vec<u8> }
 /// The local file of an object. Without a bucket it is the only one; with one, `None` means that
 /// this node does not own the object.
 pub fn Cell.file_of(c: Cell, cls: str, id: str) -> Option<str> {
-    if !c.replicated { return .Some("${c.data}/${cls}/${id}.sqlite") }
+    if !c.replicated { return .Some("${wire.part_dir(c.data, wire.partition_of(id))}/${cls}/${id}.sqlite") }
     match c.replicas.get_view("${cls}/${id}") {
         .Some(r) => .Some(wire.local_file(c.data, cls, id, r.epoch)),
         .None => .None,
