@@ -97,7 +97,7 @@ done
 
 echo "# cron"
 cp -r tests/cron "$work/cron"
-{ cat js/system/schedule.js; echo 'export { _nextRun, _parseCron };'; } >"$work/cron/schedule.js"
+{ cat js/system/schedule.ts; echo 'export { _nextRun, _parseCron };'; } >"$work/cron/schedule.ts"
 fresh "$work/cron"
 check_app cron ""
 for _ in $(seq 70); do [[ $(get runs | jq length) -ge 2 ]] && break; sleep 1; done

@@ -1,11 +1,11 @@
-/// `__blade_crypto`: the arithmetic behind `crypto.subtle`, which `js/subtle.js` puts together.
+/// `__blade_crypto`: the arithmetic behind `crypto.subtle`, which `js/subtle.ts` puts together.
 /// The message is lent; other bytes come and go as base64. The answer is null when it cannot be
 /// done with these inputs, or a sealed message is not authentic. Whatever the library functions
 /// require is checked first: the program chooses all of it.
 namespace crypto
 
 /// The most HMACs one derivation may take: well under the time of a turn, and enough for the
-/// 100,000 rounds that `js/subtle.js` allows, for a key of two hashes.
+/// 100,000 rounds that `js/subtle.ts` allows, for a key of two hashes.
 priv const MAX_ROUNDS: u64 = 200_000
 
 priv enum Computed { Bytes(Vec<u8>), Is(bool) }

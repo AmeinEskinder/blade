@@ -40,7 +40,7 @@ interface Uint8Array {
   toBase64(options?: Uint8ArrayBase64Options): string;
   toHex(): string;
 }
-/// What `js/http.js` builds requests and responses from. Like the others above,
+/// What `js/http.ts` builds requests and responses from. Like the others above,
 /// the VM provides it: `js/` uses it but never defines it.
 type HeadersInit = Headers | [string, string][] | Record<string, string>;
 declare class Headers {

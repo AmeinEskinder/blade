@@ -1,6 +1,6 @@
-// `schedule.js` is js/system/schedule.js, which tests/e2e.sh puts beside this file.
+// `schedule.ts` is js/system/schedule.ts, which tests/e2e.sh puts beside this file.
 import { DurableObject } from "cloudflare:workers";
-import { _nextRun, _parseCron } from "./schedule.js";
+import { _nextRun, _parseCron } from "./schedule.ts";
 
 export class Runs extends DurableObject {
   add(run) { const all = this.all(); all.push(run); this.ctx.storage.kv.put("all", all); return all.length; }

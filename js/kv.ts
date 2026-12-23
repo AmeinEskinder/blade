@@ -1,4 +1,4 @@
-// Workers KV, kept by js/system/kv.js.
+// Workers KV, kept by js/system/kv.ts.
 
 const _MAX_KV_VALUE = 26214400;
 

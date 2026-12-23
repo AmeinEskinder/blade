@@ -1,4 +1,4 @@
-// Queues: the binding that sends, and the batches a consumer gets. js/system/queue.js keeps the
+// Queues: the binding that sends, and the batches a consumer gets. js/system/queue.ts keeps the
 // messages, as { type, body, size, delay } with the body as text.
 
 const _MAX_MESSAGE = 131072;

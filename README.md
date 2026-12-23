@@ -115,7 +115,7 @@ after a move); and deploying the app through the bucket.
 [docs/architecture.md](docs/architecture.md) has the rest, down to the protocol between the processes.
 
 A VM gets 1 second without an `await`, and 64 MB of memory. On a laptop: 0.2 ms for a call to an object that writes a
-row, 2 ms to create an object, 3 ms to wake one, 60 MB/s into R2. A cell takes 22 MB, and 2 MB more per object in memory.
+row, 2 ms to create an object, 4 ms to wake one, 60 MB/s into R2. A cell takes 18 MB, and 2 MB more per object in memory.
 
 ## Works
 

@@ -24,7 +24,7 @@ class _BlobStore extends DurableObject {
 
   _sql(query: unknown, ...params: unknown[]): SqlRow[] { return this.ctx.storage.sql.exec(query, ...params).toArray(); }
 
-  // The other end of js/stores.js: the method gets the body last, and may answer with one.
+  // The other end of js/stores.ts: the method gets the body last, and may answer with one.
   async fetch(request: Request): Promise<Response> {
     const [method, ...args] = _fromHeader(request.headers) as [string, ...unknown[]];
     const { result = null, body = null } = await (this as unknown as Record<string, (...args: unknown[]) => Promise<{ result?: unknown; body?: BlobBody }>>)[method](...args, request.body) ?? {};

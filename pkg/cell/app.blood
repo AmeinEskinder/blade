@@ -43,7 +43,7 @@ priv fn resolve_module(from_file: str, spec: str) -> str fails { AppError } {
     path
 }
 
-/// Every module `main` reaches, as the JavaScript object `js/main.js` loads them from.
+/// Every module `main` reaches, as the JavaScript object `js/main.ts` loads them from.
 priv fn link_modules(dir: str, main: str) -> str needs { std.sys.Fs } fails { AppError } {
     let out = "{"
     let queue: Vec<str> = [main.clone()]

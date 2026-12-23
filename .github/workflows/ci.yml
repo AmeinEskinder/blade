@@ -56,6 +56,8 @@ jobs:
           node-version: 24
       - if: matrix.arch == 'amd64'
         run: |
+          npm ci --ignore-scripts
+          npm run check
           npm --prefix tests/workerd ci --ignore-scripts
           node tests/workerd/run.mjs
       - run: ./tests/e2e.sh
