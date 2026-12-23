@@ -3,6 +3,7 @@ const equal = (got, want) => JSON.stringify(got) === JSON.stringify(want) ? "ok"
 const failure = async (url, init) => { try { await fetch(url, init); } catch (e) { return e.name + ": " + e.message; } return "no error"; };
 const fails = async (why, url, init) => equal(await failure(url, init), "TypeError: fetch failed: " + why);
 
+const COMPRESSED = "H4sIAAAAAAAC/0uqVMhIzEsBACxsj2oHAAAA"; // gzip of "by hand"
 const checks = {
   async "headers go out, but not those of the connection"(server) {
     const lines = (await (await fetch(server + "/x?y=1", { headers: { "x-a": "b", host: "evil", connection: "x-a", "content-length": "9" } })).text()).split("\n");
@@ -42,11 +43,21 @@ const checks = {
     const r = await fetch(server + "/reset");
     return equal([r.status, r.body, await r.text()], [205, null, ""]);
   },
-  async "compressed answers are decoded while keeping their headers"(server) {
-    const gz = await fetch(server + "/gzip");
-    const df = await fetch(server + "/deflate");
+  async "gzip is decoded, and its header stays"(server) {
+    const r = await fetch(server + "/gzip");
     const broken = await (await fetch(server + "/bad-gzip")).text().catch((e) => e.name);
-    return equal([gz.headers.get("content-encoding"), await gz.text(), await df.text(), broken], ["gzip", "compressed text", "deflated text", "TypeError"]);
+    return equal([r.headers.get("content-encoding"), await r.text(), broken], ["gzip", "compressed text", "TypeError"]);
+  },
+  async "other encodings arrive as they are"(server) {
+    const bytes = await (await fetch(server + "/deflate")).bytes();
+    return equal([bytes[0], bytes.length > 10], [0x78, true]);
+  },
+  async "what expands a thousand times arrives in small pieces"(server) {
+    const reader = (await fetch(server + "/bomb")).body.getReader();
+    let largest = 0;
+    for (let i = 0; i < 100; i++) largest = Math.max(largest, (await reader.read()).value.length);
+    await reader.cancel();
+    return equal(largest <= 65536, true);
   },
   async "a response that breaks off is an error"(server) {
     const r = await fetch(server + "/broken");
@@ -86,7 +97,13 @@ const checks = {
 
 export default {
   async fetch(request, env) {
-    if (new URL(request.url).pathname === "/alone") return new Response(await failure(env.SERVER));
+    const { pathname } = new URL(request.url);
+    if (pathname === "/alone") return new Response(await failure(env.SERVER));
+    if (pathname === "/proxy") return fetch(env.SERVER + "/gzip", request);
+    if (pathname === "/again") { const r = await fetch(env.SERVER + "/gzip"); return new Response(r.body, r); }
+    if (pathname === "/manual") {
+      return new Response(Uint8Array.fromBase64(COMPRESSED), { encodeBody: "manual", headers: { "content-encoding": "gzip" } }).clone();
+    }
     const results = {};
     for (const [name, check] of Object.entries(checks)) {
       try { results[name] = await check(env.SERVER); } catch (e) { results[name] = String(e.stack); }

@@ -15,6 +15,7 @@ interface ResponseInit {
   statusText?: string;
   headers?: HeadersInit | null;
   webSocket?: unknown;
+  encodeBody?: string;
 }
 
 type BodyData = string | Uint8Array | ReadableStream | null;
@@ -100,6 +101,8 @@ class Request extends _Body {
   }
 }
 
+// Responses whose body already is what `content-encoding` says. The others hold it decoded.
+const _encoded = new WeakSet<Response>();
 class Response extends _Body {
   declare status: number;
   declare statusText: string;
@@ -119,6 +122,9 @@ class Response extends _Body {
     this.url = "";
     this.redirected = false;
     this.type = "default";
+    const encode = init instanceof Response ? (_encoded.has(init) ? "manual" : "automatic") : o.encodeBody ?? "automatic";
+    if (encode !== "automatic" && encode !== "manual") throw new TypeError(`encodeBody: unexpected value: ${encode}`);
+    if (encode === "manual") _encoded.add(this);
     const upgrade = this.status === 101 && this.webSocket !== null;
     if (!upgrade && !(Number.isInteger(this.status) && this.status >= 200 && this.status <= 599)) {
       throw new RangeError("Invalid response status");
@@ -128,7 +134,7 @@ class Response extends _Body {
   get ok(): boolean { return this.status >= 200 && this.status < 300; }
   clone(): Response {
     const { status, statusText, headers } = this;
-    return new Response(this._split(), { status, statusText, headers });
+    return new Response(this._split(), { status, statusText, headers, encodeBody: _encoded.has(this) ? "manual" : "automatic" });
   }
   static json(data: unknown, init?: ResponseInit): Response {
     const headers = new Headers(init?.headers as HeadersInit);
@@ -170,6 +176,7 @@ const _fetch = async (to: RpcTarget | string, request: Request): Promise<Respons
 const _responseOf = (head: FrameHead, payload: string): Response => {
   const response = new Response(_bodyOf(head, payload), {
     status: head.status as number, headers: head.headers as HeadersInit, webSocket: head.ws ? new _RemoteSocket(head.ws as string) : null,
+    encodeBody: head.encoded ? "manual" : "automatic",
   });
   response.url = head.url as string ?? "";
   response.redirected = head.redirected === true;
@@ -181,6 +188,8 @@ const fetch = async (input: string | Request, init?: RequestInit): Promise<Respo
   return _fetch("net", request);
 };
 
+const _isGzip = (headers: Headers): boolean => headers.get("content-encoding")?.trim().toLowerCase() === "gzip";
+
 // Answers an `http` request with what `handle` makes of it.
 const _serveHttp = async (head: FrameHead, payload: string, handle: (request: Request) => Promise<Response>): Promise<void> => {
   const bare = head.method === "GET" || head.method === "HEAD";
@@ -191,7 +200,11 @@ const _serveHttp = async (head: FrameHead, payload: string, handle: (request: Re
   try {
     const response = await handle(request);
     if (!(response instanceof Response)) throw new TypeError("The handler did not return a Response");
-    const answer: { t: string; id: unknown; status: number; headers: [string, string][]; ws?: unknown } = { t: "res", id: head.id, status: response.status, headers: [...response.headers] };
+    const encoded = _encoded.has(response);
+    let headers: [string, string][] = [...response.headers];
+    // workerd compresses such a body here. Without the header it is as right, and nothing is compressed.
+    if (_object === null && !encoded && response._data !== null && _isGzip(response.headers)) headers = headers.filter(([name]) => name !== "content-encoding");
+    const answer: { t: string; id: unknown; status: number; headers: [string, string][]; encoded: boolean; ws?: unknown } = { t: "res", id: head.id, status: response.status, headers, encoded };
     if (response.webSocket !== null) answer.ws = _handOver(response.webSocket);
     _sendBody(answer, response._take());
   } finally {

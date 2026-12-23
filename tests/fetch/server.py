@@ -2,6 +2,8 @@
 """What tests/fetch talks to: server.py PORT."""
 import gzip, http.server, socketserver, sys, time, zlib
 
+BOMB = gzip.compress(bytes(100_000_000))
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -38,6 +40,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(200, [("content-encoding", "deflate")], zlib.compress(b"deflated text"))
         elif path == "/bad-gzip":
             self.answer(200, [("content-encoding", "gzip")], gzip.compress(b"truncated")[:-4])
+        elif path == "/bomb":
+            self.answer(200, [("content-encoding", "gzip")], BOMB)
         elif path == "/reset":
             self.send_response(205); self.end_headers()
         else:

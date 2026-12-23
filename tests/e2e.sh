@@ -130,6 +130,9 @@ python3 tests/fetch/server.py 8790 &
 server=$!
 fresh tests/fetch --allow-fetch localhost
 check_app fetch ""
+for path in proxy again manual; do
+    check "a client can read what was compressed: $path" "$(curl -s --compressed "localhost:$port/$path" || echo "curl: $?")" "$([[ $path = manual ]] && echo by hand || echo compressed text)"
+done
 fresh tests/fetch --allow-fetch '*'
 check "* does not allow the operator's own network" "$(get alone)" "TypeError: fetch failed: no public address for localhost"
 egress=/proc/$(processes egress | tail -1)

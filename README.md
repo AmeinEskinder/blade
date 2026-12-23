@@ -158,7 +158,7 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
   `FinalizationRegistry` never calls back.
 - SQL: `json_group_array`, `RIGHT JOIN`, `WITH RECURSIVE`, `GLOB`, and most subqueries that use the row around them. So
   Drizzle's `with:`, which loads relations, fails; its joins work.
-- Outbound `fetch`: IPv6, request bodies over 8 MiB, a `User-Agent` of your own.
+- Outbound `fetch`: IPv6, Brotli (it arrives compressed), request bodies over 8 MiB, a `User-Agent` of your own.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - RPC with functions, stubs or streams as arguments.
 - Config for anything else: service bindings, assets, AI, `rules`, `define`, environments, limits, Durable Objects of

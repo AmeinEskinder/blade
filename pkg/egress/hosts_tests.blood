@@ -22,60 +22,48 @@ test "only a rule that names an address allows a private one" {
     assert !address_allowed("internal.example.com", ["internal.example.com"])
 }
 
-priv fn decode_in_pieces(encoding: Encoding, compressed: [u8], step: u64) -> Option<Vec<u8>> {
-    let .Some(dec) = Decompressor.new(encoding) else { return .Some(compressed.to_vec()) }
+/// What a body of `values` encoding that arrives `step` bytes at a time decodes to.
+priv fn decode_in_pieces(compressed: [u8], step: u64) -> Option<Vec<u8>> {
+    let .Some(decoder) = decoder_for(["gzip"]) else { return .None }
     let result: Vec<u8> = []
     let out: Vec<u8> = []
-    let pos: u64 = 0
-    while pos < compressed.len() {
-        let end = std.num.min(pos + step, compressed.len())
-        let piece = compressed[pos..end]
+    for start in 0..(compressed.len() + step - 1) / step {
+        let piece = compressed[start * step..std.num.min((start + 1) * step, compressed.len())]
         let at: u64 = 0
         loop {
             out.clear()
-            let .Some((next, done)) = dec.step(piece, at, mut out) else { return .None }
-            for i in 0..out.len() { result.push(out[i]) }
-            at = next
+            let (next, done) = decode_some(mut decoder, piece, at, mut out)?
+            assert out.len() <= wire.MAX_PIECE
+            result.append_copy(out)
             if done { break }
+            at = next
         }
-        pos = end
     }
     loop {
         out.clear()
-        let .Some(done) = dec.finish_step(mut out) else { return .None }
-        for i in 0..out.len() { result.push(out[i]) }
-        if done { break }
+        let done = decode_rest(mut decoder, mut out)?
+        assert out.len() <= wire.MAX_PIECE
+        result.append_copy(out)
+        if done { return .Some(result) }
     }
-    .Some(result)
 }
 
-test "content encodings parse single known codings and pass unknown or stacked ones through" {
-    assert parse_encoding([]) == .Identity
-    assert parse_encoding(["identity"]) == .Identity
-    assert parse_encoding([" GZIP "]) == .Gzip
-    assert parse_encoding(["identity, gzip"]) == .Gzip
-    assert parse_encoding(["Deflate"]) == .Deflate
-    assert parse_encoding(["zstd"]) == .Zstd
-    assert parse_encoding(["x-gzip"]) == .Identity
-    assert parse_encoding(["br"]) == .Identity
-    assert parse_encoding(["gzip, gzip"]) == .Identity
-    assert parse_encoding(["gzip", "deflate"]) == .Identity
+test "only a body with one gzip encoding is decoded" {
+    assert decoder_for(["gzip"]) is .Some(_)
+    assert decoder_for([" GZIP "]) is .Some(_)
+    for other in ["", "identity", "br", "deflate", "zstd", "x-gzip", "gzip, gzip", "identity, gzip"] { assert decoder_for([other.clone()]) is .None }
+    assert decoder_for([]) is .None
+    assert decoder_for(["gzip", "gzip"]) is .None
 }
 
-test "compressed response bodies decode across pieces and refuse truncated ones" {
-    let plain = std.bytes.of_str("hello from a compressed origin response — repeated to exercise sliding windows! ")
+test "a gzip body decodes in small pieces, and a broken one does not" {
+    let plain = std.bytes.of_str("hello from a compressed answer, long enough to refer back to: hello from a compressed answer")
     let gz = std.compress.gzip.compress(plain)
-    let zl = std.compress.deflate.deflate_zlib(plain)
-    let raw = std.compress.deflate.deflate(plain)
-    let zs = std.compress.zstd.compress(plain)
-
-    assert decode_in_pieces(.Gzip, gz, 3) == .Some(plain.clone())
-    assert decode_in_pieces(.Deflate, zl, 5) == .Some(plain.clone())
-    assert decode_in_pieces(.Deflate, raw, 5) == .Some(plain.clone())
-    assert decode_in_pieces(.Zstd, zs, 4) == .Some(plain.clone())
-
-    assert decode_in_pieces(.Gzip, [], 1) is .None
-    assert decode_in_pieces(.Gzip, gz[0..gz.len() - 4], 7) is .None
-    assert decode_in_pieces(.Zstd, [], 1) is .None
-    assert decode_in_pieces(.Zstd, zs[0..zs.len() - 2], 7) is .None
+    for step in [1u64, 3, 1000] { assert decode_in_pieces(gz, step) == .Some(plain.clone()) }
+    assert decode_in_pieces([], 1) is .None
+    assert decode_in_pieces(gz[0..gz.len() - 4], 7) is .None
+    assert decode_in_pieces(plain, 7) is .None
+    let zeros: Vec<u8> = std.Vec.filled(20_000_000, 0)
+    let .Some(all) = decode_in_pieces(std.compress.gzip.compress(zeros), 65_536) else { assert false; return }
+    assert all.len() == 20_000_000
 }

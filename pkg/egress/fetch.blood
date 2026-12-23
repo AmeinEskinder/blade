@@ -2,10 +2,6 @@
 namespace egress
 
 priv const MAX_REDIRECTS: u64 = 20
-/// Largest decoded body for `deflate`, which cannot stream piece by piece.
-priv const MAX_DEFLATE_BYTES: u64 = 67_108_864
-/// Largest history window a `zstd` frame may ask for.
-priv const MAX_ZSTD_WINDOW: u64 = 8_388_608
 
 /// What a program asked for. Nothing in it can be trusted.
 pub struct Fetch {
@@ -19,16 +15,6 @@ pub struct Fetch {
 
 /// Why a request got no response, for the program to read.
 priv struct FetchFailed { why: str }
-
-@derive(Copy, Eq)
-pub enum Encoding { Identity, Gzip, Deflate, Zstd }
-
-pub struct Decompressor {
-    kind: Encoding
-    gzip: Option<std.compress.gzip.Decoder>
-    zstd: Option<std.compress.zstd.Decoder>
-    wire: Vec<u8>
-}
 
 /// The fetch a `req` frame asks for, or `None` when its fields make no sense. The body is separate.
 pub fn Fetch.parse(f: wire.Frame, id: u64) -> Option<Fetch> {
@@ -54,13 +40,6 @@ priv fn is_connection_header(name: str) -> bool {
     n == "connection" || n == "keep-alive" || n == "proxy-connection" || n == "te" || n == "trailer" || n == "transfer-encoding" || n == "upgrade"
 }
 
-priv fn has_header(headers: [(str, str)], name: str) -> bool {
-    for i in 0..headers.len() {
-        if std.text.eq_ignore_ascii_case(headers[i].0, name) { return true }
-    }
-    false
-}
-
 /// `headers` without those that `drop` names.
 priv fn without(headers: [(str, str)], drop: [str]) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
@@ -73,94 +52,30 @@ priv fn without(headers: [(str, str)], drop: [str]) -> Vec<(str, str)> {
     out
 }
 
-/// The single content coding `values` name, or `Identity` when none or an unknown/stacked one
-/// should pass through as raw bytes.
-pub fn parse_encoding(values: [str]) -> Encoding {
-    let found: Option<Encoding> = .None
-    for i in 0..values.len() {
-        for part in values[i].split(",") {
-            let token = std.text.trim(part)
-            if token.is_empty() || std.text.eq_ignore_ascii_case(token, "identity") { continue }
-            if found is .Some(_) { return .Identity }
-            if std.text.eq_ignore_ascii_case(token, "gzip") { found = .Some(.Gzip) }
-            else if std.text.eq_ignore_ascii_case(token, "deflate") { found = .Some(.Deflate) }
-            else if std.text.eq_ignore_ascii_case(token, "zstd") { found = .Some(.Zstd) }
-            else { return .Identity }
-        }
-    }
-    found ?? .Identity
+/// What decodes a body whose `content-encoding` headers are `values`. As in workerd that is one `gzip`;
+/// anything else reaches the program as it came.
+pub fn decoder_for(values: [str]) -> Option<std.compress.gzip.Decoder> {
+    if values.len() != 1 || !std.text.eq_ignore_ascii_case(std.text.trim(values[0]), "gzip") { return .None }
+    .Some(std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }))
 }
 
-pub fn Decompressor.new(kind: Encoding) -> Option<Decompressor> {
-    match kind {
-        .Identity => .None,
-        .Gzip => .Some(Decompressor {
-            kind, gzip: .Some(std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })),
-            zstd: .None, wire: [],
-        }),
-        .Zstd => .Some(Decompressor {
-            kind, gzip: .None,
-            zstd: .Some(std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(std.u64.MAX, MAX_ZSTD_WINDOW))),
-            wire: [],
-        }),
-        .Deflate => .Some(Decompressor { kind, gzip: .None, zstd: .None, wire: [] }),
-    }
+/// Decodes `chunk` from `at` into `out`, at most `wire.MAX_PIECE` bytes, however much it would expand to.
+/// Answers where to go on and whether the chunk is used up, or `None` for what is not gzip.
+pub fn decode_some(mut decoder: std.compress.gzip.Decoder, chunk: [u8], at: u64, mut out: Vec<u8>) -> Option<(u64, bool)> {
+    let (taken, made) = (try decoder.push_bounded(chunk[at..chunk.len()], wire.MAX_PIECE, mut out)).ok()?
+    let next = at + taken
+    if next < chunk.len() && taken == 0 && made == 0 { return .None }
+    .Some((next, next == chunk.len() && made == 0))
 }
 
-/// Decodes up to `wire.MAX_PIECE` bytes from `chunk[at..]`, returning `(next_at, done_with_chunk)`
-/// or `None` when the compressed stream is malformed or too large.
-pub fn Decompressor.step(mut d: Decompressor, chunk: [u8], at: u64, mut out: Vec<u8>) -> Option<(u64, bool)> {
-    if d.kind is .Gzip {
-        let .Some(dec) = std.mem.replace(mut d.gzip, .None) else { return .None }
-        let slice: [u8] = if at < chunk.len() { chunk[at..chunk.len()] } else { [] }
-        let (taken, emitted) = (try dec.push_bounded(slice, wire.MAX_PIECE, mut out)).ok()?
-        d.gzip = .Some(dec)
-        let next = at + taken
-        if next < chunk.len() && taken == 0 && emitted == 0 { return .None }
-        return .Some((next, next >= chunk.len() && emitted == 0))
-    }
-    if d.kind is .Zstd {
-        let .Some(dec) = std.mem.replace(mut d.zstd, .None) else { return .None }
-        let slice: [u8] = if at < chunk.len() { chunk[at..chunk.len()] } else { [] }
-        let (taken, produced) = (try dec.push_bounded(slice, wire.MAX_PIECE, mut out)).ok()?
-        d.zstd = .Some(dec)
-        let next = at + taken
-        if next < chunk.len() && taken == 0 && produced == 0 { return .None }
-        return .Some((next, next >= chunk.len() && produced == 0))
-    }
-    if d.wire.len() + (chunk.len() - at) > MAX_DEFLATE_BYTES { return .None }
-    for i in at..chunk.len() { d.wire.push(chunk[i]) }
-    .Some((chunk.len(), true))
-}
-
-/// Flushes up to `wire.MAX_PIECE` bytes at EOF. Returns `Some(true)` when finished, `Some(false)`
-/// when more tail bytes remain, or `None` when the stream ended early or failed its checksum.
-pub fn Decompressor.finish_step(mut d: Decompressor, mut out: Vec<u8>) -> Option<bool> {
-    if d.kind is .Gzip {
-        let .Some(dec) = std.mem.replace(mut d.gzip, .None) else { return .None }
-        if dec.is_finished() {
-            d.gzip = .Some(dec)
-            return .Some(true)
-        }
-        let emitted = (try dec.finish_bounded(wire.MAX_PIECE, mut out)).ok()?
-        let done = dec.is_finished()
-        d.gzip = .Some(dec)
-        if emitted == 0 && !done { return .None }
-        return .Some(done)
-    }
-    if d.kind is .Zstd {
-        let .Some(dec) = std.mem.replace(mut d.zstd, .None) else { return .None }
-        let _ = (try dec.finish_reuse(mut out)).ok()?
-        d.zstd = .Some(dec)
-        return .Some(true)
-    }
-    let opts = std.compress.deflate.Options { max_out: MAX_DEFLATE_BYTES }
-    if (try std.compress.deflate.inflate_zlib_into(d.wire, opts, mut out)).is_err() {
-        out.clear()
-        let _ = (try std.compress.deflate.inflate_into(d.wire, opts, mut out)).ok()?
-    }
-    d.wire.clear()
-    .Some(true)
+/// Decodes what is left after the last chunk, a piece at a time: whether that was all, or `None` when the
+/// body broke off or does not match its checksum.
+pub fn decode_rest(mut decoder: std.compress.gzip.Decoder, mut out: Vec<u8>) -> Option<bool> {
+    if decoder.is_finished() { return .Some(true) }
+    let made = (try decoder.finish_bounded(wire.MAX_PIECE, mut out)).ok()?
+    let done = decoder.is_finished()
+    if made == 0 && !done { return .None }
+    .Some(done)
 }
 
 priv fn failure(e: http.ClientError) -> FetchFailed {
@@ -193,9 +108,6 @@ priv fn open(f: Fetch, rules: [str]) -> (http.HttpStream, str) from {} needs { h
         for i in 0..headers.len() {
             if is_connection_header(headers[i].0) { continue }
             r = try { r.with_added_header(headers[i].0, headers[i].1)? } catch { _ => fail FetchFailed { why: "the header ${headers[i].0} is invalid" } }
-        }
-        if !(method is .Head) && !has_header(headers, "accept-encoding") && !has_header(headers, "range") {
-            r = try { r.with_added_header("accept-encoding", "gzip, deflate, zstd")? } catch { _ => fail FetchFailed { why: "a header is invalid" } }
         }
         if send_body { r = r.with_bytes_body(f.body.clone()) }
         let config = http.StreamConfig { allow_http: true, allow_private_ips: true, ..http.StreamConfig.default() }
@@ -246,10 +158,9 @@ priv fn Egress.respond(e: Egress, f: Fetch, mut s: http.HttpStream, url: str, me
     let head = "{\"t\":\"res\",\"id\":${id},\"status\":${status},\"headers\":[${std.text.join(headers, ",")}],\"url\":${std.json.encode<str>(url)},\"redirected\":${url != f.url}${body}}"
     if status < 200 || head.len() > wire.MAX_HEAD { return e.refuse(id, "the response is malformed") }
     if !has_body { return e.send(head, []) }
-    let encoding = parse_encoding(encodings)
     e.serving.with(|mut serving: Map<u64, u64>| { serving.insert(id, me) })
     e.send(head, [])
-    e.stream_body(id, mut s, encoding, e.notes[me])
+    e.stream_body(id, mut s, decoder_for(encodings), e.notes[me])
     e.serving.with(|mut serving: Map<u64, u64>| { let _ = serving.remove(id) })
 }
 
@@ -277,9 +188,9 @@ priv fn Egress.send_pieces(e: Egress, id: u64, bytes: [u8], mut credit: u64, not
 }
 
 /// Sends the body as the program makes room for it, until it ends or is not wanted any more.
-priv fn Egress.stream_body(e: Egress, id: u64, mut s: http.HttpStream, encoding: Encoding, notes: std.sync.Channel<Note>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Egress.stream_body(e: Egress, id: u64, mut s: http.HttpStream, move decoding: Option<std.compress.gzip.Decoder>, notes: std.sync.Channel<Note>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let credit = wire.STREAM_CREDIT
-    let decoder = Decompressor.new(encoding)
+    let decoder = move decoding
     let out: Vec<u8> = []
     loop {
         let chunk = match try { s.next_chunk()? } catch {
@@ -288,33 +199,32 @@ priv fn Egress.stream_body(e: Egress, id: u64, mut s: http.HttpStream, encoding:
             .Some(bytes) => bytes,
             .None => break,
         }
-        let raw = chunk.view_of()
-        if raw.is_empty() { continue }
+        if chunk.is_empty() { continue }
         let .Some(dec) = std.mem.replace(mut decoder, .None) else {
-            if !e.send_pieces(id, raw, mut credit, notes) { return }
+            if !e.send_pieces(id, chunk.view_of(), mut credit, notes) { return }
             continue
         }
         let at: u64 = 0
         loop {
             out.clear()
-            let .Some((next, done)) = dec.step(raw, at, mut out) else {
-                return e.send("{\"t\":\"end\",\"sid\":${id},\"error\":\"the response is malformed\"}", [])
-            }
-            at = next
-            if !out.is_empty() && !e.send_pieces(id, out, mut credit, notes) { return }
+            let .Some((next, done)) = decode_some(mut dec, chunk.view_of(), at, mut out) else { return e.send_malformed(id) }
+            if !e.send_pieces(id, out, mut credit, notes) { return }
             if done { break }
+            at = next
         }
         decoder = .Some(dec)
     }
-    if std.mem.replace(mut decoder, .None) is .Some(dec) {
+    if decoder is .Some(dec) {
         loop {
             out.clear()
-            let .Some(done) = dec.finish_step(mut out) else {
-                return e.send("{\"t\":\"end\",\"sid\":${id},\"error\":\"the response is malformed\"}", [])
-            }
-            if !out.is_empty() && !e.send_pieces(id, out, mut credit, notes) { return }
+            let .Some(done) = decode_rest(mut dec, mut out) else { return e.send_malformed(id) }
+            if !e.send_pieces(id, out, mut credit, notes) { return }
             if done { break }
         }
     }
     e.send("{\"t\":\"end\",\"sid\":${id}}", [])
+}
+
+priv fn Egress.send_malformed(e: Egress, id: u64) needs { std.sys.Net } {
+    e.send("{\"t\":\"end\",\"sid\":${id},\"error\":\"the response is malformed\"}", [])
 }
