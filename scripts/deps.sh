@@ -29,5 +29,5 @@ rm -rf "$stage/blood/psychoscript/host" "$stage/blood/psychoscript/ffi"
 mv "$stage/blood/psychoscript" pkg/psychoscript
 git -C "$stage/ps" show "$ps_commit:LICENSE" > pkg/psychoscript/LICENSE
 git -C "$stage/lang" archive "$blood_commit" pkg/regex pkg/verify | tar xf - -C .
-for patch in patches/*.patch; do patch -s -d pkg -p1 <"$patch"; done
+for patch in patches/*.patch; do patch -s --no-backup-if-mismatch -d pkg -p1 <"$patch"; done
 echo "$pin" > pkg/.pin

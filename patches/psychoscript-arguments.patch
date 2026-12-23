@@ -1,0 +1,16 @@
+Give every function its own `arguments`.
+
+The compiler looked for an existing binding in all enclosing functions, not only in the parameters
+of this one, so inside a method a nested function read the method's `arguments`.
+
+--- a/psychoscript/src/compiler.blood
++++ b/psychoscript/src/compiler.blood
+@@ -4860,7 +4860,7 @@
+     let key: u64 = c.fns[f].key
+     let nm: u32 = str_intern(mut strs, "arguments")
+     if comp_name_used(c, key, nm) == false { return }
+-    if comp_find(c, nm).found { return }
++    if comp_find_scope(c, comp_scope_start(c), nm) != COMP_NONE { return }
+     let cell: bool = comp_is_captured(c, key, nm)
+     let slot: u32 = comp_declare(mut c, nm, COMP_LK_IMPLICIT, false, false, cell)
+     let pi: u32 = c.fns[f].proto

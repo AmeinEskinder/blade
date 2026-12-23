@@ -2,7 +2,7 @@
 /// at the other end of a socket.
 namespace blade
 
-/// Address space of a cell: well above what the VM limits allow a thousand quiet objects.
+/// Address space of a cell: twice what as many quiet objects as it may hold take.
 priv const CELL_MEMORY_BYTES: u64 = 2_147_483_648
 /// Mostly addresses that its threads reserve and never use. What bounds its memory is the number of
 /// requests it takes on.

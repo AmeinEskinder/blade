@@ -5,7 +5,7 @@ namespace blade
 /// How long an object with nothing outstanding stays in memory.
 priv const IDLE_MS: u64 = 10_000
 /// Objects in memory at once. Past it, idle ones are hibernated early.
-priv const MAX_OBJECTS: u64 = 1000
+priv const MAX_OBJECTS: u64 = 500
 /// Requests, streams or timers one VM may have under way. The runtime's own bookkeeping would hit
 /// the VM's memory limit first; this stops a program that calls the host functions directly.
 priv const MAX_UNDER_WAY: u64 = 10_000
@@ -148,7 +148,6 @@ priv fn Cell.finish_turn(mut c: Cell, at: u64, out: ps.OutcomeData) needs { Cell
         std.mem.replace(mut h.outbox, [])
     })
     if is_limit(out) {
-        std.sys.Stdio.eprintln("[limit] ${c.vms[at].name()}: ${printable(out.error.message)}")
         c.stop_vm(at, "The program exceeded a limit: ${out.error.message}")
         return
     }
@@ -226,8 +225,9 @@ priv fn Cell.fail_owed(mut c: Cell, serial: u64, why: str) needs { std.sys.Net }
 
 /// Ends a VM that cannot go on: its turn leaves nothing on disk, and everyone who waits for it
 /// is told why.
-priv fn Cell.stop_vm(mut c: Cell, at: u64, why: str) needs { std.sys.Fs, std.sys.Net } {
+priv fn Cell.stop_vm(mut c: Cell, at: u64, why: str) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     if c.vms[at].dead is .Some(_) { return }
+    std.sys.Stdio.eprintln("[blade] stopped ${c.vms[at].name()}: ${printable(why)}")
     c.vms[at].dead = .Some(why.clone())
     if at != WORKER {
         std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.stores[at - 1].rollback() })
@@ -263,7 +263,7 @@ priv fn head_number(head: std.json.Value, key: str) -> Option<u64> {
 /// Puts a frame of the VM's on the link, with the link's numbers for its own. A frame about
 /// something the VM does not have (any more) is dropped: a request it was failed for, a stream
 /// whose reader left.
-priv fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) needs { std.sys.Fs, std.sys.Net } {
+priv fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     let t = head_text(head, "t")
     let serial = c.vms[at].serial
     if t == "broken" {
@@ -487,7 +487,12 @@ priv fn Cell.make_room(mut c: Cell) -> bool needs { std.sys.Fs, std.sys.Stdio } 
 priv fn Cell.close_object(mut c: Cell, at: u64) needs { std.sys.Fs, std.sys.Stdio } requires at != WORKER {
     let save = c.vms[at].dead is .None && c.is_idle(at)
     let vm = match move (try c.vms.swap_remove(at)) { .Ok(x) => x, .Err(_) => return }
-    let bytes: Option<Vec<u8>> = if save { ps.rt_snapshot_to_bytes(vm.rt).ok() } else { .None }
+    let bytes: Option<Vec<u8>> = .None
+    if save {
+        // Garbage would be saved too, and more of it every time.
+        let _ = ps.abi_gc_collect(mut vm.rt)
+        bytes = ps.rt_snapshot_to_bytes(vm.rt).ok()
+    }
     let build = c.app.build.clone()
     let saved = std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool {
         let store = match move (try h.stores.swap_remove(at - 1)) { .Ok(x) => x, .Err(_) => return false }

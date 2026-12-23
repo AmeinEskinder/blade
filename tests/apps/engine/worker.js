@@ -199,7 +199,28 @@ export class Probe extends DurableObject {
       await scheduler.wait(1);
     }
     const literals = ["é", "\u{1f600}", `ő${1}`, /ü/.source].map((s) => s.length);
-    return [equal("resumed", seen, ["await 0", "yield 0", "yield 1"]), equal("literals", literals, [1, 2, 2, 1])];
+    // Three times the memory a program may have, each piece captured for a moment.
+    const captured = [];
+    for (let i = 0; i < 200; i++) {
+      const piece = new Uint8Array(1000000);
+      captured[0] = () => piece.length;
+      if (i % 50 === 0) await scheduler.wait(1);
+    }
+    // A collection comes during every one of these callbacks.
+    const litter = (value) => { for (let i = 0; i < 20000; i++) ({ i }); return value; };
+    const during = [
+      [...Uint8Array.from({ length: 3 }, (_, i) => litter(i))],
+      Array.from("aé", (c) => litter({ c })),
+      "xy".replace(/./g, (c) => litter(c + "é")),
+      Object.groupBy([1, 2], (x) => litter("k" + x)),
+      [3, 1, 2].reduce((all, x) => litter([...all, x]), []),
+      JSON.parse('[1,{"a":2}]', (key, value) => litter(typeof value === "number" ? { value } : value)),
+      (function () { litter(); return arguments[0]; })({ a: 1 }),
+    ];
+    return [
+      equal("resumed", seen, ["await 0", "yield 0", "yield 1"]), equal("literals", literals, [1, 2, 2, 1]), equal("captured", captured[0](), 1000000),
+      equal("callbacks", during, [[0, 1, 2], [{ c: "a" }, { c: "é" }], "xéyé", { k1: [1], k2: [2] }, [3, 1, 2], [{ value: 1 }, { a: { value: 2 } }], { a: 1 }]),
+    ];
   }
 
   async waitUntil() {
