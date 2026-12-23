@@ -1,0 +1,224 @@
+// KV, R2 and D1.
+const equal = (got, want) => JSON.stringify(got) === JSON.stringify(want) ? "ok" : "got " + JSON.stringify(got);
+const failure = async (run) => { try { await run(); } catch (e) { return e.name + ": " + e.message; } return "no error"; };
+
+// A stream of `size` bytes whose every thousandth says where it is.
+const mark = (at) => (at / 1000) & 255;
+const firstMark = (at) => (1000 - at % 1000) % 1000;
+const pattern = (size) => {
+  let at = 0;
+  return new ReadableStream({
+    pull(controller) {
+      if (at === size) return controller.close();
+      const bytes = new Uint8Array(Math.min(50001, size - at));
+      for (let i = firstMark(at); i < bytes.length; i += 1000) bytes[i] = mark(at + i);
+      at += bytes.length;
+      controller.enqueue(bytes);
+    },
+  });
+};
+// Its length, and how many of those are wrong, when it starts `at` bytes in.
+const measure = async (stream, at = 0) => {
+  const start = at;
+  let wrong = 0;
+  for await (const bytes of stream) {
+    for (let i = firstMark(at); i < bytes.length; i += 1000) if (bytes[i] !== mark(at + i)) wrong++;
+    at += bytes.length;
+  }
+  return [at - start, wrong];
+};
+
+const kv = {
+  async "values come back as each type"({ KV }) {
+    await KV.put("a", JSON.stringify({ x: "\u00e9" }));
+    return equal([await KV.get("a"), await KV.get("a", "json"), (await KV.get("a", { type: "arrayBuffer" })).byteLength, await new Response(await KV.get("a", "stream")).json()],
+      ["{\"x\":\"\u00e9\"}", { x: "\u00e9" }, 10, { x: "\u00e9" }]);
+  },
+  async "what is not there is null"({ KV }) {
+    return equal([await KV.get("nothing"), await KV.getWithMetadata("nothing")], [null, { value: null, metadata: null, cacheStatus: null }]);
+  },
+  async "empty and binary values"({ KV }) {
+    await KV.put("empty", "");
+    await KV.put("binary", new Uint8Array([0, 255, 10]));
+    return equal([await KV.get("empty"), [...new Uint8Array(await KV.get("binary", "arrayBuffer"))]], ["", [0, 255, 10]]);
+  },
+  async "metadata and expiration"({ KV }) {
+    const at = Math.floor(Date.now() / 1000) + 100;
+    await KV.put("dated/1", "v", { metadata: { n: 1 }, expiration: at });
+    const { value, metadata } = await KV.getWithMetadata("dated/1");
+    return equal([value, metadata, (await KV.list({ prefix: "dated/" })).keys], ["v", { n: 1 }, [{ name: "dated/1", expiration: at, metadata: { n: 1 } }]]);
+  },
+  async "many keys at once"({ KV }) {
+    await KV.put("m1", "1");
+    await KV.put("m2", "x".repeat(2000000));
+    const found = await KV.get(["m1", "m2", "m3"]);
+    return equal([found.get("m1"), found.get("m2").length, found.get("m3")], ["1", 2000000, null]);
+  },
+  async "delete"({ KV }) {
+    await KV.put("gone", "1");
+    await KV.delete("gone");
+    await KV.delete("gone");
+    return equal(await KV.get("gone"), null);
+  },
+  async "list in pages, in the order of the bytes"({ KV }) {
+    const names = ["l/\u{1f600}", "l/a", "l/\uffee", "l/b", "l/"];
+    await Promise.all(names.map((name) => KV.put(name, "1")));
+    await KV.put("m", "outside");
+    const seen = [];
+    let page = { cursor: undefined };
+    do {
+      page = await KV.list({ prefix: "l/", limit: 2, cursor: page.cursor });
+      seen.push(...page.keys.map((key) => key.name));
+    } while (!page.list_complete);
+    return equal(seen, ["l/", "l/a", "l/b", "l/\uffee", "l/\u{1f600}"]);
+  },
+  async "20 MB as a stream"({ KV }) {
+    await KV.put("big", pattern(20000000));
+    return equal(await measure(await KV.get("big", "stream")), [20000000, 0]);
+  },
+  async "a value that is replaced can be read to its end"({ KV }) {
+    await KV.put("replaced", pattern(3000000));
+    const old = await KV.get("replaced", "stream");
+    await KV.put("replaced", "new");
+    return equal([await measure(old), await KV.get("replaced")], [[3000000, 0], "new"]);
+  },
+  async "an upload that breaks off changes nothing"({ KV }) {
+    await KV.put("kept", "before");
+    let pieces = 0;
+    const broken = new ReadableStream({ pull(c) { if (++pieces > 30) throw new Error("broken"); c.enqueue(new Uint8Array(60000)); } });
+    return equal([(await failure(() => KV.put("kept", broken))) !== "no error", await KV.get("kept")], [true, "before"]);
+  },
+  async "what KV refuses"({ KV }) {
+    const calls = [
+      () => KV.put("", "v"), () => KV.put("k".repeat(513), "v"), () => KV.put("k", 5), () => KV.put("k", "v", { expirationTtl: 10 }),
+      () => KV.put("k", "v", { metadata: "m".repeat(1100) }), () => KV.put("k", pattern(27000000)), () => KV.get("a", "yaml"),
+    ];
+    const failed = [];
+    for (const call of calls) failed.push((await failure(call)).split(":")[0]);
+    return equal([failed, await KV.get("k")], [["TypeError", "RangeError", "TypeError", "RangeError", "RangeError", "RangeError", "TypeError"], null]);
+  },
+};
+
+const r2 = {
+  async "an object and what is known about it"({ R2 }) {
+    const put = await R2.put("a", "h\u00e9llo", { httpMetadata: { contentType: "text/plain", cacheExpiry: new Date(86400000) }, customMetadata: { by: "me" } });
+    const got = await R2.get("a");
+    const headers = new Headers();
+    got.writeHttpMetadata(headers);
+    return equal([await got.text(), got.size, got.etag === put.etag, got.httpEtag, got.customMetadata, [...headers], (await R2.head("a")).version === put.version, got.uploaded instanceof Date],
+      ["h\u00e9llo", 6, true, "\"" + put.etag + "\"", { by: "me" }, [["content-type", "text/plain"], ["expires", "Fri, 02 Jan 1970 00:00:00 GMT"]], true, true]);
+  },
+  async "nothing there"({ R2 }) { return equal([await R2.get("nothing"), await R2.head("nothing"), await R2.delete("nothing") ?? null], [null, null, null]); },
+  async "ranges"({ R2 }) {
+    await R2.put("range", "0123456789");
+    const read = async (range) => { const o = await R2.get("range", { range }); return [await o.text(), o.range.offset, o.range.length]; };
+    return equal([await read({ offset: 2, length: 3 }), await read({ offset: 7 }), await read({ suffix: 2 }), await read({ offset: 8, length: 100 }), await read(new Headers({ range: "bytes=1-2" }))],
+      [["234", 2, 3], ["789", 7, 3], ["89", 8, 2], ["89", 8, 2], ["12", 1, 2]]);
+  },
+  async "a range past the end"({ R2 }) { return equal((await failure(() => R2.get("range", { range: { offset: 10 } }))).startsWith("RangeError"), true); },
+  async "conditions"({ R2 }) {
+    const { etag } = await R2.put("cond", "1");
+    const same = await R2.get("cond", { onlyIf: { etagDoesNotMatch: etag } });
+    const header = await R2.get("cond", { onlyIf: new Headers({ "if-none-match": "\"x\", \"" + etag + "\"" }) });
+    const taken = await R2.put("cond", "2", { onlyIf: { etagMatches: "other" } });
+    const create = await R2.put("cond", "2", { onlyIf: { etagDoesNotMatch: "*" } });
+    const swap = await R2.put("cond", "3", { onlyIf: { etagMatches: etag } });
+    return equal([same.body, header.body, taken, create, swap !== null, await (await R2.get("cond", { onlyIf: { uploadedBefore: new Date(Date.now() + 10000) } })).text()], [undefined, undefined, null, null, true, "3"].map((v) => v ?? null));
+  },
+  async "list with a delimiter, in pages"({ R2 }) {
+    for (const key of ["d/1", "d/2", "d/x/1", "d/x/2", "d/y/1", "d/z", "e"]) await R2.put(key, key);
+    const seen = [];
+    let page = {};
+    do {
+      page = await R2.list({ prefix: "d/", delimiter: "/", limit: 2, cursor: page.cursor });
+      seen.push([page.objects.map((o) => o.key), page.delimitedPrefixes]);
+    } while (page.truncated);
+    return equal(seen, [[["d/1", "d/2"], []], [[], ["d/x/", "d/y/"]], [["d/z"], []]]);
+  },
+  async "delete several"({ R2 }) {
+    await R2.delete(["d/1", "d/2", "never"]);
+    return equal((await R2.list({ prefix: "d/" })).objects.map((o) => o.key), ["d/x/1", "d/x/2", "d/y/1", "d/z"]);
+  },
+  async "30 MB as a stream, and a range of it"({ R2 }) {
+    await R2.put("big", pattern(30000000));
+    const part = await R2.get("big", { range: { offset: 12345678, length: 5000000 } });
+    return equal([await measure((await R2.get("big")).body), await measure(part.body, 12345678)], [[30000000, 0], [5000000, 0]]);
+  },
+  async "a multipart upload, resumed and out of order"({ R2 }) {
+    await R2.delete("multi");
+    const { uploadId } = await R2.createMultipartUpload("multi", { customMetadata: { m: "1" } });
+    const upload = R2.resumeMultipartUpload("multi", uploadId);
+    const second = await upload.uploadPart(2, "the end");
+    const replaced = await upload.uploadPart(1, "short");
+    const first = await upload.uploadPart(1, pattern(6000000));
+    const early = await failure(() => upload.complete([replaced, second]));
+    const before = await R2.head("multi");
+    const object = await upload.complete([second, first]);
+    const got = await R2.get("multi", { range: { offset: 5999999 } });
+    return equal([early !== "no error", before, object.size, object.customMetadata, (await got.text()).slice(1), (await failure(() => upload.complete([first]))) !== "no error"], [true, null, 6000007, { m: "1" }, "the end", true]);
+  },
+  async "small parts and aborted uploads"({ R2 }) {
+    const upload = await R2.createMultipartUpload("small");
+    const parts = [await upload.uploadPart(1, "a"), await upload.uploadPart(2, "b")];
+    const small = await failure(() => upload.complete(parts));
+    await upload.abort();
+    return equal([small, (await failure(() => upload.uploadPart(3, "c"))), await R2.head("small")],
+      ["Error: Every part but the last must have at least 5 MiB", "Error: The multipart upload does not exist", null]);
+  },
+  async "checksums are refused, not ignored"({ R2 }) { return equal((await failure(() => R2.put("sum", "v", { sha256: "00" }))).startsWith("TypeError"), true); },
+};
+
+const d1 = {
+  async "exec, prepare, bind and the ways to read"({ DB }) {
+    const { count } = await DB.exec("DROP TABLE IF EXISTS users;\nCREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT, data BLOB); -- a ; here\nCREATE INDEX by_name ON users(name);");
+    const run = await DB.prepare("INSERT INTO users(name, data) VALUES (?1, ?2), (?1, NULL)").bind("Ann", new Uint8Array([1, 2])).run();
+    const all = await DB.prepare("SELECT * FROM users ORDER BY id").all();
+    const one = DB.prepare("SELECT id, name FROM users WHERE id = ?");
+    return equal([count, run.success, run.meta.changes, run.meta.last_row_id, all.results, await one.bind(2).first(), await one.bind(1).first("name"), await one.bind(9).first(), await one.bind(1).raw({ columnNames: true })],
+      [3, true, 2, 2, [{ id: 1, name: "Ann", data: [1, 2] }, { id: 2, name: "Ann", data: null }], { id: 2, name: "Ann" }, "Ann", null, [["id", "name"], [1, "Ann"]]]);
+  },
+  async "columns with the same name"({ DB }) { return equal(await DB.prepare("SELECT 1 AS a, 2 AS a").raw(), [[1, 2]]); },
+  async "a batch is all or nothing"({ DB }) {
+    await DB.exec("DROP TABLE IF EXISTS once; CREATE TABLE once(n INTEGER UNIQUE)");
+    const add = DB.prepare("INSERT INTO once VALUES (?)");
+    const failed = await failure(() => DB.batch([add.bind(1), add.bind(2), add.bind(1)]));
+    const none = await DB.prepare("SELECT COUNT(*) AS n FROM once").first("n");
+    const results = await DB.batch([add.bind(1), DB.prepare("SELECT n FROM once")]);
+    return equal([failed.startsWith("Error: D1_ERROR"), none, results[0].meta.changes, results[1].results], [true, 0, 1, [{ n: 1 }]]);
+  },
+  async "a trigger"({ DB }) {
+    await DB.exec("DROP TABLE IF EXISTS log; DROP TABLE IF EXISTS t; CREATE TABLE log(n); CREATE TABLE t(n); CREATE TRIGGER copy AFTER INSERT ON t BEGIN INSERT INTO log VALUES (CASE WHEN NEW.n THEN 'yes' END); INSERT INTO log VALUES (2); END; INSERT INTO t VALUES (1)");
+    return equal(await DB.prepare("SELECT n FROM log").raw(), [["yes"], [2]]);
+  },
+  async "errors reach the caller"({ DB }) {
+    const start = [];
+    for (const [sql, ...params] of [["SELECT * FROM missing"], ["SELECT ?"], ["ATTACH 'x' AS y"], ["SELECT 1; PRAGMA journal_mode = OFF"], ["SELECT * FROM _blade_kv"]]) {
+      start.push((await failure(() => DB.prepare(sql).bind(...params).all())).startsWith("Error: D1_ERROR"));
+    }
+    return equal([start, (await failure(async () => DB.prepare("SELECT ?").bind(undefined))).includes("D1_TYPE_ERROR")], [Array(5).fill(true), true]);
+  },
+  async "sessions"({ DB }) { return equal(await DB.withSession("first-primary").prepare("SELECT 1 AS n").first("n"), 1); },
+};
+
+const run = async (checks, env, results, prefix) => {
+  for (const [name, check] of Object.entries(checks)) {
+    try { results[prefix + name] = await check(env); } catch (e) { results[prefix + name] = String(e.stack); }
+  }
+};
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "PUT") return Response.json(await env.R2.put("upload", request.body));
+    if (new URL(request.url).pathname === "/upload") return new Response((await env.R2.get("upload"))?.body);
+    if (new URL(request.url).pathname === "/after-restart") {
+      return Response.json({
+        "KV stays": equal(await measure(await env.KV.get("big", "stream")), [20000000, 0]),
+        "R2 stays": equal(await measure((await env.R2.get("big")).body), [30000000, 0]),
+        "D1 stays": equal(await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first("n"), 2),
+      });
+    }
+    const results = {};
+    await Promise.all([run(kv, env, results, "KV: "), run(r2, env, results, "R2: "), run(d1, env, results, "D1: ")]);
+    return Response.json(results);
+  },
+};

@@ -149,22 +149,54 @@ pub fn Store.load_snapshot(mut s: Store, build: str) -> Option<Vec<u8>> needs { 
 // SQL
 // ---------------------------------------------------------------------------
 
-priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+/// What a statement may begin with, beside `PRAGMA`: plain data and schema. ATTACH and VACUUM INTO
+/// name files, and the engine owns the transaction.
+priv const READS: [str; 2] = ["SELECT", "VALUES"]
+priv const WRITES: [str; 9] = ["INSERT", "UPDATE", "DELETE", "REPLACE", "WITH", "CREATE", "DROP", "ALTER", "REINDEX"]
+/// Pragmas that only describe the schema.
+priv const PRAGMAS: [str; 5] = ["TABLE_INFO", "TABLE_XINFO", "INDEX_LIST", "INDEX_INFO", "FOREIGN_KEY_LIST"]
 
-/// Whether `sql` may write, or a refusal. Only plain data and schema statements pass: ATTACH and
-/// VACUUM INTO name files, PRAGMA changes durability, and the engine owns the transaction.
-priv fn check_sql(sql: str) -> bool fails { StoreError } {
-    let text = sql.trim()
-    let n: u64 = 0
-    while n < text.len() && is_letter(text.byte(n)) { n += 1 }
-    let word = std.text.ascii_upper_str(text[0..n].clone())
-    if std.text.ascii_lower_str(text).contains(RESERVED) {
+priv struct SqlStatement { text: str, writes: bool }
+
+priv fn holds(words: [str], word: str) -> bool {
+    for i in 0..words.len() { if words[i] == word { return true } }
+    false
+}
+
+/// The statements in `sql`, or a refusal of all of them.
+priv fn split_sql(sql: str) -> Vec<SqlStatement> fails { StoreError } {
+    if std.text.ascii_lower_str(sql).contains(RESERVED) {
         fail StoreError { message: "SQL must not mention names starting with _blade_" }
     }
-    if word == "SELECT" || word == "VALUES" { return false }
-    if word == "INSERT" || word == "UPDATE" || word == "DELETE" || word == "REPLACE" || word == "WITH"
-        || word == "CREATE" || word == "DROP" || word == "ALTER" { return true }
-    fail StoreError { message: "SQL statements must start with SELECT, VALUES, WITH, INSERT, UPDATE, DELETE, REPLACE, CREATE, DROP or ALTER" }
+    let tokens = try { bsqlite.internal.tokenize(sql)? } catch { _ => fail StoreError { message: "SQL error: cannot read the statement" } }
+    let out: Vec<SqlStatement> = []
+    let words: Vec<str> = []
+    let from: u64 = 0
+    let depth: u64 = 0
+    for i in 0..=tokens.len() {
+        let at_end = i == tokens.len()
+        let word = if at_end { ";" } else { std.text.ascii_upper_str(sql[tokens[i].off..tokens[i].off + tokens[i].len].clone()) }
+        if word != ";" || depth > 0 {
+            if at_end { fail StoreError { message: "SQL error: the statement is incomplete" } }
+            if words.is_empty() { from = tokens[i].off }
+            // A trigger holds statements of its own, up to its END.
+            let trigger = words.len() > 1 && words[0] == "CREATE" && (words[1] == "TRIGGER" || (words.len() > 2 && words[2] == "TRIGGER"))
+            if trigger && (word == "BEGIN" || word == "CASE") { depth += 1 }
+            if trigger && word == "END" && depth > 0 { depth -= 1 }
+            if words.len() < 3 { words.push(word) }
+            continue
+        }
+        if words.is_empty() { continue }
+        let writes = holds(WRITES, words[0])
+        if !writes && !holds(READS, words[0]) && !(words.len() > 1 && words[0] == "PRAGMA" && holds(PRAGMAS, words[1])) {
+            fail StoreError { message: "SQL statements must start with SELECT, VALUES, WITH, INSERT, UPDATE, DELETE, REPLACE, CREATE, DROP, ALTER or REINDEX, or be a PRAGMA that describes the schema" }
+        }
+        let to = if at_end { sql.len() } else { tokens[i].off }
+        out.push(SqlStatement { text: sql[from..to].clone(), writes })
+        words = []
+    }
+    if out.is_empty() { fail StoreError { message: "There is no SQL statement" } }
+    out
 }
 
 priv fn sql_param(v: std.json.Value) -> bsqlite.OwnedVal fails { StoreError } {
@@ -249,10 +281,19 @@ priv fn collect(mut st: bsqlite.Statement, mut db: bsqlite.Database, params: [st
     }
 }
 
+/// Runs every statement in `sql`. The parameters and the result are those of the last.
 priv fn Store.sql(mut s: Store, sql: str, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { StoreError } {
-    let writes = check_sql(sql)?
-    if writes { try { s.begin()? } catch { e => fail store_fail("SQL error", e) } }
-    let st = try { s.db.prepare(sql)? } catch { e => fail store_fail("SQL error", e) }
+    let statements = split_sql(sql)?
+    let last = statements.len() - 1
+    for i in 0..last { let _ = s.run_statement(statements[i], [])? }
+    let out = s.run_statement(statements[last], params)?
+    out.push_str(",\"n\":${statements.len()}}")
+    out
+}
+
+priv fn Store.run_statement(mut s: Store, statement: SqlStatement, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { StoreError } {
+    if statement.writes { try { s.begin()? } catch { e => fail store_fail("SQL error", e) } }
+    let st = try { s.db.prepare(statement.text)? } catch { e => fail store_fail("SQL error", e) }
     let rows = try collect(mut st, mut s.db, params)
     let end: Option<bsqlite.Error> = match bsqlite.Statement.finish(move st, mut s.db) {
         .Failed(e) => .Some(e),
@@ -265,8 +306,7 @@ priv fn Store.sql(mut s: Store, sql: str, params: [std.json.Value]) -> std.bytes
     let out = match move rows { .Ok(b) => b, .Err(e) => fail e }
     if end is .Some(e) { fail store_fail("SQL error", e) }
     out.push_str("],\"w\":")
-    out.push_i64(if writes { s.db.changes() } else { 0 })
-    out.push_byte('}')
+    out.push_i64(if statement.writes { s.db.changes() } else { 0 })
     out
 }
 

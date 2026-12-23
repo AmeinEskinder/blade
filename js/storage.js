@@ -15,11 +15,13 @@ const _sqlParam = (v) => {
 const _sqlCell = (v) => v !== null && typeof v === "object" ? Uint8Array.fromBase64(v.b).buffer : v;
 
 class SqlStorageCursor {
-  constructor({ c, r, w }) {
+  constructor({ c, r, w, n }) {
     this.columnNames = c;
     this.rowsRead = r.length;
     this.rowsWritten = w;
     this._rows = r;
+    // How many statements ran; the rest is about the last.
+    this._statements = n;
     this._at = 0;
   }
   next() {

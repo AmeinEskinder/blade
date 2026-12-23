@@ -77,8 +77,12 @@ pub fn Client.new(now_ms: u64) -> Client {
 pub fn Client.wants_input(c: Client) -> bool {
     if c.input.len() >= MAX_INPUT { return false }
     // A body nobody reads yet stays in the kernel, and its sender waits.
-    c.upload is .Done || c.credit != .Some(0)
+    c.upload is .Done || c.has_credit()
 }
+
+/// Whether a whole piece may go out. Sending less, as soon as there is credit for it, would make
+/// the credit come back in ever smaller amounts. `None` is for a body that nobody wants.
+priv fn Client.has_credit(c: Client) -> bool { (c.credit ?? MAX_PIECE) >= MAX_PIECE }
 
 pub fn Client.is_socket(c: Client) -> bool { c.state is .Socket { .. } }
 
@@ -94,7 +98,7 @@ pub fn Client.deadline(c: Client) -> Option<u64> {
     if !c.output.is_empty() { return .Some(c.active_ms + STALL_MS) }
     match c.state {
         .Head => .Some(c.active_ms + if c.input.is_empty() { IDLE_MS_HTTP } else { HEAD_MS }),
-        .Asked | .Streaming { .. } | .Answered => if c.upload is .Done || c.credit == .Some(0) { .None } else { .Some(c.active_ms + STALL_MS) },
+        .Asked | .Streaming { .. } | .Answered => if c.upload is .Done || !c.has_credit() { .None } else { .Some(c.active_ms + STALL_MS) },
         .Socket { .. } => .None,
         .Closing => .Some(c.active_ms + CLOSE_MS),
     }
@@ -224,8 +228,7 @@ priv fn Client.start_request(mut c: Client, head: http.RequestHead, end: u64, da
 /// wants it any more: the next request comes after it.
 priv fn Client.read_body(mut c: Client, date: [u8]) {
     while !(c.upload is .Done) {
-        let room = std.num.min(c.credit ?? MAX_PIECE, MAX_PIECE)
-        let count = std.num.min(c.input.len(), room)
+        let count = if c.has_credit() { std.num.min(c.input.len(), MAX_PIECE) } else { 0 }
         if count == 0 && !(c.upload is .Sized { left: 0 }) { return }
         let piece = std.bytes.Bytes.new()
         let ended = false

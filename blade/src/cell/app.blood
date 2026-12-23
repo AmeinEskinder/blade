@@ -161,6 +161,8 @@ pub fn load_app(dir: str) -> App needs { std.sys.Fs } fails { AppError } {
     App { source, system, classes, build }
 }
 
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
 /// Class names become directory names.
 priv fn is_identifier(s: str) -> bool {
     if s.is_empty() || s.len() > 100 { return false }

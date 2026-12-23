@@ -1,0 +1,6 @@
+{
+  "main": "worker.js",
+  "kv_namespaces": [{ "binding": "KV", "id": "main" }],
+  "r2_buckets": [{ "binding": "R2", "bucket_name": "files" }],
+  "d1_databases": [{ "binding": "DB", "database_name": "app", "database_id": "app-1" }]
+}

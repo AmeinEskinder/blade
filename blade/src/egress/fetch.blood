@@ -147,15 +147,17 @@ priv fn Egress.stream_body(e: Egress, id: u64, mut s: http.HttpStream, notes: st
         }
         let at: u64 = 0
         while at < chunk.len() {
+            // Sending less, as soon as there is credit for it, would make the credit come back in
+            // ever smaller amounts.
+            let n = std.num.min(MAX_PIECE, chunk.len() - at)
             loop {
-                let note = if credit > 0 { notes.try_recv().ok() } else { (try notes.recv()).ok() }
-                let .Some(n) = note else { break }
+                let note = if credit >= n { notes.try_recv().ok() } else { (try notes.recv()).ok() }
+                let .Some(note) = note else { break }
                 // One for the request this worker had before.
-                if n.id != id { continue }
-                if n.cancelled { return }
-                credit += n.credit
+                if note.id != id { continue }
+                if note.cancelled { return }
+                credit += note.credit
             }
-            let n = std.num.min(std.num.min(credit, MAX_PIECE), chunk.len() - at)
             e.send("{\"t\":\"data\",\"sid\":${id}}", chunk.view_of()[at..at + n])
             at += n
             credit -= n

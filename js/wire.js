@@ -49,11 +49,12 @@ const _pump = async (sid, stream) => {
       if (!ArrayBuffer.isView(value)) throw new TypeError("A body stream must produce bytes");
       const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
       for (let at = 0; at < bytes.length;) {
-        while (out.credit === 0) {
+        const n = Math.min(_PIECE, bytes.length - at);
+        // Sending less than that would make the credit come back in ever smaller amounts.
+        while (out.credit < n) {
           await new Promise((resolve) => { out.wake = resolve; });
           if (out.cancelled) return;
         }
-        const n = Math.min(_PIECE, out.credit, bytes.length - at);
         _send({ t: "data", sid }, bytes.subarray(at, at + n));
         out.credit -= n;
         at += n;
