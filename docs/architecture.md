@@ -1,0 +1,144 @@
+# Architecture
+
+```mermaid
+flowchart LR
+  C[Clients] <--> F[front]
+  F <--> S0[cell 0]
+  F <--> S1[cell 1]
+  F <--> N[egress]
+  N <--> I[Internet]
+  S0 --> D[(one SQLite file per object)]
+  S1 --> D
+```
+
+Three kinds of process, all the same binary. They talk only through **links**: Unix sockets that carry the frames below.
+
+| Process | Runs | Can reach |
+|---|---|---|
+| `front` | No program code. Serves HTTP and WebSockets, routes frames, watches the others | Everything the user can |
+| `cell` | Every VM of its shard | Its link, the app (read-only), the data directory |
+| `egress` | Outbound `fetch`, only when a host is allowed | Its link and the network |
+
+Trust runs one way. `front` treats every frame as hostile input, `cell` treats every host call as hostile input, and
+nothing in JavaScript is a security boundary.
+
+## Objects and shards
+
+An object is a class and a 64-digit hex id. The id's first digit is its **partition** (0 to 15), and partition modulo
+the number of cells is the cell that owns it. One process owns an object at a time, so its file has one writer. The
+alarm index has one file per partition, so the number of cells can change between runs.
+
+Every cell also has a worker VM. `front` hands HTTP requests to the cells in turn.
+
+## Turns
+
+A cell is single-threaded and runs one **turn** at a time: it delivers one message to one VM and lets every microtask
+settle. A turn has a second of time and the VM has 64 MB of memory. An `await` on anything outside the VM ends the
+turn, and other events run meanwhile, in the same object too.
+
+What a turn did leaves the cell only when it succeeded:
+
+1. The turn runs. Its storage writes are in one open transaction, its frames wait in an outbox.
+2. The transaction commits.
+3. The outbox is sent.
+
+A turn that hits a limit is rolled back and its outbox dropped. Its VM is destroyed, and every request the VM still
+owed an answer gets an error.
+
+## Hibernation
+
+An object with nothing outstanding (no request, call, timer or stream, and no WebSocket taken with `accept()`) is
+hibernated after ten idle seconds: its VM, memory included, is saved in its own SQLite file and dropped. The next
+message resumes it without running the constructor. The first write afterwards deletes the snapshot in the same
+transaction, so a crash can lose memory but never pair old memory with newer storage. A snapshot loads only in the
+build and app that wrote it.
+
+## Alarms
+
+At least once, with six retries. The retry is committed before the handler runs, so a handler that takes the process
+down still backs off.
+
+## Watchdog
+
+`front` pings each cell every second. A cell answers between turns, so one that is silent for three seconds is stuck
+inside something the VM can't interrupt. It is killed and replaced; whatever was waiting for it gets an error.
+
+## Frames
+
+A frame is a `u32` length of the rest, a `u32` length of the head (both big-endian), the head as a JSON object, and the
+payload, which is the rest. A frame is at most 1 MiB + 64 KiB. `wire.blood` has the codec.
+
+`t` in the head is the type. Unknown types and malformed frames close the link.
+
+### Lifecycle
+
+| `t` | From | Fields |
+|---|---|---|
+| `hello` | cell, egress | `role`: `"cell"` or `"egress"`; `shard`: number, for a cell. First frame on a link |
+| `ready` | cell | The app loaded and requests can come |
+| `failed` | cell | `message`: why the app cannot start. The cell then exits |
+| `ping`, `pong` | front, then back | |
+
+A cell or egress process ends when its link closes. A cell first hibernates what it can.
+
+### Requests
+
+| `t` | Fields | Payload |
+|---|---|---|
+| `req` | `id`, `to`, `kind`, and per kind below | Body |
+| `res` | `id`, then either `error: {name, message}` or per kind below | Body |
+
+The sender of a `req` picks `id`, unique among its own unanswered requests on that link. Each direction of a link has
+its own numbers. `front` gives a request it passes on an id of its own.
+
+`to` is `"worker"`, `"net"` or `{cls, obj, name}`: the class, the hex id, and the name the id was made from or `null`.
+
+| `kind` | `req` fields | `res` fields |
+|---|---|---|
+| `http` | `url`, `method`, `headers`: `[[name, value]]`, `body` | `status`, `headers`, `body`, `ws` with status 101 |
+| `rpc` | `method`; payload: the encoded argument list | payload: the encoded value |
+| `event` | `method`: `"queue"` or `"scheduled"`; payload as for `rpc`. Only to `"worker"`, only from a built-in class | as for `rpc` |
+
+### Bodies and streams
+
+`body` is absent for no body, `true` when the payload is the whole body, or a stream number when the body follows.
+The sender of the body picks the number, unique among its own open streams on that link, each direction again having
+its own numbers.
+
+| `t` | From | Fields | Meaning |
+|---|---|---|---|
+| `data` | body's sender | `sid` | The payload, 1 byte to 64 KiB, is the next piece |
+| `end` | body's sender | `sid`, `error`: message, if it broke off | No more pieces |
+| `credit` | body's receiver | `sid`, `bytes` | That many more bytes may be sent |
+| `cancel` | body's receiver | `sid` | Nobody reads the rest; send nothing more, not even `end` |
+
+A stream starts with a credit of 256 KiB. The receiver grants more as it consumes. More than the credit is a protocol
+error.
+
+### WebSockets
+
+A program takes a socket by answering an upgrade request with status 101 and a `WebSocket` whose other end it keeps.
+The VM that keeps it is the **owner**. `ws` names the socket: `"<cls>/<obj>/<n>"` for an object's, `"@/<shard>/<n>"`
+for a worker's. The name can pass through other VMs in their own `res`, and `front` binds the connection to it when
+the 101 reaches the client.
+
+| `t` | From | Fields | Payload |
+|---|---|---|---|
+| `ws-open` | front | `ws` | |
+| `ws-msg` | either | `ws`, `text`: boolean | A whole message, at most 1 MiB |
+| `ws-close` | either | `ws`, `code`, `reason` | |
+
+The owner sends nothing before `ws-open`. After a `ws-close` in either direction the name is dead. A frame for an object
+that isn't loaded loads it. `front` answers protocol pings itself. When an owner's cell dies, its sockets are closed
+with 1012.
+
+## Source
+
+| File | |
+|---|---|
+| `main.blood` | Command line |
+| `wire.blood` | Frames |
+| `front/` | `front.blood` main loop, `http.blood` connections, `switch.blood` routing, `spawn.blood` jails and watchdog |
+| `cell/` | `cell.blood` main loop and turns, `vm.blood` a VM and its host functions, `app.blood` loading an app, `store.blood` an object's file |
+| `egress.blood` | Outbound HTTP |
+| `js/` | The runtime every VM starts with. `scripts/js.sh` embeds it in the binary |

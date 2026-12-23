@@ -1,0 +1,58 @@
+/// Frames, the only thing the processes exchange: `docs/architecture.md` has their meaning.
+namespace blade
+
+/// The largest payload: one WebSocket message.
+pub const MAX_PAYLOAD: u64 = 1_048_576
+/// The largest piece of a streamed body.
+pub const MAX_PIECE: u64 = 65_536
+/// Bytes a stream's sender may send before the receiver grants more.
+pub const STREAM_CREDIT: u64 = 262_144
+
+/// The largest head, and the headroom of a frame above its payload.
+priv const MAX_HEAD: u64 = 65_536
+priv const LENGTHS: u64 = 8
+
+pub struct Frame {
+    /// Always a JSON object.
+    pub head: std.json.Value
+    pub payload: Vec<u8>
+}
+
+/// The peer sent bytes that are not a frame. The link cannot recover.
+@derive(Copy)
+pub struct BadFrame {}
+
+/// Appends a frame to `out`. `head` is a JSON object.
+pub fn push_frame(mut out: std.bytes.Bytes, head: str, payload: [u8]) requires head.len() <= MAX_HEAD && payload.len() <= MAX_PAYLOAD {
+    out.push_u32_be((4 + head.len() + payload.len()).to_u32())
+    out.push_u32_be(head.len().to_u32())
+    out.push_str(head)
+    out.push_bytes(payload)
+}
+
+/// Takes the first frame off `input`, or returns `None` when it is not all there yet.
+pub fn next_frame(mut input: std.bytes.Bytes) -> Option<Frame> fails { BadFrame } {
+    if input.len() < LENGTHS { return .None }
+    let reader = std.bytes.Reader.new(input)
+    let rest: u64 = (reader.u32_be() ?? 0).to_u64()
+    let head_len: u64 = (reader.u32_be() ?? 0).to_u64()
+    // Checked before waiting, so a peer cannot make this side buffer without bound.
+    if head_len > MAX_HEAD || rest < 4 + head_len || rest > 4 + MAX_HEAD + MAX_PAYLOAD { fail BadFrame {} }
+    if input.len() < 4 + rest { return .None }
+    let bytes = input.view_of()
+    let head = try { std.json.Value.parse_bytes(bytes[LENGTHS..LENGTHS + head_len])? } catch { _ => fail BadFrame {} }
+    if !head.is_object() { fail BadFrame {} }
+    let payload: Vec<u8> = bytes[LENGTHS + head_len..4 + rest].to_vec()
+    input.consume(4 + rest)
+    .Some(Frame { head, payload })
+}
+
+/// The string in field `key`, or `None` when it is missing or something else.
+pub fn Frame.text(f: Frame, key: str) -> Option<str> {
+    match f.head.get_view(key) { .Some(v) => v.as_str(), .None => .None }
+}
+
+/// The whole number in field `key`, or `None` when it is missing or something else.
+pub fn Frame.number(f: Frame, key: str) -> Option<u64> {
+    match f.head.get_view(key) { .Some(v) => v.as_u64(), .None => .None }
+}

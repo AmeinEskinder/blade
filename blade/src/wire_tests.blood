@@ -1,0 +1,38 @@
+namespace blade
+
+test "frames survive any split of the byte stream" {
+    let bytes = std.bytes.Bytes.new()
+    push_frame(mut bytes, "{\"t\":\"data\",\"sid\":7}", [0, 255, 10])
+    push_frame(mut bytes, "{\"t\":\"ping\"}", [])
+    for cut in 0..bytes.len() {
+        let input = std.bytes.Bytes.new()
+        let seen: u64 = 0
+        input.push_bytes(bytes.view_of()[0..cut])
+        while next_frame(mut input)? is .Some(_) { seen += 1 }
+        input.push_bytes(bytes.view_of()[cut..bytes.len()])
+        while next_frame(mut input)? is .Some(f) {
+            seen += 1
+            if f.number("sid") is .Some(7) { assert f.payload == [0u8, 255u8, 10u8] }
+        }
+        assert seen == 2
+        assert input.is_empty()
+    }
+}
+
+priv fn refused(rest: u32, head_len: u32, head: str) -> bool {
+    let input = std.bytes.Bytes.new()
+    input.push_u32_be(rest)
+    input.push_u32_be(head_len)
+    input.push_str(head)
+    (try next_frame(mut input)) is .Err(_)
+}
+
+test "lengths that lie are refused before anything is buffered" {
+    assert refused(4294967295, 2, "{}")
+    assert refused(6, 4294967295, "{}")
+    assert refused(5, 2, "{}")
+    assert refused(0, 0, "")
+    assert refused(6, 2, "[]")
+    assert refused(6, 2, "{x")
+    assert !refused(6, 2, "{}")
+}
