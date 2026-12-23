@@ -1,0 +1,133 @@
+/// `base` is cut into blocks. Wherever a block turns up in the data, the longest stretch around it
+/// is copied from `base`; what is left is kept as it is.
+///
+/// A delta is the size of the data, then steps to the end: a count of bytes to take from the delta,
+/// those bytes, a count to copy from `base`, and where from. Numbers are LEB128.
+namespace delta
+
+/// The delta does not belong to this base, or is damaged.
+@derive(Copy)
+pub struct Unfit {}
+
+/// Shorter stretches cost about as much to describe as to keep.
+priv const BLOCK: u64 = 16
+/// Numbers up to 2^63 need no more.
+priv const MAX_NUMBER_BYTES: u64 = 9
+/// An unused place in the index.
+priv const NOWHERE: u32 = 0xffff_ffff
+
+@overflow(wrap)
+priv fn hash_at(data: [u8], at: u64, bits: u64) -> u64 {
+    let (low, high): (u64, u64) = (0, 0)
+    for i in 0..8 {
+        low = low << 8 | data[at + i].to_u64()
+        high = high << 8 | data[at + 8 + i].to_u64()
+    }
+    ((low ^ high * 0x9e37_79b9_7f4a_7c15) * 0xff51_afd7_ed55_8ccd) >> (64 - bits)
+}
+
+/// Where each block of `base` is, by its hash. Of blocks with the same hash, the first counts.
+priv fn index_of(base: [u8], bits: u64) -> Vec<u32> {
+    let places = Vec.filled<u32>(1 << bits, NOWHERE)
+    let at: u64 = 0
+    while at + BLOCK <= base.len() {
+        let h = hash_at(base, at, bits)
+        if places[h] == NOWHERE { places[h] = at.to_u32() }
+        at += BLOCK
+    }
+    places
+}
+
+/// How many bytes are the same from `a[i]` and `b[j]` on.
+priv fn common(a: [u8], i: u64, b: [u8], j: u64) -> u64 {
+    let most = std.num.min(a.len() - i, b.len() - j)
+    let n: u64 = 0
+    while n < most && a[i + n] == b[j + n] { n += 1 }
+    n
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, n: u64) {
+    let rest = n
+    while rest >= 0x80 {
+        out.push_byte((rest & 0x7f | 0x80).to_u8())
+        rest >>= 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+/// `data` as its differences from `base`, which has to be smaller than 4 GB.
+pub fn delta.encode(base: [u8], data: [u8]) -> Vec<u8> requires base.len() < 0xffff_ffff {
+    let bits: u64 = 10
+    while bits < 20 && (1 << bits) < base.len() / BLOCK * 2 { bits += 1 }
+    let places = index_of(base, bits)
+    let out = std.bytes.Bytes.new()
+    push_number(mut out, data.len())
+    // What is before `kept` is in the delta.
+    let (kept, at): (u64, u64) = (0, 0)
+    // How far the last copy was moved. After a small change the same usually holds again.
+    let shift: i64 = 0
+    while at + BLOCK <= data.len() {
+        let same = at.to_i64() + shift
+        let from: u64 = if same >= 0 && same.to_u64() + BLOCK <= base.len() && common(base, same.to_u64(), data, at) >= BLOCK { same.to_u64() } else {
+            let place = places[hash_at(data, at, bits)]
+            if place == NOWHERE || common(base, place.to_u64(), data, at) < BLOCK {
+                at += 1
+                continue
+            }
+            place.to_u64()
+        }
+        let (first, start) = (from, at)
+        while start > kept && first > 0 && data[start - 1] == base[first - 1] {
+            start -= 1
+            first -= 1
+        }
+        let count = common(base, first, data, start)
+        push_number(mut out, start - kept)
+        out.push_bytes(data[kept..start])
+        push_number(mut out, count)
+        push_number(mut out, first)
+        shift = first.to_i64() - start.to_i64()
+        at = start + count
+        kept = at
+    }
+    if kept < data.len() {
+        push_number(mut out, data.len() - kept)
+        out.push_bytes(data[kept..data.len()])
+    }
+    out.into_vec()
+}
+
+priv fn read_number(delta: [u8], mut at: u64) -> u64 fails { Unfit } {
+    let n: u64 = 0
+    for i in 0..MAX_NUMBER_BYTES {
+        if at >= delta.len() { fail Unfit {} }
+        let b = delta[at].to_u64()
+        at += 1
+        n |= (b & 0x7f) << (7 * i)
+        if b < 0x80 { return n }
+    }
+    fail Unfit {}
+}
+
+/// The data that `delta` was made from with the same `base`, if it is no larger than `most`.
+pub fn delta.apply(base: [u8], delta: [u8], most: u64) -> Vec<u8> fails { Unfit } {
+    let at: u64 = 0
+    let size = read_number(delta, mut at)?
+    if size > most { fail Unfit {} }
+    let out = std.bytes.Bytes.with_capacity(size)
+    while out.len() < size {
+        let kept = read_number(delta, mut at)?
+        if kept > delta.len() - at || kept > size - out.len() { fail Unfit {} }
+        out.push_bytes(delta[at..at + kept])
+        at += kept
+        if out.len() == size { break }
+        let count = read_number(delta, mut at)?
+        let from = read_number(delta, mut at)?
+        if count > size - out.len() || from > base.len() || count > base.len() - from { fail Unfit {} }
+        // Else a damaged delta could go on for ever.
+        if kept + count == 0 { fail Unfit {} }
+        out.push_bytes(base[from..from + count])
+    }
+    if at != delta.len() { fail Unfit {} }
+    out.into_vec()
+}

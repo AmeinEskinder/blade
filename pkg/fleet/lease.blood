@@ -171,9 +171,12 @@ priv fn Fleet.fence(_f: Fleet, why: str) needs { std.sys.Process, std.sys.Stdio 
     std.sys.Process.exit(3)
 }
 
-/// Where the node `name` is, or `None` when it is gone.
+/// Where the node `name` is, or `None` when it is gone. Nobody has the name of one that is gone
+/// again, so that is asked once and not for each of its objects.
 pub fn Fleet.address_of(f: Fleet, name: str) -> Option<str> needs { FleetServices } fails { bucket.Unavailable } {
-    let .Some(found) = f.bucket.get(lease_key(name))? else { return .None }
-    let .Some(l) = Lease.parse(found.body) else { return .None }
-    if l.expires_ms + CLOCK_SLACK_MS < wall_ms() { .None } else { .Some(l.address) }
+    if f.gone.with(|mut gone: Set<str>| -> bool { gone.contains(name) }) { return .None }
+    let lease: Option<Lease> = match f.bucket.get(lease_key(name))? { .Some(found) => Lease.parse(found.body), .None => .None }
+    if lease is .Some(l) && l.expires_ms + CLOCK_SLACK_MS >= wall_ms() { return .Some(l.address) }
+    f.gone.with(|mut gone: Set<str>| { gone.insert(name.clone()) })
+    .None
 }

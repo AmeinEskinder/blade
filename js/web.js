@@ -371,8 +371,8 @@ Event.prototype[Symbol.toStringTag] = "Event";
 EventTarget.prototype[Symbol.toStringTag] = "EventTarget";
 DOMException.prototype[Symbol.toStringTag] = "DOMException";
 
-/// The clock: milliseconds since the VM started, anchored at load.
+// As on Cloudflare, where nothing tells how long a program has been in memory.
 const performance = {
-  timeOrigin: Date.now(),
-  now() { return Date.now() - performance.timeOrigin; },
+  timeOrigin: 0,
+  now() { return Date.now(); },
 };

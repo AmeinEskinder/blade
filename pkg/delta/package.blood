@@ -1,0 +1,6 @@
+/// `delta`: bytes as their differences from others that they mostly repeat.
+Package {
+    name: "delta"
+    deps: []
+    caps: []
+}

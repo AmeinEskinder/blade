@@ -31,6 +31,9 @@ priv const CB_REPLY: i64 = -102
 /// How the VM says that a host call lent it no bytes.
 priv const LENT_NOTHING: u32 = 255
 
+/// Cloudflare's own words, without its link.
+priv const GLOBAL_SCOPE: str = "Disallowed operation called within global scope. Asynchronous I/O (ex: fetch() or connect()), setting a timeout, and generating random values are not allowed within global scope. To fix this error, perform this operation within a handler."
+
 /// Why a host function refused.
 priv struct HostError { message: str }
 
@@ -49,6 +52,8 @@ pub linear struct Host {
     stores: Vec<storage.Store>
     /// The object whose VM is running; `None` while the worker's is.
     active: Option<u64>
+    /// The top level of a program is running, for every VM that will be a copy of it.
+    global: bool
     outbox: Vec<Posted>
     outbox_bytes: u64
     log_lines: u64
@@ -63,7 +68,7 @@ pub linear struct Host {
 
 pub fn Host.new(move alarms: Vec<bsqlite.Database>, cells: u64) -> Host {
     Host {
-        stores: Vec.new_linear<storage.Store>(), active: .None, outbox: [], outbox_bytes: 0, log_lines: 0,
+        stores: Vec.new_linear<storage.Store>(), active: .None, global: false, outbox: [], outbox_bytes: 0, log_lines: 0,
         reply: std.bytes.Bytes.new(), alarms: move alarms, cells,
     }
 }
@@ -139,6 +144,7 @@ priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec
         let .Some(at) = h.active else { fail HostError { message: "Only a Durable Object has storage" } }
         return h.stores[at].call(kind, args)?
     }
+    if h.global && (op == FN_SEND || op == FN_TIMER || op == FN_HOLD || op == FN_RANDOM) { fail HostError { message: GLOBAL_SCOPE } }
     let text = if op == FN_SEND {
         h.send(args, lent)?
     } else if op == FN_TIMER {
@@ -189,6 +195,13 @@ priv fn Host.answer(mut h: Host, op: u64, args_json: [u8], lent: Option<Vec<u8>>
         return Answer.Code { code: CB_REPLY }
     }
     Answer.Json { text: move answer }
+}
+
+/// The clock of a turn: the time of day stands still, as on Cloudflare. A program that could time its
+/// own work could learn what the machine's caches hold.
+priv layer TurnClock(time: std.time.Timestamp): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { time }
+    ..
 }
 
 /// The only OS access a VM has. Every operation not listed keeps `ps.NoOs`'s refusal.

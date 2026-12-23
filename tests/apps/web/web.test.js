@@ -248,12 +248,8 @@ export const checks = [
     eq(s.reason.code, 23);
   }],
 
-  ["performance anchors at load", async () => {
-    assert(typeof performance.timeOrigin === "number", "origin");
-    assert(Math.abs(performance.timeOrigin - Date.now()) < 60000, "near now");
-    const a = performance.now();
-    assert(typeof a === "number" && a >= 0, "now");
-    await _after(5);
-    assert(performance.now() >= a, "non-decreasing");
+  ["performance is the time of day", async () => {
+    eq(performance.timeOrigin, 0);
+    eq(performance.now(), Date.now());
   }],
 ];

@@ -49,11 +49,20 @@ What a turn did leaves the cell only when it succeeded:
 A turn that hits a limit is rolled back and its outbox dropped. Its VM is destroyed, and every request the VM still
 owed an answer gets an error.
 
+The time of day stands still within a turn, as on Cloudflare: a program that can time its own work can learn what
+caches hold. A turn's time limit uses another clock.
+
+## Programs and VMs
+
+The top level of a program, with the runtime before it, runs once per cell and program. Every VM starts as a copy of
+the VM that ran it, which costs about a millisecond. So the top level cannot do I/O, set timers or get random values:
+its result is everyone's.
+
 ## Hibernation
 
 An object with nothing outstanding (no request, call, timer or stream, and no WebSocket taken with `accept()`) is
-hibernated after ten idle seconds: its VM, memory included, is saved in its own SQLite file and dropped. The next
-message resumes it without running the constructor. The first write afterwards deletes the snapshot in the same
+hibernated after ten idle seconds: its VM, memory included, is saved in its own SQLite file and dropped. It is saved as
+its difference from the VM it was a copy of (`pkg/delta`), usually a few kilobytes. The next message resumes it without running the constructor. The first write afterwards deletes the snapshot in the same
 transaction, so a crash can lose memory but never pair old memory with newer storage. A snapshot loads only in the
 build and app that wrote it.
 
@@ -92,9 +101,11 @@ at a time. `fleet.blood` and the files around it do this; Cello's bucket mode is
 | `wake/DUE-EPOCH-NUMBER-CLASS-ID` | A hint that the object has an alarm |
 
 **A write.** The turn commits to SQLite, whose log then holds the changed pages. The cell writes them to an LTX file,
-keeps the turn's frames and sends `commit`. The fleet process uploads the file, reads `own.json` again and, if the object
-is still its own, sends `durable`; then the frames leave. Changes of one object go one at a time, and what is committed
-meanwhile goes with the next. When sixteen files have grown to one size, they become one.
+keeps the turn's frames and sends `commit`. The fleet process uploads the file and says `stored`. Then it asks the bucket
+whether `own.json` has changed (a `HEAD` and its ETag) and, if the object is still its own, says `durable`; then the
+frames leave. Changes of one object are uploaded one at a time, and what is committed meanwhile goes with the next, but
+the next need not wait for the last one's check. A check vouches for every change that was stored before it began, so
+one check often serves several. When sixteen files have grown to one size, they become one.
 
 **Taking over.** A node asked for an object that nobody owns, or whose owner's lease has expired, replaces `own.json` on
 the condition that nobody else did, with the next epoch. Only then does it list the changes of `base` and build the
@@ -207,7 +218,8 @@ An object is named by `cls` and `obj` here.
 | `nowhere` | fleet, front | object, `port` | It could not be found out |
 | `own` | front, cell | object, `epoch`, `last` | The cell has the object now. Comes before any other frame for it |
 | `commit` | cell, fleet | object, `epoch`, `number`, `alarm` | Change `number` is in its file. The alarm is due then, or `null` |
-| `durable` | fleet, cell | object, `epoch`, `number` | The bucket has the changes up to that one |
+| `stored` | fleet, cell | object, `epoch`, `number` | The bucket has the changes up to that one. The next can follow |
+| `durable` | fleet, cell | object, `epoch`, `number` | They count: the node still owned the object after that |
 | `lost` | either way | object, `epoch` | The object is not this node's any more |
 | `forget` | front, fleet | `shard` | That cell has ended |
 | `moved` | front, another front | object | It is not on this node; look again next time |
@@ -235,6 +247,7 @@ flowchart TD
   fleet --> wire
   fleet --> bucket
   fleet --> ltx
+  cell --> delta
   cell --> storage
   storage --> ltx
   cell --> crypto
@@ -247,7 +260,8 @@ flowchart TD
 | `pkg/front` | `front.blood` main loop, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `spawn.blood` jails and links; for several nodes `routes.blood` where objects are, `nodes.blood` and `fleet.blood` the links to other nodes |
 | `pkg/cell` | `cell.blood` main loop and turns, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `replicate.blood` waiting for the bucket |
 | `pkg/fleet` | `fleet.blood` the link and the threads, `objects.blood` one job after another per object, `replica.blood` taking over, committing and merging, `lease.blood`, `wake.blood` alarms, `sweep.blood` deleting, `records.blood` what the bucket holds |
-| `pkg/bucket` | An S3 client |
+| `pkg/bucket` | An S3 client, on connections that it keeps |
+| `pkg/delta` | Bytes as their differences from others |
 | `pkg/ltx` | Reading and writing LTX files. No capabilities |
 | `pkg/storage` | An object's SQLite file, with its alarm and snapshot. `capture.blood` takes changes out of SQLite's log |
 | `pkg/crypto` | The arithmetic of `crypto.subtle` |

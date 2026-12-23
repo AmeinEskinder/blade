@@ -8,6 +8,13 @@ const refused = (what, run) => {
 };
 const equal = (what, got, want) => JSON.stringify(got) === JSON.stringify(want) ? null : what + ": got " + JSON.stringify(got);
 
+const atTopLevel = [Date.now(), performance.now()];
+const topLevelFetch = fetch("http://localhost").catch((e) => e.message.includes("global scope"));
+for (const run of [() => setTimeout(() => {}, 1), () => crypto.randomUUID()]) {
+  try { atTopLevel.push(run()); } catch (e) { atTopLevel.push(e.message.includes("global scope")); }
+}
+let copies = 0;
+
 export class Other extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -174,6 +181,23 @@ export class Probe extends DurableObject {
     return [equal("order", log, ["in 30", "in 20", "in 10", "out 10", "out 20", "out 30"])];
   }
 
+  async clocks() {
+    const [from, perf] = [Date.now(), performance.now()];
+    for (let i = 0; i < 200_000; i++);
+    const [spun, later] = [Date.now() - from, performance.now() - perf];
+    await scheduler.wait(20);
+    const waited = Date.now() - from;
+    return [equal("while busy", [spun, later], [0, 0]), waited >= 20 && waited < 5000 ? null : "waited " + waited,
+      Math.abs(new Date() - Date.parse(new Date().toUTCString())) < 1000 ? null : "Date is off"];
+  }
+
+  // It ran once, before any object: nobody's changes to it are seen by others.
+  async topLevel(what) {
+    if (what === "count") return [++copies, Math.random()];
+    const [a, b] = [await this.env.PROBE.getByName("a").topLevel("count"), await this.env.PROBE.getByName("b").topLevel("count")];
+    return [equal("no I/O", [...atTopLevel, await topLevelFetch], [0, 0, true, true, true]), equal("copies", a[0], b[0]), a[1] === b[1] ? "equal randomness" : null];
+  }
+
   async timers() {
     const seen = [];
     const cleared = setTimeout(() => seen.push("cleared"), 1);
@@ -266,7 +290,7 @@ export class Probe extends DurableObject {
 }
 
 const CHECKS = ["sql", "kv", "transactions", "alarms", "escapeSql", "escapeVm", "forgedFrames", "random", "calls",
-  "interleaving", "timers", "garbage", "waitUntil", "gates", "hibernation"];
+  "interleaving", "clocks", "topLevel", "timers", "garbage", "waitUntil", "gates", "hibernation"];
 
 export default {
   async fetch(request, env) {

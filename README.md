@@ -103,6 +103,7 @@ after a move); and deploying the app through the bucket.
 - **Storage:** one SQLite file per object. What an event writes until its next `await` is one transaction, committed
   before any answer or call leaves. An event stopped by a limit leaves nothing it had not committed.
 - **Events interleave** at every `await`, as on Cloudflare. `blockConcurrencyWhile` holds the others back.
+- **Clocks** stand still until the next `await` of I/O, as on Cloudflare.
 - **Hibernation:** after 10 idle seconds an object's whole VM, memory included, is saved in its SQLite file and dropped.
   The next event resumes it without running the constructor. A crash can lose memory, but never pair old memory with
   newer storage. New code ignores old snapshots.
@@ -111,7 +112,7 @@ after a move); and deploying the app through the bucket.
 [docs/architecture.md](docs/architecture.md) has the rest, down to the protocol between the processes.
 
 A VM gets 1 second without an `await`, and 64 MB of memory. On a laptop: 0.2 ms for a call to an object that writes a
-row, 6 ms to create an object, 9 ms to wake one, 60 MB/s into R2. A cell takes 22 MB, and 2 MB more per object in memory.
+row, 2 ms to create an object, 3 ms to wake one, 60 MB/s into R2. A cell takes 22 MB, and 2 MB more per object in memory.
 
 ## Works
 

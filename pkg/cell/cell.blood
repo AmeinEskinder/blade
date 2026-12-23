@@ -14,6 +14,8 @@ priv const MAX_UNDER_WAY: u64 = 10_000
 priv const READ_BYTES: u64 = 1_048_576
 /// The longest timer: `setTimeout`'s own limit, a little over 24 days.
 priv const MAX_DELAY_MS: u64 = 2_147_483_647
+/// Far more than a VM within its limits can need.
+priv const MAX_SNAPSHOT_BYTES: u64 = 268_435_456
 /// Where the worker's VM is in `Cell.vms`.
 priv const WORKER: u64 = 0
 /// One more than the largest `Vm.serial`: with a VM's own 32-bit numbers below it, a number on
@@ -69,6 +71,9 @@ pub struct Cell {
     /// The worker's VM, then the open objects: `vms[i + 1]` runs over `Host.stores[i]`.
     vms: Vec<Vm>
     next_serial: u64
+    /// The app and the built-in objects' program, once a VM has needed them.
+    app_program: Option<Started>
+    system_program: Option<Started>
     /// The VM that answers a request and the VM that reads a stream, by the link's numbers.
     owed: Map<u64, u64>
     receiving: Map<u64, u64>
@@ -77,6 +82,14 @@ pub struct Cell {
     alarms: Map<str, i64>
     /// The same alarms in the order they are due.
     alarm_order: std.BTreeSet<Alarm>
+}
+
+/// A program whose top level has run. Every VM begins as a copy of `rt`: running it again would take
+/// longer and give the same. `Err` says why it cannot run.
+priv struct Started {
+    rt: Result<ps.Runtime, str>
+    /// `rt` as a snapshot. Those of the VMs are saved as differences from it.
+    base: Vec<u8>
 }
 
 bundle VmServices = { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock }
@@ -92,14 +105,14 @@ priv fn link_number(serial: u64, own: u64) -> u64 { serial << 32 | (own & 0xffff
 priv fn serial_of(number: u64) -> u64 { number >> 32 }
 priv fn own_number(number: u64) -> u64 { number & 0xffff_ffff }
 
-priv fn Cell.add_vm(mut c: Cell, cls: str, obj: str) -> Vm needs { std.sys.Clock } {
+priv fn Cell.add_vm(mut c: Cell, cls: str, obj: str, move rt: ps.Runtime) -> Vm needs { std.sys.Clock } {
     // Wrapping takes two million loads, by when the first ones are long gone or few.
     while true {
         c.next_serial = if c.next_serial + 1 < SERIALS { c.next_serial + 1 } else { 1 }
         if c.by_serial(c.next_serial) is .None { break }
     }
     Vm {
-        serial: c.next_serial, cls: cls.clone(), obj: obj.clone(), rt: new_runtime(), dead: .None, calls: Set.new<u64>(),
+        serial: c.next_serial, cls: cls.clone(), obj: obj.clone(), rt, dead: .None, calls: Set.new<u64>(),
         sending: Set.new<u64>(), sockets: Set.new<str>(), timers: Map.new<u64, u64>(), holds: 0, alarm: false, starting: false, gated: std.VecDeque.new<Gated>(), used_ms: mono_ms(),
     }
 }
@@ -130,30 +143,36 @@ priv fn Cell.refuse(c: Cell, id: u64, why: str) needs { std.sys.Net } {
 // Turns
 // ---------------------------------------------------------------------------
 
-/// Points the host functions at the VM about to run.
-priv fn Cell.activate(c: Cell, at: u64) needs { std.sys.Clock } {
-    let wall = std.sys.Clock.wall().ns
+/// Points the host functions at the VM about to run. Returns what time it is for its turn.
+priv fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
         h.log_lines = 0
         h.active = if at == WORKER { .None } else { .Some(at - 1) }
         // bsqlite's own clock is a constant unless it is set.
-        if at != WORKER { h.stores[at - 1].db.set_clock_wall_ns(wall) }
+        if at != WORKER { h.stores[at - 1].db.set_clock_wall_ns(now.ns) }
     })
+    now
 }
 
 /// Runs what the VM does for one message, then commits it and sends what it posted.
 priv fn Cell.turn(mut c: Cell, at: u64, export: str, args: str) needs { CellServices } {
     if c.vms[at].dead is .Some(_) { return }
-    c.activate(at)
-    let out = ps.rt_session_call(mut c.vms[at].rt, export, args)
+    let now = c.activate(at)
+    let out = provide { TurnClock(now) } { ps.rt_session_call(mut c.vms[at].rt, export, args) }
     c.finish_turn(at, out)
 }
 
-priv fn Cell.finish_turn(mut c: Cell, at: u64, out: ps.OutcomeData) needs { CellServices } {
-    let posted = std.sync.Shared.with_mutex<Host, Vec<Posted>>(c.host, |mut h: Host| -> Vec<Posted> {
+/// What the program wants done now that its turn has ended.
+priv fn Cell.take_posted(c: Cell) -> Vec<Posted> {
+    std.sync.Shared.with_mutex<Host, Vec<Posted>>(c.host, |mut h: Host| -> Vec<Posted> {
         h.outbox_bytes = 0
         std.mem.replace(mut h.outbox, [])
     })
+}
+
+priv fn Cell.finish_turn(mut c: Cell, at: u64, out: ps.OutcomeData) needs { CellServices } {
+    let posted = c.take_posted()
     if is_limit(out) {
         c.stop_vm(at, "The program exceeded a limit: ${out.error.message}")
         return
@@ -438,11 +457,38 @@ priv fn Cell.handle_socket(mut c: Cell, f: wire.Frame, t: str) needs { CellServi
 // Loading and dropping VMs
 // ---------------------------------------------------------------------------
 
-/// Runs the program in a fresh VM, up to the end of its constructor's first turn.
+/// Runs the top level of the app, or of the built-in objects' program, if none has yet.
+priv fn Cell.start_program(mut c: Cell, system: bool) needs { CellServices } {
+    if (if system { c.system_program } else { c.app_program }) is .Some(_) { return }
+    let rt = new_runtime()
+    let _ = c.activate(WORKER)
+    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.global = true })
+    // The same time for everyone, whenever that is. Cloudflare's is zero too.
+    let out = provide { TurnClock(std.time.Timestamp { ns: 0 }) } { ps.rt_session_start(mut rt, if system { c.app.system } else { c.app.source }) }
+    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.global = false })
+    // Snapshots of the VMs hold no garbage either.
+    let _ = ps.abi_gc_collect(mut rt)
+    // Another process has to come to the same bytes, so without anything random.
+    let base: Vec<u8> = match ps.rt_snapshot_to_bytes(ps.rt_fork(rt, 0)) { .Ok(bytes) => bytes, .Err(_) => [] }
+    let started: Result<ps.Runtime, str> = if is_limit(out) { .Err("The program exceeded a limit: ${out.error.message}") } else if !out.ok { .Err(out.error.message.clone()) } else { .Ok(rt) }
+    let program = Started { rt: started, base }
+    if system { c.system_program = .Some(program) } else { c.app_program = .Some(program) }
+}
+
+/// A copy of the program that VMs of `cls` run.
+priv fn Cell.copy_program(mut c: Cell, cls: str) -> Result<ps.Runtime, str> needs { CellServices } {
+    c.start_program(is_system(cls))
+    match c.program_of(cls) {
+        .Some(Started { rt: .Ok(rt), .. }) => .Ok(ps.rt_fork(rt, std.sys.Clock.now())),
+        .Some(Started { rt: .Err(why), .. }) => .Err(why.clone()),
+        .None => .Err("The program did not start"),
+    }
+}
+
+priv fn Cell.program_of(c: Cell, cls: str) -> view Option<Started> from { c } { if is_system(cls) { c.system_program } else { c.app_program } }
+
+/// Tells the VM which object it is, or that it is the worker. For an object, that runs the constructor.
 priv fn Cell.start_vm(mut c: Cell, at: u64, name: Option<str>) needs { CellServices } {
-    c.activate(at)
-    let out = ps.rt_session_start(mut c.vms[at].rt, if is_system(c.vms[at].cls) { c.app.system } else { c.app.source })
-    c.finish_turn(at, out)
     let vm = c.vms[at]
     let head = "{\"t\":\"boot\",\"cls\":${std.json.encode<str>(vm.cls)},\"obj\":${std.json.encode<str>(vm.obj)},\"name\":${std.json.encode<Option<str>>(name)}}"
     c.deliver(at, head, "")
@@ -451,7 +497,8 @@ priv fn Cell.start_vm(mut c: Cell, at: u64, name: Option<str>) needs { CellServi
 /// Where the worker is, once it runs. `Err` says why it cannot.
 priv fn Cell.open_worker(mut c: Cell) -> Result<u64, str> needs { CellServices } {
     if c.vms[WORKER].dead is .Some(_) {
-        c.vms[WORKER] = c.add_vm(wire.WORKER_CLASS, "${c.shard}")
+        let rt = match move c.copy_program(wire.WORKER_CLASS) { .Ok(rt) => rt, .Err(why) => return .Err(why) }
+        c.vms[WORKER] = c.add_vm(wire.WORKER_CLASS, "${c.shard}", move rt)
         c.start_vm(WORKER, .None)
     }
     match c.vms[WORKER].dead { .Some(why) => .Err(why.clone()), .None => .Ok(WORKER) }
@@ -469,6 +516,7 @@ priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u6
         }
     }
     let .Some(path) = c.file_of(cls, id) else { return .Err("The object is on another node now") }
+    let fresh = match move c.copy_program(cls) { .Ok(rt) => rt, .Err(why) => return .Err(why) }
     if c.vms.len() > MAX_OBJECTS && !c.make_room() { return .Err("Too many Durable Objects are busy") }
     // A failure here shows up as one to open the file.
     let _ = try std.sys.Fs.make_dir_all("${c.data}/${cls}")
@@ -480,15 +528,16 @@ priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u6
     let known = store.name() ?? .None
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.stores.push_linear(move store) })
     let at = c.vms.len()
-    let vm = c.add_vm(cls, id)
+    let vm = c.add_vm(cls, id, move fresh)
     c.vms.push(move vm)
     // Without a bucket the index files had it from the start.
     if c.replicated { c.refresh_alarm(at) }
     if saved is .Some(bytes) {
-        match ps.rt_snapshot_from_bytes(mut c.vms[at].rt, bytes) {
+        match c.restore_vm(at, bytes) {
             .None => return .Ok(at),
             .Some(why) => std.sys.Stdio.eprintln("[blade] snapshot of ${cls}/${id} not used: ${why}"),
         }
+        match move c.copy_program(cls) { .Ok(rt) => { c.vms[at].rt = rt }, .Err(why) => return .Err(why) }
     }
     c.vms[at].starting = true
     c.start_vm(at, known)
@@ -533,8 +582,19 @@ priv fn Cell.save_vm(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
     // Garbage would be saved too, and more of it every time.
     let _ = ps.abi_gc_collect(mut c.vms[at].rt)
     let .Ok(bytes) = ps.rt_snapshot_to_bytes(c.vms[at].rt) else { return false }
+    let .Some(program) = c.program_of(c.vms[at].cls) else { return false }
+    bytes = delta.encode(program.base, bytes)
     let build = c.app.build.clone()
     std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool { (try h.stores[at - 1].save_snapshot(build, move bytes)).is_ok() })
+}
+
+/// Puts back what `save_vm` saved. `Some` says why it cannot.
+priv fn Cell.restore_vm(mut c: Cell, at: u64, saved: [u8]) -> Option<str> needs { std.sys.Clock } {
+    let .Some(program) = c.program_of(c.vms[at].cls) else { return .Some("its program did not start") }
+    match (try delta.apply(program.base, saved, MAX_SNAPSHOT_BYTES)) {
+        .Ok(bytes) => ps.rt_snapshot_into_fork(mut c.vms[at].rt, bytes),
+        .Err(_) => .Some("it is damaged"),
+    }
 }
 
 /// Drops the objects that were stopped or have been idle.
@@ -748,12 +808,13 @@ priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64, 
         provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
             provide { HostOs(host) } {
                 let c = Cell {
-                    host, app, data: data.clone(), shard, replicated, replicas: Map.new<str, Replica>(), link, vms: [], next_serial: 0, owed: Map.new<u64, u64>(),
+                    host, app, data: data.clone(), shard, replicated, replicas: Map.new<str, Replica>(), link, vms: [], next_serial: 0, app_program: .None, system_program: .None, owed: Map.new<u64, u64>(),
                     receiving: Map.new<u64, u64>(), timers: std.BTreeSet.new<Timer>(),
                     alarms: Map.new<str, i64>(), alarm_order: std.BTreeSet.new<Alarm>(),
                 }
                 for key in alarms.keys_view() { c.expect_alarm(key, alarms.lookup(key)) }
-                let worker = c.add_vm(wire.WORKER_CLASS, "${shard}")
+                let rt = match move c.copy_program(wire.WORKER_CLASS) { .Ok(rt) => rt, .Err(why) => fail AppError { message: why } }
+                let worker = c.add_vm(wire.WORKER_CLASS, "${shard}", move rt)
                 c.vms.push(move worker)
                 c.start_vm(WORKER, .None)
                 if c.vms[WORKER].dead is .Some(why) { fail AppError { message: why.clone() } }
