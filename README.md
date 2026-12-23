@@ -141,6 +141,7 @@ With Blood 0.0.19, clang and git, and `musl-dev` for a binary that runs on any L
 ```sh
 ./scripts/build.sh [--static]            # makes bin/blade
 ./tests/e2e.sh                           # about three minutes; also needs curl, jq and python3
+./tests/chaos.py SEED SECONDS            # three nodes that fail at random; no confirmed write may get lost
 ```
 
 To release, set `VERSION` in `pkg/blade/main.blood`, land it on `main` and push the tag `vVERSION`. CI builds, tests and

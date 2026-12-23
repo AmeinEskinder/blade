@@ -10,7 +10,6 @@ pub enum Job {
     Commit { epoch: u64, number: u64, alarm: Option<i64> },
     /// Makes one of many small changes.
     Merge,
-    DropHint { key: str },
     /// Gives up what this node knows about the object. It takes the object over again when needed.
     Forget,
 }
@@ -122,11 +121,6 @@ priv fn Fleet.do_job(f: Fleet, o: ObjectId, move job: Job, move owned: Option<Ow
                 f.say_lost(o, epoch)
                 .None
             },
-        },
-        .DropHint { key } => {
-            // Whoever finds it next will try again.
-            let _ = try f.bucket.delete(key)
-            owned
         },
         .Forget => {
             if owned is .Some(mine) { f.remove_files(o, mine) }

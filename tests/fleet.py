@@ -1,14 +1,10 @@
 #!/usr/bin/env python3
-"""Runs several nodes on one bucket and takes them away in every way. Needs bin/blade."""
-import json, os, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+"""Runs several nodes on one bucket and takes them away in every way."""
+import json, os, signal, socket, struct, threading, time
+from nodes import Node, bucket, in_background, run, took
 from websocket import Socket
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-S3_PORT = 8790
-work = tempfile.mkdtemp()
-log = open(f"{work}/log", "ab")
 failed = False
-nodes = []
 
 
 def check(name, got, want=True):
@@ -18,94 +14,6 @@ def check(name, got, want=True):
     else:
         failed = True
         print(f"FAIL  fleet: {name}\n      got:  {got!r:.300}\n      want: {want!r:.300}", flush=True)
-
-
-def bucket(**change):
-    """Changes how the S3 server behaves, or asks what it has seen."""
-    data = json.dumps(change).encode() if change else None
-    with urllib.request.urlopen(f"http://127.0.0.1:{S3_PORT}/_control", data) as answer:
-        return json.loads(answer.read() or b"{}")
-
-
-class Node:
-    def __init__(self, number, data=None):
-        self.port = 8800 + number
-        self.data = data or tempfile.mkdtemp(dir=work)
-        self.process = subprocess.Popen(
-            [f"{ROOT}/bin/blade", "serve", f"{ROOT}/tests/fleet", "--port", str(self.port), "--data", self.data, "--cells", "2",
-             "--bucket", "s3://test/some/where", "--endpoint", f"http://127.0.0.1:{S3_PORT}", "--advertise", f"127.0.0.1:{8900 + number}"],
-            stdout=log, stderr=log, env={**os.environ, "AWS_ACCESS_KEY_ID": "key", "AWS_SECRET_ACCESS_KEY": "secret"})
-        nodes.append(self)
-        self.wait_until_up()
-
-    def wait_until_up(self):
-        for _ in range(400):
-            if self.process.poll() is not None:
-                raise SystemExit("a node did not start:\n" + open(f"{work}/log").read()[-3000:])
-            try:
-                return self.get("up")
-            except (OSError, urllib.error.URLError):
-                time.sleep(0.05)
-        raise SystemExit("a node is not up")
-
-    def get(self, path, body=None, timeout=40):
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/{path}", body, timeout) as answer:
-                data = answer.read()
-        except urllib.error.HTTPError as e:
-            data = e.read()
-        return data if body or path.startswith("download") else data.decode()
-
-    def processes(self):
-        """The front process and everything below it."""
-        found, level = [self.process.pid], [self.process.pid]
-        while level:
-            out = subprocess.run(["pgrep", "-P", ",".join(map(str, level))], capture_output=True, text=True).stdout
-            level = [int(pid) for pid in out.split()]
-            found += level
-        return found
-
-    def signal(self, which):
-        for pid in self.processes():
-            try:
-                os.kill(pid, which)
-            except ProcessLookupError:
-                pass
-
-    def role(self, role):
-        out = []
-        for pid in self.processes():
-            args = open(f"/proc/{pid}/cmdline").read().split("\0")
-            if args[0].endswith("/blade") and args[1] == role:
-                out.append(pid)
-        return out
-
-    def crash(self):
-        self.signal(signal.SIGKILL)
-        self.process.wait()
-
-    def stop(self):
-        self.process.terminate()
-        self.process.wait()
-
-
-def took(run):
-    start = time.monotonic()
-    result = run()
-    return result, time.monotonic() - start
-
-
-def in_background(run):
-    out = {}
-
-    def go():
-        try:
-            out["result"] = run()
-        except Exception as e:
-            out["result"] = f"failed: {e}"
-    thread = threading.Thread(target=go)
-    thread.start()
-    return thread, out
 
 
 def together():
@@ -221,14 +129,9 @@ def outages(d):
     bucket(down=False)
 
 
-server = subprocess.Popen([sys.executable, f"{ROOT}/tests/fleet/s3.py", str(S3_PORT)], stdout=log, stderr=log)
-try:
-    time.sleep(0.5)
+def everything():
     outages(merging(restarts(together())))
-finally:
-    for node in nodes:
-        if node.process.poll() is None: node.crash()
-    server.kill()
-    if failed: print("--- log\n" + open(f"{work}/log").read()[-5000:])
-    shutil.rmtree(work, ignore_errors=True)
-sys.exit(failed)
+    return not failed
+
+
+run(everything)

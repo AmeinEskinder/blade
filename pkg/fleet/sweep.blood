@@ -1,0 +1,39 @@
+/// Deletes what the bucket need not keep, while objects go on. None of it does harm if it stays: a
+/// merged change covers those it was made of, a hint for the wrong time is found again when it is
+/// due, and the next owner deletes the epochs before its own.
+namespace fleet
+
+pub enum Litter {
+    One { key: str },
+    /// The changes of an object from before `epoch`.
+    Older { object: ObjectId, epoch: u64 },
+}
+
+pub fn Fleet.discard(f: Fleet, move what: Litter) { let _ = f.litter.try_send(move what) }
+
+/// Deletes for as long as the process runs.
+pub fn Fleet.sweep(f: Fleet) needs { FleetServices } {
+    loop {
+        let what = try { f.litter.recv()? } catch { _ => return }
+        match what {
+            .One { key } => { let _ = try f.bucket.delete(key) },
+            .Older { object, epoch } => { let _ = try f.delete_older(object, epoch) },
+        }
+    }
+}
+
+priv fn Fleet.delete_older(f: Fleet, o: ObjectId, epoch: u64) needs { FleetServices } fails { bucket.Unavailable } {
+    let prefix = o.changes_prefix()
+    let after: Option<str> = .None
+    loop {
+        let page = f.bucket.list(prefix, after, 1000)?
+        for entry in page.entries {
+            let rest = entry.key[prefix.len()..entry.key.len()]
+            let slash = rest.find("/") ?? 0
+            // Never a later one: this node may have lost the object without knowing.
+            if slash > 1 && (std.num.parse_u64(rest[1..slash]) ?? epoch) < epoch { f.bucket.delete(entry.key)? }
+            after = .Some(entry.key.clone())
+        }
+        if !page.more { return }
+    }
+}

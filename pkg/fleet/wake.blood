@@ -45,10 +45,10 @@ priv fn Fleet.ask_due(f: Fleet, mut w: Watch) -> u64 needs { FleetServices } {
 }
 
 /// An object says when its alarm is due. A hint for any other time is an old one.
-pub fn Fleet.answered(f: Fleet, frame: wire.Frame) needs { std.sys.Net } {
+pub fn Fleet.answered(f: Fleet, frame: wire.Frame) {
     let number = frame.number("id") ?? 0
     let asked = f.asked.with(|mut asked: Map<u64, Asked>| -> Option<Asked> { asked.remove(number) })
-    let .Some(Asked { hint, object }) = asked else { return }
+    let .Some(Asked { hint, .. }) = asked else { return }
     let .Some(alarm) = frame.head.get_view("alarm") else { return }
-    if alarm.as_i64() != .Some(hint.due_ms) { f.enqueue(object, .DropHint(hint.key)) }
+    if alarm.as_i64() != .Some(hint.due_ms) { f.discard(.One(hint.key)) }
 }

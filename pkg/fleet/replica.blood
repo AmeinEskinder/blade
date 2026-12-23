@@ -159,7 +159,7 @@ pub fn Fleet.adopt(f: Fleet, o: ObjectId, mine: Owned) -> Owned needs { FleetSer
     let etag = f.swap_owner(o, Owner { base: epoch, ..owner }, mine.etag)?
     for p in mine.pieces { if p.level > KEPT_LEVEL || pieces.len() < mine.pieces.len() { f.remove_file(f.change_path(o, epoch, p)) } }
     for i in 0..pieces.len() { if pieces[i].level > KEPT_LEVEL { pieces[i].kept = false } }
-    f.delete_older(o, epoch)
+    f.discard(.Older { object: o.clone(), epoch })
     Owned { epoch, etag, pieces, hint: mine.hint.clone() }
 }
 
@@ -181,26 +181,6 @@ priv fn Fleet.swap_owner(f: Fleet, o: ObjectId, next: Owner, etag: str) -> str n
     fail Lost {}
 }
 
-/// Deletes the changes of epochs before `epoch`. What stays because of a failure is deleted by the
-/// next owner.
-priv fn Fleet.delete_older(f: Fleet, o: ObjectId, epoch: u64) needs { FleetServices } {
-    let prefix = o.changes_prefix()
-    let _ = try {
-        let after: Option<str> = .None
-        loop {
-            let page = f.bucket.list(prefix, after, 1000)?
-            for entry in page.entries {
-                let rest = entry.key[prefix.len()..entry.key.len()]
-                let slash = rest.find("/") ?? 0
-                // Never a later one: this node may have lost the object without knowing.
-                if slash > 1 && (std.num.parse_u64(rest[1..slash]) ?? epoch) < epoch { f.bucket.delete(entry.key)? }
-                after = .Some(entry.key.clone())
-            }
-            if !page.more { break }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Adding changes
 // ---------------------------------------------------------------------------
@@ -218,7 +198,7 @@ pub fn Fleet.commit(f: Fleet, o: ObjectId, mine: Owned, number: u64, alarm: Opti
     let _ = f.read_owner(o, epoch)?
     f.send("{\"t\":\"durable\",${o.fields()},\"epoch\":${epoch},\"number\":${number}}")
     // One that stays is deleted when it is due.
-    if mine.hint is .Some(old) && !(hint is .Some(new) && new.key == old.key) { let _ = try f.bucket.delete(old.key) }
+    if mine.hint is .Some(old) && !(hint is .Some(new) && new.key == old.key) { f.discard(.One(old.key.clone())) }
     let level = level_of(std.sys.Fs.stat(path)?.len)
     if level > KEPT_LEVEL { f.remove_file(path) }
     let pieces = mine.pieces.clone()
@@ -268,8 +248,7 @@ pub fn Fleet.merge(f: Fleet, o: ObjectId, mine: Owned) -> Owned needs { FleetSer
     // A new owner that listed the old ones does so again when one is gone.
     for p in old {
         f.remove_file(f.change_path(o, epoch, p))
-        // Harmless if it stays: the merged one covers it.
-        let _ = try f.bucket.delete(change_key(o, epoch, p))
+        f.discard(.One(change_key(o, epoch, p)))
     }
     let pieces: Vec<Piece> = mine.pieces[0..start].to_vec()
     pieces.push(merged)
