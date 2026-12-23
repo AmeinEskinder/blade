@@ -1,0 +1,107 @@
+// The world outside the VM: its own globals, and the host functions that
+// `pkg/cell/vm.blood` registers. Every `js/*.ts` file sees these; `tsc`
+// checks them, PsychoScript's type stripping erases this file's contents
+// (it holds no runtime code), and `scripts/js.sh` never embeds it.
+
+/// What the VM provides itself, beside the language. PsychoScript has these
+/// but TypeScript's `ESNext` library does not, and `js/` must not load the
+/// DOM library (it defines its own `Headers`, `Request`, ... globally).
+declare class TextEncoder {
+  encode(input?: string): Uint8Array;
+}
+interface TextDecoderOptions {
+  fatal?: boolean;
+  ignoreBOM?: boolean;
+}
+declare class TextDecoder {
+  constructor(label?: string, options?: TextDecoderOptions);
+  decode(input?: ArrayBuffer | ArrayBufferView, options?: { stream?: boolean }): string;
+}
+declare class URL {
+  constructor(url: string, base?: string);
+  readonly href: string;
+}
+declare class URLSearchParams {
+  constructor(init?: string | [string, string][] | Record<string, string>);
+  toString(): string;
+  [Symbol.iterator](): IterableIterator<[string, string]>;
+}
+declare function structuredClone<T>(value: T): T;
+/// Base64 and hex on bytes: the VM's own, beyond TypeScript's `ESNext` library.
+interface Uint8ArrayBase64Options {
+  alphabet?: "base64" | "base64url";
+  omitPadding?: boolean;
+  lastChunkHandling?: "loose" | "strict" | "stop-before-partial";
+}
+interface Uint8ArrayConstructor {
+  fromBase64(input: string, options?: Uint8ArrayBase64Options): Uint8Array;
+}
+interface Uint8Array {
+  toBase64(options?: Uint8ArrayBase64Options): string;
+  toHex(): string;
+}
+/// What `js/http.js` builds requests and responses from. Like the others above,
+/// the VM provides it: `js/` uses it but never defines it.
+type HeadersInit = Headers | [string, string][] | Record<string, string>;
+declare class Headers {
+  constructor(init?: HeadersInit);
+  get(name: string): string | null;
+  set(name: string, value: string): void;
+  has(name: string): boolean;
+  append(name: string, value: string): void;
+  delete(name: string): void;
+  [Symbol.iterator](): IterableIterator<[string, string]>;
+}
+
+/// The cursor `__blade_sql` answers with: column names, rows of cells, how
+/// many rows it wrote, and how many statements ran.
+interface SqlCursorData {
+  c: string[];
+  r: unknown[][];
+  w: number;
+  n: number;
+}
+/// Runs `query` with `params` in the running object's database.
+declare function __blade_sql(query: string, params: unknown[]): SqlCursorData;
+/// The running object's key-value storage: `get` answers the encoded value
+/// or null, `list` answers `[key, encoded][]`, the rest answer whether they
+/// changed anything.
+declare function __blade_kv(op: "get", key: string): string | null;
+declare function __blade_kv(op: "put", key: string, value: string): boolean;
+declare function __blade_kv(op: "delete", key: string): boolean;
+declare function __blade_kv(
+  op: "list",
+  prefix: unknown,
+  start: unknown,
+  startAfter: unknown,
+  end: unknown,
+  limit: unknown,
+  reverse: boolean,
+): [string, string][];
+declare function __blade_kv(op: "deleteAll"): null;
+/// The running object's alarm: what `setAlarm` wrote, or null. Values pass
+/// through to the host, which refuses what is not a time or null.
+declare function __blade_alarm(op: "set", at: unknown): null;
+declare function __blade_alarm(op: "get"): number | null;
+declare function __blade_alarm(op: "delete"): null;
+/// Runs `run` with storage writes held back until it returns.
+declare function __blade_savepoint(op: "begin" | "release" | "rollback"): null;
+/// The id `idFromName` gives for `name` under class `cls`.
+declare function __blade_id(cls: string, name: string): string;
+/// `count` bytes of OS randomness, as base64.
+declare function __blade_random(count: number): string;
+/// One log line for the cell process, of `level`.
+declare function __blade_log(level: string, message: string): void;
+/// Sends one frame on the cell's link: the payload, then the head as JSON.
+declare function __blade_send(body: Uint8Array | string | null, head: string): void;
+/// Runs the timer `id` after `delayMs`, or never when null.
+declare function __blade_timer(id: number, delayMs: number | null): void;
+/// Whether this VM holds something a snapshot cannot keep.
+declare function __blade_hold(on: boolean): void;
+/// The arithmetic of `crypto.subtle` in `pkg/crypto`: bytes as base64, a
+/// boolean, or null when it cannot do that with these.
+declare function __blade_crypto(
+  data: Uint8Array,
+  operation: string,
+  ...params: unknown[]
+): string | boolean | null;

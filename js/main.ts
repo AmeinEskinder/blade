@@ -1,0 +1,149 @@
+// Loads the program and hands it the messages the cell process delivers.
+
+// Who this VM is, as WebSocket names begin: "<class>/<id>" or "@/<shard>".
+let _self: string | null = null;
+let _app: Record<string, unknown> | null = null;
+let _env: Env | null = null;
+let _object: DurableObject | null = null;
+// While set, blockConcurrencyWhile() is running and events wait for it.
+let _gate: Promise<unknown> | null = null;
+
+interface WorkerContext {
+  waitUntil: (work: unknown) => void;
+  passThroughOnException: () => void;
+}
+/// A binding from `wrangler.json`: its `type` picks how the worker sees `value`.
+interface ConfigBinding {
+  type: string;
+  name: string;
+  value: unknown;
+}
+/// A queue consumer from `wrangler.json`: which queue, and how it is delivered.
+interface ConsumerConfig {
+  queue: string;
+  max_batch_size?: number;
+  max_batch_timeout?: number;
+  max_retries?: number;
+  retry_delay?: number;
+  dead_letter_queue?: unknown;
+}
+interface AppConfig {
+  bindings: ConfigBinding[];
+  consumers: ConsumerConfig[];
+  crons: string[];
+}
+
+const _waitUntil = (work: unknown): void => { Promise.resolve(work).catch((e) => { console.error("Uncaught in waitUntil", e); }); };
+const _workerContext: WorkerContext = { waitUntil: _waitUntil, passThroughOnException() {} };
+
+type ModuleFactory = (module: { exports: unknown }, exports: unknown, require: (name: string) => unknown) => void;
+type ModuleRequire = (name: string) => unknown;
+const _require = (modules: Record<string, ModuleFactory>): ModuleRequire => {
+  const loaded: Record<string, { exports: unknown }> = { "cloudflare:workers": { exports: { DurableObject } } };
+  const require = (name: string): unknown => {
+    if (!Object.hasOwn(loaded, name)) {
+      if (!Object.hasOwn(modules, name)) throw new Error("Module not found: " + name);
+      const module = (loaded[name] = { exports: {} });
+      modules[name](module, module.exports, require);
+    }
+    return loaded[name].exports;
+  };
+  return require;
+};
+
+const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig): typeof _exports => {
+  _app = _require(modules)(main) as Record<string, unknown>;
+  _env = Object.fromEntries(config.bindings.map(({ type, name, value }: ConfigBinding): [string, unknown] => [name, _BINDINGS[type](value as never)]));
+  return _exports;
+};
+
+// What the cell process calls.
+const _exports = {
+  async deliver(head: FrameHead, payload: string): Promise<void> {
+    try { _DELIVER[head.t](head, payload); } catch (e) { console.error("Uncaught", e); }
+  },
+};
+
+const _boot = async ({ cls, obj, name }: FrameHead): Promise<void> => {
+  _self = (cls as string) + "/" + (obj as string);
+  if (cls === "@") return;
+  try {
+    const ctx = {
+      id: new DurableObjectId(obj as string, name as string | undefined ?? undefined),
+      storage: _storage,
+      waitUntil: _waitUntil,
+      async blockConcurrencyWhile(run: () => unknown): Promise<unknown> {
+        while (_gate !== null) await _gate;
+        const { promise, resolve } = Promise.withResolvers();
+        _gate = promise;
+        try { return await run(); } catch (e) { _broken(e); throw e; } finally { _gate = null; (resolve as () => void)(); }
+      },
+      ..._socketContext,
+    };
+    _object = new (_app as Record<string, ObjectClass>)[cls as string](ctx, _env as Env);
+    while (_gate !== null) await _gate;
+  } catch (e) {
+    _broken(e);
+  }
+};
+// The object never became what its events expect: drop it, and let the next one start afresh.
+const _broken = (e: unknown): void => {
+  console.error("Uncaught in the constructor or blockConcurrencyWhile", e);
+  _send({ t: "broken", message: _failure(e).message });
+};
+
+type ObjectMethod = (...args: unknown[]) => unknown;
+const _objectEvent = async (method: string, ...args: unknown[]): Promise<void> => {
+  while (_gate !== null) await _gate;
+  try {
+    if (typeof (_object as unknown as Record<string, ObjectMethod>)[method] === "function") await (_object as unknown as Record<string, ObjectMethod>)[method](...args);
+  } catch (e) {
+    console.error("Uncaught in " + method, e);
+  }
+};
+
+const _alarm = async (): Promise<void> => {
+  let error: { name: string; message: string } | null = null;
+  try {
+    while (_gate !== null) await _gate;
+    if (typeof (_object as unknown as { alarm?: unknown }).alarm !== "function") throw new Error("The Durable Object has no alarm handler");
+    await (_object as unknown as { alarm: () => unknown }).alarm();
+  } catch (e) {
+    console.error("Uncaught in alarm", e);
+    error = _failure(e);
+  }
+  _send({ t: "alarm-done", ok: error === null });
+};
+
+interface FetchTarget {
+  fetch?: (request: Request, env?: Env, ctx?: WorkerContext) => Promise<Response>;
+  ctx?: unknown;
+  env?: unknown;
+}
+const _serve = async (head: FrameHead, payload: string): Promise<void> => {
+  try {
+    while (_gate !== null) await _gate;
+    const target: FetchTarget | null | undefined = _object ?? ((_app as Record<string, unknown>).default as FetchTarget | null | undefined);
+    if (head.kind === "http") {
+      if (typeof target?.fetch !== "function") throw new Error(_object ? "The Durable Object has no fetch handler" : "The main module has no fetch handler");
+      return await _serveHttp(head, payload, (request) => _object ? target.fetch!(request) : target.fetch!(request, _env as Env, _workerContext));
+    }
+    const args = _decode(await _textOf(head, payload));
+    if (head.kind === "event" && _object === null) return _answer(head, await _WORKER_EVENTS[head.method as string](target, ...(args as unknown[])));
+    if (head.kind !== "rpc" || _object === null || !_rpcNames(_object.constructor as unknown as ObjectClass).includes(head.method as string)) {
+      throw new TypeError("The Durable Object has no method " + (head.method as string));
+    }
+    _answer(head, await (_object as unknown as Record<string, ObjectMethod>)[head.method as string](...(args as unknown[])));
+  } catch (e) {
+    console.error("Uncaught", e);
+    _send({ t: "res", id: head.id, error: _failure(e) });
+  }
+};
+const _answer = ({ id }: FrameHead, value: unknown): void => { _sendText({ t: "res", id }, _encode(value)); };
+
+type DeliverHandler = (head: FrameHead, payload: string) => unknown;
+const _DELIVER: Record<string, DeliverHandler> = {
+  boot: _boot, req: _serve, alarm: _alarm, timer: _fireTimer, res: _answered,
+  data: _received, end: _ended, credit: _credited, cancel: _cancelled,
+  "ws-open": _socketOpened, "ws-msg": _socketMessage, "ws-close": _socketClosed,
+};

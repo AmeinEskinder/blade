@@ -1,70 +1,87 @@
 // Blob, File and FormData, and forms as bodies.
 
+/// What a Blob or File holds: strings, bytes, or other blobs.
+type BlobPart = string | ArrayBuffer | ArrayBufferView | Blob;
+interface BlobOptions {
+  type?: unknown;
+}
+interface FileOptions extends BlobOptions {
+  lastModified?: unknown;
+}
 class Blob {
-  constructor(parts, options) {
+  declare _bytes: Uint8Array;
+  declare type: string;
+  constructor(parts?: BlobPart[] | null, options?: BlobOptions) {
     this._bytes = _join(Array.from(parts ?? [], (part) => {
       if (part instanceof Blob) return part._bytes;
       return part instanceof ArrayBuffer || ArrayBuffer.isView(part) ? _view(part) : _utf8(String(part));
     }));
     this.type = String(options?.type ?? "").toLowerCase();
   }
-  get size() { return this._bytes.length; }
-  slice(from, to, type) {
+  get size(): number { return this._bytes.length; }
+  slice(from?: number, to?: number, type?: string): Blob {
     const part = new Blob([], { type });
     // Nobody can write to either, so they may share the bytes.
     part._bytes = this._bytes.subarray(from, to);
     return part;
   }
-  stream() { return ReadableStream.from(this.size > 0 ? [this._bytes.slice()] : []); }
-  async bytes() { return this._bytes.slice(); }
-  async arrayBuffer() { return this._bytes.slice().buffer; }
-  async text() { return new TextDecoder().decode(this._bytes); }
+  stream(): ReadableStream { return ReadableStream.from(this.size > 0 ? [this._bytes.slice()] : []); }
+  async bytes(): Promise<Uint8Array> { return this._bytes.slice(); }
+  async arrayBuffer(): Promise<ArrayBuffer> { return this._bytes.slice().buffer; }
+  async text(): Promise<string> { return new TextDecoder().decode(this._bytes); }
 }
 
 class File extends Blob {
-  constructor(parts, name, options) {
+  declare name: string;
+  declare lastModified: number;
+  constructor(parts?: BlobPart[] | null, name?: unknown, options?: FileOptions) {
     super(parts, options);
     this.name = String(name);
     this.lastModified = Math.trunc(Number(options?.lastModified ?? Date.now()));
   }
 }
 
+/// One entry of a form: its name, and its value or file.
+type FormEntry = [string, string | File];
 class FormData {
+  declare _entries: FormEntry[];
   constructor() { this._entries = []; }
-  _entry(name, value, filename) {
+  _entry(name: unknown, value: unknown, filename?: unknown): FormEntry {
     if (!(value instanceof Blob)) return [String(name), String(value)];
     if (value instanceof File && filename === undefined) return [String(name), value];
     return [String(name), new File([value], filename ?? "blob", { type: value.type })];
   }
-  append(...entry) { this._entries.push(this._entry(...entry)); }
+  append(...entry: [unknown, unknown, unknown?]): void { this._entries.push(this._entry(...entry)); }
   // Takes the place of the first entry of that name.
-  set(...entry) {
+  set(...entry: [unknown, unknown, unknown?]): void {
     const made = this._entry(...entry);
     const at = this._entries.findIndex(([name]) => name === made[0]);
     if (at === -1) return void this._entries.push(made);
     this._entries = this._entries.filter(([name], i) => i <= at || name !== made[0]);
     this._entries[at] = made;
   }
-  delete(name) { this._entries = this._entries.filter((entry) => entry[0] !== String(name)); }
-  getAll(name) { return this._entries.filter((entry) => entry[0] === String(name)).map(([, value]) => value); }
-  get(name) { return this.getAll(name)[0] ?? null; }
-  has(name) { return this.getAll(name).length > 0; }
-  forEach(visit, self) { for (const [name, value] of this) visit.call(self, value, name, this); }
-  *entries() { for (const [name, value] of this._entries) yield [name, value]; }
-  *keys() { for (const [name] of this._entries) yield name; }
-  *values() { for (const [, value] of this._entries) yield value; }
-  [Symbol.iterator]() { return this.entries(); }
+  delete(name: unknown): void { this._entries = this._entries.filter((entry) => entry[0] !== String(name)); }
+  getAll(name: unknown): (string | File)[] { return this._entries.filter((entry) => entry[0] === String(name)).map(([, value]) => value); }
+  get(name: unknown): string | File | null { return this.getAll(name)[0] ?? null; }
+  has(name: unknown): boolean { return this.getAll(name).length > 0; }
+  forEach(visit: (value: string | File, name: string, form: FormData) => void, self?: unknown): void {
+    for (const [name, value] of this) visit.call(self, value, name, this);
+  }
+  *entries(): Generator<FormEntry> { for (const [name, value] of this._entries) yield [name, value]; }
+  *keys(): Generator<string> { for (const [name] of this._entries) yield name; }
+  *values(): Generator<string | File> { for (const [, value] of this._entries) yield value; }
+  [Symbol.iterator](): Generator<FormEntry> { return this.entries(); }
 }
 
 // What a browser writes for the characters that would end a name.
-const _escapes = { '"': "%22", "\r": "%0D", "\n": "%0A" };
-const _escapeName = (name) => name.replace(/["\r\n]/g, (c) => _escapes[c]);
-const _unescapeName = (name) => name.replace(/%(22|0D|0A)/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+const _escapes: Record<string, string> = { '"': "%22", "\r": "%0D", "\n": "%0A" };
+const _escapeName = (name: string): string => name.replace(/["\r\n]/g, (c) => _escapes[c]);
+const _unescapeName = (name: string): string => name.replace(/%(22|0D|0A)/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
 
 // The form as a body, and its content type.
-const _encodeForm = (form) => {
+const _encodeForm = (form: FormData): [Uint8Array, string] => {
   const boundary = "----blade" + crypto.randomUUID();
-  const pieces = [];
+  const pieces: Uint8Array[] = [];
   for (const [name, value] of form) {
     let head = "--" + boundary + '\r\nContent-Disposition: form-data; name="' + _escapeName(name) + '"';
     if (value instanceof File) {
@@ -76,7 +93,7 @@ const _encodeForm = (form) => {
   return [_join(pieces), "multipart/form-data; boundary=" + boundary];
 };
 
-const _indexOf = (bytes, what, from) => {
+const _indexOf = (bytes: Uint8Array, what: Uint8Array, from: number): number => {
   for (let at = from; (at = bytes.indexOf(what[0], at)) !== -1; at++) {
     let same = 1;
     while (same < what.length && bytes[at + same] === what[same]) same++;
@@ -85,11 +102,11 @@ const _indexOf = (bytes, what, from) => {
   return -1;
 };
 
-const _parseMultipart = (bytes, boundary) => {
+const _parseMultipart = (bytes: Uint8Array, boundary: string): FormData => {
   const form = new FormData();
   const next = _utf8("\r\n--" + boundary);
   const headEnd = _utf8("\r\n\r\n");
-  const find = (what, from) => {
+  const find = (what: Uint8Array, from: number): number => {
     const at = _indexOf(bytes, what, from);
     if (at === -1) throw new TypeError("The form is cut off or malformed");
     return at;
@@ -100,7 +117,7 @@ const _parseMultipart = (bytes, boundary) => {
     const from = find(headEnd, at) + headEnd.length;
     const to = find(next, from);
     const head = new TextDecoder().decode(bytes.subarray(at, from));
-    const field = (pattern) => {
+    const field = (pattern: RegExp): string | null => {
       const found = pattern.exec(head);
       return found && _unescapeName(found[1] ?? found[2]);
     };
@@ -115,7 +132,7 @@ const _parseMultipart = (bytes, boundary) => {
   return form;
 };
 
-const _parseForm = (type, bytes) => {
+const _parseForm = (type: string, bytes: Uint8Array): FormData => {
   if (/^multipart\/form-data\s*;/i.test(type)) {
     const boundary = /;\s*boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(type);
     if (boundary !== null) return _parseMultipart(bytes, boundary[1] ?? boundary[2]);

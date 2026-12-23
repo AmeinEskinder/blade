@@ -6,32 +6,40 @@
 
 const _KEEP_UNUSED_MS = 600000;
 
+/// A blob the store keeps: its row's id, and its size in bytes.
+interface BlobRef {
+  id: unknown;
+  size: number;
+}
+/// A body the store writes: bytes, a stream, or nothing.
+type BlobBody = Uint8Array | ReadableStream | null | undefined;
+
 class _BlobStore extends DurableObject {
-  constructor(ctx, env) {
+  constructor(ctx: DurableObjectCtx, env: Env) {
     super(ctx, env);
     this._sql("CREATE TABLE IF NOT EXISTS blobs(id INTEGER PRIMARY KEY, unused INTEGER)");
     this._sql("CREATE INDEX IF NOT EXISTS blobs_unused ON blobs(unused)");
     this._sql("CREATE TABLE IF NOT EXISTS chunks(blob INTEGER NOT NULL, at INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (blob, at))");
   }
 
-  _sql(query, ...params) { return this.ctx.storage.sql.exec(query, ...params).toArray(); }
+  _sql(query: unknown, ...params: unknown[]): SqlRow[] { return this.ctx.storage.sql.exec(query, ...params).toArray(); }
 
   // The other end of js/stores.js: the method gets the body last, and may answer with one.
-  async fetch(request) {
-    const [method, ...args] = _fromHeader(request.headers);
-    const { result = null, body = null } = await this[method](...args, request.body) ?? {};
+  async fetch(request: Request): Promise<Response> {
+    const [method, ...args] = _fromHeader(request.headers) as [string, ...unknown[]];
+    const { result = null, body = null } = await (this as unknown as Record<string, (...args: unknown[]) => Promise<{ result?: unknown; body?: BlobBody }>>)[method](...args, request.body) ?? {};
     return new Response(body, { headers: { [_CALL]: _toHeader(result) } });
   }
 
   // Stores a body and returns `{ id, size }`. The blob is unused until `_use`.
-  async _write(body, limit = Infinity) {
+  async _write(body: BlobBody, limit: number = Infinity): Promise<{ id: unknown; size: number }> {
     const [{ id }] = this._sql("INSERT INTO blobs(unused) VALUES (?) RETURNING id", Date.now());
     await this._schedule();
     // Small pieces are kept together, or a slow sender would make a row for every few bytes.
-    let held = [];
+    let held: unknown[] = [];
     let heldSize = 0;
     let size = 0;
-    const store = async () => {
+    const store = async (): Promise<void> => {
       this._sql("INSERT INTO chunks VALUES (?, ?, ?)", id, size - heldSize, await _collect(held, Infinity));
       this._sql("UPDATE blobs SET unused = ? WHERE id = ?", Date.now(), id);
       held = [];
@@ -39,19 +47,19 @@ class _BlobStore extends DurableObject {
     };
     for await (const piece of body ?? []) {
       held.push(piece);
-      heldSize += piece.length;
-      size += piece.length;
+      heldSize += (piece as Uint8Array).length;
+      size += (piece as Uint8Array).length;
       if (size > limit) throw new RangeError("The value is larger than " + limit + " bytes");
       if (heldSize >= _PIECE) await store();
     }
     if (heldSize > 0) await store();
     return { id, size };
   }
-  _use({ id }) { this._sql("UPDATE blobs SET unused = NULL WHERE id = ?", id); }
-  _release({ id }) { this._sql("UPDATE blobs SET unused = ? WHERE id = ?", Date.now(), id); }
+  _use({ id }: { id: unknown }): void { this._sql("UPDATE blobs SET unused = NULL WHERE id = ?", id); }
+  _release({ id }: { id: unknown }): void { this._sql("UPDATE blobs SET unused = ? WHERE id = ?", Date.now(), id); }
 
   // `length` bytes from `offset` of the blobs after each other.
-  _read(blobs, offset, length) {
+  _read(blobs: BlobRef[], offset: number, length: number): ReadableStream {
     let next = 0;
     return new ReadableStream({
       pull: (controller) => {
@@ -59,8 +67,8 @@ class _BlobStore extends DurableObject {
         while (offset >= blobs[next].size) offset -= blobs[next++].size;
         const [chunk] = this._sql("SELECT at, bytes FROM chunks WHERE blob = ? AND at <= ? ORDER BY at DESC LIMIT 1", blobs[next].id, offset);
         if (!chunk) throw new Error("The value was replaced too long ago to read on");
-        const from = offset - chunk.at;
-        const piece = new Uint8Array(chunk.bytes).subarray(from, from + length);
+        const from = offset - (chunk.at as number);
+        const piece = new Uint8Array(chunk.bytes as ArrayBuffer).subarray(from, from + length);
         offset += piece.length;
         length -= piece.length;
         controller.enqueue(piece);
@@ -69,16 +77,16 @@ class _BlobStore extends DurableObject {
   }
 
   // A subclass says when it has something to expire itself, and does it.
-  _nextExpiry() { return null; }
-  _expire() {}
+  _nextExpiry(): number | null { return null; }
+  _expire(): void {}
 
-  async _schedule() {
+  async _schedule(): Promise<void> {
     const [{ unused }] = this._sql("SELECT MIN(unused) AS unused FROM blobs");
-    const times = [unused === null ? null : unused + _KEEP_UNUSED_MS, this._nextExpiry()].filter((at) => at !== null);
+    const times = [unused === null ? null : (unused as number) + _KEEP_UNUSED_MS, this._nextExpiry()].filter((at): at is number => at !== null);
     if (times.length > 0) await this.ctx.storage.setAlarm(Math.min(...times));
   }
 
-  async alarm() {
+  async alarm(): Promise<void> {
     this._expire();
     for (const { id } of this._sql("SELECT id FROM blobs WHERE unused <= ?", Date.now() - _KEEP_UNUSED_MS)) {
       // A few at a time: a turn is too short for all the pieces of a large one.
@@ -91,6 +99,6 @@ class _BlobStore extends DurableObject {
 
 // Keys in the order of their bytes, from the first with `prefix` that is after `cursor`.
 const _KEY_RANGE = "key >= ? AND key > ? AND key < ? || char(1114111)";
-const _keyRange = (prefix, cursor) => [prefix, cursor === null ? "" : _fromCursor(cursor), prefix];
-const _toCursor = (key) => new TextEncoder().encode(key).toBase64();
-const _fromCursor = (cursor) => new TextDecoder().decode(Uint8Array.fromBase64(cursor));
+const _keyRange = (prefix: unknown, cursor: unknown): unknown[] => [prefix, cursor === null ? "" : _fromCursor(cursor as string), prefix];
+const _toCursor = (key: string): string => new TextEncoder().encode(key).toBase64();
+const _fromCursor = (cursor: string): string => new TextDecoder().decode(Uint8Array.fromBase64(cursor));

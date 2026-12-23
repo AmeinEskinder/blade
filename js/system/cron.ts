@@ -5,29 +5,35 @@ const _CRON_TRIES = 4;
 // When a run is made again whose cell stopped before it ended.
 const _RERUN_MS = 60000;
 
+/// A planned cron run: when, which triggers, and how many tries it took.
+interface CronRun {
+  at: number;
+  crons: string[];
+  tries: number;
+}
 _SYSTEM.$Cron = class $Cron extends DurableObject {
-  constructor(ctx, env) {
+  constructor(ctx: DurableObjectCtx, env: Env) {
     super(ctx, env);
     // The triggers may have changed since the run was planned.
-    ctx.blockConcurrencyWhile(async () => {
-      const planned = ctx.storage.kv.get("run");
-      if (planned?.triggers !== JSON.stringify(_config.crons) || await ctx.storage.getAlarm() === null) await this._plan();
+    ctx.blockConcurrencyWhile(async (): Promise<void> => {
+      const planned = ctx.storage.kv.get("run") as { triggers?: unknown } | null;
+      if (planned?.triggers !== JSON.stringify((_config as AppConfig).crons) || await ctx.storage.getAlarm() === null) await this._plan();
     });
   }
 
-  async _plan() {
+  async _plan(): Promise<void> {
     const { storage } = this.ctx;
     const now = Date.now();
-    const next = _config.crons.map((cron) => ({ cron, at: _nextRun(_parseCron(cron), now) }));
+    const next = (_config as AppConfig).crons.map((cron) => ({ cron, at: _nextRun(_parseCron(cron), now) }));
     if (next.length === 0) return await storage.deleteAlarm();
-    const at = Math.min(...next.map((run) => run.at));
-    storage.kv.put("run", { at, crons: next.filter((run) => run.at === at).map((run) => run.cron), tries: 0, triggers: JSON.stringify(_config.crons) });
+    const at = Math.min(...next.map((run) => run.at as number));
+    storage.kv.put("run", { at, crons: next.filter((run) => run.at === at).map((run) => run.cron), tries: 0, triggers: JSON.stringify((_config as AppConfig).crons) });
     await storage.setAlarm(at);
   }
 
-  async alarm() {
+  async alarm(): Promise<void> {
     const { storage } = this.ctx;
-    const run = storage.kv.get("run");
+    const run = storage.kv.get("run") as CronRun;
     if (run.tries >= _CRON_TRIES) return await this._plan();
     run.tries++;
     storage.kv.put("run", run);

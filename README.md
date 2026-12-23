@@ -154,6 +154,9 @@ npm --prefix tests/workerd ci --ignore-scripts && node tests/workerd/run.mjs    
 `tests/workerd/` runs the same programs on BLADE and on Cloudflare's workerd. The cases in `passing.txt` must give the
 same answers, and after a fix `run.mjs --update` adds those that now do.
 
+`js/` is the part of the runtime that is not Blood: TypeScript that PsychoScript strips the types from when a cell
+starts. `npm ci && npm run check` checks them. `js/conform.ts` lists what does not have Cloudflare's types yet.
+
 To release, set `VERSION` in `pkg/blade/main.blood`, land it on `main` and push the tag `vVERSION`. CI builds, tests and
 publishes.
 

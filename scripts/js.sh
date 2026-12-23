@@ -15,7 +15,7 @@ constant() {
     local name=$1
     shift
     echo "priv const $name: str = r####\""
-    for file in "$@"; do cat "js/$file.js"; done
+    for file in "$@"; do cat "js/$file.ts"; done
     echo '"####'
 }
 {

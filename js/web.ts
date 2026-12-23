@@ -1,17 +1,48 @@
 /// Microtasks, events, abort and clocks: the program-visible half of the web platform.
 /// Nothing here reaches the host; timers come from the `setTimeout` another file provides.
 
+interface EventInit {
+  bubbles?: unknown;
+  cancelable?: unknown;
+  composed?: unknown;
+}
+type EventListenerFn = (event: Event) => void;
+interface EventListenerObject {
+  handleEvent: (event: Event) => void;
+}
+type EventListener = EventListenerFn | EventListenerObject;
 /// Queues `fn` after the current work, before any timer or I/O.
-const queueMicrotask = (fn) => {
+const queueMicrotask = (fn: TimerFn): void => {
   if (typeof fn !== "function") throw new TypeError("queueMicrotask requires a function");
   Promise.resolve().then(fn);
 };
 
 /// What happened: its type names it, its target is where it is going.
 class Event {
-  constructor(type, options) {
+  declare [Symbol.toStringTag]: string;
+  declare static NONE: number;
+  declare static CAPTURING_PHASE: number;
+  declare static AT_TARGET: number;
+  declare static BUBBLING_PHASE: number;
+  declare NONE: number;
+  declare CAPTURING_PHASE: number;
+  declare AT_TARGET: number;
+  declare BUBBLING_PHASE: number;
+  declare _type: string;
+  declare _bubbles: boolean;
+  declare _cancelable: boolean;
+  declare _composed: boolean;
+  declare _target: EventTarget | null;
+  declare _currentTarget: EventTarget | null;
+  declare _phase: number;
+  declare _defaultPrevented: boolean;
+  declare _stopProp: boolean;
+  declare _stopImm: boolean;
+  declare _dispatching: boolean;
+  declare timeStamp: number;
+  constructor(type: string, options?: EventInit) {
     if (arguments.length === 0) throw new TypeError("Event requires a type");
-    const o = options ?? {};
+    const o: EventInit = options ?? {};
     this._type = String(type);
     this._bubbles = Boolean(o.bubbles);
     this._cancelable = Boolean(o.cancelable);
@@ -25,22 +56,22 @@ class Event {
     this._dispatching = false;
     this.timeStamp = Date.now();
   }
-  get type() { return this._type; }
-  get bubbles() { return this._bubbles; }
-  get cancelable() { return this._cancelable; }
-  get composed() { return this._composed; }
-  get target() { return this._target; }
-  get currentTarget() { return this._currentTarget; }
-  get eventPhase() { return this._phase; }
-  get defaultPrevented() { return this._defaultPrevented; }
+  get type(): string { return this._type; }
+  get bubbles(): boolean { return this._bubbles; }
+  get cancelable(): boolean { return this._cancelable; }
+  get composed(): boolean { return this._composed; }
+  get target(): EventTarget | null { return this._target; }
+  get currentTarget(): EventTarget | null { return this._currentTarget; }
+  get eventPhase(): number { return this._phase; }
+  get defaultPrevented(): boolean { return this._defaultPrevented; }
   /// The path the event is taking; with no tree above the target it holds only the target.
-  composedPath() { return this._target === null ? [] : [this._target]; }
+  composedPath(): (EventTarget | null)[] { return this._target === null ? [] : [this._target]; }
   /// Marks the event handled; only a cancelable event can be prevented.
-  preventDefault() { if (this._cancelable) this._defaultPrevented = true; }
+  preventDefault(): void { if (this._cancelable) this._defaultPrevented = true; }
   /// Keeps the event from any listener after the current one runs.
-  stopPropagation() { this._stopProp = true; }
+  stopPropagation(): void { this._stopProp = true; }
   /// Also keeps the event from the current target's remaining listeners.
-  stopImmediatePropagation() { this._stopProp = true; this._stopImm = true; }
+  stopImmediatePropagation(): void { this._stopProp = true; this._stopImm = true; }
 }
 Event.NONE = 0;
 Event.CAPTURING_PHASE = 1;
@@ -52,79 +83,129 @@ Event.prototype.AT_TARGET = 2;
 Event.prototype.BUBBLING_PHASE = 3;
 
 /// A value a listener can carry: CustomEvent's detail.
+interface CustomEventInit extends EventInit {
+  detail?: unknown;
+}
 class CustomEvent extends Event {
-  constructor(type, options) {
+  declare _detail: unknown;
+  constructor(type: string, options?: CustomEventInit) {
     super(type, options);
-    const o = options ?? {};
+    const o: CustomEventInit = options ?? {};
     this._detail = o.detail === undefined ? null : o.detail;
   }
-  get detail() { return this._detail; }
+  get detail(): unknown { return this._detail; }
 }
 
 /// A message between two ends: a socket, a worker, or a test.
+interface MessageEventInit extends EventInit {
+  data?: unknown;
+  origin?: unknown;
+  lastEventId?: unknown;
+  source?: unknown;
+  ports?: unknown;
+}
 class MessageEvent extends Event {
-  constructor(type, options) {
+  declare _data: unknown;
+  declare _origin: string;
+  declare _lastEventId: string;
+  declare _source: unknown;
+  declare _ports: unknown;
+  constructor(type: string, options?: MessageEventInit) {
     super(type, options);
-    const o = options ?? {};
+    const o: MessageEventInit = options ?? {};
     this._data = o.data === undefined ? null : o.data;
     this._origin = o.origin === undefined ? "" : String(o.origin);
     this._lastEventId = o.lastEventId === undefined ? "" : String(o.lastEventId);
     this._source = o.source === undefined ? null : o.source;
     this._ports = o.ports === undefined ? [] : o.ports;
   }
-  get data() { return this._data; }
-  get origin() { return this._origin; }
-  get lastEventId() { return this._lastEventId; }
-  get source() { return this._source; }
-  get ports() { return this._ports; }
+  get data(): unknown { return this._data; }
+  get origin(): string { return this._origin; }
+  get lastEventId(): string { return this._lastEventId; }
+  get source(): unknown { return this._source; }
+  get ports(): unknown { return this._ports; }
 }
 
 /// How a WebSocket died: its code says whether it was clean.
+interface CloseEventInit extends EventInit {
+  code?: unknown;
+  reason?: unknown;
+  wasClean?: unknown;
+}
 class CloseEvent extends Event {
-  constructor(type, options) {
+  declare _code: unknown;
+  declare _reason: string;
+  declare _wasClean: boolean;
+  constructor(type: string, options?: CloseEventInit) {
     super(type, options);
-    const o = options ?? {};
+    const o: CloseEventInit = options ?? {};
     this._code = o.code === undefined ? 0 : o.code;
     this._reason = o.reason === undefined ? "" : String(o.reason);
     this._wasClean = Boolean(o.wasClean);
   }
-  get code() { return this._code; }
-  get reason() { return this._reason; }
-  get wasClean() { return this._wasClean; }
+  get code(): unknown { return this._code; }
+  get reason(): string { return this._reason; }
+  get wasClean(): boolean { return this._wasClean; }
 }
 
 /// A script failure carried as an event, for parity with the platform's error events.
+interface ErrorEventInit extends EventInit {
+  message?: unknown;
+  filename?: unknown;
+  lineno?: unknown;
+  colno?: unknown;
+  error?: unknown;
+}
 class ErrorEvent extends Event {
-  constructor(type, options) {
+  declare _message: string;
+  declare _filename: string;
+  declare _lineno: unknown;
+  declare _colno: unknown;
+  declare _error: unknown;
+  constructor(type: string, options?: ErrorEventInit) {
     super(type, options);
-    const o = options ?? {};
+    const o: ErrorEventInit = options ?? {};
     this._message = o.message === undefined ? "" : String(o.message);
     this._filename = o.filename === undefined ? "" : String(o.filename);
     this._lineno = o.lineno === undefined ? 0 : o.lineno;
     this._colno = o.colno === undefined ? 0 : o.colno;
     this._error = o.error === undefined ? null : o.error;
   }
-  get message() { return this._message; }
-  get filename() { return this._filename; }
-  get lineno() { return this._lineno; }
-  get colno() { return this._colno; }
-  get error() { return this._error; }
+  get message(): string { return this._message; }
+  get filename(): string { return this._filename; }
+  get lineno(): unknown { return this._lineno; }
+  get colno(): unknown { return this._colno; }
+  get error(): unknown { return this._error; }
 }
 
+interface AddEventListenerOptions {
+  capture?: unknown;
+  once?: unknown;
+  signal?: AbortSignal | null;
+}
+interface EventListenerEntry {
+  fn: EventListener;
+  capture: boolean;
+  once: boolean;
+  signal: AbortSignal | null;
+  removed: boolean;
+}
 /// Listeners by type; each entry is {fn, capture, once, signal, removed}.
 class EventTarget {
+  declare _listeners: Map<string, EventListenerEntry[]>;
+  declare [Symbol.toStringTag]: string;
   constructor() {
     this._listeners = new Map();
   }
-  addEventListener(type, callback, options) {
+  addEventListener(type: string, callback: unknown, options?: boolean | AddEventListenerOptions): void {
     type = String(type);
     if (callback === null || callback === undefined) return;
     const callable = typeof callback === "function" ||
-      (typeof callback === "object" && typeof callback.handleEvent === "function");
+      (typeof callback === "object" && typeof (callback as { handleEvent?: unknown }).handleEvent === "function");
     if (!callable) throw new TypeError("The listener must be a function or a handleEvent object");
     let capture = false;
     let once = false;
-    let signal = null;
+    let signal: AbortSignal | null = null;
     if (typeof options === "boolean") capture = options;
     else if (options !== null && typeof options === "object") {
       capture = Boolean(options.capture);
@@ -141,7 +222,7 @@ class EventTarget {
       this._listeners.set(type, list);
     }
     for (const e of list) if (e.fn === callback && e.capture === capture) return;
-    const entry = { fn: callback, capture, once, signal, removed: false };
+    const entry: EventListenerEntry = { fn: callback as EventListener, capture, once, signal, removed: false };
     list.push(entry);
     if (signal !== null) {
       signal.addEventListener("abort", () => {
@@ -151,7 +232,7 @@ class EventTarget {
       }, { once: true });
     }
   }
-  removeEventListener(type, callback, options) {
+  removeEventListener(type: string, callback: unknown, options?: boolean | { capture?: unknown }): void {
     type = String(type);
     if (callback === null || callback === undefined) return;
     let capture = false;
@@ -169,7 +250,7 @@ class EventTarget {
   }
   /// Runs the type's listeners in the order they were added. A throwing listener is
   /// reported but never stops the rest; the return says whether the event was prevented.
-  dispatchEvent(event) {
+  dispatchEvent(event: Event): boolean {
     if (!(event instanceof Event)) throw new TypeError("dispatchEvent requires an Event");
     const list = (this._listeners.get(event.type) ?? []).slice();
     // A dispatch while dispatching saves what it found; the outer one resumes after.
@@ -183,7 +264,7 @@ class EventTarget {
     event._phase = 2;
     event._stopProp = false;
     event._stopImm = false;
-    const errors = [];
+    const errors: unknown[] = [];
     for (const e of list) {
       if (e.removed) continue;
       if (event._stopImm) break;
@@ -219,7 +300,7 @@ class EventTarget {
 
 /// The legacy numeric codes, on the constructor for `DOMException.X` and on the
 /// prototype so instances answer them too.
-const _DOM_CODE_NAMES = [
+const _DOM_CODE_NAMES: [string, number, string][] = [
   ["IndexSizeError", 1, "INDEX_SIZE_ERR"], ["HierarchyRequestError", 3, "HIERARCHY_REQUEST_ERR"],
   ["WrongDocumentError", 4, "WRONG_DOCUMENT_ERR"], ["InvalidCharacterError", 5, "INVALID_CHARACTER_ERR"],
   ["NoDataAllowedError", 6, "NO_DATA_ALLOWED_ERR"], ["NoModificationAllowedError", 7, "NO_MODIFICATION_ALLOWED_ERR"],
@@ -236,7 +317,59 @@ const _DOM_CODE_NAMES = [
 
 /// A platform failure with a name the program can switch on and a legacy code.
 class DOMException extends Error {
-  constructor(message, name) {
+  declare static INDEX_SIZE_ERR: number;
+  declare static DOMSTRING_SIZE_ERR: number;
+  declare static HIERARCHY_REQUEST_ERR: number;
+  declare static WRONG_DOCUMENT_ERR: number;
+  declare static INVALID_CHARACTER_ERR: number;
+  declare static NO_DATA_ALLOWED_ERR: number;
+  declare static NO_MODIFICATION_ALLOWED_ERR: number;
+  declare static NOT_FOUND_ERR: number;
+  declare static NOT_SUPPORTED_ERR: number;
+  declare static INUSE_ATTRIBUTE_ERR: number;
+  declare static INVALID_STATE_ERR: number;
+  declare static SYNTAX_ERR: number;
+  declare static INVALID_MODIFICATION_ERR: number;
+  declare static NAMESPACE_ERR: number;
+  declare static INVALID_ACCESS_ERR: number;
+  declare static VALIDATION_ERR: number;
+  declare static TYPE_MISMATCH_ERR: number;
+  declare static SECURITY_ERR: number;
+  declare static NETWORK_ERR: number;
+  declare static ABORT_ERR: number;
+  declare static URL_MISMATCH_ERR: number;
+  declare static QUOTA_EXCEEDED_ERR: number;
+  declare static TIMEOUT_ERR: number;
+  declare static INVALID_NODE_TYPE_ERR: number;
+  declare static DATA_CLONE_ERR: number;
+  declare INDEX_SIZE_ERR: number;
+  declare DOMSTRING_SIZE_ERR: number;
+  declare HIERARCHY_REQUEST_ERR: number;
+  declare WRONG_DOCUMENT_ERR: number;
+  declare INVALID_CHARACTER_ERR: number;
+  declare NO_DATA_ALLOWED_ERR: number;
+  declare NO_MODIFICATION_ALLOWED_ERR: number;
+  declare NOT_FOUND_ERR: number;
+  declare NOT_SUPPORTED_ERR: number;
+  declare INUSE_ATTRIBUTE_ERR: number;
+  declare INVALID_STATE_ERR: number;
+  declare SYNTAX_ERR: number;
+  declare INVALID_MODIFICATION_ERR: number;
+  declare NAMESPACE_ERR: number;
+  declare INVALID_ACCESS_ERR: number;
+  declare VALIDATION_ERR: number;
+  declare TYPE_MISMATCH_ERR: number;
+  declare SECURITY_ERR: number;
+  declare NETWORK_ERR: number;
+  declare ABORT_ERR: number;
+  declare URL_MISMATCH_ERR: number;
+  declare QUOTA_EXCEEDED_ERR: number;
+  declare TIMEOUT_ERR: number;
+  declare INVALID_NODE_TYPE_ERR: number;
+  declare DATA_CLONE_ERR: number;
+  declare code: number;
+  declare [Symbol.toStringTag]: string;
+  constructor(message?: unknown, name?: unknown) {
     super(message === undefined ? "" : String(message));
     this.name = name === undefined ? "Error" : String(name);
     this.code = 0;
@@ -301,26 +434,29 @@ DOMException.prototype.DATA_CLONE_ERR = 25;
 
 /// A cancellation: aborted once, with a reason, telling its listeners through "abort".
 class AbortSignal extends EventTarget {
+  declare _aborted: boolean;
+  declare _reason: unknown;
+  declare _onabort: EventListenerFn | null;
   constructor() {
     super();
     this._aborted = false;
     this._reason = undefined;
     this._onabort = null;
   }
-  get aborted() { return this._aborted; }
-  get reason() { return this._reason; }
-  get onabort() { return this._onabort; }
-  set onabort(fn) {
+  get aborted(): boolean { return this._aborted; }
+  get reason(): unknown { return this._reason; }
+  get onabort(): EventListenerFn | null { return this._onabort; }
+  set onabort(fn: unknown) {
     if (this._onabort !== null) this.removeEventListener("abort", this._onabort);
-    this._onabort = typeof fn === "function" ? fn : null;
+    this._onabort = typeof fn === "function" ? fn as EventListenerFn : null;
     if (this._onabort !== null) this.addEventListener("abort", this._onabort);
   }
   /// Throws the reason when aborted, for the `signal.throwIfAborted()` guard pattern.
-  throwIfAborted() {
+  throwIfAborted(): void {
     if (this._aborted) throw this._reason;
   }
   /// Aborts once; later calls change nothing. Only the runtime calls this.
-  _fire(reason) {
+  _fire(reason?: unknown): boolean {
     if (this._aborted) return false;
     this._aborted = true;
     this._reason = reason === undefined ? new DOMException("signal is aborted without reason", "AbortError") : reason;
@@ -328,13 +464,13 @@ class AbortSignal extends EventTarget {
     return true;
   }
   /// An already-aborted signal carrying `reason`, for APIs that take an aborted signal.
-  static abort(reason) {
+  static abort(reason?: unknown): AbortSignal {
     const signal = new AbortSignal();
     signal._fire(reason);
     return signal;
   }
   /// A signal that aborts after `ms` milliseconds with a TimeoutError.
-  static timeout(ms) {
+  static timeout(ms: number): AbortSignal {
     const signal = new AbortSignal();
     setTimeout(() => {
       signal._fire(new DOMException("signal timed out", "TimeoutError"));
@@ -342,7 +478,7 @@ class AbortSignal extends EventTarget {
     return signal;
   }
   /// A signal that follows the first of `signals` to abort, with its reason.
-  static any(signals) {
+  static any(signals: Iterable<unknown>): AbortSignal {
     const list = [...signals];
     const out = new AbortSignal();
     for (const s of list) {
@@ -352,17 +488,18 @@ class AbortSignal extends EventTarget {
         return out;
       }
     }
-    for (const s of list) s.addEventListener("abort", () => out._fire(s.reason), { once: true });
+    for (const s of list) (s as AbortSignal).addEventListener("abort", () => out._fire((s as AbortSignal).reason), { once: true });
     return out;
   }
 }
 
 /// The other end of an AbortSignal: `abort` fires it.
 class AbortController {
+  declare signal: AbortSignal;
   constructor() {
     this.signal = new AbortSignal();
   }
-  abort(reason) {
+  abort(reason?: unknown): void {
     this.signal._fire(reason === undefined ? new DOMException("This operation was aborted", "AbortError") : reason);
   }
 }
