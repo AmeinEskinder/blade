@@ -10,6 +10,7 @@ priv const MAX_ROUNDS: u64 = 200_000
 
 priv enum Computed { Bytes(Vec<u8>), Is(bool) }
 
+@derive(Copy)
 priv struct CryptoArgs { args: [std.json.Value] }
 
 // The first two are the lent message and the operation.

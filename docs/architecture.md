@@ -59,6 +59,16 @@ KV namespaces, D1 databases, R2 buckets, queues and cron triggers are Durable Ob
 an app cannot name. They run in the same cells under the same limits, but from a program of their own
 (`js/system/`), which holds no code of the app. The value in `env` is a client that calls them.
 
+A value or object that KV and R2 keep is a **blob**: its bytes in rows, written as they arrive. The name points to a
+blob only once it is whole, in the turn that finishes it, so a crash or a broken upload never shows half a value. Blobs
+that nothing names, old ones and unfinished ones, are deleted ten minutes later.
+
+## Outbound fetch
+
+A cell has no network, so a `fetch` goes to `egress`, a process with neither the app nor its data. It connects only to
+hosts that `--allow-fetch` names, and checks every address it resolved: `*` never covers private, loopback or
+link-local ones. It checks redirects the same way.
+
 ## Alarms
 
 At least once, with six retries. The retry is committed before the handler runs, so a handler that takes the process
@@ -121,7 +131,8 @@ its own numbers.
 | `cancel` | body's receiver | `sid` | Nobody reads the rest; send nothing more, not even `end` |
 
 A stream starts with a credit of 256 KiB. The receiver grants more as it consumes. A sender that exceeds it has its
-stream broken off.
+stream broken off. One that has less credit than its next piece needs waits, rather than send part of it: otherwise
+credit would come back in ever smaller amounts.
 
 ### WebSockets
 
@@ -147,6 +158,8 @@ with 1012.
 | `main.blood` | Command line |
 | `wire.blood`, `names.blood` | Frames, and how objects are named in them |
 | `front/` | `front.blood` main loop, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `spawn.blood` jails and links |
-| `cell/` | `cell.blood` main loop and turns, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `store.blood` an object's file |
-| `egress.blood` | Outbound HTTP |
+| `cell/` | `cell.blood` main loop and turns, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `store.blood` an object's file, `crypto.blood` the arithmetic of `crypto.subtle` |
+| `egress/` | `egress.blood` the link and the threads, `fetch.blood` one request, `hosts.blood` which hosts and addresses are allowed |
 | `js/` | The runtime every VM starts with, and in `js/system/` the built-in objects. `scripts/js.sh` embeds both in the binary |
+| `patches/` | What PsychoScript needs changed, each with its reason. `scripts/deps.sh` applies them to the pinned source |
+| `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves |

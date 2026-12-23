@@ -4,8 +4,8 @@ Durable Objects for code you don't trust, written in [Blood](https://blood-lang.
 [PsychoScript](https://github.com/anomalyco/psychoscript), a JavaScript interpreter with no access to anything it isn't
 handed. There is no V8, JavaScriptCore or Bun.
 
-**Proof of concept.** Blood calls itself early pre-alpha and PsychoScript's Blood port is young. Don't put it on the
-internet.
+**Proof of concept.** Blood calls itself early pre-alpha, PsychoScript's Blood port is young, and Blood's TLS is
+unaudited. Don't put it on the internet.
 
 ## Run
 
@@ -13,44 +13,76 @@ Linux x86-64 with Blood 0.0.19, clang, git, `bwrap` (bubblewrap) and `prlimit` (
 
 ```sh
 ./scripts/build.sh
-./bin/blade serve examples/counter       # http://127.0.0.1:8787, data in examples/counter/.blade
+./bin/blade serve examples/counter       # http://127.0.0.1:8787
 curl localhost:8787/increment
-./tests/e2e.sh                          # about 25 seconds
+./tests/e2e.sh                           # about two minutes; also needs curl, jq and python3
 ```
 
-An app is a directory with a `wrangler.json` (`main`, `vars` and `durable_objects.bindings` are read; plain JSON, no
-comments) and JavaScript or TypeScript modules.
+| Option | Default | |
+|---|---|---|
+| `--port N` | 8787 | On 127.0.0.1 |
+| `--data DIR` | `APP/.blade` | |
+| `--cells N` | 4 | Processes that run the app, 1 to 16. May change between runs |
+| `--allow-fetch HOST` | none | A host that programs may `fetch`, or `*.example.com`, or `*` for all public ones. Repeatable |
+
+An app is a directory with JavaScript or TypeScript modules and a `wrangler.json`, which is plain JSON without comments:
+
+```json
+{
+  "main": "worker.js",
+  "vars": { "GREETING": "hello" },
+  "durable_objects": { "bindings": [{ "name": "ROOMS", "class_name": "Room" }] },
+  "kv_namespaces": [{ "binding": "KV", "id": "kv" }],
+  "d1_databases": [{ "binding": "DB", "database_id": "db" }],
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "files" }],
+  "queues": { "producers": [{ "binding": "JOBS", "queue": "jobs" }], "consumers": [{ "queue": "jobs" }] },
+  "triggers": { "crons": ["*/5 * * * *"] }
+}
+```
 
 ## How it works
 
-- **Front process:** serves HTTP, and kills the cell process when an answer takes over 3 seconds. Runs no program code.
-- **Cell process:** one per app, in a `bwrap` jail with no network, no capabilities, 2 GB of address space, and no files
-  but the app, its data and `/usr`. It holds one VM for the worker and one per object.
-- **Storage:** one SQLite file per object. An event's writes are one transaction, committed before its answer or a call
-  to another object leaves. An event stopped by a limit leaves nothing it had not committed.
+- **Front process:** serves HTTP and WebSockets, routes, and kills any other process that is silent for 3 seconds. Runs
+  no program code.
+- **Cell processes:** each in a `bwrap` jail with no network, no capabilities, 2 GB of address space, and no files but
+  the app, its data and `/usr`. A cell holds one VM for the worker and one per object, and owns its share of the objects.
+- **Egress process:** outbound `fetch`, only if a host is allowed. It can't see the app or its data.
+- **Storage:** one SQLite file per object. What an event writes until its next `await` is one transaction, committed
+  before any answer or call leaves. An event stopped by a limit leaves nothing it had not committed.
+- **Events interleave** at every `await`, as on Cloudflare. `blockConcurrencyWhile` holds the others back.
 - **Hibernation:** after 10 idle seconds an object's whole VM, memory included, is saved in its SQLite file and dropped.
-  The next event resumes it without running the constructor. The first write afterwards deletes the snapshot in the same
-  transaction, so a crash can lose memory but never pair old memory with newer storage. New code ignores old snapshots.
-- **Alarms:** at least once, with six retries. The retry is on disk before the handler runs.
+  The next event resumes it without running the constructor. A crash can lose memory, but never pair old memory with
+  newer storage. New code ignores old snapshots.
+- **KV, D1, R2, queues and cron** are Durable Objects of a second program that the app can't touch.
 
-Per event: 1 second and 64 MB in the VM.
+[docs/architecture.md](docs/architecture.md) has the rest, down to the protocol between the processes.
+
+A VM gets 1 second without an `await`, and 64 MB of memory. On a laptop: 0.2 ms for a call to an object that writes a
+row, 6 ms to create an object, 9 ms to wake one, 60 MB/s into R2. A cell takes 22 MB, and 2 MB more per object in memory.
 
 ## Works
 
-`fetch`; Durable Object classes, `idFromName`, `getByName`, `newUniqueId`, stubs with `fetch` and method calls;
-`storage.sql.exec`, `storage.kv`, async `get`/`put`/`delete`/`list`/`deleteAll`, `transactionSync`, alarms;
-`blockConcurrencyWhile`; `waitUntil`.
+- **Workers:** `fetch`, `queue` and `scheduled` handlers; `waitUntil`, also after the answer; streamed bodies both ways;
+  WebSockets; timers; `fetch` with an allowlist; `crypto.subtle` (digests, HMAC, AES-GCM, HKDF, PBKDF2, ECDSA, Ed25519,
+  verifying RSA signatures); `FormData` and `Blob`; `structuredClone`.
+- **Durable Objects:** RPC with everything a structured clone can carry; `sql.exec`, `kv` and async storage,
+  `transactionSync`; alarms; hibernating WebSockets with tags, attachments and automatic answers.
+- **KV:** metadata, expiry, listing by prefix. **R2:** ranges, conditions, multipart uploads. **D1:** `batch`, `exec`,
+  sessions.
+- **Queues:** batches, delays, retries, dead letter queues. At least once.
+- **Cron triggers:** a run that was due while blade was down happens once, at the next start.
 
 ## Doesn't
 
-- Outbound `fetch`, WebSockets, streaming bodies, timers, KV, D1, R2, queues, cron triggers.
-- `#private` fields, `Proxy`, `Reflect`, `Symbol()`, most npm packages: PsychoScript has none of them.
-- Values that aren't JSON in `storage.put` and method calls: a `Date` arrives as a string.
-- Two events at once. An app handles one request at a time, and an object waiting for another refuses new calls, so a
-  cycle of calls fails instead of deadlocking.
-- `waitUntil` work after the answer: the answer waits for it.
 - More than one machine.
+- `#private` fields, `Proxy`, `Symbol()`, `WeakRef`, `Intl`, WebAssembly, `node:` modules, and so most npm packages.
+- Outbound `fetch`: IPv6, compressed answers, request bodies over 8 MiB, a `User-Agent` of your own.
+- Inbound: TLS and HTTP/2. Put a proxy in front.
+- RPC with functions, stubs or streams as arguments.
+- `crypto.subtle`: AES-CBC, 192-bit keys, ECDH, signing with RSA.
+- R2's checksums; an `etag` is random, not the MD5 of the object.
 
 ## License
 
-[Apache-2.0](LICENSE). The build fetches PsychoScript (MIT) and Blood packages under their own licenses.
+[Apache-2.0](LICENSE). The build fetches PsychoScript (MIT) and Blood packages under their own licenses, and changes
+PsychoScript with [these patches](patches).

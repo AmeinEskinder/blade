@@ -11,6 +11,7 @@ priv const MAX_WAITING: u64 = 256
 priv const MAX_UPLOAD: u64 = 8_388_608
 
 /// What the receiver of a response's body has to say about it.
+@derive(Copy)
 pub struct Note { pub id: u64, pub credit: u64, pub cancelled: bool }
 
 /// A request whose body is still coming.

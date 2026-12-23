@@ -30,6 +30,7 @@ priv linear struct Peer {
 }
 
 /// When a process may start again, and how long the one after that has to wait.
+@derive(Copy)
 priv struct Restart { port: u64, at_ms: u64 }
 
 priv linear struct Front {

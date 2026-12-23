@@ -1,5 +1,5 @@
-/// `blade`: Durable Objects for untrusted code. A front process serves HTTP and supervises one
-/// jailed cell process, which runs PsychoScript programs over one SQLite file per object.
+/// `blade`: Durable Objects for untrusted code. A front process serves HTTP and supervises jailed
+/// cell processes, which run PsychoScript programs over one SQLite file per object.
 Package {
     name: "blade"
     src: "src"

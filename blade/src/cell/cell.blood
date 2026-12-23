@@ -687,7 +687,7 @@ priv fn open_alarms(data: str, partition: u64, mut alarms: Map<str, i64>) -> bsq
 }
 
 /// The `blade cell` process: shard `shard` of `cells`, over the socket `front` made for it.
-pub fn cell_main(link_path: str, dir: str, data: str, shard: u64, cells: u64) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix } fails { AppError, std.sys.IoError } {
+pub fn cell_main(link_path: str, dir: str, data: str, shard: u64, cells: u64) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix } fails { std.sys.IoError } {
     let link = std.sys.Unix.connect(link_path)?
     send_frame(link, "{\"t\":\"hello\",\"role\":\"cell\",\"shard\":${shard}}", [])
     let done = try run_shard(link, dir, data, shard, cells)

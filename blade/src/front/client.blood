@@ -16,6 +16,7 @@ priv const STALL_MS: u64 = 30_000
 priv const CLOSE_MS: u64 = 2000
 
 /// The rest of the request's body.
+@derive(Copy)
 priv enum Upload {
     Done,
     Sized { left: u64 },
