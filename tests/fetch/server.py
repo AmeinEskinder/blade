@@ -2,7 +2,7 @@
 """What tests/fetch talks to: server.py PORT."""
 import gzip, http.server, socketserver, sys, time, zlib
 
-BOMB = gzip.compress(bytes(100_000_000))
+BOMB = gzip.compress(bytes(10_000_000)) * 10
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
