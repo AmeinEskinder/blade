@@ -1051,7 +1051,7 @@ if (extra.length > 0) {
 // Not `process.exit`, which can lose what is still being written to a pipe. A case that newly agrees
 // is no failure: a few depend on timing.
 if (missing.length > 0) process.exitCode = 1;
-else console.log(`\nall ${listed.length} listed cases agree (${diverged} diverge, ${skipped.length} skipped)`);
+else console.log(`\nall ${listed.filter((name) => inRun.has(name)).length} listed cases agree (${diverged} diverge, ${skipped.length} skipped)`);
 if (skipped.length > 0) {
   console.log(`${skipped.length} case(s) skipped (workerd ${workerdVersion}): ${skipped.join(", ")}`);
 }
