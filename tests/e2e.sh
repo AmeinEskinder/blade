@@ -88,6 +88,10 @@ for app in tests/apps/*/; do
     fi
 done
 
+echo "# sockets"
+fresh tests/apps/sockets
+python3 tests/sockets.py "$port" --hibernate || failed=1
+
 echo "# engine limits and jail"
 fresh tests/apps/engine --cells 2
 get "" >/dev/null

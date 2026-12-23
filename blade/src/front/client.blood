@@ -12,6 +12,8 @@ priv const HEAD_MS: u64 = 10_000
 priv const IDLE_MS_HTTP: u64 = 60_000
 /// How long a client may take to accept output, or to send more of a body.
 priv const STALL_MS: u64 = 30_000
+/// How long a client may take to hang up.
+priv const CLOSE_MS: u64 = 2000
 
 /// The rest of the request's body.
 priv enum Upload {
@@ -30,7 +32,8 @@ priv enum State {
     /// The answer is written.
     Answered,
     Socket { name: str },
-    /// Nothing more to read. Closes once the output is out.
+    /// Served. What the client still sends is dropped until it hangs up: closing a socket with
+    /// unread bytes would reset it, and take the last output with it.
     Closing,
 }
 
@@ -72,14 +75,18 @@ pub fn Client.new(now_ms: u64) -> Client {
 
 /// Whether to read more from the socket.
 pub fn Client.wants_input(c: Client) -> bool {
-    if c.input.len() >= MAX_INPUT || c.state is .Closing { return false }
+    if c.input.len() >= MAX_INPUT { return false }
     // A body nobody reads yet stays in the kernel, and its sender waits.
     c.upload is .Done || c.credit != .Some(0)
 }
 
 pub fn Client.is_socket(c: Client) -> bool { c.state is .Socket { .. } }
 
-/// Whether the connection has served its purpose.
+/// Whether what the client sends now is what `deadline` waits for: not a slow head, nor bytes
+/// after the end.
+pub fn Client.expects_more(c: Client) -> bool { !(c.state is .Head) && !(c.state is .Closing) }
+
+/// Whether there is nothing more to say.
 pub fn Client.is_finished(c: Client) -> bool { c.state is .Closing && c.output.is_empty() }
 
 /// When to give up on the client, if it owes something.
@@ -88,7 +95,8 @@ pub fn Client.deadline(c: Client) -> Option<u64> {
     match c.state {
         .Head => .Some(c.active_ms + if c.input.is_empty() { IDLE_MS_HTTP } else { HEAD_MS }),
         .Asked | .Streaming { .. } | .Answered => if c.upload is .Done || c.credit == .Some(0) { .None } else { .Some(c.active_ms + STALL_MS) },
-        .Socket { .. } | .Closing => .None,
+        .Socket { .. } => .None,
+        .Closing => .Some(c.active_ms + CLOSE_MS),
     }
 }
 
@@ -131,7 +139,10 @@ pub fn Client.advance(mut c: Client, now: http.Now) {
                 c.read_message()
                 if c.input.len() == before { return }
             },
-            .Closing => return,
+            .Closing => {
+                c.input.clear()
+                return
+            },
         }
     }
 }
