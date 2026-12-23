@@ -78,7 +78,8 @@ npm install -D esbuild
 ```
 
 Hono, Zod, Drizzle ORM and itty-router run as they come and are part of the tests. A package that needs `node:` modules
-does not. `BLADE_ESBUILD` names an esbuild that is somewhere else. It runs outside the jails, with your rights.
+does not. `BLADE_ESBUILD` names an esbuild that is somewhere else. It runs in a jail of its own: it can only read the
+project, which is the directory with the lock file, and has no network.
 
 esbuild is not required. Any bundler will do that makes one ES module, for example
 [rolldown](https://rolldown.rs) with `transform: { target: "es2021" }` and `cloudflare:*` as external. Point `main` at

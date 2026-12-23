@@ -143,7 +143,7 @@ priv fn fleet_jail(o: Options) -> Jailed {
 }
 
 /// Fails with what is missing on this machine.
-priv fn check_tools() needs { std.sys.Fs } fails { StartError } {
+pub fn check_tools() needs { std.sys.Fs } fails { StartError } {
     for tool in ["/usr/bin/bwrap", "/usr/bin/prlimit"] {
         if !(std.sys.Fs.exists(tool) ?? false) { fail StartError { message: "blade needs bwrap (bubblewrap) and prlimit (util-linux) in /usr/bin" } }
     }

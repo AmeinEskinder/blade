@@ -13,54 +13,105 @@ priv const NODE_MODULES: [str; 40] = [
     "sys", "timers", "tls", "tty", "url", "util", "v8", "vm", "worker_threads", "zlib",
 ]
 
-/// The esbuild to use: the one `BLADE_ESBUILD` names, or that of the app. One that is only
-/// somewhere on the machine is left alone, so that an app runs the same everywhere.
-priv fn find_esbuild(app: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("BLADE_ESBUILD") is .Some(path) { return .Some(path) }
+/// Files that a package manager leaves where the project begins.
+priv const LOCK_FILES: [str; 5] = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"]
+
+/// The esbuild to run, and the directory that holds all it may read.
+priv struct Bundler { esbuild: str, project: str }
+
+/// `dir` and the directories around it, the innermost first.
+priv fn upwards(dir: str) -> Vec<str> {
+    let out: Vec<str> = [dir.clone()]
+    loop {
+        let last = out[out.len() - 1].clone()
+        let parent = std.path.parent(last) ?? return out
+        if parent == last { return out }
+        out.push(parent.clone())
+    }
+}
+
+/// The program in the package `esbuild`, which npm has beside that package and pnpm only beside its
+/// real place. What is in `.bin` may be a script that needs Node.
+priv fn esbuild_in(dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let arch = if std.os.host_arch() is .Some(.Aarch64) { "arm64" } else { "x64" }
-    let dir = app.clone()
-    while true {
-        // The program itself first: what is in `.bin` may be a script that needs Node.
-        for path in ["${dir}/node_modules/@esbuild/linux-${arch}/bin/esbuild", "${dir}/node_modules/.bin/esbuild"] {
-            if std.sys.Fs.exists(path) ?? false { return .Some(path.clone()) }
-        }
-        let parent = std.path.parent(dir) ?? return .None
-        if parent == dir { return .None }
-        dir = parent.clone()
+    let packages: Vec<str> = ["${dir}/node_modules"]
+    if (try std.sys.Fs.resolve("${dir}/node_modules/esbuild")) is .Ok(real) { packages.push(std.path.parent(real) ?? "/") }
+    for place in packages {
+        let path = "${place}/@esbuild/linux-${arch}/bin/esbuild"
+        if std.sys.Fs.exists(path) ?? false { return .Some(path) }
     }
     .None
 }
 
-/// workerd's options, but with syntax that PsychoScript lacks written in older words.
-priv fn esbuild_command(esbuild: str, app: str, main: str, out: str) -> std.sys.Command {
-    let argv: Vec<str> = [
-        esbuild.clone(), main.clone(), "--bundle", "--format=esm", "--platform=browser", "--target=es2024", "--conditions=workerd,worker,browser",
+/// The esbuild that `BLADE_ESBUILD` names, or that of the app. One that is only somewhere on the
+/// machine is left alone, so that an app runs the same everywhere.
+priv fn find_bundler(app: str) -> Option<Bundler> needs { std.sys.Env, std.sys.Fs } fails { config.AppError } {
+    let named = std.sys.Env.var("BLADE_ESBUILD")
+    let esbuild = named.clone()
+    let project = app.clone()
+    for dir in upwards(app) {
+        if esbuild is .Some(_) { break }
+        esbuild = esbuild_in(dir)
+        project = dir.clone()
+    }
+    let .Some(found) = esbuild else { return .None }
+    if !(std.sys.Fs.exists(found) ?? false) { fail config.AppError { message: "BLADE_ESBUILD names ${found}, which is not there" } }
+    // In a workspace the packages of the app are beside it.
+    for dir in upwards(app) {
+        if LOCK_FILES.any(|name: str| -> bool { std.sys.Fs.exists("${dir}/${name}") ?? false }) {
+            if dir.len() < project.len() || named is .Some(_) { project = dir.clone() }
+            break
+        }
+    }
+    .Some(Bundler { esbuild: found, project })
+}
+
+/// Wrangler's options, but with syntax that PsychoScript lacks written in older words. The result
+/// goes to standard output.
+priv fn esbuild_options(main: str) -> Vec<str> {
+    let options: Vec<str> = [
+        main.clone(), "--bundle", "--format=esm", "--platform=browser", "--target=es2024", "--conditions=workerd,worker,browser",
         "--supported:class-private-accessor=false", "--supported:class-private-brand-check=false", "--supported:class-private-field=false",
         "--supported:class-private-method=false", "--supported:class-private-static-accessor=false", "--supported:class-private-static-field=false",
         "--supported:class-private-static-method=false", "--supported:class-static-blocks=false",
         "--log-level=warning", "--color=false", "--loader:.txt=text", "--loader:.html=text", "--loader:.sql=text", "--loader:.bin=binary",
-        "--external:node:*", "--external:cloudflare:*", "--outfile=${out}",
+        "--loader:.css=empty", "--external:node:*", "--external:cloudflare:*",
     ]
-    for name in NODE_MODULES { argv.append_move(["--external:${name}", "--external:${name}/*"]) }
+    for name in NODE_MODULES { options.append_move(["--external:${name}", "--external:${name}/*"]) }
+    options
+}
+
+/// esbuild and the packages it reads come from the app, and run before any jail of `front` does. So
+/// they get one of their own: the project to read without what is in `hidden`, nothing to write to,
+/// no network, and none of the environment, where the bucket's credentials are.
+priv fn jailed(b: Bundler, app: str, hidden: [str], main: str) -> std.sys.Command {
+    let argv: Vec<str> = [
+        "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL",
+        "--ro-bind", b.project.clone(), b.project.clone(), "--ro-bind", b.esbuild.clone(), "/esbuild",
+    ]
+    for dir in hidden { argv.append_move(["--tmpfs", "${app}/${dir}"]) }
+    argv.append_move(["--remount-ro", "/", "--chdir", app.clone(), "--", "/esbuild"])
+    argv.append_move(esbuild_options(main))
     let command = std.sys.argv_command(argv)
-    command.cwd = app.clone()
+    command.stdout = .Capture
     command.timeout_ns = MAX_BUNDLE_NS
     command
 }
 
 /// Bundles the app in `app` into `out`, and answers whether it did. `out` is then an app of its own:
 /// one file, and the config. Without an esbuild, or with `no_bundle`, the app runs as it is.
-priv fn bundle(app: str, out: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, std.sys.IoError } {
+priv fn bundle(app: str, hidden: [str], out: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, std.sys.IoError } {
     let options = config.read_file(app)?
     if options.get_view("no_bundle") is .Some(v) && v.as_bool() == .Some(true) { return false }
-    let esbuild = find_esbuild(app) ?? return false
-    std.sys.Fs.make_dir_all(out)?
-    let said = try { std.sys.Process.run(esbuild_command(esbuild, app, config.main_of(options), "${out}/worker.js"))?.stderr } catch {
+    let bundler = find_bundler(app)? ?? return false
+    let made = try { std.sys.Process.run(jailed(bundler, app, hidden, config.main_of(options)))? } catch {
         std.sys.Nonzero { output } => fail config.AppError { message: "esbuild cannot bundle the app\n${std.text.from_utf8_lossy(output.stderr).trim()}" }
-        std.sys.IoError { .. } => fail config.AppError { message: "Cannot run ${esbuild}" }
+        std.sys.IoError { .. } => fail config.AppError { message: "Cannot run ${bundler.esbuild}" }
     }
-    let warnings = std.text.from_utf8_lossy(said).trim()
+    let warnings = std.text.from_utf8_lossy(made.stderr).trim()
     if !warnings.is_empty() { std.sys.Stdio.eprintln("[blade] ${warnings}") }
+    std.sys.Fs.make_dir_all(out)?
+    std.sys.Fs.write("${out}/worker.js", std.bytes.of_str(made.stdout))?
     std.sys.Fs.write("${out}/wrangler.json", std.bytes.of_str(config.with_main(options, "worker.js").encode()))?
     true
 }

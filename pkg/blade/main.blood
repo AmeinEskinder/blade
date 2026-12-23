@@ -67,7 +67,8 @@ priv fn run(args: Vec<str>) -> u8 needs { front.FrontServices, std.sys.Dns, std.
     let data = std.sys.Fs.resolve(o.data)?
     let hidden = front.data_in_app(app, data)?
     let bundled = std.path.join(data, ".bundle")
-    if bundle(app, bundled)? {
+    front.check_tools()?
+    if bundle(app, hidden, bundled)? {
         app = bundled
         hidden = []
     }

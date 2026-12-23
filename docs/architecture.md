@@ -38,7 +38,8 @@ nothing in JavaScript is a security boundary.
 ## Objects and shards
 
 An object is a class and a 64-digit hex id. The id's first digit is its **partition** (0 to 15), and
-partition modulo the number of cells is the cell that owns it, with a bucket as without one. One
+partition modulo the number of cells is the cell that owns it, with a bucket as without one. The cell
+holds a lock on `DATA/part-X/lock` while it lives, so a second `blade` cannot start on the same data. One
 process owns an object at a time, so its file has one writer. On disk an object is
 `DATA/part-X/CLASS/ID.sqlite`, or with a bucket `DATA/part-X/CLASS/ID.EPOCH.sqlite` with its `LTX`
 changes beside it, where `X` is the partition's hex digit. The alarm index is
@@ -73,8 +74,9 @@ the VM that ran it, which costs about a millisecond. So the top level cannot do 
 its result is everyone's. The compiled program is not copied: a cell runs one VM at a time and lends it the program for
 that turn.
 
-If the app has esbuild, `blade serve` bundles it into `DATA/.bundle` first and the cells run that. This is outside the
-jails, as the app's own esbuild is a program the app's owner chose, and its input is the app's files.
+If the app has esbuild, `blade serve` bundles it into `DATA/.bundle` first and the cells run that. esbuild is a program
+that came with the app, so it has a jail too: the project read-only and without the data, no network, and an empty
+environment. It writes the bundle to a pipe, and `blade` to the file, so it cannot leave a link for `blade` to follow.
 
 ## Hibernation
 

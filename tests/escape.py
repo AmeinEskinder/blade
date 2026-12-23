@@ -3,7 +3,7 @@
 
 blade runs with a `bwrap` that only writes down how it was called and the filter it got. Then the real
 one makes the same jails around tests/escape.c instead of blade."""
-import os, shutil, signal, socket, subprocess, sys, tempfile, time
+import os, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLADE = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else f"{ROOT}/bin/blade")
@@ -119,4 +119,35 @@ for role, args in jails().items():
     killed = {n for n, r in ended.items() if r.returncode == KILLED}
     unfiltered = {n for n in killed if attempt(args, n, False, role).returncode == WORKED}
     check(f"{role}: the filter is what stops {len(killed)} of them", len(killed) >= 18 and killed == unfiltered, f"killed {sorted(killed)}, else worked {sorted(unfiltered)}")
+
+
+def bundler():
+    """What a hostile esbuild can do when blade runs it, and what it can without a jail."""
+    subprocess.run(["clang", "-static", "-O1", "-o", "bundler", f"{ROOT}/tests/bundler.c"], check=True)
+    os.makedirs("project/state")
+    for path, text in {"outside": "x", "project/state/secret": "x", "project/worker.js": "", "project/wrangler.json": '{"main": "worker.js"}'}.items():
+        with open(path, "w") as f: f.write(text)
+    env = {**os.environ, "AWS_SECRET_ACCESS_KEY": "secret", "BLADE_ESBUILD": os.path.abspath("bundler")}
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        with open("project/port", "w") as f: f.write(str(listener.getsockname()[1]))
+        free = subprocess.run([env["BLADE_ESBUILD"]], cwd="project", env=env, capture_output=True, text=True).stdout
+        os.remove("project/written")
+        port = free_port()
+        blade = subprocess.Popen([BLADE, "serve", "project", "--data", "project/state", "--port", str(port)], stderr=subprocess.DEVNULL, env=env)
+        try:
+            for _ in range(200):
+                try:
+                    jailed = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode()
+                    break
+                except OSError: time.sleep(0.05)
+            else: jailed = "blade did not start"
+        finally:
+            blade.kill()
+            blade.wait()
+    return free.split('"')[1].split(), jailed.split()
+
+
+free, jailed = bundler()
+check("a hostile bundler can do everything without a jail", len(free) == 7, free)
+check("and only read the app in one", jailed == ["app"], jailed)
 raise SystemExit(bad != 0)
