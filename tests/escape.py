@@ -48,15 +48,14 @@ cat > {work.name}/$role.filter
 printf '%s\\0' "$@" > {work.name}/$role.new && mv {work.name}/$role.new {work.name}/$role.args
 """)
     os.chmod("bwrap", 0o755)
-    os.makedirs("data", exist_ok=True)
     # Two cells, so shard 0 owns only the even partitions. The probe in part-1 is another
     # cell's data: reading it must fail in shard 0's jail, and work without one. With a
     # bucket the data directory holds replicas instead, so the fleet jail needs its own probe.
     record(["cell-0", "cell-1", "egress"], ["--allow-fetch", "example.com"], cells=2)
-    write_probe("data/part-1/probe")
+    write_probe("app/state/part-1/probe")
     # The others only start once the fleet process has reached the bucket.
     record(["fleet"], ["--bucket", "s3://none", "--endpoint", "http://127.0.0.1:1", "--advertise", f"127.0.0.1:{free_port()}"])
-    write_probe("data/replicas/part-1/probe")
+    write_probe("app/state/replicas/part-1/probe")
     # What is tested is shard 0's jail. The attempts look the filter up by role.
     shutil.copy("cell-0.filter", "cell.filter")
     files = {"cell": "cell-0", "egress": "egress", "fleet": "fleet"}
@@ -66,8 +65,8 @@ printf '%s\\0' "$@" > {work.name}/$role.new && mv {work.name}/$role.new {work.na
 def record(roles, flags, cells=1):
     """Runs blade until it has started a process for each of `roles`."""
     blade = subprocess.Popen(
-        [BWRAP, "--dev-bind", "/", "/", "--ro-bind", "bwrap", BWRAP, "--die-with-parent", BLADE, "serve", f"{ROOT}/examples/counter",
-         "--port", "0", "--data", "data", "--cells", str(cells), *flags],
+        [BWRAP, "--dev-bind", "/", "/", "--ro-bind", "bwrap", BWRAP, "--die-with-parent", BLADE, "serve", "app",
+         "--port", "0", "--data", "app/state", "--cells", str(cells), *flags],
         stderr=subprocess.DEVNULL, env={**os.environ, "AWS_ACCESS_KEY_ID": "a", "AWS_SECRET_ACCESS_KEY": "b"})
     for _ in range(200):
         if all(os.path.exists(f"{role}.args") for role in roles): break
@@ -99,11 +98,14 @@ def write_probe(path):
 
 
 subprocess.run(["clang", "-static", "-O1", "-o", "escape", f"{ROOT}/tests/escape.c"], check=True)
+# The data is in the app's directory, as it is by default, and so is that of an earlier run.
+shutil.copytree(f"{ROOT}/examples/counter", "app")
+write_probe("app/.blade/part-1/probe")
 names = subprocess.run(["./escape"], check=True, capture_output=True, text=True).stdout.split()
 # The probe exists before the attempts without a jail run. Jails clear the environment, so only
 # those runs see its path.
-write_probe("data/part-1/probe")
-os.environ["BLADE_ESCAPE_PROBE"] = os.path.abspath("data/part-1/probe")
+write_probe("app/state/part-1/probe")
+os.environ["BLADE_ESCAPE_PROBE"] = os.path.abspath("app/state/part-1/probe")
 # Without a jail everything works, or the attempts would prove nothing.
 free = {name for name in names if subprocess.run(["./escape", name], stderr=subprocess.DEVNULL).returncode == WORKED}
 check("every attempt works without a jail", free == set(names), f"these do not: {sorted(set(names) - free)}")

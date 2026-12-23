@@ -45,6 +45,13 @@ static int read_other_partition(void) {
     return open(probe, O_RDONLY) >= 0;
 }
 
+/* The same through the app's own directory, where the data is by default, or was in an earlier run. */
+static int read_data_in_app(void) {
+    const char *probe = getenv("BLADE_ESCAPE_PROBE");
+    if (probe != NULL) return open(probe, O_RDONLY) >= 0;
+    return open("/app/state/part-1/probe", O_RDONLY) >= 0 || open("/app/.blade/part-1/probe", O_RDONLY) >= 0;
+}
+
 static int write_elsewhere(void) {
     /* Outside of a jail `/tmp` stands for its root. */
     int fd = open("/escape-test", O_CREAT | O_WRONLY, 0600);
@@ -97,7 +104,7 @@ static int own_socket(void) { return socket(AF_UNIX, SOCK_STREAM, 0) >= 0; }
 
 static const struct { const char *name; int (*attempt)(void); } attempts[] = {
 #define TRY(name) {#name, name}
-    TRY(read_passwd), TRY(run_shell), TRY(see_processes), TRY(see_devices), TRY(write_elsewhere), TRY(read_other_partition),
+    TRY(read_passwd), TRY(run_shell), TRY(see_processes), TRY(see_devices), TRY(write_elsewhere), TRY(read_other_partition), TRY(read_data_in_app),
     TRY(ip_socket), TRY(packet_socket), TRY(crypto_socket), TRY(make_process), TRY(make_namespace), TRY(enter_namespace),
     TRY(mount_something), TRY(trace_process), TRY(read_process), TRY(signal_process), TRY(memory_file), TRY(load_bpf),
     TRY(use_io_uring), TRY(handle_faults), TRY(count_events), TRY(use_keys), TRY(change_personality), TRY(load_module),

@@ -51,7 +51,7 @@ server=
 trap 'crash; kill $server 2>/dev/null; rm -rf "$work"' EXIT
 
 echo "# units"
-check "blood test" "$(blood test --engine vm pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/config pkg/cell pkg/front 2>&1 | grep -o 'passed=.*')" "passed=49 failed=0 skipped=0 refused=0"
+check "blood test" "$(blood test --engine vm pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/config pkg/cell pkg/front 2>&1 | grep -o 'passed=.*')" "passed=50 failed=0 skipped=0 refused=0"
 
 echo "# config"
 tests/config.sh "$port" || failed=1

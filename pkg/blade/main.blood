@@ -24,7 +24,7 @@ priv fn parse_options(args: [str]) -> Option<front.Options> needs { std.sys.Env 
     if args.len() < 2 || args.len() % 2 != 0 { return .None }
     let o = front.Options {
         app: args[1].clone(), data: std.path.join(args[1], ".blade"), address: std.sys.Ipv4Addr.LOCALHOST, port: 8787,
-        cells: DEFAULT_CELLS, allowed: [], bucket: .None,
+        hidden: [], cells: DEFAULT_CELLS, allowed: [], bucket: .None,
     }
     let b = front.BucketOptions {
         url: "", endpoint: "", zone: std.sys.Env.var("AWS_REGION") ?? "auto", access_key: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "",
@@ -65,14 +65,18 @@ priv fn run(args: Vec<str>) -> u8 needs { front.FrontServices, std.sys.Dns, std.
     std.sys.Fs.make_dir_all(o.data)?
     let app = std.sys.Fs.resolve(o.app)?
     let data = std.sys.Fs.resolve(o.data)?
+    let hidden = front.data_in_app(app, data)?
     let bundled = std.path.join(data, ".bundle")
-    if bundle(app, bundled)? { app = bundled }
+    if bundle(app, bundled)? {
+        app = bundled
+        hidden = []
+    }
     // A directory of its own: the copies there are deleted at every start.
     if o.bucket is .Some(_) {
         data = std.path.join(data, "replicas")
         std.sys.Fs.make_dir_all(data)?
     }
-    front.serve(move front.Options { app, data, ..o })?
+    front.serve(move front.Options { app, data, hidden, ..o })?
     0
 }
 

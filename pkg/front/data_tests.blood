@@ -1,0 +1,10 @@
+namespace front
+
+test "where the data is, seen from the app" {
+    assert path_in("/a/app", "/a/app/.blade") == .Some(".blade")
+    assert path_in("/a/app", "/a/app/var/state") == .Some("var/state")
+    assert path_in("/a/app", "/a/app-data") == .None
+    assert path_in("/a/app", "/a") == .None
+    assert path_in("/a", "/a") == .Some("")
+    assert path_in("/", "/a") == .Some("a")
+}

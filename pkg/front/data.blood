@@ -17,6 +17,24 @@ pub fn prepare_data(data: str, replicated: bool) needs { std.sys.Fs } fails { St
     move_classes(data)?
 }
 
+/// The path of `inner` in the directory `outer`, which is empty if they are the same. Both have no
+/// links, `.` or `..` in them.
+priv fn path_in(outer: str, inner: str) -> Option<str> {
+    if inner == outer { return .Some("") }
+    let start = if outer == "/" { "/" } else { "${outer}/" }
+    if inner.starts_with(start) { .Some(inner[start.len()..inner.len()].clone()) } else { .None }
+}
+
+/// What the app must not see in its own directory: the data, and `.blade` from a run that had its
+/// data there. Fails if the data is all around the app.
+pub fn data_in_app(app: str, data: str) -> Vec<str> needs { std.sys.Fs } fails { StartError } {
+    if path_in(data, app) is .Some(_) { fail StartError { message: "The data directory ${data} contains the app" } }
+    let hidden: Vec<str> = []
+    if path_in(app, data) is .Some(dir) { hidden.push(dir) }
+    if !hidden.contains(".blade") && is_dir("${app}/.blade") { hidden.push(".blade") }
+    hidden
+}
+
 /// Moves the 16 alarm indexes of 0.1.0-beta.1, named by their decimal partition, into the
 /// partition directories. Missing files were never written, or moved already.
 priv fn move_alarms(data: str) needs { std.sys.Fs } fails { StartError } {

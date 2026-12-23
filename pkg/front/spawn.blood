@@ -15,6 +15,8 @@ priv const MAX_START_MS: u64 = 30_000
 pub struct Options {
     app: str
     data: str
+    /// Directories in `app` that are not part of it, from `data_in_app`.
+    hidden: Vec<str>
     /// The IPv4 address and the port to serve HTTP on.
     address: std.sys.Ipv4Addr
     port: u16
@@ -103,9 +105,10 @@ priv fn Jailed.command(j: Jailed, binary: Binary, socket: str) -> std.sys.Comman
 }
 
 /// A cell sees only the partitions it owns: one bind per partition, and nothing else of the data
-/// directory, not even its names.
+/// directory, not even its names. That holds for `/app` too, where the data is by default.
 priv fn cell_jail(o: Options, shard: u64) -> Jailed {
     let binds: Vec<str> = ["--ro-bind", o.app.clone(), "/app"]
+    for dir in o.hidden { binds.append_move(["--tmpfs", "/app/${dir}", "--remount-ro", "/app/${dir}"]) }
     for partition in 0..wire.PARTITIONS {
         if partition % o.cells != shard { continue }
         binds.append_move(["--bind", wire.part_dir(o.data, partition), wire.part_dir("/data", partition)])
