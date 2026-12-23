@@ -74,7 +74,9 @@ inside something the VM can't interrupt. It is killed and replaced; whatever was
 A frame is a `u32` length of the rest, a `u32` length of the head (both big-endian), the head as a JSON object, and the
 payload, which is the rest. A frame is at most 1 MiB + 64 KiB. `wire.blood` has the codec.
 
-`t` in the head is the type. Unknown types and malformed frames close the link.
+`t` in the head is the type. Unknown types and malformed frames close the link. A program can choose much of a head by
+calling the host functions directly, so a cell only guarantees numbers, types and the identity in `ws` names; `front`
+refuses any other nonsense at the expense of that program alone.
 
 ### Lifecycle
 
@@ -118,8 +120,8 @@ its own numbers.
 | `credit` | body's receiver | `sid`, `bytes` | That many more bytes may be sent |
 | `cancel` | body's receiver | `sid` | Nobody reads the rest; send nothing more, not even `end` |
 
-A stream starts with a credit of 256 KiB. The receiver grants more as it consumes. More than the credit is a protocol
-error.
+A stream starts with a credit of 256 KiB. The receiver grants more as it consumes. A sender that exceeds it has its
+stream broken off.
 
 ### WebSockets
 

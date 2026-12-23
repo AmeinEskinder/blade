@@ -2,8 +2,9 @@
 /// process, or a client's connection. Every port numbers its own requests and streams, so the
 /// switch gives each one that passes a number of its own and translates both ways.
 ///
-/// It does no I/O. Whatever arrives may be hostile: `accept` refuses what no honest port sends,
-/// and drops what is merely late.
+/// It does no I/O. A program can make its cell send any head it likes, so what makes no sense is
+/// refused or dropped at the expense of that program alone, as is what is merely late. Only what
+/// a cell itself guarantees, whatever its programs do, is a `Violation`.
 namespace blade
 
 /// Ports below this are links: the cells, by shard, then the egress process.
@@ -15,6 +16,7 @@ priv const MAX_HELD_FRAMES: u64 = 10_000
 priv const MAX_CREDIT: u64 = 4_294_967_296
 
 pub const STOPPED: str = "The app was stopped and will restart"
+pub const NO_OBJECT: str = "No such Durable Object"
 priv const NO_FETCH: str = "Outbound fetch is disabled; start blade with --allow-fetch HOST"
 
 /// A frame for `port`.
@@ -155,33 +157,32 @@ pub fn Switch.accept(mut s: Switch, port: u64, move f: Frame, now_ms: u64) fails
 // Requests and answers
 // ---------------------------------------------------------------------------
 
-/// The port a request is for. `None` means there is no egress process.
-priv fn Switch.destination(mut s: Switch, f: Frame) -> Option<u64> fails { Violation } {
-    let .Some(to) = f.head.get_view("to") else { fail Violation {} }
+/// The port a request is for, or why it cannot go anywhere.
+priv fn Switch.destination(mut s: Switch, f: Frame) -> Result<u64, str> {
+    let .Some(to) = f.head.get_view("to") else { return .Err(NO_OBJECT) }
     if to.as_str() == .Some("worker") {
         for _ in 0..s.cells {
             s.turn = (s.turn + 1) % s.cells
             if s.links[s.turn].ready { break }
         }
-        return .Some(s.turn)
+        return .Ok(s.turn)
     }
-    if to.as_str() == .Some("net") { return if s.links.len() > s.cells { .Some(s.cells) } else { .None } }
+    if to.as_str() == .Some("net") { return if s.links.len() > s.cells { .Ok(s.cells) } else { .Err(NO_FETCH) } }
     let obj = match to.get_view("obj") { .Some(v) => v.as_str() ?? "", .None => "" }
-    if !valid_object_id(obj) { fail Violation {} }
-    .Some(partition_of(obj) % s.cells)
+    if valid_object_id(obj) { .Ok(partition_of(obj) % s.cells) } else { .Err(NO_OBJECT) }
 }
 
 priv fn Switch.request(mut s: Switch, port: u64, move f: Frame, now_ms: u64) fails { Violation } {
     let .Some(id) = f.number("id") else { fail Violation {} }
-    match s.destination(f)? {
-        .Some(to) => {
+    match s.destination(f) {
+        .Ok(to) => {
             s.last_number += 1
             let number = s.last_number
             s.requests.insert(number, Request { from: port, from_id: id, to })
-            s.pass(port, to, number, move f, now_ms)?
+            s.pass(port, to, number, move f, now_ms)
         },
-        .None => {
-            s.refuse(port, id, "TypeError", NO_FETCH, now_ms)
+        .Err(why) => {
+            s.refuse(port, id, "TypeError", why, now_ms)
             if f.number("body") is .Some(sid) { s.say(port, "{\"t\":\"cancel\",\"sid\":${sid}}", now_ms) }
         },
     }
@@ -200,8 +201,8 @@ priv fn Switch.answer(mut s: Switch, port: u64, move f: Frame, now_ms: u64) fail
     }
     let _ = s.requests.remove(number)
     // On its way through another VM a socket's name is only text.
-    let .Some(name) = ws else { return s.pass(port, r.from, r.from_id, move f, now_ms)? }
-    if r.from < FIRST_CLIENT { return s.pass(port, r.from, r.from_id, move f, now_ms)? }
+    let .Some(name) = ws else { return s.pass(port, r.from, r.from_id, move f, now_ms) }
+    if r.from < FIRST_CLIENT { return s.pass(port, r.from, r.from_id, move f, now_ms) }
     // One name is one connection: a program could return the same one twice.
     let owner: Option<u64> = if s.sockets.contains(name) { .None } else { s.owner(name) }
     let .Some(owner_port) = owner else {
@@ -209,17 +210,18 @@ priv fn Switch.answer(mut s: Switch, port: u64, move f: Frame, now_ms: u64) fail
         return
     }
     s.sockets.insert(name.clone(), r.from)
-    s.pass(port, r.from, r.from_id, move f, now_ms)?
+    s.pass(port, r.from, r.from_id, move f, now_ms)
     s.say(owner_port, "{\"t\":\"ws-open\",\"ws\":${std.json.encode<str>(name)}}", now_ms)
 }
 
 /// Sends a request or an answer on, under the number the receiver knows it by, and starts the
 /// stream it announces.
-priv fn Switch.pass(mut s: Switch, from: u64, to: u64, id: u64, move f: Frame, now_ms: u64) fails { Violation } {
+priv fn Switch.pass(mut s: Switch, from: u64, to: u64, id: u64, move f: Frame, now_ms: u64) {
     let head = renumber(f.head, "id", id)
     if f.number("body") is .Some(sid) {
         let sender = Sender { port: from, sid }
-        if s.senders.contains(sender) { fail Violation {} }
+        // A number that is in use already starts over: its first stream can only have been a mistake.
+        if s.senders.lookup(sender) is .Some(old) && s.streams.lookup(old) is .Some(stream) { s.break_stream(old, stream, now_ms) }
         s.last_number += 1
         s.senders.insert(sender, s.last_number)
         s.streams.insert(s.last_number, Stream { from, from_sid: sid, to, credit: STREAM_CREDIT })
@@ -238,6 +240,13 @@ priv fn Switch.forget_stream(mut s: Switch, number: u64, stream: Stream) {
     let _ = s.senders.remove(Sender { port: stream.from, sid: stream.from_sid })
 }
 
+/// Ends a stream whose sender or reader does not keep to the rules.
+priv fn Switch.break_stream(mut s: Switch, number: u64, stream: Stream, now_ms: u64) {
+    s.forget_stream(number, stream)
+    s.say(stream.to, "{\"t\":\"end\",\"sid\":${number},\"error\":\"The body was cut off\"}", now_ms)
+    s.say(stream.from, "{\"t\":\"cancel\",\"sid\":${stream.from_sid}}", now_ms)
+}
+
 /// A piece or the end of a body, from its sender.
 priv fn Switch.body(mut s: Switch, port: u64, move f: Frame, last: bool, now_ms: u64) fails { Violation } {
     let .Some(sid) = f.number("sid") else { fail Violation {} }
@@ -247,7 +256,7 @@ priv fn Switch.body(mut s: Switch, port: u64, move f: Frame, last: bool, now_ms:
         s.forget_stream(number, stream)
     } else {
         let size = f.payload.len()
-        if size == 0 || size > MAX_PIECE || size > stream.credit { fail Violation {} }
+        if size > stream.credit { return s.break_stream(number, stream, now_ms) }
         s.streams.insert(number, Stream { credit: stream.credit - size, ..stream })
     }
     let head = renumber(f.head, "sid", number)
@@ -264,7 +273,7 @@ priv fn Switch.reader(mut s: Switch, port: u64, move f: Frame, cancel: bool, now
         s.forget_stream(number, stream)
     } else {
         let bytes = f.number("bytes") ?? 0
-        if bytes == 0 || bytes > MAX_CREDIT || stream.credit > MAX_CREDIT { fail Violation {} }
+        if bytes > MAX_CREDIT || stream.credit > MAX_CREDIT { return s.break_stream(number, stream, now_ms) }
         s.streams.insert(number, Stream { credit: stream.credit + bytes, ..stream })
     }
     s.send(stream.from, Frame { head: renumber(f.head, "sid", stream.from_sid), payload: [] }, now_ms)

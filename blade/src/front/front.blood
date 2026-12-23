@@ -22,7 +22,7 @@ priv linear struct Peer {
     port: u64
     fd: std.os.Fd
     client: Client
-    /// What the poller watches it for.
+    /// What the poller watches it for, if anything.
     reads: bool
     writes: bool
 }
@@ -233,16 +233,24 @@ priv fn Front.flush(mut f: Front) needs { std.sys.Net, std.sys.Poll } fails { st
             f.drop_client(f.peers[i].port)
             continue
         }
-        let peer = f.peers[i]
-        let reads = peer.client.wants_input() && !(busy && peer.client.is_socket())
-        let writes = !peer.client.output.is_empty()
-        if reads != peer.reads || writes != peer.writes {
-            std.sys.Poll.modify_fd(mut f.poller, peer.fd.borrow(), std.sys.Token { raw: peer.port }, watch(reads, writes))?
-            f.peers[i].reads = reads
-            f.peers[i].writes = writes
-        }
+        let client = f.peers[i].client
+        let reads = client.wants_input() && !(busy && client.is_socket())
+        let writes = !client.output.is_empty()
+        f.watch_peer(i, reads, writes)?
         i += 1
     }
+}
+
+priv fn Front.watch_peer(mut f: Front, i: u64, reads: bool, writes: bool) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let peer = f.peers[i]
+    if reads == peer.reads && writes == peer.writes { return }
+    let token = std.sys.Token { raw: peer.port }
+    // The poller refuses to watch a socket for nothing.
+    if !reads && !writes { std.sys.Poll.deregister_fd(mut f.poller, peer.fd.borrow())? }
+    else if peer.reads || peer.writes { std.sys.Poll.modify_fd(mut f.poller, peer.fd.borrow(), token, watch(reads, writes))? }
+    else { std.sys.Poll.register_fd(mut f.poller, peer.fd.borrow(), token, watch(reads, writes))? }
+    f.peers[i].reads = reads
+    f.peers[i].writes = writes
 }
 
 /// Everything that depends on the time.

@@ -76,6 +76,7 @@ get alarm >/dev/null; crash; sleep 1.2; start examples/counter --cells 2; sleep 
 check "alarm set before a crash fires after it" "$(get stats)" '{"stored":5,"inMemory":0,"alarms":2}'
 
 for app in tests/apps/*/; do
+    app=${app%/}
     name=$(basename "$app")
     echo "# $name"
     fresh "$app" --allow-fetch localhost
@@ -96,7 +97,7 @@ check "an event that never settles ends" "$(get never)" "Internal error"
 check "memory hog is stopped" "$(get hog)" "Internal error"
 check "slow SQL is stopped" "$(get slowSql)" "Internal error"
 for stuck in $(processes cell); do kill -STOP "$stuck"; done
-check "stuck processes are replaced" "$(get ping; curl -s -m 20 --retry 5 --retry-all-errors -f "localhost:$port/ping")" $'The app was stopped and will restart"pong"'
+check "stuck processes are replaced" "$(get ping; get ping)" $'The app was stopped and will restart\n"pong"'
 head -c 5000000 /dev/urandom >"$work/bytes"
 curl -s -D "$work/head" -H 'x-sent: yes' --data-binary @"$work/bytes" "localhost:$port/echo" -o "$work/back"
 check "5 MB of bytes round trip" "$(cmp "$work/bytes" "$work/back" && echo same)" same

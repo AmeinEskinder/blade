@@ -376,7 +376,7 @@ priv fn Cell.handle_request(mut c: Cell, f: Frame) needs { CellServices } {
     let id = f.number("id") ?? 0
     let opened: Result<u64, str> = match f.head.get_view("to") {
         .Some(to) => if to.is_object() { c.open_object(head_text(to, "cls"), head_text(to, "obj"), head_text(to, "name")) } else { c.open_worker() },
-        .None => .Err("No such object"),
+        .None => .Err(NO_OBJECT),
     }
     match opened {
         .Ok(at) => {
@@ -436,7 +436,7 @@ priv fn Cell.open_worker(mut c: Cell) -> Result<u64, str> needs { CellServices }
 /// else by running its constructor. `Err` says why it cannot be used.
 priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u64, str> needs { CellServices } {
     // Both become part of a path.
-    if !c.app.classes.contains(cls) || !valid_object_id(id) { return .Err("No such Durable Object") }
+    if !c.app.classes.contains(cls) || !valid_object_id(id) { return .Err(NO_OBJECT) }
     for at in 1..c.vms.len() {
         if c.vms[at].obj == id && c.vms[at].cls == cls { return .Ok(at) }
     }
