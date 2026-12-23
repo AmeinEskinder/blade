@@ -153,13 +153,30 @@ with 1012.
 
 ## Source
 
-| File | |
+A package's `caps` list the access to the system (`.Fs`, `.Net` and so on) that it may open for itself, and the compiler
+refuses the rest. Access that a caller passes on is not limited by it, but shows in a function's `needs`.
+
+```mermaid
+flowchart TD
+  blade --> front
+  blade --> cell
+  blade --> egress
+  front --> wire
+  cell --> wire
+  egress --> wire
+  cell --> storage
+  cell --> crypto
+```
+
+| Path | |
 |---|---|
-| `main.blood` | Command line |
-| `wire.blood`, `names.blood` | Frames, and how objects are named in them |
-| `front/` | `front.blood` main loop, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `spawn.blood` jails and links |
-| `cell/` | `cell.blood` main loop and turns, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `store.blood` an object's file, `crypto.blood` the arithmetic of `crypto.subtle` |
-| `egress/` | `egress.blood` the link and the threads, `fetch.blood` one request, `hosts.blood` which hosts and addresses are allowed |
-| `js/` | The runtime every VM starts with, and in `js/system/` the built-in objects. `scripts/js.sh` embeds both in the binary |
-| `patches/` | What PsychoScript needs changed, each with its reason. `scripts/deps.sh` applies them to the pinned source |
+| `pkg/blade` | The binary: its command line, and which process it is |
+| `pkg/wire` | Frames, and the names of objects in them. No capabilities |
+| `pkg/front` | `front.blood` main loop, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `spawn.blood` jails and links |
+| `pkg/cell` | `cell.blood` main loop and turns, `vm.blood` a VM's limits and host functions, `app.blood` loading an app |
+| `pkg/storage` | An object's SQLite file, with its alarm and snapshot |
+| `pkg/crypto` | The arithmetic of `crypto.subtle` |
+| `pkg/egress` | `egress.blood` the link and the threads, `fetch.blood` one request, `hosts.blood` which hosts and addresses are allowed |
+| `js/` | The runtime every VM starts with, and in `js/system/` the built-in objects. `scripts/js.sh` embeds both in `pkg/cell` |
+| `vendor/` | PsychoScript and what it needs. Not in the repository: `scripts/deps.sh` fetches the pinned sources and applies `patches/`, where each patch says why it is needed |
 | `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves |

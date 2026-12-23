@@ -1,15 +1,15 @@
 /// Reads an app: `wrangler.json` and the modules it reaches become the one program its VMs run.
-namespace blade
+namespace cell
 
 /// Changes with anything that changes snapshots: the PsychoScript pin or the host functions. The
 /// runtime in js/ is part of the program itself.
 priv const ENGINE_BUILD: str = "blade 0.2.0, psychoscript 430022e57b26 with patches/"
 
 /// The largest program, runtime included.
-pub const MAX_SOURCE_BYTES: u64 = 4_194_304
+priv const MAX_SOURCE_BYTES: u64 = 4_194_304
 
 /// What the VMs need to start.
-pub struct App {
+priv struct App {
     /// The program of the worker and the app's objects: the runtime, every module and the config.
     source: str
     /// The program of the built-in objects behind the other bindings.
@@ -22,13 +22,13 @@ pub struct App {
 
 priv const QUEUE_CLASS: str = "$$Queue"
 /// The class of the one object behind an app's cron triggers.
-pub const CRON_CLASS: str = "$$Cron"
+priv const CRON_CLASS: str = "$$Cron"
 
 /// Whether `cls` is built in. `is_identifier` keeps the mark out of an app's class names.
-pub fn is_system(cls: str) -> bool { cls.starts_with("$$") }
+priv fn is_system(cls: str) -> bool { cls.starts_with("$$") }
 
 /// Why an app cannot start.
-pub struct AppError { pub message: str }
+priv struct AppError { pub message: str }
 
 priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { AppError } {
     try { std.sys.Fs.read_text(path)? } catch { _ => fail AppError { message: "Cannot read ${path}" } }
@@ -146,7 +146,7 @@ priv fn link_modules(dir: str, main: str) -> str needs { std.sys.Fs } fails { Ap
 }
 
 /// Reads the app in `dir`.
-pub fn load_app(dir: str) -> App needs { std.sys.Fs } fails { AppError } {
+priv fn load_app(dir: str) -> App needs { std.sys.Fs } fails { AppError } {
     let config = try { std.json.Value.parse(read_text(std.path.join(dir, "wrangler.json"))?)? } catch {
         std.json.Bad { .. } => fail AppError { message: "wrangler.json is not valid JSON (comments are not supported)" }
         AppError { message } => fail AppError { message }

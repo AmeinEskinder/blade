@@ -49,6 +49,9 @@ check_app() { # name path
 server=
 trap 'crash; kill $server 2>/dev/null; rm -rf "$work"' EXIT
 
+echo "# units"
+check "blood test" "$(blood test --engine vm pkg/wire pkg/egress 2>&1 | grep -o 'passed=.*')" "passed=4 failed=0 skipped=0 refused=0"
+
 echo "# counter"
 fresh examples/counter
 check "worker answers" "$(get "")" "hello from blade"

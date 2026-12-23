@@ -1,6 +1,6 @@
 /// The front process: one loop that moves bytes between clients and the processes that run the
 /// app, and replaces those that hang or die. It never runs program code.
-namespace blade
+namespace front
 
 priv const MAX_CLIENTS: u64 = 1024
 /// How often to look at clocks: pings, deadlines, restarts.
@@ -28,6 +28,9 @@ priv linear struct Peer {
     /// The client was told that nothing more is coming.
     ended: bool
 }
+
+/// Why nothing can be served.
+pub struct StartError { pub message: str }
 
 /// When a process may start again, and how long the one after that has to wait.
 @derive(Copy)
@@ -66,7 +69,7 @@ priv fn watch(reads: bool, writes: bool) -> std.sys.Interest {
 // Processes
 // ---------------------------------------------------------------------------
 
-priv fn Front.start_process(mut f: Front, port: u64) needs { FrontServices } fails { AppError, std.sys.IoError } {
+priv fn Front.start_process(mut f: Front, port: u64) needs { FrontServices } fails { StartError, std.sys.IoError } {
     let p = Process.start(f.options, port, f.now.ms)?
     let watched = try std.sys.Poll.register_fd(mut f.poller, p.fd.borrow(), std.sys.Token { raw: port }, watch(true, false))
     f.processes.push_linear(move p)
@@ -94,7 +97,7 @@ priv fn Front.stop_process(mut f: Front, port: u64, why: str) needs { FrontServi
 priv fn Front.process_name(f: Front, port: u64) -> str { if port < f.options.cells { "cell ${port}" } else { "egress" } }
 
 /// Handles a process's socket becoming readable.
-priv fn Front.read_process(mut f: Front, port: u64) needs { FrontServices } fails { AppError } {
+priv fn Front.read_process(mut f: Front, port: u64) needs { FrontServices } fails { StartError } {
     let .Some(i) = f.place_of_process(port) else { return }
     if !f.processes[i].connected {
         let joined = try {
@@ -106,7 +109,7 @@ priv fn Front.read_process(mut f: Front, port: u64) needs { FrontServices } fail
     }
     match f.processes[i].read(f.now.ms) {
         .Broken => {
-            if !f.serving && !f.processes[i].ready { fail AppError { message: "The app did not start" } }
+            if !f.serving && !f.processes[i].ready { fail StartError { message: "The app did not start" } }
             f.stop_process(port, "ended")
         },
         .Frames { frames } => {
@@ -116,7 +119,7 @@ priv fn Front.read_process(mut f: Front, port: u64) needs { FrontServices } fail
 }
 
 /// Handles one frame of process `i`. `false` means the process is gone now.
-priv fn Front.take_from_process(mut f: Front, i: u64, port: u64, frame: Frame) -> bool needs { FrontServices } fails { AppError } {
+priv fn Front.take_from_process(mut f: Front, i: u64, port: u64, frame: wire.Frame) -> bool needs { FrontServices } fails { StartError } {
     let t = frame.text("t") ?? ""
     if t == "pong" { return true }
     if t == "ready" || (t == "hello" && port == f.options.cells) {
@@ -127,7 +130,7 @@ priv fn Front.take_from_process(mut f: Front, i: u64, port: u64, frame: Frame) -
     if t == "hello" { return true }
     if t == "failed" {
         let message = frame.text("message") ?? ""
-        if !f.serving { fail AppError { message } }
+        if !f.serving { fail StartError { message } }
         f.stop_process(port, "could not load the app: ${message}")
         return false
     }
@@ -210,7 +213,7 @@ priv fn Front.deliver(mut f: Front) {
                 f.route_from_client(i)
             }
         } else if f.place_of_process(routed.port) is .Some(i) {
-            push_frame(mut f.processes[i].output, routed.frame.head.encode(), routed.frame.payload)
+            wire.push(mut f.processes[i].output, routed.frame.head.encode(), routed.frame.payload)
         }
     }
 }
@@ -256,15 +259,15 @@ priv fn Front.watch_peer(mut f: Front, i: u64, reads: bool, writes: bool) needs 
 }
 
 /// Everything that depends on the time.
-priv fn Front.tick(mut f: Front) needs { FrontServices } fails { AppError, std.sys.IoError } {
+priv fn Front.tick(mut f: Front) needs { FrontServices } fails { StartError, std.sys.IoError } {
     let ping = f.now.ms >= f.pinged_ms + PING_MS
     if ping { f.pinged_ms = f.now.ms }
     let stuck: Vec<u64> = []
     for i in 0..f.processes.len() {
-        if ping && f.processes[i].ready { push_frame(mut f.processes[i].output, "{\"t\":\"ping\"}", []) }
+        if ping && f.processes[i].ready { wire.push(mut f.processes[i].output, "{\"t\":\"ping\"}", []) }
         if f.processes[i].is_stuck(f.now.ms) { stuck.push(f.processes[i].port) }
     }
-    if !stuck.is_empty() && !f.serving { fail AppError { message: "The app did not start" } }
+    if !stuck.is_empty() && !f.serving { fail StartError { message: "The app did not start" } }
     for port in stuck { f.stop_process(port, "is stuck") }
     for restart in std.mem.replace(mut f.restarts, []) {
         if restart.at_ms > f.now.ms { f.restarts.push(restart.clone()) } else { f.start_process(restart.port)? }
@@ -277,7 +280,7 @@ priv fn Front.tick(mut f: Front) needs { FrontServices } fails { AppError, std.s
     for port in late { f.drop_client(port) }
 }
 
-priv fn Front.run(mut f: Front, listener: std.os.Fd) needs { FrontServices } fails { AppError, std.sys.IoError } {
+priv fn Front.run(mut f: Front, listener: std.os.Fd) needs { FrontServices } fails { StartError, std.sys.IoError } {
     for port in 0..f.backoff_ms.len() { f.start_process(port)? }
     let events: Vec<std.sys.PollEvent> = []
     while true {
@@ -308,7 +311,7 @@ priv fn Front.all_ready(f: Front) -> bool {
 }
 
 /// Serves `o.app` on 127.0.0.1. It only returns by failing.
-pub fn serve(move o: Options) needs { FrontServices } fails { AppError, std.sys.IoError } requires o.cells > 0 && o.cells <= PARTITIONS {
+pub fn serve(move o: Options) needs { FrontServices } fails { StartError, std.sys.IoError } requires o.cells > 0 && o.cells <= wire.PARTITIONS {
     check_tools()?
     let egress = !o.allowed.is_empty()
     let count = if egress { o.cells + 1 } else { o.cells }
@@ -328,7 +331,7 @@ pub fn serve(move o: Options) needs { FrontServices } fails { AppError, std.sys.
         f.run(listener)?
         ""
     } catch {
-        AppError { message } => message,
+        StartError { message } => message,
         std.sys.IoError { path, .. } => "I/O error ${path}",
     }
     let Front { processes, peers, poller, .. } = move f
@@ -338,5 +341,5 @@ pub fn serve(move o: Options) needs { FrontServices } fails { AppError, std.sys.
         std.sys.Net.close_quiet(move fd)
     }
     std.sys.Poll.close(mut poller)?
-    fail AppError { message: failure }
+    fail StartError { message: failure }
 }

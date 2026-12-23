@@ -1,0 +1,8 @@
+/// `storage`: the SQLite file of one object, with its alarm and its snapshot.
+Package {
+    name: "storage"
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    caps: [.Clock, .Fs, .Stdio]
+}

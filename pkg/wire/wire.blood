@@ -1,5 +1,5 @@
 /// Frames, the only thing the processes exchange: `docs/architecture.md` has their meaning.
-namespace blade
+namespace wire
 
 /// The largest payload: one WebSocket message.
 pub const MAX_PAYLOAD: u64 = 1_048_576
@@ -23,15 +23,22 @@ pub struct Frame {
 pub struct BadFrame {}
 
 /// Appends a frame to `out`. `head` is a JSON object.
-pub fn push_frame(mut out: std.bytes.Bytes, head: str, payload: [u8]) requires head.len() <= MAX_HEAD && payload.len() <= MAX_PAYLOAD {
+pub fn push(mut out: std.bytes.Bytes, head: str, payload: [u8]) requires head.len() <= MAX_HEAD && payload.len() <= MAX_PAYLOAD {
     out.push_u32_be((4 + head.len() + payload.len()).to_u32())
     out.push_u32_be(head.len().to_u32())
     out.push_str(head)
     out.push_bytes(payload)
 }
 
+/// One frame by itself.
+pub fn encode(head: str, payload: [u8]) -> std.bytes.Bytes requires head.len() <= MAX_HEAD && payload.len() <= MAX_PAYLOAD {
+    let out = std.bytes.Bytes.new()
+    push(mut out, head, payload)
+    out
+}
+
 /// Takes the first frame off `input`, or returns `None` when it is not all there yet.
-pub fn next_frame(mut input: std.bytes.Bytes) -> Option<Frame> fails { BadFrame } {
+pub fn next(mut input: std.bytes.Bytes) -> Option<Frame> fails { BadFrame } {
     if input.len() < LENGTHS { return .None }
     let reader = std.bytes.Reader.new(input)
     let rest: u64 = (reader.u32_be() ?? 0).to_u64()

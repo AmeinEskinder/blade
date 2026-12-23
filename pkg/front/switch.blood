@@ -5,26 +5,25 @@
 /// It does no I/O. A program can make its cell send any head it likes, so what makes no sense is
 /// refused or dropped at the expense of that program alone, as is what is merely late. Only what
 /// a cell itself guarantees, whatever its programs do, is a `Violation`.
-namespace blade
+namespace front
 
 /// Ports below this are links: the cells, by shard, then the egress process.
-pub const FIRST_CLIENT: u64 = 1000
+priv const FIRST_CLIENT: u64 = 1000
 /// How long frames wait for a cell that is starting.
 priv const MAX_HELD_MS: u64 = 5000
 priv const MAX_HELD_FRAMES: u64 = 10_000
 /// More credit than any reader has a use for.
 priv const MAX_CREDIT: u64 = 4_294_967_296
 
-pub const STOPPED: str = "The app was stopped and will restart"
-pub const NO_OBJECT: str = "No such Durable Object"
+priv const STOPPED: str = "The app was stopped and will restart"
 priv const NO_FETCH: str = "Outbound fetch is disabled; start blade with --allow-fetch HOST"
 
 /// A frame for `port`.
-pub struct Routed { port: u64, frame: Frame }
+priv struct Routed { port: u64, frame: wire.Frame }
 
 /// A port that broke the protocol and has to be closed.
 @derive(Copy)
-pub struct Violation {}
+priv struct Violation {}
 
 /// `from` waits for `to` to answer.
 @derive(Copy)
@@ -41,7 +40,7 @@ priv struct Sender { port: u64, sid: u64 }
 priv struct Link {
     ready: bool
     /// Frames from before it was ready, and since when.
-    held: std.VecDeque<Frame>
+    held: std.VecDeque<wire.Frame>
     held_since: u64
 }
 
@@ -62,16 +61,16 @@ pub struct Switch {
     out: std.VecDeque<Routed>
 }
 
-pub fn Switch.new(cells: u64, egress: bool) -> Switch requires cells > 0 && cells <= PARTITIONS {
+pub fn Switch.new(cells: u64, egress: bool) -> Switch requires cells > 0 && cells <= wire.PARTITIONS {
     let count = if egress { cells + 1 } else { cells }
     Switch {
-        links: [Link { ready: false, held: std.VecDeque.new<Frame>(), held_since: 0 } for _ in 0..count], cells, turn: 0, last_number: 0,
+        links: [Link { ready: false, held: std.VecDeque.new<wire.Frame>(), held_since: 0 } for _ in 0..count], cells, turn: 0, last_number: 0,
         requests: Map.new<u64, Request>(), streams: Map.new<u64, Stream>(), senders: Map.new<Sender, u64>(),
         sockets: Map.new<str, u64>(), out: std.VecDeque.new<Routed>(),
     }
 }
 
-priv fn Switch.send(mut s: Switch, port: u64, move frame: Frame, now_ms: u64) {
+priv fn Switch.send(mut s: Switch, port: u64, move frame: wire.Frame, now_ms: u64) {
     if port < s.links.len() && !s.links[port].ready {
         if s.links[port].held.is_empty() { s.links[port].held_since = now_ms }
         s.links[port].held.push_back(move frame)
@@ -84,7 +83,7 @@ priv fn Switch.send(mut s: Switch, port: u64, move frame: Frame, now_ms: u64) {
 priv fn Switch.say(mut s: Switch, port: u64, head: str, now_ms: u64) {
     // Every caller writes valid JSON.
     let value = std.json.Value.parse(head) ?? return
-    s.send(port, Frame { head: value, payload: [] }, now_ms)
+    s.send(port, wire.Frame { head: value, payload: [] }, now_ms)
 }
 
 priv fn Switch.refuse(mut s: Switch, port: u64, id: u64, name: str, why: str, now_ms: u64) {
@@ -143,7 +142,7 @@ priv fn Switch.close_socket(mut s: Switch, port: u64, ws: str, code: u64, reason
 }
 
 /// Takes one frame `port` sent. What it causes is in `out` afterwards.
-pub fn Switch.accept(mut s: Switch, port: u64, move f: Frame, now_ms: u64) fails { Violation } {
+pub fn Switch.accept(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) fails { Violation } {
     let t = f.text("t") ?? ""
     if t == "req" { s.request(port, move f, now_ms)? }
     else if t == "res" { s.answer(port, move f, now_ms)? }
@@ -158,8 +157,8 @@ pub fn Switch.accept(mut s: Switch, port: u64, move f: Frame, now_ms: u64) fails
 // ---------------------------------------------------------------------------
 
 /// The port a request is for, or why it cannot go anywhere.
-priv fn Switch.destination(mut s: Switch, f: Frame) -> Result<u64, str> {
-    let .Some(to) = f.head.get_view("to") else { return .Err(NO_OBJECT) }
+priv fn Switch.destination(mut s: Switch, f: wire.Frame) -> Result<u64, str> {
+    let .Some(to) = f.head.get_view("to") else { return .Err(wire.NO_OBJECT) }
     if to.as_str() == .Some("worker") {
         for _ in 0..s.cells {
             s.turn = (s.turn + 1) % s.cells
@@ -169,10 +168,10 @@ priv fn Switch.destination(mut s: Switch, f: Frame) -> Result<u64, str> {
     }
     if to.as_str() == .Some("net") { return if s.links.len() > s.cells { .Ok(s.cells) } else { .Err(NO_FETCH) } }
     let obj = match to.get_view("obj") { .Some(v) => v.as_str() ?? "", .None => "" }
-    if valid_object_id(obj) { .Ok(partition_of(obj) % s.cells) } else { .Err(NO_OBJECT) }
+    if wire.valid_object_id(obj) { .Ok(wire.partition_of(obj) % s.cells) } else { .Err(wire.NO_OBJECT) }
 }
 
-priv fn Switch.request(mut s: Switch, port: u64, move f: Frame, now_ms: u64) fails { Violation } {
+priv fn Switch.request(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) fails { Violation } {
     let .Some(id) = f.number("id") else { fail Violation {} }
     match s.destination(f) {
         .Ok(to) => {
@@ -188,7 +187,7 @@ priv fn Switch.request(mut s: Switch, port: u64, move f: Frame, now_ms: u64) fai
     }
 }
 
-priv fn Switch.answer(mut s: Switch, port: u64, move f: Frame, now_ms: u64) fails { Violation } {
+priv fn Switch.answer(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) fails { Violation } {
     let .Some(number) = f.number("id") else { fail Violation {} }
     let ws = f.text("ws")
     let request = s.requests.lookup(number)
@@ -216,19 +215,19 @@ priv fn Switch.answer(mut s: Switch, port: u64, move f: Frame, now_ms: u64) fail
 
 /// Sends a request or an answer on, under the number the receiver knows it by, and starts the
 /// stream it announces.
-priv fn Switch.pass(mut s: Switch, from: u64, to: u64, id: u64, move f: Frame, now_ms: u64) {
-    let head = renumber(f.head, "id", id)
+priv fn Switch.pass(mut s: Switch, from: u64, to: u64, id: u64, move f: wire.Frame, now_ms: u64) {
+    let head = wire.renumber(f.head, "id", id)
     if f.number("body") is .Some(sid) {
         let sender = Sender { port: from, sid }
         // A number that is in use already starts over: its first stream can only have been a mistake.
         if s.senders.lookup(sender) is .Some(old) && s.streams.lookup(old) is .Some(stream) { s.break_stream(old, stream, now_ms) }
         s.last_number += 1
         s.senders.insert(sender, s.last_number)
-        s.streams.insert(s.last_number, Stream { from, from_sid: sid, to, credit: STREAM_CREDIT })
-        head = renumber(head, "body", s.last_number)
+        s.streams.insert(s.last_number, Stream { from, from_sid: sid, to, credit: wire.STREAM_CREDIT })
+        head = wire.renumber(head, "body", s.last_number)
     }
     let payload: Vec<u8> = f.payload
-    s.send(to, Frame { head, payload }, now_ms)
+    s.send(to, wire.Frame { head, payload }, now_ms)
 }
 
 // ---------------------------------------------------------------------------
@@ -248,7 +247,7 @@ priv fn Switch.break_stream(mut s: Switch, number: u64, stream: Stream, now_ms: 
 }
 
 /// A piece or the end of a body, from its sender.
-priv fn Switch.body(mut s: Switch, port: u64, move f: Frame, last: bool, now_ms: u64) fails { Violation } {
+priv fn Switch.body(mut s: Switch, port: u64, move f: wire.Frame, last: bool, now_ms: u64) fails { Violation } {
     let .Some(sid) = f.number("sid") else { fail Violation {} }
     let .Some(number) = s.senders.lookup(Sender { port, sid }) else { return }
     let .Some(stream) = s.streams.lookup(number) else { return }
@@ -259,13 +258,13 @@ priv fn Switch.body(mut s: Switch, port: u64, move f: Frame, last: bool, now_ms:
         if size > stream.credit { return s.break_stream(number, stream, now_ms) }
         s.streams.insert(number, Stream { credit: stream.credit - size, ..stream })
     }
-    let head = renumber(f.head, "sid", number)
+    let head = wire.renumber(f.head, "sid", number)
     let payload: Vec<u8> = f.payload
-    s.send(stream.to, Frame { head, payload }, now_ms)
+    s.send(stream.to, wire.Frame { head, payload }, now_ms)
 }
 
 /// Credit or a cancel, from a body's receiver.
-priv fn Switch.reader(mut s: Switch, port: u64, move f: Frame, cancel: bool, now_ms: u64) fails { Violation } {
+priv fn Switch.reader(mut s: Switch, port: u64, move f: wire.Frame, cancel: bool, now_ms: u64) fails { Violation } {
     let .Some(number) = f.number("sid") else { fail Violation {} }
     let .Some(stream) = s.streams.lookup(number) else { return }
     if stream.to != port { fail Violation {} }
@@ -276,7 +275,7 @@ priv fn Switch.reader(mut s: Switch, port: u64, move f: Frame, cancel: bool, now
         if bytes > MAX_CREDIT || stream.credit > MAX_CREDIT { return s.break_stream(number, stream, now_ms) }
         s.streams.insert(number, Stream { credit: stream.credit + bytes, ..stream })
     }
-    s.send(stream.from, Frame { head: renumber(f.head, "sid", stream.from_sid), payload: [] }, now_ms)
+    s.send(stream.from, wire.Frame { head: wire.renumber(f.head, "sid", stream.from_sid), payload: [] }, now_ms)
 }
 
 // ---------------------------------------------------------------------------
@@ -287,15 +286,15 @@ priv fn Switch.reader(mut s: Switch, port: u64, move f: Frame, cancel: bool, now
 priv fn Switch.owner(s: Switch, ws: str) -> Option<u64> {
     let parts = ws.split("/")
     if parts.len() != 3 { return .None }
-    if parts[0] == WORKER_CLASS {
+    if parts[0] == wire.WORKER_CLASS {
         let shard = std.num.parse_u64(parts[1]) ?? s.cells
         return if shard < s.cells { .Some(shard) } else { .None }
     }
-    if valid_object_id(parts[1]) { .Some(partition_of(parts[1]) % s.cells) } else { .None }
+    if wire.valid_object_id(parts[1]) { .Some(wire.partition_of(parts[1]) % s.cells) } else { .None }
 }
 
 /// A message or a close, from either end. One for a socket that is closed already is late.
-priv fn Switch.socket(mut s: Switch, port: u64, move f: Frame, close: bool, now_ms: u64) fails { Violation } {
+priv fn Switch.socket(mut s: Switch, port: u64, move f: wire.Frame, close: bool, now_ms: u64) fails { Violation } {
     let .Some(ws) = f.text("ws") else { fail Violation {} }
     let .Some(client) = s.sockets.lookup(ws) else { return }
     let .Some(owner) = s.owner(ws) else { return }

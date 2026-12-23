@@ -1,6 +1,6 @@
 /// Starts and stops the processes that `front` serves the app with, each in a jail of its own and
 /// at the other end of a socket.
-namespace blade
+namespace front
 
 /// Address space of a cell: twice what as many quiet objects as it may hold take.
 priv const CELL_MEMORY_BYTES: u64 = 2_147_483_648
@@ -43,7 +43,7 @@ pub linear struct Process {
 }
 
 /// What came out of reading from a process.
-pub enum LinkRead { Frames { frames: Vec<Frame> }, Broken }
+priv enum LinkRead { Frames { frames: Vec<wire.Frame> }, Broken }
 
 /// The jail: no other processes in sight, no capabilities, no files but the system's libraries and
 /// those in `binds`. PsychoScript already denies programs all of it; this is what remains if
@@ -75,18 +75,18 @@ priv fn egress_command(o: Options, own: str, socket: str) -> std.sys.Command {
 }
 
 /// Fails with what is missing on this machine.
-pub fn check_tools() needs { std.sys.Fs } fails { AppError } {
+priv fn check_tools() needs { std.sys.Fs } fails { StartError } {
     for tool in ["/usr/bin/bwrap", "/usr/bin/prlimit"] {
-        if !(std.sys.Fs.exists(tool) ?? false) { fail AppError { message: "blade needs bwrap (bubblewrap) and prlimit (util-linux) in /usr/bin" } }
+        if !(std.sys.Fs.exists(tool) ?? false) { fail StartError { message: "blade needs bwrap (bubblewrap) and prlimit (util-linux) in /usr/bin" } }
     }
 }
 
 /// Starts the process for `port`: that shard's cell, or after the last one the egress process.
-pub fn Process.start(o: Options, port: u64, now_ms: u64) -> Process needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Unix } fails { AppError } {
-    let own = try { std.sys.Process.self_path()? } catch { _ => fail AppError { message: "Cannot find the blade binary" } }
+pub fn Process.start(o: Options, port: u64, now_ms: u64) -> Process needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Unix } fails { StartError } {
+    let own = try { std.sys.Process.self_path()? } catch { _ => fail StartError { message: "Cannot find the blade binary" } }
     let socket_dir = make_socket_dir()?
     let socket = "${socket_dir}/link"
-    let fd = try { std.sys.Unix.listen(socket, 1)? } catch { _ => fail AppError { message: "Cannot listen on ${socket}" } }
+    let fd = try { std.sys.Unix.listen(socket, 1)? } catch { _ => fail StartError { message: "Cannot listen on ${socket}" } }
     let command = if port < o.cells { cell_command(o, own, socket, port) } else { egress_command(o, own, socket) }
     // `detached` gives the jail a session of its own, so it has no terminal to type into and one
     // kill of its process group reaches every process in it.
@@ -100,19 +100,19 @@ pub fn Process.start(o: Options, port: u64, now_ms: u64) -> Process needs { std.
         },
         .Err(_) => {
             std.sys.Net.close_quiet(move fd)
-            fail AppError { message: "Cannot start ${command.program}" }
+            fail StartError { message: "Cannot start ${command.program}" }
         },
     }
 }
 
 /// A directory of an unguessable name for one socket. It exists only until its process connects.
-priv fn make_socket_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { AppError } {
+priv fn make_socket_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { StartError } {
     let parent = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
     let made = try {
         let dir = "${parent}/blade-${std.enc.hex_str(std.sys.Random.bytes(16)?)}"
         std.sys.Fs.make_dir_all(dir)?
         dir
-    } catch { _ => fail AppError { message: "Cannot make a directory for sockets in ${parent}" } }
+    } catch { _ => fail StartError { message: "Cannot make a directory for sockets in ${parent}" } }
     made
 }
 
@@ -142,8 +142,8 @@ pub fn Process.read(mut p: Process, now_ms: u64) -> LinkRead needs { std.sys.Net
         .Err(e) => return if e.kind is .WouldBlock { .Frames { frames: [] } } else { .Broken },
     }
     p.heard_ms = now_ms
-    let frames: Vec<Frame> = []
-    let parsed = try { while next_frame(mut p.input)? is .Some(f) { frames.push(move f) } }
+    let frames: Vec<wire.Frame> = []
+    let parsed = try { while wire.next(mut p.input)? is .Some(f) { frames.push(move f) } }
     if parsed.is_err() { .Broken } else { .Frames { frames } }
 }
 

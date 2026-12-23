@@ -3,7 +3,7 @@
 ///
 /// One thread reads the link and puts requests together with their bodies. The others take requests
 /// off a queue, and each works on one at a time.
-namespace blade
+namespace egress
 
 priv const WORKERS: u64 = 64
 priv const MAX_WAITING: u64 = 256
@@ -12,7 +12,7 @@ priv const MAX_UPLOAD: u64 = 8_388_608
 
 /// What the receiver of a response's body has to say about it.
 @derive(Copy)
-pub struct Note { pub id: u64, pub credit: u64, pub cancelled: bool }
+priv struct Note { pub id: u64, pub credit: u64, pub cancelled: bool }
 
 /// A request whose body is still coming.
 priv struct Unsent { fetch: Fetch, pieces: Vec<Vec<u8>>, size: u64 }
@@ -28,6 +28,11 @@ pub struct Egress {
     pub serving: std.sync.Mutex<Map<u64, u64>>
     /// One for each worker.
     pub notes: Vec<std.sync.Channel<Note>>
+}
+
+/// A failure means `front` is gone, which ends `Egress.read_link`.
+priv fn send_frame(link: std.os.Fd, head: str, payload: [u8]) needs { std.sys.Net } {
+    let _ = try std.sys.Net.send(link, wire.encode(head, payload))
 }
 
 pub fn Egress.send(e: Egress, head: str, payload: [u8]) needs { std.sys.Net } {
@@ -49,7 +54,7 @@ priv fn Egress.tell(e: Egress, move note: Note) {
 }
 
 /// Handles a frame. The uploads are by the number of their stream.
-priv fn Egress.receive(e: Egress, f: Frame, mut uploads: Map<u64, Unsent>) needs { std.sys.Net } {
+priv fn Egress.receive(e: Egress, f: wire.Frame, mut uploads: Map<u64, Unsent>) needs { std.sys.Net } {
     let t = f.text("t") ?? ""
     let sid = f.number("sid") ?? 0
     if t == "ping" {
@@ -98,7 +103,7 @@ priv fn Egress.read_link(e: Egress) needs { std.sys.Net, std.sys.Process } {
     loop {
         if (try { std.sys.Net.recv(e.link, mut input)? } catch { _ => 0 }) == 0 { return }
         loop {
-            let frame = try { next_frame(mut input)? } catch { _ => return }
+            let frame = try { wire.next(mut input)? } catch { _ => return }
             let .Some(f) = frame else { break }
             e.receive(f, mut uploads)
         }
@@ -114,7 +119,7 @@ priv fn Egress.work(e: Egress, me: u64) needs { http.HostLookup, std.sys.Clock, 
     }
 }
 
-pub fn egress_main(link_path: str, rules: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.TlsRoots, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn run(link_path: str, rules: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.TlsRoots, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { std.sys.IoError } {
     let link = std.sys.Unix.connect(link_path)?
     send_frame(link, "{\"t\":\"hello\",\"role\":\"egress\"}", [])
     let notes: Vec<std.sync.Channel<Note>> = Vec.new_linear<std.sync.Channel<Note>>()

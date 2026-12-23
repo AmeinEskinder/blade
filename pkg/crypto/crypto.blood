@@ -2,7 +2,7 @@
 /// The message is lent; other bytes come and go as base64. The answer is null when it cannot be
 /// done with these inputs, or a sealed message is not authentic. Whatever the library functions
 /// require is checked first: the program chooses all of it.
-namespace blade
+namespace crypto
 
 /// The most HMACs one derivation may take: well under the time of a turn, and enough for the
 /// 100,000 rounds that `js/subtle.js` allows, for a key of two hashes.
@@ -11,25 +11,24 @@ priv const MAX_ROUNDS: u64 = 200_000
 priv enum Computed { Bytes(Vec<u8>), Is(bool) }
 
 @derive(Copy)
-priv struct CryptoArgs { args: [std.json.Value] }
+priv struct Args { args: [std.json.Value] }
 
-// The first two are the lent message and the operation.
-priv fn CryptoArgs.text(a: CryptoArgs, at: u64) -> str { arg_text(a.args, at + 2) ?? "" }
-priv fn CryptoArgs.number(a: CryptoArgs, at: u64) -> u64 { if at + 2 < a.args.len() { a.args[at + 2].as_u64() ?? 0 } else { 0 } }
-priv fn CryptoArgs.bytes(a: CryptoArgs, at: u64) -> Option<Vec<u8>> {
+priv fn Args.text(a: Args, at: u64) -> str { if at < a.args.len() { a.args[at].as_str() ?? "" } else { "" } }
+priv fn Args.number(a: Args, at: u64) -> u64 { if at < a.args.len() { a.args[at].as_u64() ?? 0 } else { 0 } }
+priv fn Args.bytes(a: Args, at: u64) -> Option<Vec<u8>> {
     try { .Some(std.enc.base64_decode_vec(a.text(at), .Standard)?) } catch { std.Malformed { .. } => .None }
 }
 
 /// Answers one call.
-pub fn crypto_call(args: [std.json.Value], message: [u8]) -> str {
-    match crypto_answer(arg_text(args, 1) ?? "", CryptoArgs { args }, message) {
+pub fn call(operation: str, args: [std.json.Value], message: [u8]) -> str {
+    match answer(operation, Args { args }, message) {
         .Some(.Bytes(b)) => "\"${std.enc.base64_str(b, .Standard)}\"",
         .Some(.Is(yes)) => if yes { "true" } else { "false" },
         .None => "null",
     }
 }
 
-priv fn crypto_answer(operation: str, a: CryptoArgs, message: [u8]) -> Option<Computed> {
+priv fn answer(operation: str, a: Args, message: [u8]) -> Option<Computed> {
     match operation {
         "digest" => .Some(.Bytes(digest(a.text(0), message)?)),
         "hmac" => .Some(.Bytes(hmac(a.text(0), a.bytes(1)?, message)?)),

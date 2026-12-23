@@ -1,0 +1,9 @@
+/// `crypto`: the arithmetic behind `crypto.subtle`. It touches nothing itself: `.Fs` is what `tls`
+/// asks for, to read root certificates.
+Package {
+    name: "crypto"
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    caps: [.Fs]
+}

@@ -1,4 +1,4 @@
-// crypto.subtle. The host does the arithmetic (`blade/src/cell/crypto.blood`); this file knows the
+// crypto.subtle. The host does the arithmetic (`pkg/crypto`); this file knows the
 // key formats, and what a key may be used for.
 
 const _refuse = (name, message) => { throw new DOMException(message, name); };

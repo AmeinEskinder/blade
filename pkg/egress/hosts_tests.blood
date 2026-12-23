@@ -1,4 +1,4 @@
-namespace blade
+namespace egress
 
 test "a rule is a host, the names below one, or anything" {
     assert host_allowed("Example.com.", ["example.com"])

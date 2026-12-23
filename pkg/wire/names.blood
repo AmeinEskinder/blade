@@ -1,11 +1,14 @@
 /// How the processes name objects and VMs to each other.
-namespace blade
+namespace wire
 
 /// Objects are spread over this many partitions, whatever the number of cells.
 pub const PARTITIONS: u64 = 16
 
 /// The class part of a worker's name, which no class can have. The id part is its shard.
 pub const WORKER_CLASS: str = "@"
+
+/// What a call to an object that cannot exist is refused with.
+pub const NO_OBJECT: str = "No such Durable Object"
 
 /// Whether `id` is 64 lowercase hex digits. Everything else about it is free, but it becomes part
 /// of a path.

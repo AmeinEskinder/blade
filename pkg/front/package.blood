@@ -1,0 +1,9 @@
+/// `front`: the process that serves HTTP and WebSockets, and starts, watches and connects the others.
+Package {
+    name: "front"
+    deps: [
+        Dep { name: "wire", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}

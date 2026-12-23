@@ -2,12 +2,12 @@
 <h1 align="center">BLADE</h1>
 <p align="center"><b>B</b>lood <b>L</b>ang <b>A</b>ctor <b>D</b>urable <b>E</b>xecution</p>
 
-Durable Objects for code you don't trust, written in [Blood](https://blood-lang.org). Programs run in
-[PsychoScript](https://github.com/anomalyco/psychoscript), a JavaScript interpreter with no access to anything it isn't
-handed. There is no V8, JavaScriptCore or Bun.
+A runtime for Durable Objects, written in [Blood](https://blood-lang.org). Programs run in
+[PsychoScript](https://github.com/anomalyco/psychoscript), a JavaScript interpreter. There is no V8, JavaScriptCore or
+Bun.
 
-**Proof of concept.** Blood calls itself early pre-alpha, PsychoScript's Blood port is young, and Blood's TLS is
-unaudited. Don't put it on the internet.
+**Proof of concept.** Blood calls itself early pre-alpha and PsychoScript's Blood port is young. Programs are jailed and
+limited, but nobody has audited any of it: run only code you trust, and don't put it on the internet.
 
 ## Run
 

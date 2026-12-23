@@ -1,11 +1,11 @@
 /// One client connection, without its socket: bytes in, bytes out, and frames on the other side.
 /// It serves one request at a time (the bytes of the next one wait), then perhaps a WebSocket.
-namespace blade
+namespace front
 
 /// The largest request body sent with its head instead of as a stream.
 priv const INLINE_BODY: u64 = 65_536
 /// Unread bytes to keep before the socket has to wait: a whole WebSocket message, and some.
-priv const MAX_INPUT: u64 = MAX_PAYLOAD + 65_536
+priv const MAX_INPUT: u64 = wire.MAX_PAYLOAD + 65_536
 /// Output a WebSocket client may leave unread before it is cut off.
 priv const MAX_SOCKET_OUTPUT: u64 = 4_194_304
 priv const HEAD_MS: u64 = 10_000
@@ -44,7 +44,7 @@ pub struct Client {
     scanned: u64
     output: std.bytes.Bytes
     /// Frames it wants routed.
-    frames: std.VecDeque<Frame>
+    frames: std.VecDeque<wire.Frame>
     state: State
     /// The current request's number, and its body's. One of each at a time.
     request: u64
@@ -68,7 +68,7 @@ pub struct Client {
 
 pub fn Client.new(now_ms: u64) -> Client {
     Client {
-        input: std.bytes.Bytes.new(), scanned: 0, output: std.bytes.Bytes.new(), frames: std.VecDeque.new<Frame>(),
+        input: std.bytes.Bytes.new(), scanned: 0, output: std.bytes.Bytes.new(), frames: std.VecDeque.new<wire.Frame>(),
         state: .Head, request: 0, upload: .Done, decoder: http.ChunkedDecoder.new(), credit: .None, uncredited: 0, head_only: false, http10: false,
         keep_alive: false, key: .None, message: [], fragmented: .None, active_ms: now_ms,
     }
@@ -83,7 +83,7 @@ pub fn Client.wants_input(c: Client) -> bool {
 
 /// Whether a whole piece may go out. Sending less, as soon as there is credit for it, would make
 /// the credit come back in ever smaller amounts. `None` is for a body that nobody wants.
-priv fn Client.has_credit(c: Client) -> bool { (c.credit ?? MAX_PIECE) >= MAX_PIECE }
+priv fn Client.has_credit(c: Client) -> bool { (c.credit ?? wire.MAX_PIECE) >= wire.MAX_PIECE }
 
 pub fn Client.is_socket(c: Client) -> bool { c.state is .Socket { .. } }
 
@@ -108,7 +108,7 @@ pub fn Client.deadline(c: Client) -> Option<u64> {
 priv fn Client.say(mut c: Client, head: str, move payload: Vec<u8>) {
     // Every caller writes valid JSON.
     let value = std.json.Value.parse(head) ?? return
-    c.frames.push_back(Frame { head: value, payload })
+    c.frames.push_back(wire.Frame { head: value, payload })
 }
 
 /// The first `count` bytes of the output went to the socket.
@@ -176,7 +176,7 @@ priv fn Client.reject(mut c: Client, status: u16, date: [u8]) {
 
 priv fn Client.read_head(mut c: Client, now: http.Now) {
     // Half the limit of a frame: as JSON, quotes and backslashes take two bytes.
-    let limits = http.ConnLimits { max_head: MAX_HEAD / 2 - 1024, max_headers: 100, ..http.ConnLimits {} }
+    let limits = http.ConnLimits { max_head: wire.MAX_HEAD / 2 - 1024, max_headers: 100, ..http.ConnLimits {} }
     let step = http.next_head(c.input.view_of(), mut c.scanned, limits)
     match step {
         .More => (),
@@ -215,13 +215,13 @@ priv fn Client.start_request(mut c: Client, head: http.RequestHead, end: u64, da
     let payload: Vec<u8> = if inline { rx[end..end + size].to_vec() } else { [] }
     let body = if !inline { ",\"body\":${c.request}" } else if size > 0 { ",\"body\":true" } else { "" }
     let frame = "{\"t\":\"req\",\"id\":${c.request},\"to\":\"worker\",\"kind\":\"http\",\"url\":${std.json.encode<str>(url)},\"method\":\"${http.method_name(head.method)}\",\"headers\":[${std.text.join(headers, ",")}]${body}}"
-    if frame.len() > MAX_HEAD { return c.reject(431, date) }
+    if frame.len() > wire.MAX_HEAD { return c.reject(431, date) }
     c.input.consume(if inline { end + size } else { end })
     c.say(frame, payload)
     c.state = .Asked
     c.upload = if inline { .Done } else if head.chunked { .Chunked } else { .Sized { left: size } }
     c.decoder = http.ChunkedDecoder.new()
-    c.credit = .Some(STREAM_CREDIT)
+    c.credit = .Some(wire.STREAM_CREDIT)
     if !inline && head.expect_continue { c.output.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
 }
 
@@ -229,7 +229,7 @@ priv fn Client.start_request(mut c: Client, head: http.RequestHead, end: u64, da
 /// wants it any more: the next request comes after it.
 priv fn Client.read_body(mut c: Client, date: [u8]) {
     while !(c.upload is .Done) {
-        let count = if c.has_credit() { std.num.min(c.input.len(), MAX_PIECE) } else { 0 }
+        let count = if c.has_credit() { std.num.min(c.input.len(), wire.MAX_PIECE) } else { 0 }
         if count == 0 && !(c.upload is .Sized { left: 0 }) { return }
         let piece = std.bytes.Bytes.new()
         let ended = false
@@ -273,7 +273,7 @@ priv fn Client.break_off(mut c: Client, date: [u8]) {
 // ---------------------------------------------------------------------------
 
 /// Takes a frame meant for this client.
-pub fn Client.receive(mut c: Client, f: Frame, now: http.Now) {
+pub fn Client.receive(mut c: Client, f: wire.Frame, now: http.Now) {
     let t = f.text("t") ?? ""
     if t == "res" {
         c.answer(f, now.date)
@@ -321,7 +321,7 @@ priv fn is_framing(name: str) -> bool {
 }
 
 /// The program's headers as header lines, without those that would break the response.
-priv fn header_lines(f: Frame) -> str {
+priv fn header_lines(f: wire.Frame) -> str {
     let out = ""
     let .Some(list) = f.head.get_view("headers") else { return out }
     for i in 0..list.len() {
@@ -335,7 +335,7 @@ priv fn header_lines(f: Frame) -> str {
     out
 }
 
-priv fn Client.answer(mut c: Client, f: Frame, date: [u8]) {
+priv fn Client.answer(mut c: Client, f: wire.Frame, date: [u8]) {
     if f.head.get_view("error") is .Some(e) {
         // The text of an error is the program's business, not the visitor's.
         let stopped = match e.get_view("name") { .Some(n) => n.as_str() == .Some("Stopped"), .None => false }
@@ -413,7 +413,7 @@ priv fn Client.fail_socket(mut c: Client, name: str, code: u64) {
 /// Handles the first WebSocket frame in `input`, if it is all there.
 priv fn Client.read_message(mut c: Client) {
     let name = match c.state { .Socket { name } => name.clone(), _ => return }
-    let (frame, size) = match http.ws_decode_frame(c.input.view_of(), MAX_PAYLOAD) {
+    let (frame, size) = match http.ws_decode_frame(c.input.view_of(), wire.MAX_PAYLOAD) {
         .Incomplete => return,
         .Frame { frame, consumed } => (frame, consumed),
         .TooLarge { .. } => return c.fail_socket(name, 1009),
@@ -439,7 +439,7 @@ priv fn Client.read_message(mut c: Client) {
 priv fn Client.read_fragment(mut c: Client, name: str, opcode: u8, last: bool, payload: [u8]) {
     if (opcode == WS_CONTINUATION) != c.fragmented.is_some() { return c.fail_socket(name, 1002) }
     let text = c.fragmented ?? (opcode == WS_TEXT)
-    if c.message.len() + payload.len() > MAX_PAYLOAD { return c.fail_socket(name, 1009) }
+    if c.message.len() + payload.len() > wire.MAX_PAYLOAD { return c.fail_socket(name, 1009) }
     c.message.push_bytes(payload)
     c.fragmented = if last { .None } else { .Some(text) }
     if !last { return }

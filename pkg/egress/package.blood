@@ -1,0 +1,10 @@
+/// `egress`: the process for outbound `fetch`, the only one that programs reach the network through.
+Package {
+    name: "egress"
+    deps: [
+        Dep { name: "wire", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+}

@@ -5,5 +5,5 @@ cd "$(dirname "$0")/.."
 ./scripts/deps.sh
 mkdir -p bin
 ./scripts/js.sh
-blood check blade
+blood check
 blood build blade.main -o bin/blade

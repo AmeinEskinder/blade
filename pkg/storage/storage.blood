@@ -1,9 +1,9 @@
 /// One object's durable state: its SQLite file, the open transaction and the alarm. Everything a
 /// program can reach through a storage call is checked here.
-namespace blade
+namespace storage
 
 /// A storage call the program made wrong; the message reaches it as a thrown error.
-pub struct StoreError { pub message: str }
+pub struct Error { pub message: str }
 
 /// Bytes of JSON one SQL result may take before the call fails.
 priv const MAX_RESULT_BYTES: u64 = 8_388_608
@@ -26,8 +26,8 @@ pub linear struct Store {
     hint: Option<i64>
 }
 
-priv fn store_fail(what: str, e: bsqlite.Error) -> StoreError {
-    StoreError { message: "${what}: ${bsqlite.error_text(e)}" }
+priv fn store_fail(what: str, e: bsqlite.Error) -> Error {
+    Error { message: "${what}: ${bsqlite.error_text(e)}" }
 }
 
 /// Opens (or creates) the object's file. `None` means `path` does not hold a usable database.
@@ -164,11 +164,11 @@ priv fn holds(words: [str], word: str) -> bool {
 }
 
 /// The statements in `sql`, or a refusal of all of them.
-priv fn split_sql(sql: str) -> Vec<SqlStatement> fails { StoreError } {
+priv fn split_sql(sql: str) -> Vec<SqlStatement> fails { Error } {
     if std.text.ascii_lower_str(sql).contains(RESERVED) {
-        fail StoreError { message: "SQL must not mention names starting with _blade_" }
+        fail Error { message: "SQL must not mention names starting with _blade_" }
     }
-    let tokens = try { bsqlite.internal.tokenize(sql)? } catch { _ => fail StoreError { message: "SQL error: cannot read the statement" } }
+    let tokens = try { bsqlite.internal.tokenize(sql)? } catch { _ => fail Error { message: "SQL error: cannot read the statement" } }
     let out: Vec<SqlStatement> = []
     let words: Vec<str> = []
     let from: u64 = 0
@@ -177,7 +177,7 @@ priv fn split_sql(sql: str) -> Vec<SqlStatement> fails { StoreError } {
         let at_end = i == tokens.len()
         let word = if at_end { ";" } else { std.text.ascii_upper_str(sql[tokens[i].off..tokens[i].off + tokens[i].len].clone()) }
         if word != ";" || depth > 0 {
-            if at_end { fail StoreError { message: "SQL error: the statement is incomplete" } }
+            if at_end { fail Error { message: "SQL error: the statement is incomplete" } }
             if words.is_empty() { from = tokens[i].off }
             // A trigger holds statements of its own, up to its END.
             let trigger = words.len() > 1 && words[0] == "CREATE" && (words[1] == "TRIGGER" || (words.len() > 2 && words[2] == "TRIGGER"))
@@ -189,17 +189,17 @@ priv fn split_sql(sql: str) -> Vec<SqlStatement> fails { StoreError } {
         if words.is_empty() { continue }
         let writes = holds(WRITES, words[0])
         if !writes && !holds(READS, words[0]) && !(words.len() > 1 && words[0] == "PRAGMA" && holds(PRAGMAS, words[1])) {
-            fail StoreError { message: "SQL statements must start with SELECT, VALUES, WITH, INSERT, UPDATE, DELETE, REPLACE, CREATE, DROP, ALTER or REINDEX, or be a PRAGMA that describes the schema" }
+            fail Error { message: "SQL statements must start with SELECT, VALUES, WITH, INSERT, UPDATE, DELETE, REPLACE, CREATE, DROP, ALTER or REINDEX, or be a PRAGMA that describes the schema" }
         }
         let to = if at_end { sql.len() } else { tokens[i].off }
         out.push(SqlStatement { text: sql[from..to].clone(), writes })
         words = []
     }
-    if out.is_empty() { fail StoreError { message: "There is no SQL statement" } }
+    if out.is_empty() { fail Error { message: "There is no SQL statement" } }
     out
 }
 
-priv fn sql_param(v: std.json.Value) -> bsqlite.OwnedVal fails { StoreError } {
+priv fn sql_param(v: std.json.Value) -> bsqlite.OwnedVal fails { Error } {
     if v.is_null() { return .Null }
     if v.as_str() is .Some(s) { return bsqlite.OwnedVal.text(s) }
     if v.as_i64() is .Some(i) { return .Int(i) }
@@ -207,12 +207,12 @@ priv fn sql_param(v: std.json.Value) -> bsqlite.OwnedVal fails { StoreError } {
     if v.get_view("b") is .Some(b) {
         return .Blob(from_base64(b.as_str() ?? "")?)
     }
-    fail StoreError { message: "Unsupported SQL parameter" }
+    fail Error { message: "Unsupported SQL parameter" }
 }
 
-pub fn from_base64(s: str) -> Vec<u8> fails { StoreError } {
+priv fn from_base64(s: str) -> Vec<u8> fails { Error } {
     try { std.enc.base64_decode_vec(s, .Standard)? } catch {
-        std.Malformed { .. } => fail StoreError { message: "Invalid base64" }
+        std.Malformed { .. } => fail Error { message: "Invalid base64" }
     }
 }
 
@@ -230,9 +230,9 @@ priv fn push_cell(mut out: std.bytes.Bytes, v: bsqlite.OwnedVal) {
     }
 }
 
-priv fn read_rows(mut st: bsqlite.Statement, mut db: bsqlite.Database, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn read_rows(mut st: bsqlite.Statement, mut db: bsqlite.Database, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { bsqlite.Error, Error } {
     if st.parameter_count().to_u64() != params.len() {
-        fail StoreError { message: "Wrong number of parameter bindings for SQL query" }
+        fail Error { message: "Wrong number of parameter bindings for SQL query" }
     }
     for i in 0..params.len() { st.bind(i.to_u32() + 1, sql_param(params[i])?)? }
     let out = std.bytes.Bytes.new()
@@ -253,7 +253,7 @@ priv fn read_rows(mut st: bsqlite.Statement, mut db: bsqlite.Database, params: [
             push_cell(mut out, st.column(i)?)
         }
         out.push_byte(']')
-        if out.len() > MAX_RESULT_BYTES { fail StoreError { message: "SQL result is too large" } }
+        if out.len() > MAX_RESULT_BYTES { fail Error { message: "SQL result is too large" } }
     }
     out
 }
@@ -274,15 +274,15 @@ priv fn drop_orphan(move st: bsqlite.Statement) {
 priv fn trap_disowned(disowned: bool) requires !disowned { () }
 
 /// Reads every row; the statement stays open for the caller to finish.
-priv fn collect(mut st: bsqlite.Statement, mut db: bsqlite.Database, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { StoreError } {
+priv fn collect(mut st: bsqlite.Statement, mut db: bsqlite.Database, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     try { read_rows(mut st, mut db, params)? } catch {
-        StoreError { message } => fail StoreError { message },
+        Error { message } => fail Error { message },
         e => fail store_fail("SQL error", e),
     }
 }
 
 /// Runs every statement in `sql`. The parameters and the result are those of the last.
-priv fn Store.sql(mut s: Store, sql: str, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { StoreError } {
+priv fn Store.sql(mut s: Store, sql: str, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     let statements = split_sql(sql)?
     let last = statements.len() - 1
     for i in 0..last { let _ = s.run_statement(statements[i], [])? }
@@ -291,7 +291,7 @@ priv fn Store.sql(mut s: Store, sql: str, params: [std.json.Value]) -> std.bytes
     out
 }
 
-priv fn Store.run_statement(mut s: Store, statement: SqlStatement, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { StoreError } {
+priv fn Store.run_statement(mut s: Store, statement: SqlStatement, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     if statement.writes { try { s.begin()? } catch { e => fail store_fail("SQL error", e) } }
     let st = try { s.db.prepare(statement.text)? } catch { e => fail store_fail("SQL error", e) }
     let rows = try collect(mut st, mut s.db, params)
@@ -326,7 +326,7 @@ priv fn arg_text(args: [std.json.Value], i: u64) -> Option<str> {
     if i < args.len() { args[i].as_str() } else { .None }
 }
 
-priv fn Store.kv(mut s: Store, args: [std.json.Value]) -> str needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn Store.kv(mut s: Store, args: [std.json.Value]) -> str needs { std.sys.Fs } fails { bsqlite.Error, Error } {
     let op = arg_text(args, 0) ?? ""
     let key = bsqlite.OwnedVal.text(arg_text(args, 1) ?? "")
     if op == "get" {
@@ -369,7 +369,7 @@ priv fn Store.kv(mut s: Store, args: [std.json.Value]) -> str needs { std.sys.Fs
             out.push_byte(',')
             if rows.cell(i, 1) is .Some(v) { push_cell(mut out, v) }
             out.push_byte(']')
-            if out.len() > MAX_RESULT_BYTES { fail StoreError { message: "list() result is too large; pass a limit" } }
+            if out.len() > MAX_RESULT_BYTES { fail Error { message: "list() result is too large; pass a limit" } }
         }
         out.push_byte(']')
         return std.text.from_utf8_lossy(out)
@@ -388,10 +388,10 @@ priv fn Store.kv(mut s: Store, args: [std.json.Value]) -> str needs { std.sys.Fs
         s.set_alarm(.None)?
         return "null"
     }
-    fail StoreError { message: "Unknown storage operation" }
+    fail Error { message: "Unknown storage operation" }
 }
 
-priv fn Store.alarm_op(mut s: Store, args: [std.json.Value]) -> str needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn Store.alarm_op(mut s: Store, args: [std.json.Value]) -> str needs { std.sys.Fs } fails { bsqlite.Error, Error } {
     let op = if args.len() > 0 { args[0].as_str() ?? "" } else { "" }
     if op == "get" {
         if s.firing && !s.alarm_changed { return "null" }
@@ -401,10 +401,10 @@ priv fn Store.alarm_op(mut s: Store, args: [std.json.Value]) -> str needs { std.
     if op == "set" && args.len() > 1 && args[1].as_f64() is .Some(ms) {
         if ms >= 0.0 && ms <= 8.64e15 { s.set_alarm(.Some(ms.to_i64()))?; return "null" }
     }
-    fail StoreError { message: "setAlarm() takes a time in milliseconds or a Date" }
+    fail Error { message: "setAlarm() takes a time in milliseconds or a Date" }
 }
 
-priv fn Store.savepoint(mut s: Store, args: [std.json.Value]) -> str needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn Store.savepoint(mut s: Store, args: [std.json.Value]) -> str needs { std.sys.Fs } fails { bsqlite.Error, Error } {
     let op = if args.len() > 0 { args[0].as_str() ?? "" } else { "" }
     if op == "begin" {
         s.begin()?
@@ -415,19 +415,19 @@ priv fn Store.savepoint(mut s: Store, args: [std.json.Value]) -> str needs { std
         let _ = s.db.exec("ROLLBACK TO blade_sp")?
         let _ = s.db.exec("RELEASE blade_sp")?
     } else {
-        fail StoreError { message: "Unknown savepoint operation" }
+        fail Error { message: "Unknown savepoint operation" }
     }
     "null"
 }
 
 /// The host functions that need an open object.
 @derive(Copy, Eq)
-pub enum StoreOp { Sql, Kv, Alarm, Savepoint }
+pub enum Op { Sql, Kv, Alarm, Savepoint }
 
 /// Runs one storage call and returns its answer as JSON.
-pub fn Store.call(mut s: Store, op: StoreOp, args: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { StoreError } {
+pub fn Store.call(mut s: Store, op: Op, args: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     if op == .Sql {
-        if args.len() != 2 || !args[1].is_array() { fail StoreError { message: "Bad SQL call" } }
+        if args.len() != 2 || !args[1].is_array() { fail Error { message: "Bad SQL call" } }
         let params: Vec<std.json.Value> = []
         for i in 0..args[1].len() {
             if args[1].at_view(i) is .Some(v) { params.push(v.to_owned()) }
@@ -437,7 +437,7 @@ pub fn Store.call(mut s: Store, op: StoreOp, args: [std.json.Value]) -> std.byte
     let text = try {
         if op == .Kv { s.kv(args)? } else if op == .Alarm { s.alarm_op(args)? } else { s.savepoint(args)? }
     } catch {
-        StoreError { message } => fail StoreError { message },
+        Error { message } => fail Error { message },
         e => fail store_fail("Storage error", e),
     }
     let out = std.bytes.Bytes.new()

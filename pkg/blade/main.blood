@@ -1,4 +1,4 @@
-/// BLADE, Blood Lang Actor Durable Execution: Durable Objects for untrusted code.
+/// BLADE, Blood Lang Actor Durable Execution: a runtime for Durable Objects.
 namespace blade
 
 priv const DEFAULT_CELLS: u64 = 4
@@ -14,9 +14,9 @@ priv fn number(text: str, least: u64, most: u64) -> Option<u64> {
 }
 
 /// The options of `blade serve`, or `None` when they make no sense.
-priv fn parse_options(args: [str]) -> Option<Options> {
+priv fn parse_options(args: [str]) -> Option<front.Options> {
     if args.len() < 2 || args.len() % 2 != 0 { return .None }
-    let o = Options {
+    let o = front.Options {
         app: args[1].clone(), data: std.path.join(args[1], ".blade"), port: 8787,
         cells: DEFAULT_CELLS, allowed: [],
     }
@@ -25,7 +25,7 @@ priv fn parse_options(args: [str]) -> Option<Options> {
         let value = args[i + 1]
         if args[i] == "--port" { o.port = (number(value, 0, 65535) ?? return .None).to_u16() }
         else if args[i] == "--data" { o.data = value.clone() }
-        else if args[i] == "--cells" { o.cells = number(value, 1, PARTITIONS) ?? return .None }
+        else if args[i] == "--cells" { o.cells = number(value, 1, wire.PARTITIONS) ?? return .None }
         else if args[i] == "--allow-fetch" { o.allowed.push(value.clone()) }
         else { return .None }
         i += 2
@@ -33,22 +33,22 @@ priv fn parse_options(args: [str]) -> Option<Options> {
     .Some(o)
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { FrontServices, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { AppError, std.sys.IoError } {
+priv fn run(args: Vec<str>) -> u8 needs { front.FrontServices, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { front.StartError, std.sys.IoError } {
     if args.len() == 6 && args[0] == "cell" {
-        return cell_main(args[1], args[2], args[3], std.num.parse_u64(args[4]) ?? 0, std.num.parse_u64(args[5]) ?? 1)?
+        return cell.run(args[1], args[2], args[3], std.num.parse_u64(args[4]) ?? 0, std.num.parse_u64(args[5]) ?? 1)?
     }
-    if args.len() > 2 && args[0] == "egress" { return egress_main(args[1], args[2..args.len()].to_vec())? }
+    if args.len() > 2 && args[0] == "egress" { return egress.run(args[1], args[2..args.len()].to_vec())? }
     if args.is_empty() || args[0] != "serve" { return usage() }
     let .Some(o) = parse_options(args) else { return usage() }
     std.sys.Fs.make_dir_all(o.data)?
-    serve(move Options { app: std.sys.Fs.resolve(o.app)?, data: std.sys.Fs.resolve(o.data)?, ..o })?
+    front.serve(move front.Options { app: std.sys.Fs.resolve(o.app)?, data: std.sys.Fs.resolve(o.data)?, ..o })?
     0
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.Random.Live, std.sys.SystemStdio, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks } {
         try { run(std.os.args())? } catch {
-            AppError { message } => { std.sys.Stdio.eprintln("blade: ${message}"); 1 },
+            front.StartError { message } => { std.sys.Stdio.eprintln("blade: ${message}"); 1 },
             std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("blade: I/O error: ${path}"); 1 },
         }
     }

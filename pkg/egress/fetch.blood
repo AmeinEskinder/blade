@@ -1,5 +1,5 @@
 /// One outbound request, from its head to the end of its response.
-namespace blade
+namespace egress
 
 priv const MAX_REDIRECTS: u64 = 20
 
@@ -17,7 +17,7 @@ pub struct Fetch {
 priv struct FetchFailed { why: str }
 
 /// The fetch a `req` frame asks for, or `None` when its fields make no sense. The body is separate.
-pub fn Fetch.parse(f: Frame, id: u64) -> Option<Fetch> {
+pub fn Fetch.parse(f: wire.Frame, id: u64) -> Option<Fetch> {
     let headers: Vec<(str, str)> = []
     let list = f.head.get_view("headers")?
     for i in 0..list.len() {
@@ -127,7 +127,7 @@ priv fn Egress.respond(e: Egress, f: Fetch, mut s: http.HttpStream, url: str, me
     let has_body = f.method != "HEAD" && status != 204 && status != 304
     let body = if has_body { ",\"body\":${id}" } else { "" }
     let head = "{\"t\":\"res\",\"id\":${id},\"status\":${status},\"headers\":[${std.text.join(headers, ",")}],\"url\":${std.json.encode<str>(url)},\"redirected\":${url != f.url}${body}}"
-    if status < 200 || head.len() > MAX_HEAD { return e.refuse(id, "the response is malformed") }
+    if status < 200 || head.len() > wire.MAX_HEAD { return e.refuse(id, "the response is malformed") }
     if !has_body { return e.send(head, []) }
     e.serving.with(|mut serving: Map<u64, u64>| { serving.insert(id, me) })
     e.send(head, [])
@@ -137,7 +137,7 @@ priv fn Egress.respond(e: Egress, f: Fetch, mut s: http.HttpStream, url: str, me
 
 /// Sends the body as the program makes room for it, until it ends or is not wanted any more.
 priv fn Egress.stream_body(e: Egress, id: u64, mut s: http.HttpStream, notes: std.sync.Channel<Note>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let credit = STREAM_CREDIT
+    let credit = wire.STREAM_CREDIT
     loop {
         let chunk = match try { s.next_chunk()? } catch {
             err => return e.send("{\"t\":\"end\",\"sid\":${id},\"error\":${std.json.encode<str>(failure(err).why)}}", []),
@@ -149,7 +149,7 @@ priv fn Egress.stream_body(e: Egress, id: u64, mut s: http.HttpStream, notes: st
         while at < chunk.len() {
             // Sending less, as soon as there is credit for it, would make the credit come back in
             // ever smaller amounts.
-            let n = std.num.min(MAX_PIECE, chunk.len() - at)
+            let n = std.num.min(wire.MAX_PIECE, chunk.len() - at)
             loop {
                 let note = if credit >= n { notes.try_recv().ok() } else { (try notes.recv()).ok() }
                 let .Some(note) = note else { break }

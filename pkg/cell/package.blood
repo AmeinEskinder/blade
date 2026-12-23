@@ -1,0 +1,12 @@
+/// `cell`: the process that runs programs, one VM for the worker and one for every open object.
+Package {
+    name: "cell"
+    deps: [
+        Dep { name: "wire", caps: [] }
+        Dep { name: "crypto", caps: [.Fs] }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "psychoscript", caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    caps: [.Clock, .Fs, .Net, .Random, .Stdio]
+}

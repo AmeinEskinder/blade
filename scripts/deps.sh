@@ -9,7 +9,7 @@ blood_commit=2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19, the version Psy
 
 pin="$ps_commit $blood_commit $(cat patches/*.patch | sha256sum)"
 
-if [[ -f pkg/.pin && "$(cat pkg/.pin)" == "$pin" ]]; then exit 0; fi
+if [[ -f vendor/.pin && "$(cat vendor/.pin)" == "$pin" ]]; then exit 0; fi
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -21,13 +21,14 @@ fetch() { # url commit dir
 fetch https://github.com/anomalyco/psychoscript.git "$ps_commit" "$stage/ps"
 fetch https://github.com/anomalyco/blood.git "$blood_commit" "$stage/lang"
 
-# Blood matches a package's batches by path, so regex and verify must sit in pkg/.
-rm -rf pkg && mkdir -p pkg
+rm -rf vendor && mkdir -p vendor
 git -C "$stage/ps" archive "$ps_commit" blood/psychoscript | tar xf - -C "$stage"
 # Only the core, which has no capabilities: not `host` (files, processes, network) nor `ffi`.
 rm -rf "$stage/blood/psychoscript/host" "$stage/blood/psychoscript/ffi"
-mv "$stage/blood/psychoscript" pkg/psychoscript
-git -C "$stage/ps" show "$ps_commit:LICENSE" > pkg/psychoscript/LICENSE
-git -C "$stage/lang" archive "$blood_commit" pkg/regex pkg/verify | tar xf - -C .
-for patch in patches/*.patch; do patch -s --no-backup-if-mismatch -d pkg -p1 <"$patch"; done
-echo "$pin" > pkg/.pin
+mv "$stage/blood/psychoscript" vendor/psychoscript
+git -C "$stage/ps" show "$ps_commit:LICENSE" > vendor/psychoscript/LICENSE
+git -C "$stage/lang" archive "$blood_commit" pkg/regex pkg/verify | tar xf - -C vendor --strip-components=1
+# Their batches name files from the root of the workspace.
+sed -i 's|"pkg/|"vendor/|g' vendor/regex/package.blood vendor/verify/package.blood
+for patch in patches/*.patch; do patch -s --no-backup-if-mismatch -d vendor -p1 <"$patch"; done
+echo "$pin" > vendor/.pin

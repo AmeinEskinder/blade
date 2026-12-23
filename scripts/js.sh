@@ -7,20 +7,20 @@ cd "$(dirname "$0")/.."
 runtime=(web clone streams base form subtle wire websocket http storage object bindings stores kv r2 d1 queue scheduled main)
 system=(system/classes system/queue system/schedule system/cron system/blobs system/kv system/r2 system/d1 system/start)
 
-out=blade/src/js.blood
+out=pkg/cell/js.blood
 new=$(mktemp)
 trap 'rm -f "$new"' EXIT
 
 constant() {
     local name=$1
     shift
-    echo "pub const $name: str = r####\""
+    echo "priv const $name: str = r####\""
     for file in "$@"; do cat "js/$file.js"; done
     echo '"####'
 }
 {
     echo '/// Written by scripts/js.sh from js/. Do not edit.'
-    echo 'namespace blade'
+    echo 'namespace cell'
     echo
     echo '/// What every VM of an app starts with, before the modules of the program.'
     constant RUNTIME_JS open "${runtime[@]}" close
