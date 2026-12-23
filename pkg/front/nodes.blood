@@ -1,6 +1,6 @@
 /// The links to the other nodes of a fleet. Each node dials those it has requests for. Both ends
-/// prove that they know the fleet's secret, which only someone who can read its bucket has. What
-/// follows is not encrypted.
+/// prove that they know the fleet's secret, agree on ephemeral X25519 keys, and encrypt every frame
+/// after the greeting with directional AES-256-GCM keys and sequence nonces.
 namespace front
 
 /// How long the other end has to answer and prove itself.
@@ -9,31 +9,62 @@ priv const MAX_GREETING_MS: u64 = 3000
 priv const MAX_NODE_SILENCE_MS: u64 = 5000
 /// How long to wait before asking again where the objects of an unreachable node are.
 priv const ASK_AGAIN_MS: u64 = 500
-priv const NONCE_BYTES: u64 = 16
 /// More links than this wait until others end.
 priv const MAX_NODES: u64 = 256
+/// Smallest and largest sealed frame (`8` bytes of frame lengths + `{}` + `16`-byte GCM tag, up to
+/// `MAX_HEAD` + `MAX_PAYLOAD`). Checked on the 4-byte record length before buffering.
+priv const MIN_SEALED: u64 = 8 + 2 + std.crypto.AEAD_TAG_LEN
+priv const MAX_SEALED: u64 = 8 + wire.MAX_HEAD + wire.MAX_PAYLOAD + std.crypto.AEAD_TAG_LEN
+/// Stop before a 64-bit sequence counter can wrap around.
+priv const MAX_SEQ: u64 = 18_446_744_073_709_551_615
 
 /// How far a link has got.
 @derive(Copy, Eq)
 priv enum Stage {
     /// Waits for the TCP connection.
     Dialing,
-    /// Waits for the other end's challenge, its answer or its proof.
-    Greeting,
+    /// Dialer waits for `challenge`; listener waits for `join`.
+    Challenge,
+    /// Dialer sent `join` and waits for `welcome`.
+    Welcome,
     Ready,
+}
+
+priv struct Cipher {
+    send: std.crypto.AesGcmKey
+    recv: std.crypto.AesGcmKey
+    send_seq: u64
+    recv_seq: u64
+}
+
+priv fn Cipher.wipe(mut c: Cipher) {
+    c.send.wipe()
+    c.recv.wipe()
+}
+
+/// The protocol half of a link to another node, independent of its socket.
+pub struct NodeLink {
+    /// The name of the node that was dialed, or that the other end proved to be.
+    name: str
+    dialed: bool
+    stage: Stage
+    /// Ephemeral X25519 secret scalar for this connection; wiped once the shared key is derived.
+    secret_key: [u8; 32]
+    /// Ephemeral X25519 public key (`64` lowercase hex digits) sent in `challenge` or `join`.
+    public_key: str
+    /// Proof the dialer expects in `welcome`; empty otherwise.
+    welcome_proof: str
+    /// Session keys once the handshake has derived them.
+    cipher: Option<Cipher>
+    /// Set if sealing fails or a sequence counter runs out; the link is dropped on flush.
+    broken: bool
 }
 
 pub linear struct Node {
     /// Its port in the switch.
     port: u64
-    /// The name of the node that was dialed, or that the other end proved to be.
-    name: str
-    dialed: bool
-    stage: Stage
+    link: NodeLink
     socket: Socket
-    /// What this end wants signed, and what the other end does.
-    nonce: str
-    theirs: str
     since_ms: u64
     heard_ms: u64
     /// Ports of objects that are on this node, and wait for the link.
@@ -47,66 +78,276 @@ priv struct Membership {
     secret: Vec<u8>
 }
 
-/// The two ends of a connection and the nonce of each.
-priv struct Ends { dialer: str, listener: str, dialer_nonce: str, listener_nonce: str }
+/// The two ends of a connection and the ephemeral public key of each.
+priv struct Ends { dialer: str, listener: str, dialer_key: str, listener_key: str }
 
-/// What `side` sends as proof of knowing the secret. It is good for this one connection.
-priv fn Membership.sign(m: Membership, side: str, ends: Ends) -> str {
-    std.enc.hex_str(std.crypto.hmac_sha256(m.secret, "blade node link 1\n${side}\n${ends.dialer}\n${ends.listener}\n${ends.dialer_nonce}\n${ends.listener_nonce}"))
+priv const X25519_BASEPOINT: [u8; 32] = [
+    9u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+priv fn new_keypair() -> ([u8; 32], str) needs { std.sys.Random } fails { std.sys.IoError } {
+    let raw = try { std.sys.Random.bytes(32)? } catch { _ => fail std.sys.io_of(std.os.EIO, "") }
+    let sk: [u8; 32] = [0u8; 32]
+    for i in 0..32 { sk[i] = raw[i] }
+    std.mem.volatile_zero_slice(mut raw)
+    let pk = std.crypto.x25519(sk, X25519_BASEPOINT)
+    (sk, std.enc.hex_32(pk))
 }
 
-priv fn new_nonce() -> str needs { std.sys.Random } fails { std.sys.IoError } {
-    try { std.enc.hex_str(std.sys.Random.bytes(NONCE_BYTES)?) } catch { _ => fail std.sys.io_of(std.os.EIO, "") }
+priv fn decode_key_hex(text: str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !std.enc.is_lower_hex(text) { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    if (try std.enc.hex_decode(text, mut out)).is_err() { return .None }
+    .Some(out)
 }
 
-/// Starts connecting to the node `name` at `address`.
-pub fn Node.dial(port: u64, name: str, address: std.sys.SocketAddr, now_ms: u64) -> Node needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
-    let nonce = new_nonce()?
-    let (fd, stage) = match move std.sys.Net.connect_start(address)? {
-        .Connected { fd } => (move fd, Stage.Greeting),
-        .InProgress { fd } => (move fd, Stage.Dialing),
-    }
-    Node { port, name: name.clone(), dialed: true, stage, socket: Socket.new(move fd), nonce, theirs: "", since_ms: now_ms, heard_ms: now_ms, waiting: [] }
+priv fn valid_node_name(name: str) -> bool {
+    !name.is_empty() && name.len() <= 64 && !name.contains("\n")
 }
 
-/// Takes a connection from another node, and challenges it.
-pub fn Node.accept(port: u64, move fd: std.os.Fd, nonce: str, now_ms: u64) -> Node {
-    let n = Node { port, name: "", dialed: false, stage: .Greeting, socket: Socket.new(move fd), nonce: nonce.clone(), theirs: "", since_ms: now_ms, heard_ms: now_ms, waiting: [] }
-    wire.push(mut n.socket.output, "{\"t\":\"challenge\",\"nonce\":\"${nonce}\"}", [])
+priv fn seq_nonce(seq: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0u8; 12]
+    n[4] = ((seq >> 56) & 255).to_u8()
+    n[5] = ((seq >> 48) & 255).to_u8()
+    n[6] = ((seq >> 40) & 255).to_u8()
+    n[7] = ((seq >> 32) & 255).to_u8()
+    n[8] = ((seq >> 24) & 255).to_u8()
+    n[9] = ((seq >> 16) & 255).to_u8()
+    n[10] = ((seq >> 8) & 255).to_u8()
+    n[11] = (seq & 255).to_u8()
     n
 }
 
-pub fn Node.close(move n: Node) needs { std.sys.Net } {
-    let Node { socket, .. } = move n
-    Socket.close(move socket)
+priv fn be32(v: u32) -> [u8; 4] {
+    [((v >> 24) & 255).to_u8(), ((v >> 16) & 255).to_u8(), ((v >> 8) & 255).to_u8(), (v & 255).to_u8()]
+}
+
+/// Derives directional AES-256-GCM keys and mutual proofs from the fleet secret and ephemeral
+/// X25519 keys, wiping intermediate secrets before returning.
+priv fn derive_session(secret: [u8], dialed: bool, mut my_sk: [u8; 32], peer_pk_hex: str, ends: Ends) -> Option<(Cipher, str, str)> {
+    if secret.is_empty() || !valid_node_name(ends.dialer) || !valid_node_name(ends.listener) {
+        std.mem.volatile_zero(mut my_sk)
+        return .None
+    }
+    let .Some(peer_pk) = decode_key_hex(peer_pk_hex) else {
+        std.mem.volatile_zero(mut my_sk)
+        return .None
+    }
+    let shared_res = try std.crypto.x25519_shared(my_sk, peer_pk)
+    std.mem.volatile_zero(mut my_sk)
+    let .Ok(shared) = shared_res else { return .None }
+    let prk = std.crypto.hkdf_sha256_extract(secret, shared)
+    std.mem.volatile_zero(mut shared)
+    let transcript = "blade node link 2\n${ends.dialer}\n${ends.listener}\n${ends.dialer_key}\n${ends.listener_key}"
+    let dialer_proof = std.enc.hex_32(std.crypto.hmac_sha256(prk, std.bytes.of_str("proof dialer\n${transcript}")))
+    let listener_proof = std.enc.hex_32(std.crypto.hmac_sha256(prk, std.bytes.of_str("proof listener\n${transcript}")))
+    let dk_res = try std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("key dialer\n${transcript}"), 32)
+    let lk_res = try std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("key listener\n${transcript}"), 32)
+    std.mem.volatile_zero(mut prk)
+    let (.Ok(dk), .Ok(lk)) = (dk_res, lk_res) else { return .None }
+    let d_key = try std.crypto.AesGcmKey.new(dk)
+    let l_key = try std.crypto.AesGcmKey.new(lk)
+    std.mem.volatile_zero_slice(mut dk)
+    std.mem.volatile_zero_slice(mut lk)
+    let (.Ok(dk_gcm), .Ok(lk_gcm)) = (d_key, l_key) else { return .None }
+    let cipher = if dialed {
+        Cipher { send: dk_gcm, recv: lk_gcm, send_seq: 0, recv_seq: 0 }
+    } else {
+        Cipher { send: lk_gcm, recv: dk_gcm, send_seq: 0, recv_seq: 0 }
+    }
+    .Some((cipher, dialer_proof, listener_proof))
+}
+
+pub fn NodeLink.dialer(name: str, stage: Stage, secret_key: [u8; 32]) -> NodeLink {
+    let public_key = std.enc.hex_32(std.crypto.x25519(secret_key, X25519_BASEPOINT))
+    NodeLink {
+        name: name.clone(), dialed: true, stage, secret_key, public_key, welcome_proof: "",
+        cipher: .None, broken: false,
+    }
+}
+
+pub fn NodeLink.listener(secret_key: [u8; 32], mut output: std.bytes.Bytes) -> NodeLink {
+    let public_key = std.enc.hex_32(std.crypto.x25519(secret_key, X25519_BASEPOINT))
+    wire.push(mut output, "{\"t\":\"challenge\",\"key\":\"${public_key}\"}", [])
+    NodeLink {
+        name: "", dialed: false, stage: .Challenge, secret_key, public_key, welcome_proof: "",
+        cipher: .None, broken: false,
+    }
+}
+
+pub fn NodeLink.wipe(mut l: NodeLink) {
+    std.mem.volatile_zero(mut l.secret_key)
+    if std.mem.replace(mut l.cipher, .None) is .Some(c) { c.wipe() }
+}
+
+pub fn NodeLink.next_frame(mut l: NodeLink, mut input: std.bytes.Bytes, mut output: std.bytes.Bytes, m: Membership) -> Option<Result<wire.Frame, ()>> {
+    if l.broken { return .Some(.Err(())) }
+    if !(l.stage is .Ready) {
+        let parsed = try wire.next(mut input)
+        return match parsed {
+            .Ok(.Some(frame)) => if l.greet(frame, mut output, m) { .Some(.Ok(frame)) } else { .Some(.Err(())) },
+            .Ok(.None) => .None,
+            .Err(_) => .Some(.Err(())),
+        }
+    }
+    l.open_record(mut input)
+}
+
+pub fn NodeLink.send(mut l: NodeLink, mut output: std.bytes.Bytes, head: str, payload: [u8]) {
+    if l.broken || !(l.stage is .Ready) || head.len() > wire.MAX_HEAD || payload.len() > wire.MAX_PAYLOAD {
+        l.broken = true
+        return
+    }
+    let .Some(c) = std.mem.replace(mut l.cipher, .None) else {
+        l.broken = true
+        return
+    }
+    if c.send_seq >= MAX_SEQ || c.send.rounds() != 14u8 {
+        c.wipe()
+        l.broken = true
+        return
+    }
+    let sealed_len = (8 + head.len() + payload.len() + std.crypto.AEAD_TAG_LEN).to_u32()
+    let aad = be32(sealed_len)
+    let rest = (4 + head.len() + payload.len()).to_u32()
+    let hlen = head.len().to_u32()
+    let lengths: [u8; 8] = [
+        ((rest >> 24) & 255).to_u8(), ((rest >> 16) & 255).to_u8(), ((rest >> 8) & 255).to_u8(), (rest & 255).to_u8(),
+        ((hlen >> 24) & 255).to_u8(), ((hlen >> 16) & 255).to_u8(), ((hlen >> 8) & 255).to_u8(), (hlen & 255).to_u8(),
+    ]
+    let nonce = seq_nonce(c.send_seq)
+    output.push_u32_be(sealed_len)
+    if c.send.rounds() == 14u8 {
+        let head_bytes = std.bytes.of_str(head)
+        if (try c.send.seal_spans(nonce, aad, lengths, head_bytes, payload, mut output)).is_err() {
+            c.wipe()
+            l.broken = true
+            return
+        }
+    }
+    c.send_seq += 1
+    l.cipher = .Some(c)
+}
+
+priv fn NodeLink.open_record(mut l: NodeLink, mut input: std.bytes.Bytes) -> Option<Result<wire.Frame, ()>> {
+    if input.len() < 4 { return .None }
+    let reader = std.bytes.Reader.new(input)
+    let sealed_len = (reader.u32_be() ?? 0).to_u64()
+    if sealed_len < MIN_SEALED || sealed_len > MAX_SEALED { return .Some(.Err(())) }
+    if input.len() < 4 + sealed_len { return .None }
+    let .Some(c) = std.mem.replace(mut l.cipher, .None) else { return .Some(.Err(())) }
+    if c.recv_seq >= MAX_SEQ {
+        c.wipe()
+        return .Some(.Err(()))
+    }
+    let nonce = seq_nonce(c.recv_seq)
+    let plain = std.bytes.Bytes.new()
+    let opened = {
+        let raw = input.view_of()
+        try c.recv.open(nonce, raw[0..4], raw[4..4 + sealed_len], mut plain)
+    }
+    if opened.is_err() {
+        c.wipe()
+        return .Some(.Err(()))
+    }
+    c.recv_seq += 1
+    l.cipher = .Some(c)
+    input.consume(4 + sealed_len)
+    match (try wire.next(mut plain)) {
+        .Ok(.Some(frame)) => if plain.is_empty() { .Some(.Ok(frame)) } else { .Some(.Err(())) },
+        _ => .Some(.Err(())),
+    }
 }
 
 /// The next step towards `Ready`. `false` means the other end is not of this fleet, or not the
 /// node that this address belonged to.
-pub fn Node.greet(mut n: Node, f: wire.Frame, m: Membership) -> bool {
+priv fn NodeLink.greet(mut l: NodeLink, f: wire.Frame, mut output: std.bytes.Bytes, m: Membership) -> bool {
     let t = f.text("t") ?? ""
-    if n.dialed && t == "challenge" {
-        n.theirs = f.text("nonce") ?? ""
-        wire.push(mut n.socket.output, "{\"t\":\"join\",\"node\":\"${m.name}\",\"nonce\":\"${n.nonce}\",\"proof\":\"${m.sign("dialer", n.ends(m))}\"}", [])
+    if l.dialed && l.stage is .Challenge && t == "challenge" {
+        let peer_key = f.text("key") ?? ""
+        let ends = Ends { dialer: m.name.clone(), listener: l.name.clone(), dialer_key: l.public_key.clone(), listener_key: peer_key.clone() }
+        let sk = l.secret_key
+        std.mem.volatile_zero(mut l.secret_key)
+        let .Some((cipher, dialer_proof, listener_proof)) = derive_session(m.secret, true, mut sk, peer_key, ends) else { return false }
+        l.cipher = .Some(cipher)
+        l.welcome_proof = listener_proof
+        l.stage = .Welcome
+        wire.push(mut output, "{\"t\":\"join\",\"node\":${std.json.encode<str>(m.name)},\"key\":\"${l.public_key}\",\"proof\":\"${dialer_proof}\"}", [])
         return true
     }
-    if n.dialed && t == "welcome" {
-        if !std.crypto.ct_eq(f.text("proof") ?? "", m.sign("listener", n.ends(m))) { return false }
-    } else if !n.dialed && t == "join" {
-        n.name = f.text("node") ?? ""
-        n.theirs = f.text("nonce") ?? ""
-        if !std.crypto.ct_eq(f.text("proof") ?? "", m.sign("dialer", n.ends(m))) { return false }
-        wire.push(mut n.socket.output, "{\"t\":\"welcome\",\"proof\":\"${m.sign("listener", n.ends(m))}\"}", [])
-    } else { return false }
-    n.stage = .Ready
-    true
+    if l.dialed && l.stage is .Welcome && t == "welcome" {
+        let ok = !l.welcome_proof.is_empty() && std.crypto.ct_eq(f.text("proof") ?? "", l.welcome_proof)
+        l.welcome_proof = ""
+        if !ok { return false }
+        l.stage = .Ready
+        return true
+    }
+    if !l.dialed && l.stage is .Challenge && t == "join" {
+        let peer_name = f.text("node") ?? ""
+        let peer_key = f.text("key") ?? ""
+        let ends = Ends { dialer: peer_name.clone(), listener: m.name.clone(), dialer_key: peer_key.clone(), listener_key: l.public_key.clone() }
+        let sk = l.secret_key
+        std.mem.volatile_zero(mut l.secret_key)
+        let .Some((cipher, dialer_proof, listener_proof)) = derive_session(m.secret, false, mut sk, peer_key, ends) else { return false }
+        if !std.crypto.ct_eq(f.text("proof") ?? "", dialer_proof) {
+            cipher.wipe()
+            return false
+        }
+        l.name = peer_name
+        l.cipher = .Some(cipher)
+        wire.push(mut output, "{\"t\":\"welcome\",\"proof\":\"${listener_proof}\"}", [])
+        l.stage = .Ready
+        return true
+    }
+    false
 }
 
-priv fn Node.ends(n: Node, m: Membership) -> Ends {
-    if n.dialed { Ends { dialer: m.name.clone(), listener: n.name.clone(), dialer_nonce: n.nonce.clone(), listener_nonce: n.theirs.clone() } }
-    else { Ends { dialer: n.name.clone(), listener: m.name.clone(), dialer_nonce: n.theirs.clone(), listener_nonce: n.nonce.clone() } }
+/// Starts connecting to the node `name` at `address`.
+pub fn Node.dial(port: u64, name: str, address: std.sys.SocketAddr, now_ms: u64) -> Node needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    let (secret_key, _) = new_keypair()?
+    let (fd, stage) = match move std.sys.Net.connect_start(address)? {
+        .Connected { fd } => (move fd, Stage.Challenge),
+        .InProgress { fd } => (move fd, Stage.Dialing),
+    }
+    Node {
+        port, link: NodeLink.dialer(name, stage, secret_key), socket: Socket.new(move fd),
+        since_ms: now_ms, heard_ms: now_ms, waiting: [],
+    }
+}
+
+/// Takes a connection from another node, and challenges it.
+pub fn Node.accept(port: u64, move fd: std.os.Fd, secret_key: [u8; 32], now_ms: u64) -> Node {
+    let socket = Socket.new(move fd)
+    let link = NodeLink.listener(secret_key, mut socket.output)
+    Node { port, link, socket: move socket, since_ms: now_ms, heard_ms: now_ms, waiting: [] }
+}
+
+pub fn Node.close(move n: Node) needs { std.sys.Net } {
+    let Node { link, socket, .. } = move n
+    link.wipe()
+    Socket.close(move socket)
+}
+
+/// Reads available bytes from the socket. `false` means the peer closed or broke the connection.
+pub fn Node.receive(mut n: Node) -> bool needs { std.sys.Net } {
+    if n.link.broken { return false }
+    match (try std.sys.Net.recv_upto(n.socket.fd, mut n.socket.input, READ_BYTES)) {
+        .Ok(got) => got > 0,
+        .Err(e) => e.kind is .WouldBlock,
+    }
+}
+
+/// Pulls the next greeting or decrypted frame out of `socket.input`.
+pub fn Node.next_frame(mut n: Node, m: Membership) -> Option<Result<wire.Frame, ()>> {
+    n.link.next_frame(mut n.socket.input, mut n.socket.output, m)
+}
+
+/// Queues an encrypted frame once the link is `Ready`.
+pub fn Node.send(mut n: Node, head: str, payload: [u8]) {
+    n.link.send(mut n.socket.output, head, payload)
 }
 
 pub fn Node.is_stuck(n: Node, now_ms: u64) -> bool {
-    now_ms >= if n.stage is .Ready { n.heard_ms + MAX_NODE_SILENCE_MS } else { n.since_ms + MAX_GREETING_MS }
+    now_ms >= if n.link.stage is .Ready { n.heard_ms + MAX_NODE_SILENCE_MS } else { n.since_ms + MAX_GREETING_MS }
 }

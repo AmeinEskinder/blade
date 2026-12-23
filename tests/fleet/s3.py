@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qsl, quote, unquote
 
 STORE, UPLOADS, COUNTS = {}, {}, {}
-CONTROL = {"delay_ms": 0, "fail": 0, "down": False}
+CONTROL = {"delay_ms": 0, "fail": 0, "down": False, "rewrite": {}}
 LOCK, SEQ = threading.Lock(), [0]
 def etag(data): return '"%s"' % hashlib.md5(data).hexdigest()
 def err(code, msg): return "<Error><Code>%s</Code><Message>%s</Message></Error>" % (code, msg)
@@ -77,6 +77,8 @@ class H(BaseHTTPRequestHandler):
                 if k in cmd: CONTROL[k] = int(cmd[k])
             if "down" in cmd:
                 CONTROL["down"] = bool(cmd["down"])
+            if "rewrite" in cmd:
+                CONTROL["rewrite"] = dict(cmd["rewrite"])
         self.send(200, "{}")
 
     def put(self, key, q, body):
@@ -104,9 +106,15 @@ class H(BaseHTTPRequestHandler):
         self.send(200, "", {"ETag": etag(body)})
 
     def get(self, key):
-        with LOCK: data = STORE.get(key)
+        with LOCK:
+            data = STORE.get(key)
+            rewrite = dict(CONTROL["rewrite"])
         if data is None: return self.send(404, err("NoSuchKey", "missing"))
-        self.send(200, data, {"ETag": etag(data)})
+        tag = etag(data)
+        if self.command == "GET" and "/nodes/" in f"/{key}":
+            for old, new in rewrite.items():
+                data = data.replace(old.encode(), new.encode())
+        self.send(200, data, {"ETag": tag})
 
     def delete(self, key, q):
         with LOCK:

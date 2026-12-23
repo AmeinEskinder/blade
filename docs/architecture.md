@@ -234,9 +234,11 @@ An object is named by `cls` and `obj` here.
 
 A `req` of the `kind` `wake` loads an object. Its `res` has `alarm`, when the object's alarm is due.
 
-Between nodes, the one that was dialed sends `challenge` with a `nonce`. The other answers with `join`: its name as
-`node`, a `nonce` and a `proof`. `welcome` with a `proof` ends the greeting. A proof is an HMAC over both names and both
-nonces, and differs by side.
+Between nodes, the one that was dialed sends `challenge` with an ephemeral X25519 public `key`. The other answers with
+`join`: its name as `node`, its own ephemeral `key` and a `proof`. `welcome` with a `proof` ends the greeting. From the
+fleet's secret and the X25519 shared secret, HKDF-SHA256 derives each side's proof and a pair of directional
+AES-256-GCM keys; every frame after `welcome` travels as a length-prefixed AES-256-GCM record with a monotonic sequence
+nonce.
 
 ## Source
 

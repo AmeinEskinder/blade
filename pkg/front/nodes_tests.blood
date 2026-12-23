@@ -1,0 +1,122 @@
+namespace front
+
+priv fn contains_subslice(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() { return false }
+    for i in 0..=haystack.len() - needle.len() {
+        if haystack[i..i + needle.len()] == needle { return true }
+    }
+    false
+}
+
+priv fn connected_pair() -> (NodeLink, NodeLink) {
+    let a_mem = Membership { name: "node-a", secret: std.bytes.of_str("fleet-shared-secret") }
+    let b_mem = Membership { name: "node-b", secret: std.bytes.of_str("fleet-shared-secret") }
+    let a_out = std.bytes.Bytes.new()
+    let b_out = std.bytes.Bytes.new()
+    let dialer = NodeLink.dialer("node-b", .Challenge, [7u8; 32])
+    let listener = NodeLink.listener([19u8; 32], mut b_out)
+    assert dialer.next_frame(mut b_out, mut a_out, a_mem) is .Some(.Ok(_))
+    assert dialer.stage is .Welcome
+    assert dialer.secret_key == [0u8; 32]
+    assert listener.next_frame(mut a_out, mut b_out, b_mem) is .Some(.Ok(_))
+    assert listener.stage is .Ready
+    assert listener.name == "node-a"
+    assert listener.secret_key == [0u8; 32]
+    // Listener pipelines an encrypted frame immediately behind `welcome` in the same buffer.
+    listener.send(mut b_out, "{\"t\":\"ping\"}", [])
+    assert dialer.next_frame(mut b_out, mut a_out, a_mem) is .Some(.Ok(_))
+    assert dialer.stage is .Ready
+    let .Some(.Ok(pipelined)) = dialer.next_frame(mut b_out, mut a_out, a_mem) else {
+        assert false
+        return (dialer, listener)
+    }
+    assert (pipelined.text("t") ?? "") == "ping"
+    assert b_out.is_empty() && a_out.is_empty()
+    (dialer, listener)
+}
+
+test "node links encrypt heads and payloads and wipe ephemeral secrets" {
+    let (dialer, listener) = connected_pair()
+    let a_mem = Membership { name: "node-a", secret: std.bytes.of_str("fleet-shared-secret") }
+    let b_mem = Membership { name: "node-b", secret: std.bytes.of_str("fleet-shared-secret") }
+    let wire_ab = std.bytes.Bytes.new()
+    let wire_ba = std.bytes.Bytes.new()
+
+    dialer.send(mut wire_ab, "{\"t\":\"req\",\"id\":1,\"cls\":\"SecretClass\",\"obj\":\"0123\"}", std.bytes.of_str("confidential-body-alpha"))
+    dialer.send(mut wire_ab, "{\"t\":\"ws-msg\",\"ws\":\"Room/1/0\",\"text\":true}", std.bytes.of_str("second-turn-payload"))
+    assert !contains_subslice(wire_ab.view_of(), std.bytes.of_str("SecretClass"))
+    assert !contains_subslice(wire_ab.view_of(), std.bytes.of_str("confidential-body-alpha"))
+    assert !contains_subslice(wire_ab.view_of(), std.bytes.of_str("ws-msg"))
+
+    let .Some(.Ok(first)) = listener.next_frame(mut wire_ab, mut wire_ba, b_mem) else { assert false; return }
+    assert (first.text("cls") ?? "") == "SecretClass"
+    assert first.payload == std.bytes.of_str("confidential-body-alpha")
+    let .Some(.Ok(second)) = listener.next_frame(mut wire_ab, mut wire_ba, b_mem) else { assert false; return }
+    assert (second.text("t") ?? "") == "ws-msg"
+    assert second.payload == std.bytes.of_str("second-turn-payload")
+
+    listener.send(mut wire_ba, "{\"t\":\"res\",\"id\":1,\"status\":200}", std.bytes.of_str("reply-from-listener"))
+    assert !contains_subslice(wire_ba.view_of(), std.bytes.of_str("reply-from-listener"))
+    let .Some(.Ok(reply)) = dialer.next_frame(mut wire_ba, mut wire_ab, a_mem) else { assert false; return }
+    assert (reply.number("status") ?? 0) == 200
+    assert reply.payload == std.bytes.of_str("reply-from-listener")
+
+    dialer.wipe()
+    listener.wipe()
+    assert dialer.cipher is .None && listener.cipher is .None
+}
+
+test "node links refuse wrong secrets, wrong identities, low-order keys, tampering, replay and reflection" {
+    let a_mem = Membership { name: "node-a", secret: std.bytes.of_str("right-secret") }
+    let wrong_secret = Membership { name: "node-b", secret: std.bytes.of_str("wrong-secret") }
+    let a_out = std.bytes.Bytes.new()
+    let b_out = std.bytes.Bytes.new()
+    let d1 = NodeLink.dialer("node-b", .Challenge, [11u8; 32])
+    let l1 = NodeLink.listener([23u8; 32], mut b_out)
+    assert d1.next_frame(mut b_out, mut a_out, a_mem) is .Some(.Ok(_))
+    assert l1.next_frame(mut a_out, mut b_out, wrong_secret) is .Some(.Err(_))
+
+    // Wrong listener identity at the dialed address fails `welcome`.
+    let imposter = Membership { name: "node-c", secret: std.bytes.of_str("right-secret") }
+    let a2_out = std.bytes.Bytes.new()
+    let b2_out = std.bytes.Bytes.new()
+    let d2 = NodeLink.dialer("node-b", .Challenge, [13u8; 32])
+    let l2 = NodeLink.listener([29u8; 32], mut b2_out)
+    assert d2.next_frame(mut b2_out, mut a2_out, a_mem) is .Some(.Ok(_))
+    assert l2.next_frame(mut a2_out, mut b2_out, imposter) is .Some(.Err(_))
+
+    // All-zero low-order X25519 peer public key is refused.
+    let zero_in = wire.encode("{\"t\":\"challenge\",\"key\":\"0000000000000000000000000000000000000000000000000000000000000000\"}", [])
+    let zero_out = std.bytes.Bytes.new()
+    let d_zero = NodeLink.dialer("node-b", .Challenge, [17u8; 32])
+    assert d_zero.next_frame(mut zero_in, mut zero_out, a_mem) is .Some(.Err(_))
+
+    // Reflection: feeding a dialer's sealed record back to itself fails because directional keys differ.
+    let (d3, l3) = connected_pair()
+    let reflected = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    d3.send(mut reflected, "{\"t\":\"ping\"}", [])
+    assert d3.next_frame(mut reflected, mut scratch, a_mem) is .Some(.Err(_))
+    l3.wipe()
+
+    // Tampering with ciphertext/tag or replaying an earlier record is refused.
+    let (d4, l4) = connected_pair()
+    let b_mem = Membership { name: "node-b", secret: std.bytes.of_str("fleet-shared-secret") }
+    let first_wire = std.bytes.Bytes.new()
+    d4.send(mut first_wire, "{\"t\":\"ping\"}", [])
+    let replay_copy = first_wire.clone()
+    assert l4.next_frame(mut first_wire, mut scratch, b_mem) is .Some(.Ok(_))
+    // Replaying record 0 when `recv_seq` expects record 1 fails GCM authentication.
+    assert l4.next_frame(mut replay_copy, mut scratch, b_mem) is .Some(.Err(_))
+
+    // Bit-flip in ciphertext or length AAD fails GCM authentication.
+    let (d5, l5) = connected_pair()
+    let raw_out = std.bytes.Bytes.new()
+    d5.send(mut raw_out, "{\"t\":\"ping\"}", std.bytes.of_str("body"))
+    let tampered_vec = raw_out.view_of().to_vec()
+    tampered_vec[6] = tampered_vec[6] ^ 1
+    let tampered = std.bytes.Bytes.from_vec(tampered_vec)
+    assert l5.next_frame(mut tampered, mut scratch, b_mem) is .Some(.Err(_))
+    d4.wipe()
+    d5.wipe()
+}

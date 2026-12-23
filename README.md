@@ -88,8 +88,9 @@ Any node answers any request. It works as [Cello](https://github.com/ryuzcorp/ce
   seconds; after a clean stop at once. Alarms that were due run then.
 - **A node that cannot reach the bucket** for 5 to 8 seconds stops, so run it under something that starts it again.
 
-Use a private network for `--advertise`. Nodes prove to each other that they know a secret from the bucket, but what
-they send is not encrypted.
+Nodes prove to each other that they know a secret from the bucket, agree on ephemeral X25519 keys for each connection,
+and encrypt every frame after the greeting with AES-256-GCM. (The primitives come from Blood's `std.crypto`, which has
+not had an independent audit yet; use a private network or WireGuard when that matters.)
 
 What Cello has and this has not: confirming a write once other nodes have it, which is faster than a bucket; moving
 objects to spread the load; loading a large database page by page (here it is downloaded whole, on the first request
