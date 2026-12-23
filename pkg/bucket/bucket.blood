@@ -35,6 +35,8 @@ priv const MAX_OBJECT_BYTES: u64 = 16_777_216
 priv const MAX_ENTRIES: u64 = 1000
 /// Files are sent in parts of this size, or whole if they are not larger.
 priv const PART_BYTES: u64 = 8_388_608
+/// Each one is in memory while it is sent.
+priv const PARTS_AT_ONCE: u64 = 4
 
 /// `url` is `s3://name` or `s3://name/prefix`. `None` if something makes no sense.
 pub fn Bucket.new(url: str, endpoint: str, zone: str, access_key: str, secret: str, token: Option<str>) -> Option<Bucket> {
@@ -97,6 +99,14 @@ pub fn Bucket.get(b: Bucket, key: str) -> Option<Object> needs { BucketServices 
     .Some(Object { body: reply.body, etag: reply.etag })
 }
 
+/// The ETag of an object. `None`: there is no such object.
+pub fn Bucket.etag_of(b: Bucket, key: str) -> Option<str> needs { BucketServices } fails { Unavailable } {
+    let reply = b.call(b.plain(.Head, key))?
+    if reply.status == 404 { return .None }
+    reply.expect_ok()?
+    .Some(reply.etag)
+}
+
 /// Also succeeds when there was no such object.
 pub fn Bucket.delete(b: Bucket, key: str) needs { BucketServices } fails { Unavailable } {
     let reply = b.call(b.plain(.Delete, key))?
@@ -126,7 +136,7 @@ pub fn Bucket.list(b: Bucket, prefix: str, after: Option<str>, limit: u64) -> Li
 }
 
 /// Stores the file at `path`.
-pub fn Bucket.put_file(b: Bucket, key: str, path: str) needs { BucketServices, std.sys.Fs } fails { Unavailable, std.sys.IoError } {
+pub fn Bucket.put_file(b: Bucket, key: str, path: str) needs { BucketServices, std.sys.Fs, std.tasks.Tasks } fails { Unavailable, std.sys.IoError } {
     let file = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move file)
     let size = std.sys.Fs.size(file)?
@@ -139,13 +149,16 @@ pub fn Bucket.put_file(b: Bucket, key: str, path: str) needs { BucketServices, s
     let upload = tag_text(std.text.from_utf8_lossy(begun.body), "UploadId") ?? fail Unavailable { why: "S3 began an upload without an id" }
     let sent = try {
         let etags: Vec<str> = []
-        let at: u64 = 0
-        while at < size {
-            let body = read_part(file, at, std.num.min(PART_BYTES, size - at))?
-            at += body.len()
-            let part = b.call(Call { query: [("partNumber", "${etags.len() + 1}"), ("uploadId", upload.clone())], body, ..b.plain(.Put, key) })?
-            part.expect_ok()?
-            etags.push(part.etag)
+        let count = (size + PART_BYTES - 1) / PART_BYTES
+        while etags.len() < count {
+            let first = etags.len()
+            let sent = std.tasks.run_workers<Result<str, str>>(std.num.min(PARTS_AT_ONCE, count - first), |i: u64| -> Result<str, str> {
+                try { Result.Ok(b.put_part(key, upload, file, first + i, size)?) } catch {
+                    Unavailable { why } => Result.Err(why),
+                    std.sys.IoError { .. } => Result.Err("the file could not be read"),
+                }
+            })
+            for part in sent { match part { .Ok(etag) => etags.push(etag.clone()), .Err(why) => fail Unavailable { why: why.clone() } } }
         }
         b.call(Call { query: [("uploadId", upload.clone())], body: std.bytes.of_str(complete_xml(etags)), ..b.plain(.Post, key) })?.expect_ok()?
     } catch { e => {
@@ -154,6 +167,15 @@ pub fn Bucket.put_file(b: Bucket, key: str, path: str) needs { BucketServices, s
         fail e
     } }
     sent
+}
+
+/// Uploads part `index` of a file and returns its ETag.
+priv fn Bucket.put_part(b: Bucket, key: str, upload: str, file: std.os.Fd, index: u64, size: u64) -> str needs { BucketServices, std.sys.Fs } fails { Unavailable, std.sys.IoError } {
+    let at = index * PART_BYTES
+    let body = read_part(file, at, std.num.min(PART_BYTES, size - at))?
+    let part = b.call(Call { query: [("partNumber", "${index + 1}"), ("uploadId", upload.clone())], body, ..b.plain(.Put, key) })?
+    part.expect_ok()?
+    part.etag
 }
 
 priv fn read_part(file: std.os.Fd, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {

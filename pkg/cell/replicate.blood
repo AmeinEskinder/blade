@@ -1,7 +1,7 @@
 /// Keeps what an object says back until the bucket has everything it is based on.
 ///
 /// The changes of one object go out one file at a time. Whatever it commits meanwhile goes into the
-/// next one together.
+/// next one together. The first one waits for the event that the object was loaded for.
 namespace cell
 
 /// An object this node owns, whether or not it is in memory.
@@ -10,7 +10,9 @@ priv struct Replica {
     epoch: u64
     /// The number of the last change written to a file.
     captured: u64
-    /// The number of the last change the bucket has.
+    /// The number of the last change that is in the bucket.
+    stored: u64
+    /// The number of the last change that counts: this node still owned the object once it was stored.
     durable: u64
 }
 
@@ -34,7 +36,7 @@ pub fn Cell.own(mut c: Cell, f: wire.Frame) {
     // Told twice: what this cell knows of it is newer.
     if c.replicas.get_view(key) is .Some(r) && r.epoch == epoch { return }
     let last = f.number("last") ?? 0
-    c.replicas.insert(key, Replica { epoch, captured: last, durable: last })
+    c.replicas.insert(key, Replica { epoch, captured: last, stored: last, durable: last })
 }
 
 /// The change that has to be in the bucket before `vms[at]` may say anything, if one does. Starts
@@ -42,9 +44,9 @@ pub fn Cell.own(mut c: Cell, f: wire.Frame) {
 pub fn Cell.replicate(mut c: Cell, at: u64) -> Option<u64> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     if !c.replicated || at == WORKER { return .None }
     let key = c.vms[at].name()
-    let Replica { captured, durable, .. } = c.replicas.lookup(key) ?? return .None
+    let Replica { captured, stored, durable, .. } = c.replicas.lookup(key) ?? return .None
     if !c.has_changes(at) { return if durable < captured { .Some(captured) } else { .None } }
-    if durable == captured && !c.capture(at) { return .None }
+    if stored == captured && !c.vms[at].starting && !c.capture(at) { return .None }
     .Some(captured + 1)
 }
 
@@ -81,16 +83,19 @@ pub fn Cell.capture(mut c: Cell, at: u64) -> bool needs { std.sys.Clock, std.sys
     }
 }
 
-/// The bucket has the object's changes up to `number`: what waited for them goes out.
+/// The bucket has the object's changes up to `number`, so the next one can follow. Once they count
+/// too, what waited for them goes out.
 pub fn Cell.settle(mut c: Cell, f: wire.Frame) needs { CellServices } {
     let key = "${f.text("cls") ?? ""}/${f.text("obj") ?? ""}"
     let number = f.number("number") ?? 0
     let r = c.replicas.lookup(key) ?? return
     // From before this node lost the object and took it over again.
     if f.number("epoch") != .Some(r.epoch) { return }
-    c.replicas.insert(key.clone(), Replica { durable: std.num.max(r.durable, number), ..r })
+    // The two are said by different threads, in any order.
+    let durable = if f.text("t") == .Some("durable") { std.num.max(r.durable, number) } else { r.durable }
+    c.replicas.insert(key.clone(), Replica { stored: std.num.max(r.stored, number), durable, ..r })
     let at = c.place_of(key) ?? return
-    while c.vms[at].gated.front() is .Some(g) && g.after <= number {
+    while c.vms[at].gated.front() is .Some(g) && g.after <= durable {
         let .Some(Gated { head, payload, .. }) = c.vms[at].gated.pop_front() else { break }
         c.dispatch(at, head, payload)
     }

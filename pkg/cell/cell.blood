@@ -41,6 +41,8 @@ pub struct Vm {
     holds: u64
     /// Its alarm handler is running.
     alarm: bool
+    /// It is being loaded for an event, whose turn follows at once.
+    starting: bool
     /// What it said that the bucket has to know the reasons for first, in order.
     gated: std.VecDeque<Gated>
     used_ms: u64
@@ -98,7 +100,7 @@ priv fn Cell.add_vm(mut c: Cell, cls: str, obj: str) -> Vm needs { std.sys.Clock
     }
     Vm {
         serial: c.next_serial, cls: cls.clone(), obj: obj.clone(), rt: new_runtime(), dead: .None, calls: Set.new<u64>(),
-        sending: Set.new<u64>(), sockets: Set.new<str>(), timers: Map.new<u64, u64>(), holds: 0, alarm: false, gated: std.VecDeque.new<Gated>(), used_ms: mono_ms(),
+        sending: Set.new<u64>(), sockets: Set.new<str>(), timers: Map.new<u64, u64>(), holds: 0, alarm: false, starting: false, gated: std.VecDeque.new<Gated>(), used_ms: mono_ms(),
     }
 }
 
@@ -382,7 +384,7 @@ priv fn Cell.handle(mut c: Cell, f: wire.Frame) needs { CellServices } {
         c.handle_socket(f, t)
     } else if t == "own" {
         c.own(f)
-    } else if t == "durable" {
+    } else if t == "stored" || t == "durable" {
         c.settle(f)
     } else if t == "lost" {
         let key = "${f.text("cls") ?? ""}/${f.text("obj") ?? ""}"
@@ -399,6 +401,7 @@ priv fn Cell.handle_request(mut c: Cell, f: wire.Frame) needs { CellServices } {
     match opened {
         .Ok(at) => {
             if f.text("kind") == .Some("wake") {
+                let _ = c.replicate(at)
                 let due = std.sync.Shared.with_mutex<Host, Option<i64>>(c.host, |mut h: Host| -> Option<i64> { h.stores[at - 1].alarm() ?? .None })
                 return c.send("{\"t\":\"res\",\"id\":${id},\"alarm\":${std.json.encode<Option<i64>>(due)}}", [])
             }
@@ -455,7 +458,8 @@ priv fn Cell.open_worker(mut c: Cell) -> Result<u64, str> needs { CellServices }
 }
 
 /// Where the object is, loading it if needed: from its snapshot when this program wrote one,
-/// else by running its constructor. `Err` says why it cannot be used.
+/// else by running its constructor. `Err` says why it cannot be used. What the constructor stored
+/// goes to the bucket with the next turn, or `Cell.replicate`.
 priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u64, str> needs { CellServices } {
     // Both become part of a path.
     if !c.app.classes.contains(cls) || !wire.valid_object_id(id) { return .Err(wire.NO_OBJECT) }
@@ -486,7 +490,9 @@ priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u6
             .Some(why) => std.sys.Stdio.eprintln("[blade] snapshot of ${cls}/${id} not used: ${why}"),
         }
     }
+    c.vms[at].starting = true
     c.start_vm(at, known)
+    c.vms[at].starting = false
     match c.vms[at].dead { .Some(why) => .Err(why.clone()), .None => .Ok(at) }
 }
 
@@ -606,6 +612,7 @@ priv fn Cell.fire_alarm(mut c: Cell, key: str) needs { CellServices } {
         c.deliver(at, "{\"t\":\"alarm\"}", "")
     } else {
         c.refresh_alarm(at)
+        let _ = c.replicate(at)
     }
 }
 

@@ -95,8 +95,9 @@ priv fn probe(b: bucket.Bucket, node: str) needs { FleetServices } fails { Canno
     let etag = match first { .Stored(etag) => etag, .Refused => "" }
     let third = b.put(key, "3", .Matches { etag: etag.clone() })?
     let fourth = b.put(key, "4", .Matches { etag })?
+    let now = b.etag_of(key)?
     b.delete(key)?
-    if !(second is .Refused) || !(third is .Stored(_)) || !(fourth is .Refused) { fail CannotJoin { why: "The bucket does not support conditional writes" } }
+    if !(second is .Refused) || !(third is .Stored(_)) || !(fourth is .Refused) || now is .None { fail CannotJoin { why: "The bucket does not support conditional writes" } }
 }
 
 /// The secret that the fleet's nodes share. The first node makes it.

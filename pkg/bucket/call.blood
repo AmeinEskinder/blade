@@ -1,13 +1,24 @@
 /// One call to S3: signed, and made again when that is safe and may help.
 namespace bucket
 
-bundle BucketServices = { http.Tls, http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+/// `http.Client` has to be one that keeps connections: a new one costs more than most calls.
+bundle BucketServices = { http.Client, std.sys.Clock, std.sys.Random }
+
+/// Connections that wait for the next call, and for how long.
+priv const IDLE_CONNECTIONS: u64 = 16
+priv const IDLE_MS: u64 = 30_000
+
+/// For the `http.Client.Reactor` that a program with a bucket provides.
+pub fn client_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: IDLE_CONNECTIONS, max_idle_total: IDLE_CONNECTIONS, idle_pool_timeout_ms: IDLE_MS, ..http.ClientReactorConfig.default() }
+}
 
 priv const TRIES: u64 = 4
 /// The pause before the second try. Each further one is twice as long.
 priv const FIRST_PAUSE_MS: u64 = 100
 /// The longest answer that is taken whole.
 priv const MAX_REPLY_BYTES: u64 = MAX_OBJECT_BYTES
+priv const READ_BYTES: u64 = 262_144
 
 pub struct Call {
     method: http.Method
@@ -94,44 +105,49 @@ pub fn Bucket.download(b: Bucket, c: Call, file: std.os.Fd) -> bool needs { Buck
     fail Unavailable { why: "S3 is busy" }
 }
 
-priv fn Bucket.call_once(b: Bucket, c: Call) -> Reply needs { http.Tls, http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
-    let s = b.open(c)?
-    defer s.close()
-    let body = std.bytes.Bytes.new()
-    while (try { s.next_chunk()? } catch { e => fail failure_of(e) }) is .Some(chunk) {
-        if body.len() + chunk.len() > MAX_REPLY_BYTES { fail Failure { why: "the answer is too large", sent: true } }
-        body.push_bytes(chunk)
+priv fn Bucket.call_once(b: Bucket, c: Call) -> Reply needs { http.Client, std.sys.Clock } fails { Failure } {
+    let (status, headers, body) = b.open(c)?.into_parts()
+    // Read to its end, the connection can be used again.
+    defer { let _ = try http.Client.close_body(move body) }
+    let whole = std.bytes.Bytes.new()
+    loop {
+        let chunk = try { http.Client.read_body(mut body, READ_BYTES)? } catch { e => fail failure_of(e) }
+        if whole.len() + chunk.data.len() > MAX_REPLY_BYTES { fail Failure { why: "the answer is too large", sent: true } }
+        whole.push_bytes(chunk.data)
+        if chunk.done { break }
     }
-    Reply { status: s.status(), etag: s.header("etag") ?? "", body: body.into_vec() }
+    Reply { status, etag: headers.get("etag") ?? "", body: whole.into_vec() }
 }
 
-priv fn Bucket.download_once(b: Bucket, c: Call, file: std.os.Fd) -> u16 needs { http.Tls, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Failure, std.sys.IoError } {
-    let s = b.open(c)?
-    defer s.close()
-    if s.status() != 200 { return s.status() }
+priv fn Bucket.download_once(b: Bucket, c: Call, file: std.os.Fd) -> u16 needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let (status, headers, body) = b.open(c)?.into_parts()
+    defer { let _ = try http.Client.close_body(move body) }
+    if status != 200 { return status }
     let at: u64 = 0
-    while (try { s.next_chunk()? } catch { e => fail failure_of(e) }) is .Some(chunk) {
-        let _ = std.sys.Fs.write_at(file, at, chunk)?
-        at += chunk.len()
+    loop {
+        let chunk = try { http.Client.read_body(mut body, READ_BYTES)? } catch { e => fail failure_of(e) }
+        if !chunk.data.is_empty() { let _ = std.sys.Fs.write_at(file, at, chunk.data)? }
+        at += chunk.data.len()
+        if chunk.done { break }
     }
-    if s.header("content-length") is .Some(length) && length != "${at}" { fail Failure { why: "the object was cut off", sent: true } }
+    if headers.get("content-length") is .Some(length) && length != "${at}" { fail Failure { why: "the object was cut off", sent: true } }
     200
 }
 
 /// Sends the call and returns once the reply has begun.
-priv fn Bucket.open(b: Bucket, c: Call) -> http.HttpStream from {} needs { http.Tls, http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+priv fn Bucket.open(b: Bucket, c: Call) -> http.OpenedResponse needs { http.Client, std.sys.Clock } fails { Failure } {
     let (url, headers) = b.sign(c, std.sys.Clock.wall())
     let r = http.ClientRequest.new(c.method, url).with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 10_000, total_ms: 0, idle_ms: 15_000 }).with_bytes_body(c.body.clone())
     for (name, value) in headers { r = try { r.with_header(name, value)? } catch { _ => fail Failure { why: "a header is invalid", sent: false } } }
-    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, ..http.StreamConfig.default() }
-    try { http.HttpStream.open(r, config)? } catch { e => fail failure_of(e) }
+    try { http.Client.open(r)? } catch { e => fail failure_of(e) }
 }
 
 /// The URL of the call and its headers, with the signature. `host` is signed too, but the HTTP
 /// client writes it itself.
 priv fn Bucket.sign(b: Bucket, c: Call, now: std.time.Timestamp) -> (str, Vec<(str, str)>) {
     let (time, day) = amz_dates(now)
-    let hash = sha256_hex(c.body)
+    // TLS already protects the body, and hashing it takes longer than encrypting it.
+    let hash = if b.endpoint.starts_with("https://") { "UNSIGNED-PAYLOAD" } else { sha256_hex(c.body) }
     let headers: Vec<(str, str)> = c.headers.clone()
     headers.push(("x-amz-date", time.clone()))
     if b.token is .Some(token) { headers.push(("x-amz-security-token", token.clone())) }

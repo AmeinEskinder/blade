@@ -17,6 +17,7 @@ def err(code, msg): return "<Error><Code>%s</Code><Message>%s</Message></Error>"
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "FakeS3/1"
+    disable_nagle_algorithm = True
 
     def log_message(self, *a):
         pass
@@ -28,7 +29,7 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             for k, v in (extra or {}).items(): self.send_header(k, v)
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD": self.wfile.write(body)
         else: self.end_headers()
 
     def route(self):
@@ -56,11 +57,12 @@ class H(BaseHTTPRequestHandler):
         key, c = unquote(segs[1]) if len(segs) > 1 else "", self.command
         if c == "PUT": return self.put(key, q, body)
         if c == "GET": return self.list(q) if "list-type" in q else self.get(key)
+        if c == "HEAD": return self.get(key)
         if c == "DELETE": return self.delete(key, q)
         if c == "POST": return self.post(key, q)
         return self.send(400, "no such method")
 
-    do_PUT = do_GET = do_DELETE = do_POST = route
+    do_PUT = do_GET = do_HEAD = do_DELETE = do_POST = route
 
     def control(self, body):
         if self.command == "GET":

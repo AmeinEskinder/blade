@@ -2,11 +2,13 @@
 ///
 /// One thread reads the link, one keeps the lease, one looks for alarms that are due, some delete
 /// what the bucket need not keep, and the others do the jobs of objects. The jobs of one object never
-/// run at the same time.
+/// run at the same time. Only the check that this node still owns it runs beside them.
 namespace fleet
 
 priv const WORKERS: u64 = 32
 priv const SWEEPERS: u64 = 4
+/// How long the address of the bucket is used before it is looked up again.
+priv const ADDRESS_NS: u64 = 30_000_000_000
 priv const LINK_READ_BYTES: u64 = 1_048_576
 /// How long a stop waits for uploads that have begun.
 priv const MAX_FINISHING_MS: u64 = 10_000
@@ -24,8 +26,7 @@ pub struct Fleet {
     address: str
     lease: std.sync.Mutex<Held>
     objects: std.sync.Mutex<Map<str, Jobs>>
-    /// Objects that have a job and are not at one.
-    ready: std.sync.Channel<ObjectId>
+    errands: std.sync.Channel<Errand>
     litter: std.sync.Channel<Litter>
     /// The hint behind each question whether an alarm is due, by its number.
     asked: std.sync.Mutex<Map<u64, Asked>>
@@ -33,7 +34,7 @@ pub struct Fleet {
 
 /// Every layer that the threads need.
 bundle FleetServices = {
-    http.Tls, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio
+    http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
 }
 
 pub fn mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
@@ -99,24 +100,26 @@ priv fn first_frame(link: std.os.Fd, mut input: std.bytes.Bytes) -> Option<wire.
     }
 }
 
-priv fn Fleet.run_thread(f: Fleet, me: u64, read_already: std.bytes.Bytes) needs { http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
-    provide { http.tls.Live } {
-        if me == 0 {
-            let input = read_already.clone()
-            f.read_link(mut input)
-        } else if me == 1 { f.keep_lease() } else if me == 2 { f.watch_alarms() } else if me < 3 + SWEEPERS { f.sweep() } else { f.work() }
-    }
+priv fn Fleet.run_thread(f: Fleet, me: u64, read_already: std.bytes.Bytes) needs { FleetServices } {
+    if me == 0 {
+        let input = read_already.clone()
+        f.read_link(mut input)
+    } else if me == 1 { f.keep_lease() } else if me == 2 { f.watch_alarms() } else if me < 3 + SWEEPERS { f.sweep() } else { f.work() }
 }
 
 /// Runs the process, over the socket `front` made for it. The local copies of objects go to `data`,
 /// which holds nothing that the bucket does not have.
 pub fn run(link_path: str, data: str, cells: u64) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { http.DnsLookup, http.HostLookup.Cached(ADDRESS_NS), http.Client.Reactor(bucket.client_config()) } { serve(link_path, data, cells)? }
+}
+
+priv fn serve(link_path: str, data: str, cells: u64) -> u8 needs { FleetServices, std.sys.Unix } fails { std.sys.IoError } {
     let link = std.sys.Unix.connect(link_path)?
     send_frame(link, "{\"t\":\"hello\",\"role\":\"fleet\"}")
     let input = std.bytes.Bytes.new()
     let joined = try {
         let start = first_frame(link, mut input) ?? fail CannotJoin { why: "the front process is gone" }
-        provide { http.DnsLookup, http.tls.Live } { join(start, data)? }
+        join(start, data)?
     }
     let member = match move joined {
         .Ok(m) => m,
@@ -131,19 +134,17 @@ pub fn run(link_path: str, data: str, cells: u64) -> u8 needs { std.sys.Clock, s
     let f = Fleet {
         link: move link, sending: std.sync.Mutex.new<()>(()), bucket, data: data.clone(), cells, node, address,
         lease: std.sync.Mutex.new<Held>(lease), objects: std.sync.Mutex.new<Map<str, Jobs>>(Map.new<str, Jobs>()),
-        ready: std.sync.Channel.unbounded<ObjectId>(), litter: std.sync.Channel.unbounded<Litter>(), asked: std.sync.Mutex.new<Map<u64, Asked>>(Map.new<u64, Asked>()),
+        errands: std.sync.Channel.unbounded<Errand>(), litter: std.sync.Channel.unbounded<Litter>(), asked: std.sync.Mutex.new<Map<u64, Asked>>(Map.new<u64, Asked>()),
     }
-    provide { http.DnsLookup } {
-        let _ = std.tasks.run_workers<()>(3 + SWEEPERS + WORKERS, |me: u64| { f.run_thread(me, input) })
-    }
+    let _ = std.tasks.run_workers<()>(3 + SWEEPERS + WORKERS, |me: u64| { f.run_thread(me, input) })
     // Only for the compiler: `stop` has ended the process.
-    let Fleet { link, sending, lease, objects, ready, litter, asked, .. } = move f
+    let Fleet { link, sending, lease, objects, errands, litter, asked, .. } = move f
     std.sys.Net.close_quiet(move link)
     std.sync.Mutex.into_inner(move sending)
     let _ = std.sync.Mutex.into_inner(move lease)
     let _ = std.sync.Mutex.into_inner(move objects)
     let _ = std.sync.Mutex.into_inner(move asked)
-    ready.release()
+    errands.release()
     litter.release()
     std.sys.Fs.close(move lock)?
     0
