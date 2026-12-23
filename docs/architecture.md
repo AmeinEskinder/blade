@@ -258,7 +258,7 @@ flowchart TD
 | `pkg/blade` | The binary: its command line, and which process it is |
 | `pkg/wire` | Frames, and the names of objects in them. No capabilities |
 | `pkg/front` | `front.blood` main loop, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `spawn.blood` jails and links; for several nodes `routes.blood` where objects are, `nodes.blood` and `fleet.blood` the links to other nodes |
-| `pkg/cell` | `cell.blood` main loop and turns, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `replicate.blood` waiting for the bucket |
+| `pkg/cell` | `cell.blood` main loop and turns, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `config.blood` its config, `replicate.blood` waiting for the bucket |
 | `pkg/fleet` | `fleet.blood` the link and the threads, `objects.blood` one job after another per object, `replica.blood` taking over, committing and merging, `lease.blood`, `wake.blood` alarms, `sweep.blood` deleting, `records.blood` what the bucket holds |
 | `pkg/bucket` | An S3 client, on connections that it keeps |
 | `pkg/delta` | Bytes as their differences from others |

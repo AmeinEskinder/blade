@@ -49,7 +49,9 @@ curl localhost:8787/increment
 | `--region NAME` | `AWS_REGION`, or `auto` | |
 | `--advertise ADDR:PORT` | 127.0.0.1:8788 | Where the other nodes reach this one |
 
-An app is a directory with JavaScript or TypeScript modules and a `wrangler.json`, which is plain JSON without comments:
+An app is a directory with JavaScript or TypeScript modules and a `wrangler.json` or `wrangler.jsonc`. A binding without
+an id goes by its name. Keys that only concern deploying to Cloudflare have no effect, and any other that BLADE doesn't
+know stops the start with its name:
 
 ```json
 {
@@ -132,6 +134,8 @@ row, 2 ms to create an object, 3 ms to wake one, 60 MB/s into R2. A cell takes 2
 - Outbound `fetch`: IPv6, compressed answers, request bodies over 8 MiB, a `User-Agent` of your own.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - RPC with functions, stubs or streams as arguments.
+- Config for anything else: service bindings, assets, AI, `rules`, `define`, environments, limits, Durable Objects of
+  another Worker, most compatibility flags.
 - `crypto.subtle`: AES-CBC, 192-bit keys, ECDH, signing with RSA.
 - R2's checksums; an `etag` is random, not the MD5 of the object.
 

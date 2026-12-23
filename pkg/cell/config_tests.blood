@@ -1,0 +1,55 @@
+namespace cell
+
+priv fn plain(text: str) -> str { try { strip_jsonc(text)? } catch { AppError { message } => message } }
+
+/// What the config comes to, or why it is refused.
+priv fn reading(text: str) -> str {
+    try { read_config(std.json.Value.parse(plain(text))?)?.json } catch {
+        AppError { message } => message
+        std.json.Bad { .. } => "not JSON"
+    }
+}
+
+priv fn binding(type_name: str, value: str) -> str { "{\"bindings\":[{\"type\":\"${type_name}\",\"name\":\"B\",\"value\":${value}}],\"consumers\":[],\"crons\":[]}" }
+
+priv const EMPTY: str = "{\"bindings\":[],\"consumers\":[],\"crons\":[]}"
+
+test "comments and last commas go, strings stay" {
+    assert plain("{ // one\n\"a\": /* two\n * lines */ [1, 2, /* , */ ], }") == "{ \n\"a\":  [1, 2   ]  }"
+    let text = "{\"a\": \"// \\\" /* ,}\", \"b\\\\\": \",]\"}"
+    assert plain(text) == text
+    assert plain("{} // to the end") == "{} "
+    assert plain("/") == "/"
+    assert plain("{} /* on and on") == "wrangler.json: a comment never ends"
+    assert plain("{\"a\\\"") == "wrangler.json: a string never ends"
+}
+
+test "dates have to exist" {
+    for good in ["2026-12-23", "2024-02-29", "2000-02-29"] { assert is_date(good) }
+    for bad in ["", "soon", "2023-02-29", "1900-02-29", "2026-13-01", "2026-00-10", "2026-04-31", "2026-04-00", "26-12-23", "2026-1-023", "2026-12-23Z", "2026-12--3"] { assert !is_date(bad) }
+}
+
+test "what blade does not do is refused by name" {
+    assert reading("[]") == "wrangler.json: the config must be an object"
+    assert reading("{\"assets\": {}}") == "wrangler.json: \"assets\" is not supported"
+    assert reading("{\"main\": 7}") == "wrangler.json: \"main\" must be a string"
+    assert reading("{\"queues\": {\"other\": []}}") == "wrangler.json: \"queues.other\" is not supported"
+    assert reading("{\"queues\": {\"consumers\": [{\"queue\": \"q\", \"max_concurrency\": 1}]}}") == "wrangler.json: \"queues.consumers[0].max_concurrency\" is not supported"
+    assert reading("{\"queues\": {\"consumers\": [{\"queue\": \"q\", \"type\": \"http_pull\"}]}}") == "wrangler.json: \"queues.consumers[0].type\" is not supported"
+    assert reading("{\"durable_objects\": {\"bindings\": [{\"name\": \"A\", \"class_name\": \"A\", \"script_name\": \"b\"}]}}") == "wrangler.json: \"durable_objects.bindings[0].script_name\" is not supported"
+    assert reading("{\"kv_namespaces\": [{\"binding\": \"B\"}, {\"binding\": \"C\", \"other\": 1}]}") == "wrangler.json: \"kv_namespaces[1].other\" is not supported"
+    assert reading("{\"compatibility_date\": \"2026-02-30\"}") == "wrangler.json: \"compatibility_date\" \"2026-02-30\" is not a real date (YYYY-MM-DD)"
+    assert reading("{\"compatibility_flags\": [\"nodejs_compat\", \"later\"]}") == "wrangler.json: compatibility flag \"later\" is not supported"
+    assert reading("{\"migrations\": [{\"tag\": \"v1\", \"deleted_classes\": [\"A\"]}]}") == "wrangler.json: \"migrations[0].deleted_classes\" is not supported"
+}
+
+test "what only concerns deploying has no effect" {
+    assert reading("{\"$$schema\": \"x\", \"name\": \"n\", \"routes\": [], \"observability\": {\"enabled\": true}, \"compatibility_flags\": [\"nodejs_compat\"]}") == EMPTY
+    assert reading("{\"migrations\": [{\"tag\": \"v1\", \"new_sqlite_classes\": [\"A\"], \"deleted_classes\": []}]}") == EMPTY
+}
+
+test "without an id, a name says what is bound" {
+    assert reading("{\"kv_namespaces\": [{\"binding\": \"B\"}]}") == binding("kv", "{\"binding\":\"B\",\"id\":\"B\"}")
+    assert reading("{\"d1_databases\": [{\"binding\": \"B\", \"database_id\": \"\", \"database_name\": \"app\"}]}") == binding("d1", "{\"binding\":\"B\",\"database_name\":\"app\",\"database_id\":\"app\"}")
+    assert reading("{\"r2_buckets\": [{\"binding\": \"B\", \"bucket_name\": \"files\"}]}") == binding("r2", "{\"binding\":\"B\",\"bucket_name\":\"files\"}")
+}

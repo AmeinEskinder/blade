@@ -1,0 +1,268 @@
+/// An app's config: `wrangler.json`, or `wrangler.jsonc`. What BLADE does not do stops the start
+/// with its name. Without that, a program could run that is not the one its author wrote.
+namespace cell
+
+/// Why an app cannot start.
+priv struct AppError { pub message: str }
+
+/// The classes of the built-in objects behind an app's queues and cron triggers.
+priv const QUEUE_CLASS: str = "$$Queue"
+priv const CRON_CLASS: str = "$$Cron"
+
+/// What the config says beside the program: `{bindings, consumers, crons}` as JSON, where a binding
+/// is `{type, name, value}`.
+priv struct Config { json: str, classes: Vec<str> }
+
+/// What BLADE reads at the top level.
+priv const TOP_LEVEL: [str; 11] = [
+    "main", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
+    "compatibility_date", "compatibility_flags", "migrations",
+]
+/// Only about how Wrangler builds, deploys or serves a program: without them it does the same.
+priv const HARMLESS: [str; 25] = [
+    "$$schema", "name", "account_id", "workers_dev", "preview_urls", "previews", "route", "routes", "placement", "logpush",
+    "observability", "send_metrics", "dependencies_instrumentation", "dev", "upload_source_maps", "minify", "keep_names",
+    "keep_vars", "no_bundle", "base_dir", "find_additional_modules", "preserve_file_names", "tsconfig", "jsx_factory", "jsx_fragment",
+]
+/// Flags for what BLADE does anyway, or has none of. `node:` modules are refused where they are imported.
+priv const FLAGS: [str; 7] = [
+    "nodejs_compat", "nodejs_compat_v2", "no_nodejs_compat", "no_nodejs_compat_v2", "nodejs_als",
+    "formdata_parser_supports_files", "streams_enable_constructors",
+]
+priv const CONSUMER: [str; 7] = ["queue", "type", "max_batch_size", "max_batch_timeout", "max_retries", "retry_delay", "dead_letter_queue"]
+/// Without effect if the list is empty. Else BLADE would keep or lose data that the author did not mean to.
+priv const CLASS_CHANGES: [str; 3] = ["renamed_classes", "deleted_classes", "transferred_classes"]
+
+/// A kind of binding that a built-in class serves.
+priv struct Service {
+    type_name: str
+    class_name: str
+    /// Where the config lists it.
+    section: str
+    list: str
+    /// The field that says what is bound, and one that does if that is missing. Without both it is
+    /// the name of the binding.
+    target: str
+    fallback: str
+    /// Its other fields, most of them without effect here.
+    others: Vec<str>
+}
+
+priv fn services() -> Vec<Service> {
+    [
+        Service { type_name: "kv", class_name: "$$KV", section: "", list: "kv_namespaces", target: "id", fallback: "", others: ["preview_id", "remote"] },
+        Service {
+            type_name: "d1", class_name: "$$D1", section: "", list: "d1_databases", target: "database_id", fallback: "database_name",
+            others: ["preview_database_id", "migrations_dir", "migrations_table", "jurisdiction", "remote"],
+        },
+        Service {
+            type_name: "r2", class_name: "$$R2", section: "", list: "r2_buckets", target: "bucket_name", fallback: "",
+            others: ["preview_bucket_name", "jurisdiction", "local_dev", "remote"],
+        },
+        Service { type_name: "queue", class_name: QUEUE_CLASS.clone(), section: "queues", list: "producers", target: "queue", fallback: "", others: ["delivery_delay", "remote"] },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// The file
+// ---------------------------------------------------------------------------
+
+/// The app's config. Of two files Wrangler takes `wrangler.json` too.
+priv fn read_config_file(dir: str) -> std.json.Value needs { std.sys.Fs } fails { AppError } {
+    let path = std.path.join(dir, "wrangler.json")
+    let other = std.path.join(dir, "wrangler.jsonc")
+    if !(std.sys.Fs.exists(path) ?? false) && (std.sys.Fs.exists(other) ?? false) { path = other }
+    try { std.json.Value.parse(strip_jsonc(read_text(path)?)?)? } catch {
+        std.json.Bad { .. } => fail refused("not valid JSON")
+        AppError { message } => fail AppError { message }
+    }
+}
+
+priv fn refused(why: str) -> AppError { AppError { message: "wrangler.json: ${why}" } }
+
+/// `text` as plain JSON: without comments, and without commas after the last item.
+priv fn strip_jsonc(text: str) -> str fails { AppError } {
+    let out: Vec<u8> = []
+    // Where the last comma is in `out`, as long as only white space follows it.
+    let comma: Option<u64> = .None
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '/' && at + 1 < text.len() && (text.byte(at + 1) == '/' || text.byte(at + 1) == '*') {
+            at = past_comment(text, at)?
+            continue
+        }
+        let end = if b == '"' { past_string(text, at)? } else { at + 1 }
+        if (b == '}' || b == ']') && comma is .Some(place) { out[place] = ' ' }
+        if b == ',' { comma = .Some(out.len()) } else if !(b == ' ' || b == '\t' || b == '\n' || b == '\r') { comma = .None }
+        for i in at..end { out.push(text.byte(i)) }
+        at = end
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Where the string that begins at `start` has ended.
+priv fn past_string(text: str, start: u64) -> u64 fails { AppError } {
+    let at = start + 1
+    while at < text.len() {
+        if text.byte(at) == '"' { return at + 1 }
+        at += if text.byte(at) == '\\' { 2 } else { 1 }
+    }
+    fail refused("a string never ends")
+}
+
+priv fn past_comment(text: str, start: u64) -> u64 fails { AppError } {
+    let rest = text[start + 2..text.len()].clone()
+    if text.byte(start + 1) == '/' { return start + 2 + (rest.find("\n") ?? rest.len()) }
+    let length = rest.find("*/") ?? fail refused("a comment never ends")
+    start + 2 + length + 2
+}
+
+// ---------------------------------------------------------------------------
+// What is in it
+// ---------------------------------------------------------------------------
+
+priv fn holds(names: [str], name: str) -> bool {
+    for i in 0..names.len() { if names[i] == name { return true } }
+    false
+}
+
+/// Fails unless `v` is an object that has only fields of these names.
+priv fn check_fields(v: std.json.Value, path: str, names: [str]) fails { AppError } {
+    let .Object { keys, .. } = v else { fail refused("${if path.is_empty() { "the config" } else { path }} must be an object") }
+    for i in 0..keys.len() {
+        if !holds(names, keys[i]) { fail refused("\"${if path.is_empty() { "" } else { "${path}." }}${printable(keys[i])}\" is not supported") }
+    }
+}
+
+/// The string in field `key` of a config object, or `""`.
+priv fn config_text(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(field) => field.as_str() ?? "", .None => "" }
+}
+
+/// The list at `section.list`, or at `list` when `section` is empty. Missing is empty.
+priv fn config_list(config: std.json.Value, section: str, list: str) -> Vec<std.json.Value> fails { AppError } {
+    let holder = if section.is_empty() { config.clone() } else {
+        match config.get_view(section) { .Some(v) => v.to_owned(), .None => std.json.object().finish() }
+    }
+    match holder.get_view(list) {
+        .None => [],
+        .Some(.List { items }) => [items[i].clone() for i in 0..items.len()],
+        .Some(_) => fail refused("${list} must be a list"),
+    }
+}
+
+/// Fails if the config asks for something that BLADE does not do. Bindings are checked where they
+/// are read.
+priv fn check_config(config: std.json.Value) fails { AppError } {
+    let known: Vec<str> = TOP_LEVEL.to_vec()
+    known.append_move(HARMLESS.to_vec())
+    check_fields(config, "", known)?
+    if config.get_view("main") is .Some(v) && v.as_str() is .None { fail refused("\"main\" must be a string") }
+    if config.get_view("durable_objects") is .Some(v) { check_fields(v, "durable_objects", ["bindings"])? }
+    if config.get_view("queues") is .Some(v) { check_fields(v, "queues", ["producers", "consumers"])? }
+    if config.get_view("triggers") is .Some(v) { check_fields(v, "triggers", ["crons"])? }
+    if config.get_view("compatibility_date") is .Some(v) && !is_date(v.as_str() ?? "") {
+        fail refused("\"compatibility_date\" ${v.encode()} is not a real date (YYYY-MM-DD)")
+    }
+    for flag in config_list(config, "", "compatibility_flags")? {
+        if !holds(FLAGS, flag.as_str() ?? "") { fail refused("compatibility flag ${flag.encode()} is not supported") }
+    }
+    let migrations = config_list(config, "", "migrations")?
+    for i in 0..migrations.len() {
+        let names: Vec<str> = ["tag", "new_classes", "new_sqlite_classes"]
+        for change in CLASS_CHANGES { if config_list(migrations[i], "", change)?.is_empty() { names.push(change.clone()) } }
+        check_fields(migrations[i], "migrations[${i}]", names)?
+    }
+}
+
+/// Whether `text` is a real date, as `YYYY-MM-DD`.
+priv fn is_date(text: str) -> bool {
+    let parts: Vec<str> = text.split("-")
+    if text.len() != 10 || parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 { return false }
+    let year = std.num.parse_u64(parts[0]) ?? return false
+    let month = std.num.parse_u64(parts[1]) ?? return false
+    let day = std.num.parse_u64(parts[2]) ?? return false
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let days: [u64; 12] = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    month >= 1 && month <= 12 && day >= 1 && day <= days[month - 1]
+}
+
+priv fn binding_json(type_name: str, name: str, value: std.json.Value) -> str {
+    "{\"type\":\"${type_name}\",\"name\":${std.json.encode<str>(name)},\"value\":${value.encode()}}"
+}
+
+priv fn json_list(items: [std.json.Value]) -> str { "[${std.text.join([v.encode() for v in items], ",")}]" }
+
+/// `b` with what it binds in the field `service.target`.
+priv fn with_target(b: std.json.Value, service: Service) -> std.json.Value {
+    if !config_text(b, service.target).is_empty() { return b.clone() }
+    let named = config_text(b, service.fallback)
+    let out = std.json.object()
+    if b is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == service.target { continue }
+            out.keys.push(keys[i].clone())
+            out.values.push(values[i].clone())
+        }
+    }
+    out.keys.push(service.target.clone())
+    out.values.push(.Str { value: if named.is_empty() { config_text(b, "binding") } else { named } })
+    out.finish()
+}
+
+priv fn read_config(config: std.json.Value) -> Config fails { AppError } {
+    check_config(config)?
+    let bindings: Vec<str> = []
+    let classes: Vec<str> = []
+    match config.get_view("vars") {
+        .None => (),
+        .Some(.Object { keys, values }) => { for i in 0..keys.len() { bindings.push(binding_json("var", keys[i], values[i])) } },
+        .Some(_) => fail refused("vars must be an object"),
+    }
+    let objects = config_list(config, "durable_objects", "bindings")?
+    for i in 0..objects.len() {
+        // `script_name` would be another Worker's object.
+        check_fields(objects[i], "durable_objects.bindings[${i}]", ["name", "class_name"])?
+        let name = config_text(objects[i], "name")
+        let class_name = config_text(objects[i], "class_name")
+        if name.is_empty() || !is_identifier(class_name) { fail AppError { message: "A Durable Object binding needs a name and a class_name" } }
+        bindings.push(binding_json("object", name, objects[i]))
+        classes.push(class_name)
+    }
+    for service in services() {
+        let found = config_list(config, service.section, service.list)?
+        for i in 0..found.len() {
+            let names: Vec<str> = ["binding", service.target.clone(), service.fallback.clone()]
+            names.append_move(service.others.clone())
+            check_fields(found[i], "${service.list}[${i}]", names)?
+            let name = config_text(found[i], "binding")
+            if name.is_empty() { fail refused("every entry of ${service.list} needs a binding") }
+            if service.list == "producers" && config_text(found[i], "queue").is_empty() { fail refused("every entry of producers needs a queue") }
+            bindings.push(binding_json(service.type_name, name, with_target(found[i], service)))
+            if !classes.contains(service.class_name) { classes.push(service.class_name.clone()) }
+        }
+    }
+    let consumers = config_list(config, "queues", "consumers")?
+    for i in 0..consumers.len() {
+        check_fields(consumers[i], "queues.consumers[${i}]", CONSUMER)?
+        if consumers[i].get_view("type") is .Some(t) && t.as_str() != .Some("worker") { fail refused("\"queues.consumers[${i}].type\" is not supported") }
+    }
+    if !consumers.is_empty() && !classes.contains(QUEUE_CLASS) { classes.push(QUEUE_CLASS.clone()) }
+    let crons = config_list(config, "triggers", "crons")?
+    if !crons.is_empty() { classes.push(CRON_CLASS.clone()) }
+    let json = "{\"bindings\":[${std.text.join(bindings, ",")}],\"consumers\":${json_list(consumers)},\"crons\":${json_list(crons)}}"
+    Config { json, classes }
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// Class names become directory names.
+priv fn is_identifier(s: str) -> bool {
+    if s.is_empty() || s.len() > 100 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(is_letter(b) || b == '_' || (i > 0 && b >= '0' && b <= '9')) { return false }
+    }
+    true
+}
