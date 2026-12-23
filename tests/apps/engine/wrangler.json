@@ -1,6 +1,6 @@
 {
   "main": "worker.js",
   "durable_objects": {
-    "bindings": [{ "name": "PROBE", "class_name": "Probe" }, { "name": "OTHER", "class_name": "Other" }, { "name": "SLOW", "class_name": "Slow" }]
+    "bindings": [{ "name": "PROBE", "class_name": "Probe" }, { "name": "OTHER", "class_name": "Other" }, { "name": "SLOW", "class_name": "Slow" }, { "name": "PLAIN", "class_name": "Plain" }]
   }
 }

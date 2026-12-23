@@ -1,8 +1,9 @@
 /// What the jailed processes may ask of the kernel: a list of system calls for each, as a seccomp
 /// filter for bwrap. Any other call kills the process.
 ///
-/// The lists are what the programs in tests/ were seen to call, with either libc, and what these can
-/// call on rarer paths. A call that is missing shows as a process that ends with `SIGSYS`.
+/// The lists are what the programs in tests/ were seen to call, with either libc, and what the libc
+/// functions that the binary uses can call on rarer paths (`nm -D --undefined-only` lists those). A
+/// call that is missing shows as a process that ends with `SIGSYS`.
 namespace front
 
 pub enum Role { Cell, Egress, Fleet }
@@ -50,7 +51,8 @@ priv fn common(dynamic: bool) -> Vec<Call> {
         on("epoll_pwait", 281, 22), on("epoll_pwait2", 441, 441), on("poll", 7, NONE), on("ppoll", 271, 73),
         on("set_tid_address", 218, 96), on("set_robust_list", 273, 99), on("rseq", 334, 293),
         on("sched_yield", 24, 124), on("connect", 42, 203), on("sendto", 44, 206),
-        on("nanosleep", 35, 101), on("clock_nanosleep", 230, 115),
+        on("recvfrom", 45, 207), on("nanosleep", 35, 101), on("clock_nanosleep", 230, 115), on("getppid", 110, 173),
+        on("gettid", 186, 178), on("getcwd", 79, 17), on("sysinfo", 99, 179), on("sched_getaffinity", 204, 123),
         Call { name: "mmap", x86: 9, arm: 222, check: .Memory { code: dynamic } },
         Call { name: "mprotect", x86: 10, arm: 226, check: .Memory { code: dynamic } },
         // Descriptor flags and locks. Not `F_ADD_SEALS`, `F_SETSIG` and the like.
@@ -68,14 +70,15 @@ priv fn files() -> Vec<Call> {
     [
         on("flock", 73, 32), on("fsync", 74, 82), on("fdatasync", 75, 83), on("mkdir", 83, NONE),
         on("mkdirat", 258, 34), on("unlink", 87, NONE), on("unlinkat", 263, 35),
+        on("rmdir", 84, NONE), on("rename", 82, NONE), on("renameat", 264, 38), on("renameat2", 316, 276), on("fchmod", 91, 52),
     ]
 }
 
 priv fn sockets() -> Vec<Call> {
     [
         on("bind", 49, 200), on("getsockname", 51, 204), on("shutdown", 48, 210), on("sendmsg", 46, 211),
-        on("sendmmsg", 307, 269), on("recvmsg", 47, 212), on("recvmmsg", 299, 243), on("recvfrom", 45, 207),
-        on("eventfd2", 290, 19), on("sched_getaffinity", 204, 123),
+        on("sendmmsg", 307, 269), on("recvmsg", 47, 212), on("recvmmsg", 299, 243),
+        on("eventfd2", 290, 19),
         // `SO_ERROR`; `IP_RECVERR` and `TCP_NODELAY`; `FIONREAD`.
         Call { name: "getsockopt", x86: 55, arm: 209, check: .Option { of: [(1, 4)] } },
         Call { name: "setsockopt", x86: 54, arm: 208, check: .Option { of: [(0, 11), (6, 1)] } },
@@ -92,7 +95,6 @@ priv fn calls_of(role: Role, dynamic: bool) -> Vec<Call> {
     let calls = common(dynamic)
     if !(role is .Egress) { calls.append_move(files()) }
     if !(role is .Cell) { calls.append_move(sockets()) }
-    if role is .Fleet { calls.append_move([on("rename", 82, NONE), on("renameat", 264, 38), on("renameat2", 316, 276)]) }
     let families: Vec<u32> = if role is .Cell { [1] } else { [1, 2, 10, 16] }
     calls.push(Call { name: "socket", x86: 41, arm: 198, check: .Argument { index: 0, values: families } })
     calls

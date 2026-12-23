@@ -158,6 +158,17 @@ export class Probe extends DurableObject {
     return [equal("distinct", a !== b, true), equal("uuid", /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(crypto.randomUUID()), true)];
   }
 
+  async plain() {
+    const stub = this.env.PLAIN.getByName("p");
+    const first = await (await stub.fetch("http://do/a")).json();
+    const second = await (await stub.fetch("http://do/b")).json();
+    return [
+      equal("fetch", [first, second], [{ count: 1, path: "/a" }, { count: 2, path: "/b" }]),
+      equal("no RPC methods on a plain class", typeof stub.hidden, "undefined"),
+      refused("a plain method as RPC", () => stub.hidden()),
+    ];
+  }
+
   async calls(self) {
     const other = this.env.OTHER.getByName("o");
     const caught = await other.fail().then(() => "nothing", (e) => e.name + " " + e.message);
@@ -289,7 +300,20 @@ export class Probe extends DurableObject {
   }
 }
 
-const CHECKS = ["sql", "kv", "transactions", "alarms", "escapeSql", "escapeVm", "forgedFrames", "random", "calls",
+export class Plain {
+  // No DurableObject parent: fetch works, but no other method is callable.
+  constructor(ctx, env) {
+    this.ctx = ctx;
+  }
+  async fetch(request) {
+    const count = ((await this.ctx.storage.get("n")) ?? 0) + 1;
+    await this.ctx.storage.put("n", count);
+    return Response.json({ count, path: new URL(request.url).pathname });
+  }
+  async hidden() { return "must not be reachable"; }
+}
+
+const CHECKS = ["sql", "kv", "transactions", "alarms", "escapeSql", "escapeVm", "forgedFrames", "random", "plain", "calls",
   "interleaving", "clocks", "topLevel", "timers", "garbage", "waitUntil", "gates", "hibernation"];
 
 export default {

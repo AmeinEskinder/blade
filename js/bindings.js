@@ -4,7 +4,7 @@ const _BINDINGS = {
   var: (value) => value,
   object({ class_name }) {
     const Class = _app[class_name];
-    if (typeof Class !== "function" || !(Class.prototype instanceof DurableObject)) {
+    if (typeof Class !== "function") {
       throw new Error("The main module does not export a Durable Object class " + class_name);
     }
     return _makeNamespace(class_name, Class);

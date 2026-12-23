@@ -23,6 +23,14 @@ Four kinds of process, all the same binary. They talk only through **links**: Un
 | `egress` | Outbound `fetch`, only when a host is allowed | Its link and the network |
 | `fleet` | Everything about the bucket, only when there is one | Its link, the data directory and the network |
 
+Each of the other three runs in a jail that `bwrap` makes, as its only process: no files but the binary and what the table
+says, no `/proc`, no capabilities, and no network of the machine unless it needs one. `seccomp.blood` lists the system
+calls that each role may make. Any other ends the process: nothing in the jail can start a process, open a kind of socket
+that the role has no use for, or reach the parts of the kernel where most of its holes were. A released binary is static,
+so its jail holds no library, and nothing in it may make memory executable. `tests/escape.py` tries to get out.
+
+What a jail does not do yet: a cell can read the data of other shards.
+
 Trust runs one way. `front` treats every frame as hostile input, `cell` treats every host call as hostile input, and
 nothing in JavaScript is a security boundary.
 
@@ -257,7 +265,7 @@ flowchart TD
 |---|---|
 | `pkg/blade` | The binary: its command line, and which process it is |
 | `pkg/wire` | Frames, and the names of objects in them. No capabilities |
-| `pkg/front` | `front.blood` main loop, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `spawn.blood` jails and links; for several nodes `routes.blood` where objects are, `nodes.blood` and `fleet.blood` the links to other nodes |
+| `pkg/front` | `front.blood` main loop, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `spawn.blood` and `seccomp.blood` jails; for several nodes `routes.blood` where objects are, `nodes.blood` and `fleet.blood` the links to other nodes |
 | `pkg/cell` | `cell.blood` main loop and turns, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `config.blood` its config, `replicate.blood` waiting for the bucket |
 | `pkg/fleet` | `fleet.blood` the link and the threads, `objects.blood` one job after another per object, `replica.blood` taking over, committing and merging, `lease.blood`, `wake.blood` alarms, `sweep.blood` deleting, `records.blood` what the bucket holds |
 | `pkg/bucket` | An S3 client, on connections that it keeps |
@@ -268,4 +276,4 @@ flowchart TD
 | `pkg/egress` | `egress.blood` the link and the threads, `fetch.blood` one request, `hosts.blood` which hosts and addresses are allowed |
 | `js/` | The runtime every VM starts with, and in `js/system/` the built-in objects. `scripts/js.sh` embeds both in `pkg/cell` |
 | `vendor/` | PsychoScript and what it needs. Not in the repository: `scripts/deps.sh` fetches the pinned sources and applies `patches/`, where each patch says why it is needed |
-| `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves, `fleet.py` runs several nodes on `fleet/s3.py`, an S3 server in memory, and `workerd/` runs every fixture and probe on workerd and on BLADE and diffs the transcripts, with `passing.txt` as the ratchet of cases that agree |
+| `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves, `fleet.py` runs several nodes on `fleet/s3.py`, an S3 server in memory, `escape.py` tries to leave the jails, and `workerd/` runs the same programs on workerd and compares the answers |

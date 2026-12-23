@@ -68,7 +68,7 @@ know stops the start with its name:
 
 ## More than one machine
 
-Start BLADE on each machine with the same app and the same bucket, on an S3 server that supports conditional writes (tested with RustFS):
+Start BLADE on each machine with the same app and the same bucket, on an S3 server that supports conditional writes (tested with RustFS and Cloudflare R2):
 
 ```sh
 export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
@@ -99,7 +99,8 @@ after a move); and deploying the app through the bucket.
 - **Front process:** serves HTTP and WebSockets, routes, and kills any other process that is silent for 3 seconds. Runs
   no program code.
 - **Cell processes:** each in a `bwrap` jail with no network, no capabilities, 2 GB of address space, no files but the
-  app and its data, and a short list of system calls, any other of which ends it. A cell holds one VM for the worker and one per object, and owns its share of the objects.
+  app and its data, and a short list of system calls, any other of which ends it. A cell holds one VM for the worker and
+  one per object, and owns its share of the objects.
 - **Egress process:** outbound `fetch`, only if a host is allowed. It can't see the app or its data.
 - **Fleet process:** only with a bucket. It has the credentials, and sees neither the app nor any program.
 - **Storage:** one SQLite file per object. What an event writes until its next `await` is one transaction, committed
@@ -147,13 +148,11 @@ With Blood 0.0.19, clang and git, and `musl-dev` for a binary that runs on any L
 ./scripts/build.sh [--static]            # makes bin/blade
 ./tests/e2e.sh                           # about three minutes; also needs curl, jq and python3
 ./tests/chaos.py SEED SECONDS            # three nodes that fail at random; no confirmed write may get lost
-npm --prefix tests/workerd ci --ignore-scripts   # one-time: the pinned workerd the comparison runs against
-node tests/workerd/run.mjs                       # same programs on workerd and blade; about a minute
+npm --prefix tests/workerd ci --ignore-scripts && node tests/workerd/run.mjs    # against workerd; about a minute
 ```
 
-`tests/workerd/` compares with Cloudflare's workerd: every fixture and probe runs on both runtimes, and the run fails
-unless the transcripts match exactly where `passing.txt` says they do. That file is the ratchet of agreeing cases;
-`node tests/workerd/run.mjs --update` rewrites it after a fix, and a name filter runs only those cases.
+`tests/workerd/` runs the same programs on BLADE and on Cloudflare's workerd. The cases in `passing.txt` must give the
+same answers, and after a fix `run.mjs --update` adds those that now do.
 
 To release, set `VERSION` in `pkg/blade/main.blood`, land it on `main` and push the tag `vVERSION`. CI builds, tests and
 publishes.

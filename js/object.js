@@ -14,7 +14,9 @@ class DurableObjectId {
 const _HANDLERS = ["constructor", "fetch", "alarm", "webSocketMessage", "webSocketClose", "webSocketError"];
 
 // The methods a caller may use: those of the program's classes, not of Object or DurableObject.
+// A class that does not extend DurableObject has none, only its handlers.
 const _rpcNames = (Class) => {
+  if (!(Class.prototype instanceof DurableObject)) return [];
   const names = new Set();
   for (let p = Class.prototype; p && p !== DurableObject.prototype && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
     for (const name of Object.getOwnPropertyNames(p)) {
