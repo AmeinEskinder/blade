@@ -1,10 +1,10 @@
-namespace cell
+namespace config
 
 priv fn plain(text: str) -> str { try { strip_jsonc(text)? } catch { AppError { message } => message } }
 
 /// What the config comes to, or why it is refused.
 priv fn reading(text: str) -> str {
-    try { read_config(std.json.Value.parse(plain(text))?)?.json } catch {
+    try { read(std.json.Value.parse(plain(text))?)?.json } catch {
         AppError { message } => message
         std.json.Bad { .. } => "not JSON"
     }

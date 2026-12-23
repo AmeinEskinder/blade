@@ -50,7 +50,7 @@ priv fn parse_options(args: [str]) -> Option<front.Options> needs { std.sys.Env 
     .Some(o)
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { front.FrontServices, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { front.StartError, std.sys.IoError } {
+priv fn run(args: Vec<str>) -> u8 needs { front.FrontServices, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { config.AppError, front.StartError, std.sys.IoError } {
     if args.len() == 7 && args[0] == "cell" {
         return cell.run(args[1], args[2], args[3], std.num.parse_u64(args[4]) ?? 0, std.num.parse_u64(args[5]) ?? 1, args[6] == "replicated")?
     }
@@ -62,16 +62,24 @@ priv fn run(args: Vec<str>) -> u8 needs { front.FrontServices, std.sys.Dns, std.
     }
     if args.is_empty() || args[0] != "serve" { return usage() }
     let .Some(o) = parse_options(args) else { return usage() }
-    // A directory of its own: the copies there are deleted at every start.
-    if o.bucket is .Some(_) { o.data = std.path.join(o.data, "replicas") }
     std.sys.Fs.make_dir_all(o.data)?
-    front.serve(move front.Options { app: std.sys.Fs.resolve(o.app)?, data: std.sys.Fs.resolve(o.data)?, ..o })?
+    let app = std.sys.Fs.resolve(o.app)?
+    let data = std.sys.Fs.resolve(o.data)?
+    let bundled = std.path.join(data, ".bundle")
+    if bundle(app, bundled)? { app = bundled }
+    // A directory of its own: the copies there are deleted at every start.
+    if o.bucket is .Some(_) {
+        data = std.path.join(data, "replicas")
+        std.sys.Fs.make_dir_all(data)?
+    }
+    front.serve(move front.Options { app, data, ..o })?
     0
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.Random.Live, std.sys.SystemStdio, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks } {
         try { run(std.os.args())? } catch {
+            config.AppError { message } => { std.sys.Stdio.eprintln("blade: ${message}"); 1 },
             front.StartError { message } => { std.sys.Stdio.eprintln("blade: ${message}"); 1 },
             std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("blade: I/O error: ${path}"); 1 },
         }

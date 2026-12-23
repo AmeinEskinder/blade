@@ -10,7 +10,7 @@ _WORKER_EVENTS.scheduled = async (target?: unknown, cron?: unknown, scheduledTim
   let retry = true;
   try {
     await (target as { scheduled: (controller: ScheduledController, env: Env, ctx: WorkerContext) => unknown }).scheduled(
-      { cron, scheduledTime, type: "scheduled", noRetry() { retry = false; } }, _env as Env, _workerContext);
+      { cron, scheduledTime, type: "scheduled", noRetry() { retry = false; } }, _env, _workerContext);
   } catch (e) {
     console.error("Uncaught in scheduled", e);
     return !retry;

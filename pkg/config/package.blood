@@ -1,0 +1,5 @@
+/// `config`: reads and checks an app's `wrangler.json`.
+Package {
+    name: "config"
+    caps: [.Fs]
+}

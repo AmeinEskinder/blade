@@ -112,7 +112,7 @@ _WORKER_EVENTS.queue = async (target?: unknown, queue?: unknown, sent?: unknown)
   const ctx = { ..._workerContext, waitUntil(work: unknown): void { waiting.push(work); } };
   let outcome: number | null = null;
   try {
-    await (target as { queue: (batch: QueueBatch, env: Env, ctx: WorkerContext) => unknown }).queue(batch, _env as Env, ctx);
+    await (target as { queue: (batch: QueueBatch, env: Env, ctx: WorkerContext) => unknown }).queue(batch, _env, ctx);
     await Promise.all(waiting);
   } catch (e) {
     console.error("Uncaught in queue", e);

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Which config files blade reads, and what it says about one it cannot use. The rules themselves are
-# in pkg/cell/config_tests.blood. Usage: config.sh PORT
+# in pkg/config/config_tests.blood. Usage: config.sh PORT
 set -uo pipefail
 cd "$(dirname "$0")/.."
 port=$1
@@ -46,4 +46,6 @@ check "bindings without ids" '["kv","d1","r2"]'
 
 echo 'import fs from "node:fs"; export default {};' >"$app/worker.js"
 check "node modules" "blade: worker.js imports node:fs: node modules are not supported"
+echo 'import { z } from "zod"; export default {};' >"$app/worker.js"
+check "a package without esbuild" "blade: worker.js imports zod: for packages, install esbuild in the app (npm i -D esbuild)"
 exit $failed

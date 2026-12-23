@@ -52,7 +52,7 @@ pub fn Fleet.send(f: Fleet, head: str) needs { std.sys.Net } { f.sending.with(|m
 priv fn Fleet.read_link(f: Fleet, mut input: std.bytes.Bytes) needs { FleetServices } {
     loop {
         loop {
-            let frame = try { wire.next(mut input)? } catch { _ => return f.stop() }
+            let frame = try { wire.next(mut input)? } catch { wire.BadFrame { .. } => return f.stop() }
             let .Some(got) = frame else { break }
             f.receive(got)
         }
@@ -68,16 +68,16 @@ priv fn Fleet.receive(f: Fleet, frame: wire.Frame) needs { FleetServices } {
         f.send("{\"t\":\"pong\"}")
     } else if t == "locate" {
         let port = frame.number("port") ?? 0
-        match ObjectId.of_frame(frame) {
+        match ObjectId.from_frame(frame) {
             .Some(o) => f.enqueue(o, .Locate(port)),
             .None => f.send("{\"t\":\"nowhere\",\"port\":${port},\"cls\":${std.json.encode<str>(frame.text("cls") ?? "")},\"obj\":${std.json.encode<str>(frame.text("obj") ?? "")}}"),
         }
     } else if t == "commit" {
-        let .Some(o) = ObjectId.of_frame(frame) else { return }
+        let .Some(o) = ObjectId.from_frame(frame) else { return }
         let alarm: Option<i64> = match frame.head.get_view("alarm") { .Some(v) => v.as_i64(), .None => .None }
         f.enqueue(o, .Commit { epoch: frame.number("epoch") ?? 0, number: frame.number("number") ?? 0, alarm })
     } else if t == "lost" {
-        if ObjectId.of_frame(frame) is .Some(o) { f.enqueue(o, .Forget) }
+        if ObjectId.from_frame(frame) is .Some(o) { f.enqueue(o, .Forget) }
     } else if t == "forget" {
         f.forget_shard(frame.number("shard") ?? 0)
     } else if t == "res" {
@@ -97,7 +97,7 @@ priv fn Fleet.stop(f: Fleet) needs { FleetServices } {
 /// Reads the first frame that has something to say.
 priv fn first_frame(link: std.os.Fd, mut input: std.bytes.Bytes) -> Option<wire.Frame> needs { std.sys.Net } {
     loop {
-        if (try { wire.next(mut input)? } catch { _ => return .None }) is .Some(f) { return .Some(f) }
+        if (try { wire.next(mut input)? } catch { wire.BadFrame { .. } => return .None }) is .Some(f) { return .Some(f) }
         if (std.sys.Net.recv_upto(link, mut input, LINK_READ_BYTES) ?? 0) == 0 { return .None }
     }
 }

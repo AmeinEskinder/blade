@@ -1,6 +1,7 @@
 /// The objects this node owns, and what it does for them, one job after another.
 namespace fleet
 
+@derive(Copy)
 pub enum Job {
     /// Says at `port` where the object is, after taking it over if nobody has it.
     Locate { port: u64 },
@@ -17,6 +18,7 @@ pub enum Job {
 }
 
 /// A change file in the bucket.
+@derive(Copy)
 pub struct Piece {
     from: u64
     to: u64

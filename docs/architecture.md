@@ -70,14 +70,18 @@ caches hold. A turn's time limit uses another clock.
 
 The top level of a program, with the runtime before it, runs once per cell and program. Every VM starts as a copy of
 the VM that ran it, which costs about a millisecond. So the top level cannot do I/O, set timers or get random values:
-its result is everyone's.
+its result is everyone's. The compiled program is not copied: a cell runs one VM at a time and lends it the program for
+that turn.
+
+If the app has esbuild, `blade serve` bundles it into `DATA/.bundle` first and the cells run that. This is outside the
+jails, as the app's own esbuild is a program the app's owner chose, and its input is the app's files.
 
 ## Hibernation
 
 An object with nothing outstanding (no request, call, timer or stream, and no WebSocket taken with `accept()`) is
 hibernated after ten idle seconds: its VM, memory included, is saved in its own SQLite file and dropped. It is saved as
-its difference from the VM it was a copy of (`pkg/delta`), usually a few kilobytes. The next message resumes it without running the constructor. The first write afterwards deletes the snapshot in the same
-transaction, so a crash can lose memory but never pair old memory with newer storage. A snapshot loads only in the
+its difference from the VM it was a copy of (`pkg/delta`), usually a few kilobytes. The next message resumes it without running the constructor. The first write afterwards
+deletes the snapshot in the same transaction, so a crash can lose memory but never pair old memory with newer storage. A snapshot loads only in the
 build and app that wrote it.
 
 ## Built-in objects
@@ -269,10 +273,11 @@ flowchart TD
 
 | Path | |
 |---|---|
-| `pkg/blade` | The binary: its command line, and which process it is |
+| `pkg/blade` | The binary: its command line, which process it is, and in `bundle.blood` the call to esbuild |
+| `pkg/config` | Reads and checks `wrangler.json` |
 | `pkg/wire` | Frames, and the names of objects in them. No capabilities |
-| `pkg/front` | `front.blood` main loop, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `spawn.blood` and `seccomp.blood` jails; for several nodes `routes.blood` where objects are, `nodes.blood` and `fleet.blood` the links to other nodes |
-| `pkg/cell` | `cell.blood` main loop and turns, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `config.blood` its config, `replicate.blood` waiting for the bucket |
+| `pkg/front` | `front.blood` main loop, `data.blood` the data directory, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `spawn.blood` and `seccomp.blood` jails; for several nodes `routes.blood` where objects are, `nodes.blood` and `fleet.blood` the links to other nodes |
+| `pkg/cell` | `cell.blood` main loop and turns, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `replicate.blood` waiting for the bucket |
 | `pkg/fleet` | `fleet.blood` the link and the threads, `objects.blood` one job after another per object, `replica.blood` taking over, committing and merging, `lease.blood`, `wake.blood` alarms, `sweep.blood` deleting, `records.blood` what the bucket holds |
 | `pkg/bucket` | An S3 client, on connections that it keeps |
 | `pkg/delta` | Bytes as their differences from others |
@@ -282,4 +287,4 @@ flowchart TD
 | `pkg/egress` | `egress.blood` the link and the threads, `fetch.blood` one request, `hosts.blood` which hosts and addresses are allowed |
 | `js/` | The runtime every VM starts with, and in `js/system/` the built-in objects. `scripts/js.sh` embeds both in `pkg/cell` |
 | `vendor/` | PsychoScript and what it needs. Not in the repository: `scripts/deps.sh` fetches the pinned sources and applies `patches/`, where each patch says why it is needed |
-| `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves, `fleet.py` runs several nodes on `fleet/s3.py`, an S3 server in memory, `escape.py` tries to leave the jails, and `workerd/` runs the same programs on workerd and compares the answers |
+| `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves, `fleet.py` runs several nodes on `fleet/s3.py`, an S3 server in memory, `escape.py` tries to leave the jails, `npm/` uses packages from npm, and `workerd/` runs the same programs on workerd and compares the answers |

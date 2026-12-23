@@ -36,6 +36,7 @@ crash() { # everything, at once, without a chance to save
     wait "$front" 2>/dev/null
     front=""
 }
+stop() { kill "$front"; wait "$front" 2>/dev/null; front=""; } # saves idle objects
 get() { curl -s -m 20 "localhost:$port/$1"; }
 check() { # name got want
     if [[ $2 == "$3" ]]; then echo "ok    $1"; else echo "FAIL  $1"; echo "      got:  $2"; echo "      want: $3"; failed=1; fi
@@ -50,7 +51,7 @@ server=
 trap 'crash; kill $server 2>/dev/null; rm -rf "$work"' EXIT
 
 echo "# units"
-check "blood test" "$(blood test --engine vm pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/cell pkg/front 2>&1 | grep -o 'passed=.*')" "passed=49 failed=0 skipped=0 refused=0"
+check "blood test" "$(blood test --engine vm pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/config pkg/cell pkg/front 2>&1 | grep -o 'passed=.*')" "passed=49 failed=0 skipped=0 refused=0"
 
 echo "# config"
 tests/config.sh "$port" || failed=1
@@ -94,6 +95,21 @@ for app in tests/apps/*/; do
         check_app "$name after a crash" after-restart
     fi
 done
+
+echo "# npm"
+if [[ -d tests/npm/node_modules ]]; then
+    fresh tests/npm
+    check_app npm ""
+else
+    echo "skipped: npm --prefix tests/npm ci --ignore-scripts"
+    [[ -z ${CI:-} ]] || failed=1
+fi
+
+echo "# language, after memory was saved and loaded"
+fresh tests/apps/language
+check_app "language keeps" keep
+stop; start tests/apps/language
+check_app "language kept" kept
 
 echo "# cron"
 cp -r tests/cron "$work/cron"

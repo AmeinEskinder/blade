@@ -2,21 +2,28 @@ AbortSignal.timeout, any
 Array new methods
 Date time zones
 ECDSA, Ed25519, HMAC, HKDF
+Error.captureStackTrace
 EventTarget, CustomEvent
+FinalizationRegistry
 FormData multipart
 Function constructor refused
 Headers getSetCookie
 IdentityTransformStream, FixedLength
 Iterator helpers
 Object.groupBy, structuredClone
+Object.setPrototypeOf
 Promise.withResolvers, try
+Proxy
 Reflect
 Request props
 Response.json, redirect, clone
 Set methods
+Symbol()
 TransformStream
 Uint8Array.toBase64
 WeakMap/WeakSet
+WeakRef
+arguments methods
 async generators
 atob, btoa
 blob-from-parts
@@ -26,6 +33,7 @@ body-formdata-urlencoded
 chunk-shadow-response
 chunk-shadow-response-dataview
 chunk-shadow-response-tight
+class WorkerEntrypoint default
 clone-both
 do-offpeak-hint-allowed
 do/alarm-handler
@@ -36,6 +44,7 @@ do/storage-list
 do/storage-sync
 error-in-stream
 eval is refused
+extends Array/Map/Promise
 extends Error cause
 fetch-cf-option
 fetch-echo
@@ -45,16 +54,20 @@ fetch-self
 fixed-length
 generators
 getters and setters
+globalThis
 headers-basics
 headers-forbidden-request-names
 headers-set-cookie
 identity-transform
+import env, waitUntil from cloudflare:workers
 incoming-bodyless
 incoming-get-bodyless
 issue-blob-body-content-type
 kv-list
 kv-view-shadow
 label, comma, exponent, nullish
+new on functions
+performance, navigator
 pipe-backward-cancel-idle
 pipe-backward-dest-error
 pipe-backward-prevent-cancel

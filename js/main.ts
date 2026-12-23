@@ -3,15 +3,10 @@
 // Who this VM is, as WebSocket names begin: "<class>/<id>" or "@/<shard>".
 let _self: string | null = null;
 let _app: Record<string, unknown> | null = null;
-let _env: Env | null = null;
 let _object: DurableObject | null = null;
 // While set, blockConcurrencyWhile() is running and events wait for it.
 let _gate: Promise<unknown> | null = null;
 
-interface WorkerContext {
-  waitUntil: (work: unknown) => void;
-  passThroughOnException: () => void;
-}
 /// A binding from `wrangler.json`: its `type` picks how the worker sees `value`.
 interface ConfigBinding {
   type: string;
@@ -33,13 +28,10 @@ interface AppConfig {
   crons: string[];
 }
 
-const _waitUntil = (work: unknown): void => { Promise.resolve(work).catch((e) => { console.error("Uncaught in waitUntil", e); }); };
-const _workerContext: WorkerContext = { waitUntil: _waitUntil, passThroughOnException() {} };
-
 type ModuleFactory = (module: { exports: unknown }, exports: unknown, require: (name: string) => unknown) => void;
 type ModuleRequire = (name: string) => unknown;
 const _require = (modules: Record<string, ModuleFactory>): ModuleRequire => {
-  const loaded: Record<string, { exports: unknown }> = { "cloudflare:workers": { exports: { DurableObject } } };
+  const loaded: Record<string, { exports: unknown }> = { "cloudflare:workers": { exports: _WORKERS_MODULE } };
   const require = (name: string): unknown => {
     if (!Object.hasOwn(loaded, name)) {
       if (!Object.hasOwn(modules, name)) throw new Error("Module not found: " + name);
@@ -52,8 +44,9 @@ const _require = (modules: Record<string, ModuleFactory>): ModuleRequire => {
 };
 
 const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig): typeof _exports => {
+  for (const { type, name, value } of config.bindings) _env[name] = _BINDINGS[type](value as never);
   _app = _require(modules)(main) as Record<string, unknown>;
-  _env = Object.fromEntries(config.bindings.map(({ type, name, value }: ConfigBinding): [string, unknown] => [name, _BINDINGS[type](value as never)]));
+  for (const { type, value } of config.bindings) if (type === "object") _exportedClass((value as { class_name: string }).class_name);
   return _exports;
 };
 
@@ -80,7 +73,7 @@ const _boot = async ({ cls, obj, name }: FrameHead): Promise<void> => {
       },
       ..._socketContext,
     };
-    _object = new (_app as Record<string, ObjectClass>)[cls as string](ctx, _env as Env);
+    _object = new (_app as Record<string, ObjectClass>)[cls as string](ctx, _env);
     while (_gate !== null) await _gate;
   } catch (e) {
     _broken(e);
@@ -115,18 +108,13 @@ const _alarm = async (): Promise<void> => {
   _send({ t: "alarm-done", ok: error === null });
 };
 
-interface FetchTarget {
-  fetch?: (request: Request, env?: Env, ctx?: WorkerContext) => Promise<Response>;
-  ctx?: unknown;
-  env?: unknown;
-}
 const _serve = async (head: FrameHead, payload: string): Promise<void> => {
   try {
     while (_gate !== null) await _gate;
-    const target: FetchTarget | null | undefined = _object ?? ((_app as Record<string, unknown>).default as FetchTarget | null | undefined);
+    const target = _object === null ? _workerHandlers((_app as Record<string, unknown>).default) : _object as WorkerHandlers;
     if (head.kind === "http") {
       if (typeof target?.fetch !== "function") throw new Error(_object ? "The Durable Object has no fetch handler" : "The main module has no fetch handler");
-      return await _serveHttp(head, payload, (request) => _object ? target.fetch!(request) : target.fetch!(request, _env as Env, _workerContext));
+      return await _serveHttp(head, payload, (request) => (_object ? target.fetch!(request) : target.fetch!(request, _env, _workerContext)) as Promise<Response>);
     }
     const args = _decode(await _textOf(head, payload));
     if (head.kind === "event" && _object === null) return _answer(head, await _WORKER_EVENTS[head.method as string](target, ...(args as unknown[])));

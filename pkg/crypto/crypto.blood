@@ -69,10 +69,8 @@ priv fn hmac(hash: str, key: [u8], message: [u8]) -> Option<Vec<u8>> {
 
 priv fn aes_gcm(seal: bool, key: [u8], iv: [u8], extra: [u8], message: [u8]) -> Option<Vec<u8>> {
     let out = std.bytes.Bytes.new()
-    try {
-        if seal { std.crypto.aes_gcm_seal(key, iv, extra, message, mut out)? } else { std.crypto.aes_gcm_open(key, iv, extra, message, mut out)? }
-        .Some(out.view_of().to_vec())
-    } catch { _ => .None }
+    let done = if seal { try std.crypto.aes_gcm_seal(key, iv, extra, message, mut out) } else { try std.crypto.aes_gcm_open(key, iv, extra, message, mut out) }
+    if done is .Ok(_) { .Some(out.view_of().to_vec()) } else { .None }
 }
 
 // ---------------------------------------------------------------------------

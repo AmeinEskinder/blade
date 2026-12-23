@@ -127,10 +127,9 @@ pub fn Bucket.list(b: Bucket, prefix: str, after: Option<str>, limit: u64) -> Li
     reply.expect_ok()?
     let found = parse_list(reply.body)?
     let skip = b.full_key("").len()
-    for i in 0..found.entries.len() {
-        let key = found.entries[i].key.clone()
+    for entry in mut found.entries {
         // S3 gives only what was asked for.
-        found.entries[i].key = key[std.num.min(skip, key.len())..key.len()].clone()
+        entry.key = entry.key[std.num.min(skip, entry.key.len())..entry.key.len()].clone()
     }
     found
 }

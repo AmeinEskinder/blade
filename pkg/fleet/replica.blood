@@ -152,7 +152,7 @@ priv fn choose_pieces(found: [Piece]) -> Option<Vec<Piece>> {
         let best: Option<Piece> = .None
         for i in 0..found.len() {
             let longer = match best { .Some(b) => found[i].to > b.to, .None => true }
-            if found[i].from == from && longer { best = .Some(found[i].clone()) }
+            if found[i].from == from && longer { best = .Some(found[i]) }
         }
         let .Some(piece) = best else { return .None }
         from = piece.to + 1
@@ -210,7 +210,7 @@ priv fn Fleet.swap_owner(f: Fleet, o: ObjectId, next: Owner, etag: str) -> str n
 /// Uploads the change `number` and tells the cell, which may send the next one. What depends on it
 /// has to wait for more: that no other node had taken the object once the change was in the bucket.
 /// A new owner starts from everything it finds after becoming the owner.
-pub fn Fleet.commit(f: Fleet, o: ObjectId, mine: Owned, number: u64, alarm: Option<i64>) -> Owned needs { FleetServices } fails { Lost, BadChanges, bucket.Unavailable, std.sys.IoError } {
+pub fn Fleet.commit(f: Fleet, o: ObjectId, mine: Owned, number: u64, alarm: Option<i64>) -> Owned needs { FleetServices } fails { BadChanges, bucket.Unavailable, std.sys.IoError } {
     if number != mine.last() + 1 { fail BadChanges { why: "a change is missing" } }
     let epoch = mine.epoch
     let kept = Piece { from: number, to: number, level: 0, kept: true }
@@ -255,7 +255,7 @@ priv fn merge_start(pieces: [Piece]) -> Option<u64> {
     .None
 }
 
-pub fn Fleet.merge(f: Fleet, o: ObjectId, mine: Owned) -> Owned needs { FleetServices } fails { Lost, BadChanges, bucket.Unavailable, std.sys.IoError } {
+pub fn Fleet.merge(f: Fleet, o: ObjectId, mine: Owned) -> Owned needs { FleetServices } fails { BadChanges, bucket.Unavailable, std.sys.IoError } {
     let .Some(start) = merge_start(mine.pieces) else { return mine.clone() }
     let epoch = mine.epoch
     let old: Vec<Piece> = mine.pieces[start..mine.pieces.len()].to_vec()

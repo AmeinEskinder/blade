@@ -10,4 +10,6 @@ blood pkg fetch
 mkdir -p bin
 ./scripts/js.sh
 blood check
+# Only the packages of BLADE. A warning fails the build, advice does not.
+blood lint $(ls pkg)
 blood build blade.main -o bin/blade "${target[@]}"

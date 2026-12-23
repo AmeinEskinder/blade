@@ -27,6 +27,8 @@ declare class URLSearchParams {
   [Symbol.iterator](): IterableIterator<[string, string]>;
 }
 declare function structuredClone<T>(value: T): T;
+declare function atob(text: string): string;
+declare function btoa(text: string): string;
 /// Base64 and hex on bytes: the VM's own, beyond TypeScript's `ESNext` library.
 interface Uint8ArrayBase64Options {
   alphabet?: "base64" | "base64url";

@@ -80,7 +80,7 @@ priv fn Front.reach(mut f: Front, sought: u64, name: str, address: str) needs { 
         if f.fleet.nodes[i].stage is .Ready { f.switch.found(sought, f.fleet.nodes[i].port, f.now.ms) } else { f.fleet.nodes[i].waiting.push(sought) }
         return
     }
-    let to = try { std.sys.SocketAddr.parse(address)? } catch { _ => return f.ask_again(sought) }
+    let to = try { std.sys.SocketAddr.parse(address)? } catch { std.Malformed { .. } => return f.ask_again(sought) }
     let port = f.switch.open_port(MAX_GREETING_MS)
     match move (try Node.dial(port, name, to, f.now.ms)) {
         .Ok(n) => {

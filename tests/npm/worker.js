@@ -1,0 +1,141 @@
+// npm packages as they come, bundled by the esbuild beside them. `/` checks itself.
+import { DurableObject } from "cloudflare:workers";
+import { and, desc, eq, gt, relations, sql } from "drizzle-orm";
+import { drizzle as d1 } from "drizzle-orm/d1";
+import { drizzle } from "drizzle-orm/durable-sqlite";
+import { alias, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { HTTPException } from "hono/http-exception";
+import { AutoRouter, error } from "itty-router";
+import { z } from "zod";
+
+// Hono
+
+const api = new Hono().basePath("/api");
+api.use("*", cors({ origin: "https://example.com" }));
+api.use("*", async (c, next) => { c.set("user", "ada"); await next(); c.header("x-after", "1"); });
+api.get("/users/:id{[0-9]+}", (c) => c.json({ id: c.req.param("id"), q: c.req.query("q"), user: c.get("user") }));
+api.post("/echo", async (c) => c.json({ got: await c.req.json() }, 201));
+api.get("/refuse", () => { throw new HTTPException(418, { message: "teapot" }); });
+api.get("/break", () => { throw new Error("broken"); });
+api.onError((e, c) => e instanceof HTTPException ? e.getResponse() : c.text("handled " + e.message, 500));
+api.notFound((c) => c.text("nothing here", 404));
+const hono = async (path, init) => await api.fetch(new Request("https://x/api" + path, init));
+
+// itty-router
+
+const itty = AutoRouter({ base: "/i" });
+itty
+  .get("/hello/:name", ({ name, query }) => ({ hello: name, query }))
+  .post("/sum", async (request) => (await request.json()).reduce((a, b) => a + b, 0))
+  .get("/refuse", () => error(403, "no"))
+  .all("*", () => error(404));
+const route = async (path, init) => await itty.fetch(new Request("https://x/i" + path, init));
+
+// Zod
+
+const User = z.object({
+  name: z.string().min(2),
+  age: z.coerce.number().int().positive().optional(),
+  email: z.email(),
+  tags: z.array(z.string()).default([]),
+  kind: z.enum(["admin", "guest"]).catch("guest"),
+}).strict();
+const Shape = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("circle"), r: z.number() }),
+  z.object({ type: z.literal("box"), w: z.number(), h: z.number() }),
+]);
+
+// Drizzle
+
+const users = sqliteTable("users", { id: integer("id").primaryKey({ autoIncrement: true }), name: text("name").notNull(), age: integer("age"), at: integer("at", { mode: "timestamp" }) });
+const posts = sqliteTable("posts", { id: integer("id").primaryKey(), userId: integer("user_id").references(() => users.id), title: text("title").notNull(), meta: text("meta", { mode: "json" }) });
+const usersRelations = relations(users, ({ many }) => ({ posts: many(posts) }));
+const postsRelations = relations(posts, ({ one }) => ({ user: one(users, { fields: [posts.userId], references: [users.id] }) }));
+const schema = { users, posts, usersRelations, postsRelations };
+const TABLES = [
+  "DROP TABLE IF EXISTS posts", "DROP TABLE IF EXISTS users",
+  "CREATE TABLE users(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, age INTEGER, at INTEGER)",
+  "CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT NOT NULL, meta TEXT)",
+];
+
+export class Db extends DurableObject {
+  async run() {
+    for (const table of TABLES) this.ctx.storage.sql.exec(table);
+    const db = drizzle(this.ctx.storage, { schema });
+    const made = db.insert(users).values([{ name: "ada", age: 36, at: new Date(5000) }, { name: "bob", age: 20 }]).returning().all();
+    db.insert(posts).values({ id: 1, userId: 1, title: "hi", meta: { a: [1] } }).run();
+    db.update(users).set({ age: sql`${users.age} + 1` }).where(eq(users.name, "bob")).run();
+    const old = alias(users, "old");
+    let undone = false;
+    try { db.transaction((tx) => { tx.delete(users).run(); throw new Error("no"); }); } catch { undone = db.select().from(users).all().length === 2; }
+    return {
+      made: made.map((user) => user.id),
+      date: made[0].at.getTime(),
+      where: db.select({ name: users.name }).from(users).where(and(gt(users.age, 20), eq(users.name, "bob"))).orderBy(desc(users.id)).all(),
+      join: db.select().from(posts).innerJoin(old, eq(old.id, posts.userId)).all().map((row) => [row.old.name, row.posts.meta]),
+      query: await db.query.users.findMany({ columns: { name: true }, orderBy: (user, { desc }) => desc(user.id) }),
+      undone,
+    };
+  }
+}
+
+const CHECKS = {
+  "hono: route, query, middleware": async () => {
+    const answer = await hono("/users/7?q=x", { headers: { origin: "https://example.com" } });
+    return [await answer.json(), answer.headers.get("x-after"), answer.headers.get("access-control-allow-origin")];
+  },
+  "hono: body and status": async () => {
+    const answer = await hono("/echo", { method: "POST", body: "[1]", headers: { "content-type": "application/json" } });
+    return [answer.status, await answer.json()];
+  },
+  "hono: errors": async () => await Promise.all(["/refuse", "/break", "/users/x"].map(async (path) => { const answer = await hono(path); return [answer.status, await answer.text()]; })),
+  "hono: preflight": async () => (await hono("/echo", { method: "OPTIONS", headers: { origin: "https://example.com" } })).status,
+  "itty: routes": async () => [await (await route("/hello/bob?a=1")).json(), await (await route("/sum", { method: "POST", body: "[1,2]" })).json()],
+  "itty: errors": async () => [(await route("/refuse")).status, await (await route("/other")).json()],
+  "zod: parse": () => User.parse({ name: "ada", age: "36", email: "a@b.co", kind: "other" }),
+  "zod: issues": () => User.safeParse({ name: "a", age: 1.5, email: "x", more: 1 }).error.issues.map((issue) => [issue.code, issue.path.join("."), issue.message]),
+  "zod: union, transform, JSON schema": () => [Shape.parse({ type: "box", w: 1, h: 2 }), z.string().transform((s) => s.length).parse("four"), z.toJSONSchema(Shape).oneOf.length],
+  "drizzle: Durable Object": async (env) => await env.DB.getByName("db").run(),
+  "drizzle: D1": async (env) => {
+    for (const table of TABLES) await env.D1.prepare(table).run();
+    const db = d1(env.D1, { schema });
+    await db.batch([db.insert(users).values({ name: "eve" }), db.insert(users).values({ name: "bob", age: 3 })]);
+    return [await db.select().from(users).where(eq(users.name, "eve")), await db.query.users.findFirst({ where: gt(users.age, 1), columns: { name: true } })];
+  },
+};
+
+const WANT = {
+  "hono: route, query, middleware": [{ id: "7", q: "x", user: "ada" }, "1", "https://example.com"],
+  "hono: body and status": [201, { got: [1] }],
+  "hono: errors": [[418, "teapot"], [500, "handled broken"], [404, "nothing here"]],
+  "hono: preflight": 204,
+  "itty: routes": [{ hello: "bob", query: { a: "1" } }, 3],
+  "itty: errors": [403, { status: 404, error: "Not Found" }],
+  "zod: parse": { name: "ada", age: 36, email: "a@b.co", tags: [], kind: "guest" },
+  "zod: issues": [
+    ["too_small", "name", "Too small: expected string to have >=2 characters"],
+    ["invalid_type", "age", "Invalid input: expected int, received number"],
+    ["invalid_format", "email", "Invalid email address"],
+    ["unrecognized_keys", "", "Unrecognized key: \"more\""],
+  ],
+  "zod: union, transform, JSON schema": [{ type: "box", w: 1, h: 2 }, 4, 2],
+  "drizzle: Durable Object": {
+    made: [1, 2], date: 5000, where: [{ name: "bob" }], join: [["ada", { a: [1] }]],
+    query: [{ name: "bob" }, { name: "ada" }], undone: true,
+  },
+  "drizzle: D1": [[{ id: 1, name: "eve", age: null, at: null }], { name: "bob" }],
+};
+
+export default {
+  async fetch(_, env) {
+    const results = {};
+    for (const [name, check] of Object.entries(CHECKS)) {
+      let got;
+      try { got = JSON.stringify(await check(env)); } catch (e) { got = String(e?.stack ?? e); }
+      results[name] = got === JSON.stringify(WANT[name]) ? "ok" : got;
+    }
+    return Response.json(results);
+  },
+};

@@ -5,6 +5,7 @@
 namespace cell
 
 /// An object this node owns, whether or not it is in memory.
+@derive(Copy)
 priv struct Replica {
     /// Every time a node takes an object over, its epoch goes up. The local files are named by it.
     epoch: u64

@@ -67,6 +67,21 @@ know stops the start with its name:
 }
 ```
 
+## Packages
+
+If the app has [esbuild](https://esbuild.github.io), BLADE bundles the app with it on every start, so packages work as
+they do with Wrangler:
+
+```sh
+npm install hono
+npm install -D esbuild
+```
+
+Hono, Zod, Drizzle ORM and itty-router run as they come and are part of the tests. A package that needs `node:` modules
+does not. `BLADE_ESBUILD` names an esbuild that is somewhere else, and `"no_bundle": true` in the config leaves the app
+as it is. Without esbuild an app can only import its own files, and can't use `#private` members or static blocks, which
+esbuild rewrites.
+
 ## More than one machine
 
 Start BLADE on each machine with the same app and the same bucket, on an S3 server that supports conditional writes (tested with RustFS and Cloudflare R2):
@@ -116,12 +131,14 @@ after a move); and deploying the app through the bucket.
 [docs/architecture.md](docs/architecture.md) has the rest, down to the protocol between the processes.
 
 A VM gets 1 second without an `await`, and 64 MB of memory. On a laptop: 0.2 ms for a call to an object that writes a
-row, 2 ms to create an object, 4 ms to wake one, 60 MB/s into R2. A cell takes 18 MB, and 2 MB more per object in memory.
+row, 2 ms to create an object, 4 ms to wake one, 60 MB/s into R2. A cell takes 20 MB, and 1 MB more
+per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 MB.
 
 ## Works
 
-- **Workers:** `fetch`, `queue` and `scheduled` handlers; `waitUntil`, also after the answer; streamed bodies both ways;
-  WebSockets; timers; `fetch` with an allowlist; `crypto.subtle` (digests, HMAC, AES-GCM, HKDF, PBKDF2, ECDSA, Ed25519,
+- **Packages from npm** that don't need Node, with esbuild. TypeScript without it too.
+- **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; `waitUntil`, also after
+  the answer; streamed bodies both ways; WebSockets; timers; `fetch` with an allowlist; `crypto.subtle` (digests, HMAC, AES-GCM, HKDF, PBKDF2, ECDSA, Ed25519,
   verifying RSA signatures); `FormData` and `Blob`; `structuredClone`.
 - **Durable Objects:** RPC with everything a structured clone can carry; `sql.exec`, `kv` and async storage,
   `transactionSync`; alarms; hibernating WebSockets with tags, attachments and automatic answers.
@@ -132,7 +149,10 @@ row, 2 ms to create an object, 4 ms to wake one, 60 MB/s into R2. A cell takes 1
 
 ## Doesn't
 
-- `#private` fields, `Proxy`, `Symbol()`, `WeakRef`, `Intl`, WebAssembly, `node:` modules, and so most npm packages.
+- `node:` modules, `Intl`, WebAssembly, `eval`, and classes that extend `Function`. A `FinalizationRegistry` never calls
+  back.
+- SQL: `json_group_array`, `RIGHT JOIN`, `WITH RECURSIVE`, `GLOB`, and most subqueries that use the row around them. So
+  Drizzle's `with:`, which loads relations, fails; its joins work.
 - Outbound `fetch`: IPv6, compressed answers, request bodies over 8 MiB, a `User-Agent` of your own.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - RPC with functions, stubs or streams as arguments.
@@ -149,6 +169,7 @@ With Blood 0.0.19, clang and git, and `musl-dev` for a binary that runs on any L
 ./scripts/build.sh [--static]            # makes bin/blade
 ./tests/e2e.sh                           # about three minutes; also needs curl, jq and python3
 ./tests/chaos.py SEED SECONDS            # three nodes that fail at random; no confirmed write may get lost
+npm --prefix tests/npm ci --ignore-scripts  # once, for the tests with packages
 npm --prefix tests/workerd ci --ignore-scripts && node tests/workerd/run.mjs    # against workerd; about a minute
 ```
 

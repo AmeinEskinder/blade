@@ -101,9 +101,9 @@ priv fn Egress.read_link(e: Egress) needs { std.sys.Net, std.sys.Process } {
     let input = std.bytes.Bytes.new()
     let uploads: Map<u64, Unsent> = Map.new<u64, Unsent>()
     loop {
-        if (try { std.sys.Net.recv(e.link, mut input)? } catch { _ => 0 }) == 0 { return }
+        if (std.sys.Net.recv(e.link, mut input) ?? 0) == 0 { return }
         loop {
-            let frame = try { wire.next(mut input)? } catch { _ => return }
+            let frame = try { wire.next(mut input)? } catch { wire.BadFrame { .. } => return }
             let .Some(f) = frame else { break }
             e.receive(f, mut uploads)
         }
@@ -113,7 +113,7 @@ priv fn Egress.read_link(e: Egress) needs { std.sys.Net, std.sys.Process } {
 priv fn Egress.work(e: Egress, me: u64) needs { http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     provide { http.tls.Live } {
         loop {
-            let f = try { e.jobs.recv()? } catch { _ => return }
+            let f = try { e.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
             e.fetch(f, me)
         }
     }

@@ -1,0 +1,6 @@
+{
+  "main": "worker.js",
+  "vars": { "WORD": "hi" },
+  "kv_namespaces": [{ "binding": "KV" }],
+  "durable_objects": { "bindings": [{ "name": "OBJECT", "class_name": "Thing" }] }
+}

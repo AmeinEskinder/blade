@@ -89,7 +89,7 @@ priv fn Decoder.read_page(mut d: Decoder, mut input: std.bytes.Bytes) -> Option<
     if input.len() < size { return .None }
     let data: Vec<u8> = Vec.with_capacity_u8(h.page_size.to_u64())
     data.resize_u8(h.page_size.to_u64(), 0)
-    let got = try { lz4.decompress_block_slice(input.view_of()[PAGE_HEAD_BYTES..size], mut data.slice_mut(0, h.page_size.to_u64()))? } catch { _ => 0 }
+    let got = lz4.decompress_block_slice(input.view_of()[PAGE_HEAD_BYTES..size], mut data.slice_mut(0, h.page_size.to_u64())) ?? 0
     if got != h.page_size.to_u64() { fail Corrupt { why: "a page cannot be decompressed" } }
     d.crc.update(input.view_of()[0..PAGE_HEAD_BYTES])
     d.crc.update(data)

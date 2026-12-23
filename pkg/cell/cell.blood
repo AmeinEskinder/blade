@@ -74,6 +74,9 @@ pub struct Cell {
     /// The app and the built-in objects' program, once a VM has needed them.
     app_program: Option<Started>
     system_program: Option<Started>
+    /// What the VMs of each run. One VM runs at a time, and has it for that long.
+    app_code: Option<ps.Program>
+    system_code: Option<ps.Program>
     /// The VM that answers a request and the VM that reads a stream, by the link's numbers.
     owed: Map<u64, u64>
     receiving: Map<u64, u64>
@@ -159,7 +162,9 @@ priv fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Cl
 priv fn Cell.turn(mut c: Cell, at: u64, export: str, args: str) needs { CellServices } {
     if c.vms[at].dead is .Some(_) { return }
     let now = c.activate(at)
+    c.lend_program(at)
     let out = provide { TurnClock(now) } { ps.rt_session_call(mut c.vms[at].rt, export, args) }
+    c.take_program_back(at)
     c.finish_turn(at, out)
 }
 
@@ -470,9 +475,16 @@ priv fn Cell.start_program(mut c: Cell, system: bool) needs { CellServices } {
     let _ = ps.abi_gc_collect(mut rt)
     // Another process has to come to the same bytes, so without anything random.
     let base: Vec<u8> = match ps.rt_snapshot_to_bytes(ps.rt_fork(rt, 0)) { .Ok(bytes) => bytes, .Err(_) => [] }
+    let code = ps.rt_take_program(mut rt)
     let started: Result<ps.Runtime, str> = if is_limit(out) { .Err("The program exceeded a limit: ${out.error.message}") } else if !out.ok { .Err(out.error.message.clone()) } else { .Ok(rt) }
     let program = Started { rt: started, base }
-    if system { c.system_program = .Some(program) } else { c.app_program = .Some(program) }
+    if system {
+        c.system_program = .Some(program)
+        c.system_code = .Some(move code)
+    } else {
+        c.app_program = .Some(program)
+        c.app_code = .Some(move code)
+    }
 }
 
 /// A copy of the program that VMs of `cls` run.
@@ -486,6 +498,17 @@ priv fn Cell.copy_program(mut c: Cell, cls: str) -> Result<ps.Runtime, str> need
 }
 
 priv fn Cell.program_of(c: Cell, cls: str) -> view Option<Started> from { c } { if is_system(cls) { c.system_program } else { c.app_program } }
+
+/// Gives the VM what it runs. It can do nothing without, and no other VM can until it is back.
+priv fn Cell.lend_program(mut c: Cell, at: u64) {
+    let code = if is_system(c.vms[at].cls) { std.mem.replace(mut c.system_code, .None) } else { std.mem.replace(mut c.app_code, .None) }
+    if move code is .Some(p) { ps.rt_give_program(mut c.vms[at].rt, move p) }
+}
+
+priv fn Cell.take_program_back(mut c: Cell, at: u64) {
+    let code = ps.rt_take_program(mut c.vms[at].rt)
+    if is_system(c.vms[at].cls) { c.system_code = .Some(move code) } else { c.app_code = .Some(move code) }
+}
 
 /// Tells the VM which object it is, or that it is the worker. For an object, that runs the constructor.
 priv fn Cell.start_vm(mut c: Cell, at: u64, name: Option<str>) needs { CellServices } {
@@ -579,9 +602,12 @@ priv fn Cell.close_object(mut c: Cell, at: u64) needs { std.sys.Clock, std.sys.F
 
 /// Saves the VM's memory in its object's file.
 priv fn Cell.save_vm(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
+    c.lend_program(at)
     // Garbage would be saved too, and more of it every time.
     let _ = ps.abi_gc_collect(mut c.vms[at].rt)
-    let .Ok(bytes) = ps.rt_snapshot_to_bytes(c.vms[at].rt) else { return false }
+    let saved = ps.rt_snapshot_to_bytes(c.vms[at].rt)
+    c.take_program_back(at)
+    let .Ok(bytes) = saved else { return false }
     let .Some(program) = c.program_of(c.vms[at].cls) else { return false }
     bytes = delta.encode(program.base, bytes)
     let build = c.app.build.clone()
@@ -591,10 +617,11 @@ priv fn Cell.save_vm(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
 /// Puts back what `save_vm` saved. `Some` says why it cannot.
 priv fn Cell.restore_vm(mut c: Cell, at: u64, saved: [u8]) -> Option<str> needs { std.sys.Clock } {
     let .Some(program) = c.program_of(c.vms[at].cls) else { return .Some("its program did not start") }
-    match (try delta.apply(program.base, saved, MAX_SNAPSHOT_BYTES)) {
-        .Ok(bytes) => ps.rt_snapshot_into_fork(mut c.vms[at].rt, bytes),
-        .Err(_) => .Some("it is damaged"),
-    }
+    let .Ok(bytes) = try delta.apply(program.base, saved, MAX_SNAPSHOT_BYTES) else { return .Some("it is damaged") }
+    c.lend_program(at)
+    let refused = ps.rt_snapshot_into_fork(mut c.vms[at].rt, bytes)
+    c.take_program_back(at)
+    refused
 }
 
 /// Drops the objects that were stopped or have been idle.
@@ -710,8 +737,8 @@ priv fn Cell.run_due(mut c: Cell) needs { CellServices } {
 /// Has the object behind the app's cron triggers loaded, wherever it is. Its constructor sets its
 /// alarm. Nobody has a VM of serial 0, so the answer is dropped.
 priv fn Cell.start_cron(mut c: Cell) needs { std.sys.Net } {
-    if !c.app.classes.contains(CRON_CLASS) || c.shard != 0 { return }
-    c.send("{\"t\":\"req\",\"id\":1,\"kind\":\"wake\",\"to\":{\"cls\":${std.json.encode<str>(CRON_CLASS)},\"obj\":\"${name_id(CRON_CLASS, "")}\"}}", [])
+    if !c.app.classes.contains(config.CRON_CLASS) || c.shard != 0 { return }
+    c.send("{\"t\":\"req\",\"id\":1,\"kind\":\"wake\",\"to\":{\"cls\":${std.json.encode<str>(config.CRON_CLASS)},\"obj\":\"${name_id(config.CRON_CLASS, "")}\"}}", [])
 }
 
 /// Nanoseconds until something is due, at most a second.
@@ -745,7 +772,7 @@ priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { CellServices, 
 }
 
 /// Serves the shard, then saves what is idle in memory: the link's end is a clean stop.
-priv fn Cell.serve(mut c: Cell) needs { CellServices, std.sys.Poll } fails { AppError } {
+priv fn Cell.serve(mut c: Cell) needs { CellServices, std.sys.Poll } fails { config.AppError } {
     let ran: Option<()> = try {
         let poller = std.sys.Poll.open()?
         let clean: Option<()> = try c.run(mut poller)
@@ -754,13 +781,13 @@ priv fn Cell.serve(mut c: Cell) needs { CellServices, std.sys.Poll } fails { App
     }
     // With a bucket it is too late: nobody would upload what this saves.
     if !c.replicated { while c.vms.len() > 1 { c.close_object(c.vms.len() - 1) } }
-    if ran is .None { fail AppError { message: "Cannot wait for the link" } }
+    if ran is .None { fail config.AppError { message: "Cannot wait for the link" } }
 }
 
 /// Opens the index of one partition and adds what it holds to `alarms`.
-priv fn open_alarms(data: str, partition: u64, mut alarms: Map<str, i64>) -> bsqlite.Database needs { std.sys.Fs } fails { AppError } {
+priv fn open_alarms(data: str, partition: u64, mut alarms: Map<str, i64>) -> bsqlite.Database needs { std.sys.Fs } fails { config.AppError } {
     let path = "${wire.part_dir(data, partition)}/alarms.sqlite"
-    let db = try { bsqlite.Database.open_writer(path, data)? } catch { e => fail AppError { message: "Cannot open ${path}: ${bsqlite.error_text(e)}" } }
+    let db = try { bsqlite.Database.open_writer(path, data)? } catch { e => fail config.AppError { message: "Cannot open ${path}: ${bsqlite.error_text(e)}" } }
     let read = try {
         let _ = db.exec("PRAGMA journal_mode=WAL")?
         let _ = db.exec("CREATE TABLE IF NOT EXISTS alarms(k TEXT PRIMARY KEY, due INTEGER NOT NULL) WITHOUT ROWID")?
@@ -774,7 +801,7 @@ priv fn open_alarms(data: str, partition: u64, mut alarms: Map<str, i64>) -> bsq
         },
         .Err(e) => {
             bsqlite.Database.close(move db)
-            fail AppError { message: "Cannot use ${path}: ${bsqlite.error_text(e)}" }
+            fail config.AppError { message: "Cannot use ${path}: ${bsqlite.error_text(e)}" }
         },
     }
     db
@@ -786,12 +813,12 @@ pub fn run(link_path: str, dir: str, data: str, shard: u64, cells: u64, replicat
     let link = std.sys.Unix.connect(link_path)?
     send_frame(link, "{\"t\":\"hello\",\"role\":\"cell\",\"shard\":${shard}}", [])
     let done = try run_shard(link, dir, data, shard, cells, replicated)
-    if done is .Err(AppError { message }) { send_frame(link, "{\"t\":\"failed\",\"message\":${std.json.encode<str>(message)}}", []) }
+    if done is .Err(config.AppError { message }) { send_frame(link, "{\"t\":\"failed\",\"message\":${std.json.encode<str>(message)}}", []) }
     std.sys.Net.close_quiet(move link)
     if done.is_ok() { 0 } else { 1 }
 }
 
-priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64, replicated: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { AppError } {
+priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64, replicated: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
     let app = load_app(dir)?
     let index: Vec<bsqlite.Database> = Vec.new_linear<bsqlite.Database>()
     let alarms: Map<str, i64> = Map.new<str, i64>()
@@ -808,16 +835,16 @@ priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64, 
         provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
             provide { HostOs(host) } {
                 let c = Cell {
-                    host, app, data: data.clone(), shard, replicated, replicas: Map.new<str, Replica>(), link, vms: [], next_serial: 0, app_program: .None, system_program: .None, owed: Map.new<u64, u64>(),
+                    host, app, data: data.clone(), shard, replicated, replicas: Map.new<str, Replica>(), link, vms: [], next_serial: 0, app_program: .None, system_program: .None, app_code: .None, system_code: .None, owed: Map.new<u64, u64>(),
                     receiving: Map.new<u64, u64>(), timers: std.BTreeSet.new<Timer>(),
                     alarms: Map.new<str, i64>(), alarm_order: std.BTreeSet.new<Alarm>(),
                 }
                 for key in alarms.keys_view() { c.expect_alarm(key, alarms.lookup(key)) }
-                let rt = match move c.copy_program(wire.WORKER_CLASS) { .Ok(rt) => rt, .Err(why) => fail AppError { message: why } }
+                let rt = match move c.copy_program(wire.WORKER_CLASS) { .Ok(rt) => rt, .Err(why) => fail config.AppError { message: why } }
                 let worker = c.add_vm(wire.WORKER_CLASS, "${shard}", move rt)
                 c.vms.push(move worker)
                 c.start_vm(WORKER, .None)
-                if c.vms[WORKER].dead is .Some(why) { fail AppError { message: why.clone() } }
+                if c.vms[WORKER].dead is .Some(why) { fail config.AppError { message: why.clone() } }
                 c.send("{\"t\":\"ready\"}", [])
                 c.start_cron()
                 c.serve()?

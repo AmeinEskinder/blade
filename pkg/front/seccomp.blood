@@ -6,9 +6,11 @@
 /// call that is missing shows as a process that ends with `SIGSYS`.
 namespace front
 
+@derive(Copy)
 pub enum Role { Cell, Egress, Fleet }
 
 /// The architectures `blade` is built for.
+@derive(Copy)
 pub enum Machine { X86, Arm }
 
 /// What has to be so for a call to be allowed.
@@ -60,6 +62,8 @@ priv fn common(dynamic: bool) -> Vec<Call> {
             check: .Argument { index: 1, values: [0, 1, 2, 3, 4, 5, 6, 7, 36, 37, 38, 1030] } },
         // `SO_ERROR`, and `SO_RCVTIMEO` and `SO_SNDTIMEO`, which are read when a socket has to wait.
         Call { name: "getsockopt", x86: 55, arm: 209, check: .Option { of: [(1, 4), (1, 20), (1, 21)] } },
+        // How musl does `pwrite64` since 1.2.6: with `RWF_NOAPPEND`.
+        Call { name: "pwritev2", x86: 328, arm: 287, check: .Argument { index: 5, values: [0x20] } },
         // Its own limits.
         Call { name: "prlimit64", x86: 302, arm: 261, check: .Argument { index: 0, values: [0] } },
         // Thread-local storage.

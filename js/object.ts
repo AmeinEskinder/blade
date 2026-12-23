@@ -66,7 +66,7 @@ const _makeStub = (cls: string, id: DurableObjectId, names: string[]): RpcStub =
     fetch: async (input: string | Request, init?: RequestInit): Promise<Response> =>
       _fetch(to, input instanceof Request && init === undefined ? input : new Request(input, init)),
   };
-  // There is no Proxy, so a stub gets one method per method of the class it points at.
+  // One method per method of the class it points at: a Proxy would run a trap for every call.
   for (const name of names) (stub as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>)[name] = (...args: unknown[]): Promise<unknown> => _rpc(to, name, args);
   return stub;
 };
@@ -80,11 +80,12 @@ interface DurableObjectNamespace {
   get: (id: DurableObjectId) => RpcStub;
   getByName: (name: string) => RpcStub;
 }
-const _makeNamespace = (cls: string, Class: ObjectClass): DurableObjectNamespace => {
-  const names = _rpcNames(Class);
+// `rpcNames` is asked once, when the first stub is made: by then the program has loaded.
+const _makeNamespace = (cls: string, rpcNames: () => string[]): DurableObjectNamespace => {
+  let names: string[] | null = null;
   const get = (id: DurableObjectId): RpcStub => {
     if (!(id instanceof DurableObjectId)) throw new TypeError("get() takes a DurableObjectId");
-    return _makeStub(cls, id, names);
+    return _makeStub(cls, id, names ??= rpcNames());
   };
   return {
     idFromName: (name: unknown): DurableObjectId => _idFromName(cls, String(name)),

@@ -5,6 +5,7 @@ Package {
     entry: "blade.main"
     deps: [
         Dep { name: "wire", caps: [] }
+        Dep { name: "config", caps: [.Fs] }
         Dep { name: "front", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "cell", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "fleet", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

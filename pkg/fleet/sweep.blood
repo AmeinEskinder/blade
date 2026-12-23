@@ -14,7 +14,7 @@ pub fn Fleet.discard(f: Fleet, move what: Litter) { let _ = f.litter.try_send(mo
 /// Deletes for as long as the process runs.
 pub fn Fleet.sweep(f: Fleet) needs { FleetServices } {
     loop {
-        let what = try { f.litter.recv()? } catch { _ => return }
+        let what = try { f.litter.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         match what {
             .One { key } => { let _ = try f.bucket.delete(key) },
             .Older { object, epoch } => { let _ = try f.delete_older(object, epoch) },

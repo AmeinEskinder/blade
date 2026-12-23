@@ -26,7 +26,7 @@ pub fn ObjectId.parse(cls: str, id: str) -> Option<ObjectId> {
     .Some(ObjectId { cls: cls.clone(), id: id.clone() })
 }
 
-pub fn ObjectId.of_frame(f: wire.Frame) -> Option<ObjectId> { ObjectId.parse(f.text("cls") ?? "", f.text("obj") ?? "") }
+pub fn ObjectId.from_frame(f: wire.Frame) -> Option<ObjectId> { ObjectId.parse(f.text("cls") ?? "", f.text("obj") ?? "") }
 
 pub fn ObjectId.key(o: ObjectId) -> str { "${o.cls}/${o.id}" }
 pub fn ObjectId.owner_key(o: ObjectId) -> str { "cells/${o.key()}/own.json" }
