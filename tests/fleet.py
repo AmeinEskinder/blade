@@ -104,7 +104,7 @@ def together():
         refused = c_tap.get("list/confidential")
         recovered = c_tap.get("list/confidential")
         check("a tampered frame drops the link and a fresh link recovers",
-              refused != "plain-secret-value" and recovered == "plain-secret-value", (refused, recovered))
+              [refused == "plain-secret-value", recovered], [False, "plain-secret-value"])
         c_tap.stop()
         bucket(rewrite={})
         tap.close()

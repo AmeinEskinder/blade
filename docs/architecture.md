@@ -248,7 +248,7 @@ Between nodes, the one that was dialed sends `challenge` with an ephemeral X2551
 `join`: its name as `node`, its own ephemeral `key` and a `proof`. `welcome` with a `proof` ends the greeting. From the
 fleet's secret and the X25519 shared secret, HKDF-SHA256 derives each side's proof and a pair of directional
 AES-256-GCM keys; every frame after `welcome` travels as a length-prefixed AES-256-GCM record with a monotonic sequence
-nonce.
+nonce. Until then, a frame longer than 1 KB ends the connection.
 
 ## Source
 

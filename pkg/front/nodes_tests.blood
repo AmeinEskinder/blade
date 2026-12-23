@@ -91,6 +91,12 @@ test "node links refuse wrong secrets, wrong identities, low-order keys, tamperi
     let d_zero = NodeLink.dialer("node-b", .Challenge, [17u8; 32])
     assert d_zero.next_frame(mut zero_in, mut zero_out, a_mem) is .Some(.Err(_))
 
+    // A stranger's frame that is longer than any greeting is refused before the rest of it arrives.
+    let long_in = std.bytes.Bytes.new()
+    long_in.push_u32_be(1025)
+    let l_long = NodeLink.listener([17u8; 32], mut zero_out)
+    assert l_long.next_frame(mut long_in, mut zero_out, a_mem) is .Some(.Err(_))
+
     // Reflection: feeding a dialer's sealed record back to itself fails because directional keys differ.
     let (d3, l3) = connected_pair()
     let reflected = std.bytes.Bytes.new()

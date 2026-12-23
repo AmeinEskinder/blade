@@ -9,6 +9,8 @@ priv const MAX_GREETING_MS: u64 = 3000
 priv const MAX_NODE_SILENCE_MS: u64 = 5000
 /// How long to wait before asking again where the objects of an unreachable node are.
 priv const ASK_AGAIN_MS: u64 = 500
+/// Room for any frame of the greeting. Nobody has proved anything yet, so nothing longer is waited for.
+priv const MAX_GREETING_BYTES: u32 = 1024
 /// More links than this wait until others end.
 priv const MAX_NODES: u64 = 256
 /// Smallest and largest sealed frame (`8` bytes of frame lengths + `{}` + `16`-byte GCM tag, up to
@@ -184,6 +186,8 @@ pub fn NodeLink.wipe(mut l: NodeLink) {
 pub fn NodeLink.next_frame(mut l: NodeLink, mut input: std.bytes.Bytes, mut output: std.bytes.Bytes, m: Membership) -> Option<Result<wire.Frame, ()>> {
     if l.broken { return .Some(.Err(())) }
     if !(l.stage is .Ready) {
+        let reader = std.bytes.Reader.new(input)
+        if (reader.u32_be() ?? 0) > MAX_GREETING_BYTES { return .Some(.Err(())) }
         let parsed = try wire.next(mut input)
         return match parsed {
             .Ok(.Some(frame)) => if l.greet(frame, mut output, m) { .Some(.Ok(frame)) } else { .Some(.Err(())) },
