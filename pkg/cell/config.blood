@@ -1,0 +1,497 @@
+/// Reading and checking the app's config: `wrangler.json` (or `wrangler.jsonc`) becomes the
+/// bindings, consumers and crons in `Config.json`. Every key it names must be one BLADE
+/// understands: supported, or harmless because it only concerns deploying to Cloudflare or
+/// developing there. Anything else stops the start with the key named, as workerd refuses what
+/// it does not support; silently ignoring a key would run a different program than the author
+/// wrote. `app.blood` links the modules; what the VMs start with is read here.
+namespace cell
+
+/// Why an app cannot start.
+priv struct AppError { pub message: str }
+
+/// The classes of the built-in objects behind an app's queues and cron triggers.
+priv const QUEUE_CLASS: str = "$$Queue"
+/// The class of the one object behind an app's cron triggers.
+priv const CRON_CLASS: str = "$$Cron"
+
+/// What `wrangler.json` says beside the program: `{bindings, consumers, crons}` as JSON, where a
+/// binding is `{type, name, value}`.
+priv struct Config { json: str, classes: Vec<str> }
+
+/// Reads the app's config text. `wrangler.json` wins when both it and `wrangler.jsonc` are there,
+/// as in Wrangler, which looks for `wrangler.json` first, then `wrangler.jsonc`, then
+/// `wrangler.toml` (which BLADE does not read).
+priv fn read_config_file(dir: str) -> str needs { std.sys.Fs } fails { AppError } {
+    let json = std.path.join(dir, "wrangler.json")
+    if std.sys.Fs.exists(json) ?? false { return read_text(json)? }
+    let jsonc = std.path.join(dir, "wrangler.jsonc")
+    if std.sys.Fs.exists(jsonc) ?? false { return read_text(jsonc)? }
+    fail AppError { message: "Cannot read ${json}" }
+}
+
+/// The first byte past the string opening at `at` (the quote itself), escapes included.
+/// Fails when the string never ends.
+priv fn past_string(text: str, at: u64) -> u64 fails { AppError } {
+    let i = at + 1u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 92u8 {
+            i += 2u64
+            if i > text.len() { fail AppError { message: "wrangler.json: a string never ends" } }
+        } else if b == 34u8 {
+            return i + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    fail AppError { message: "wrangler.json: a string never ends" }
+}
+
+/// `text` without `//` and `/* */` comments. Strings are kept byte for byte, escapes included.
+/// Fails on an unclosed comment or string.
+priv fn strip_comments(text: str) -> str fails { AppError } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 34u8 {
+            let end = past_string(text, i)?
+            for j in i..end { out.push_byte(text.byte(j)) }
+            i = end
+        } else if b == 47u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 47u8 {
+            i += 2u64
+            while i < text.len() && text.byte(i) != 10u8 { i += 1u64 }
+        } else if b == 47u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 42u8 {
+            i += 2u64
+            while i + 1u64 < text.len() {
+                if text.byte(i) == 42u8 && text.byte(i + 1u64) == 47u8 { break }
+                i += 1u64
+            }
+            if i + 1u64 >= text.len() { fail AppError { message: "wrangler.json: a comment never ends" } }
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    try { out.to_str()? } catch { _ => fail AppError { message: "wrangler.json: the config is not UTF-8" } }
+}
+
+/// `text` without trailing commas: a `,` with only whitespace after it before `}` or `]`.
+/// Strings are kept whole, so a comma in one stays.
+priv fn strip_trailing_commas(text: str) -> str fails { AppError } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 34u8 {
+            let end = past_string(text, i)?
+            for j in i..end { out.push_byte(text.byte(j)) }
+            i = end
+        } else if b == 44u8 {
+            let j = i + 1u64
+            while j < text.len() && (text.byte(j) == 32u8 || text.byte(j) == 9u8 || text.byte(j) == 10u8 || text.byte(j) == 13u8) { j += 1u64 }
+            if j < text.len() && (text.byte(j) == 125u8 || text.byte(j) == 93u8) {
+                i += 1u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    try { out.to_str()? } catch { _ => fail AppError { message: "wrangler.json: the config is not UTF-8" } }
+}
+
+/// The config as JSON: comments and trailing commas gone, strings untouched.
+priv fn strip_jsonc(text: str) -> str fails { AppError } {
+    strip_trailing_commas(strip_comments(text)?)?
+}
+
+/// Whether a top-level key only concerns deploying to Cloudflare or developing there: BLADE
+/// accepts it without effect, because it changes nothing the program does.
+priv fn harmless_top(key: str) -> bool {
+    key == "$$schema" || key == "name" || key == "account_id" || key == "workers_dev" || key == "preview_urls" || key == "route" || key == "routes" || key == "upload_source_maps" || key == "minify" || key == "keep_names" || key == "keep_vars" || key == "logpush" || key == "placement" || key == "dev" || key == "no_bundle" || key == "observability" || key == "tsconfig" || key == "send_metrics" || key == "find_additional_modules" || key == "base_dir" || key == "preserve_file_names" || key == "previews" || key == "jsx_factory" || key == "jsx_fragment" || key == "dependencies_instrumentation"
+}
+
+/// Whether BLADE reads a top-level key: the program, or a check on it, below.
+priv fn supported_top(key: str) -> bool {
+    key == "main" || key == "vars" || key == "durable_objects" || key == "kv_namespaces" || key == "d1_databases" || key == "r2_buckets" || key == "queues" || key == "triggers" || key == "compatibility_date" || key == "compatibility_flags" || key == "migrations"
+}
+
+/// Stops the start on a refused key, naming it.
+priv fn refuse_field(path: str, key: str) fails { AppError } {
+    fail AppError { message: "wrangler.json: \"${path}.${key}\" is not supported" }
+}
+
+/// Every top-level key is supported, harmless, or refused by name.
+priv fn check_top_level(config: std.json.Value) fails { AppError } {
+    match config {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if !supported_top(keys[i]) && !harmless_top(keys[i]) {
+                    fail AppError { message: "wrangler.json: ${std.json.encode<str>(keys[i])} is not supported" }
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+/// The shape of what BLADE reads: `main` is a string, the sections are objects.
+priv fn check_sections(config: std.json.Value) fails { AppError } {
+    match config.get_view("main") {
+        .None => (),
+        .Some(v) => {
+            if v.as_str() is .None { fail AppError { message: "wrangler.json: \"main\" must be a string" } }
+        },
+    }
+    for name in ["durable_objects", "queues", "triggers"] {
+        match config.get_view(name) {
+            .None => (),
+            .Some(.Object { .. }) => (),
+            .Some(_) => fail AppError { message: "wrangler.json: ${std.json.encode<str>(name)} must be an object" },
+        }
+    }
+    check_section_object(config, "durable_objects", "bindings", "")?
+    check_section_object(config, "queues", "producers", "consumers")?
+}
+
+/// A section BLADE reads holds only what it reads; anything else is refused by name.
+priv fn check_section_object(config: std.json.Value, section: str, first: str, second: str) fails { AppError } {
+    match config.get_view(section) {
+        .None => (),
+        .Some(.Object { keys, .. }) => {
+            for j in 0..keys.len() {
+                if keys[j] != first && (second.is_empty() || keys[j] != second) { refuse_field(section, keys[j])? }
+            }
+        },
+        .Some(_) => (),
+    }
+}
+
+/// The Durable Object binding at `durable_objects.bindings[i]`: `script_name` (and its
+/// `environment`) address another Worker, whose objects BLADE cannot reach; the rest is unknown.
+priv fn check_do_binding(b: std.json.Value, i: u64) fails { AppError } {
+    let path = "durable_objects.bindings[${i}]"
+    // An empty `script_name` states nothing, as does an empty `environment` on its own.
+    if config_text(b, "script_name").is_empty() && config_text(b, "environment").is_empty() {
+        match b {
+            .Object { keys, .. } => {
+                for j in 0..keys.len() {
+                    if keys[j] != "name" && keys[j] != "class_name" && keys[j] != "script_name" && keys[j] != "environment" {
+                        refuse_field(path, keys[j])?
+                    }
+                }
+            },
+            _ => (),
+        }
+        return
+    }
+    if !config_text(b, "script_name").is_empty() {
+        fail AppError { message: "wrangler.json: \"${path}.script_name\" is not supported" }
+    }
+    fail AppError { message: "wrangler.json: \"${path}.environment\" is not supported" }
+}
+
+/// Whether `key` of one entry of the binding list `list` is read or harmless: the rest is
+/// refused. The harmless ones only concern `wrangler dev` or provisioning there: `preview_id`,
+/// `preview_database_id`, `preview_bucket_name` and `remote` are for local development;
+/// `migrations_dir` and `migrations_table` for its D1 tooling; `jurisdiction` for provisioning.
+priv fn kept_service_field(list: str, key: str) -> bool {
+    if list == "kv_namespaces" {
+        key == "binding" || key == "id" || key == "preview_id" || key == "remote"
+    } else if list == "d1_databases" {
+        key == "binding" || key == "database_id" || key == "database_name" || key == "preview_database_id" || key == "migrations_dir" || key == "migrations_table" || key == "jurisdiction" || key == "remote"
+    } else if list == "r2_buckets" {
+        key == "binding" || key == "bucket_name" || key == "preview_bucket_name" || key == "jurisdiction" || key == "remote" || key == "local_dev"
+    } else {
+        // Producers: `delivery_delay` is read.
+        key == "binding" || key == "queue" || key == "delivery_delay" || key == "remote"
+    }
+}
+
+/// One entry of a binding list: unknown fields are refused, unless they are harmless above.
+priv fn check_service_entry(b: std.json.Value, list: str, i: u64) fails { AppError } {
+    let path = "${list}[${i}]"
+    match b {
+        .Object { keys, .. } => {
+            for j in 0..keys.len() {
+                if !kept_service_field(list, keys[j]) { refuse_field(path, keys[j])? }
+            }
+        },
+        _ => (),
+    }
+}
+
+/// The queue consumer at `queues.consumers[i]`. The six fields below steer delivery; `type` is
+/// always `"worker"`. `max_concurrency` and `visibility_timeout_ms` would change what the program
+/// sees — one batch at a time, redelivered after 30 seconds — so stating them stops the start.
+priv fn check_consumer(c: std.json.Value, i: u64) fails { AppError } {
+    let path = "queues.consumers[${i}]"
+    let type_name = config_text(c, "type")
+    if !type_name.is_empty() && type_name != "worker" {
+        fail AppError { message: "wrangler.json: \"${path}.type\" is not supported" }
+    }
+    match c {
+        .Object { keys, .. } => {
+            for j in 0..keys.len() {
+                if keys[j] != "queue" && keys[j] != "max_batch_size" && keys[j] != "max_batch_timeout" && keys[j] != "max_retries" && keys[j] != "retry_delay" && keys[j] != "dead_letter_queue" && keys[j] != "type" {
+                    refuse_field(path, keys[j])?
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+/// `triggers` holds only `crons`: anything else, like artifact `events`, is refused by name.
+priv fn check_triggers(config: std.json.Value) fails { AppError } {
+    match config.get_view("triggers") {
+        .None => (),
+        .Some(.Object { keys, .. }) => {
+            for j in 0..keys.len() {
+                if keys[j] != "crons" { refuse_field("triggers", keys[j])? }
+            }
+        },
+        .Some(_) => (),
+    }
+}
+
+/// Whether `text` is a real calendar date in `YYYY-MM-DD`.
+priv fn is_real_date(text: str) -> bool {
+    if text.len() != 10 { return false }
+    if text.byte(4) != 45u8 || text.byte(7) != 45u8 { return false }
+    for i in [0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 8u64, 9u64] {
+        if text.byte(i) < 48u8 || text.byte(i) > 57u8 { return false }
+    }
+    let year = digit(text, 0) * 1000u64 + digit(text, 1) * 100u64 + digit(text, 2) * 10u64 + digit(text, 3)
+    let month = digit(text, 5) * 10u64 + digit(text, 6)
+    let day = digit(text, 8) * 10u64 + digit(text, 9)
+    if month < 1u64 || month > 12u64 || day < 1u64 { return false }
+    let leap = year % 4u64 == 0u64 && (year % 100u64 != 0u64 || year % 400u64 == 0u64)
+    let last = if month == 2u64 {
+        if leap { 29u64 } else { 28u64 }
+    } else if month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 {
+        30u64
+    } else {
+        31u64
+    }
+    day <= last
+}
+
+/// The digit at byte `i`, where `is_real_date` has checked there is one.
+priv fn digit(text: str, i: u64) -> u64 { (text.byte(i) - 48u8).to_u64() }
+
+/// Whether enabling `flag` changes nothing BLADE does, so it is accepted: the `nodejs_compat`
+/// family, because `node:` modules are refused where they are imported, with their name;
+/// `formdata_parser_supports_files`, because the multipart parser makes `File`;
+/// `streams_enable_constructors`, because the stream constructors exist.
+priv fn flag_kept(flag: str) -> bool {
+    flag == "nodejs_compat" || flag == "nodejs_compat_v2" || flag == "no_nodejs_compat" || flag == "no_nodejs_compat_v2" || flag == "nodejs_als" || flag == "formdata_parser_supports_files" || flag == "streams_enable_constructors"
+}
+
+/// `compatibility_date` is a real `YYYY-MM-DD` when given; every `compatibility_flags` entry is
+/// kept above, and refused by name otherwise.
+priv fn check_compat(config: std.json.Value) fails { AppError } {
+    match config.get_view("compatibility_date") {
+        .None => (),
+        .Some(v) => {
+            let text = v.as_str() ?? ""
+            let is_text = match v { .Str { .. } => true, _ => false }
+            // An empty string counts as absent, as with the other optional fields.
+            if !is_text || (!text.is_empty() && !is_real_date(text)) {
+                fail AppError { message: "wrangler.json: \"compatibility_date\" ${v.encode()} is not a real date (YYYY-MM-DD)" }
+            }
+        },
+    }
+    match config.get_view("compatibility_flags") {
+        .None => (),
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str { value } => {
+                        if !flag_kept(value) {
+                            fail AppError { message: "wrangler.json: compatibility flag ${std.json.encode<str>(value)} is not supported" }
+                        }
+                    },
+                    _ => fail AppError { message: "wrangler.json: \"compatibility_flags\" must be a list of names" },
+                }
+            }
+        },
+        .Some(_) => fail AppError { message: "wrangler.json: \"compatibility_flags\" must be a list of names" },
+    }
+}
+
+/// Whether `entry` names `key` with an empty list: stating no change, which ignores safely.
+priv fn empty_list(entry: std.json.Value, key: str) -> bool {
+    match entry.get_view(key) {
+        .None => false,
+        .Some(.List { items }) => items.len() == 0u64,
+        .Some(_) => false,
+    }
+}
+
+/// `migrations` accepts what creates classes and refuses what would move or drop data against the
+/// author's wish: ignoring `renamed_classes`, `deleted_classes` or `transferred_classes` would
+/// lose or keep objects. An empty such list states no change.
+priv fn check_migrations(config: std.json.Value) fails { AppError } {
+    match config.get_view("migrations") {
+        .None => (),
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let path = "migrations[${i}]"
+                match items[i] {
+                    .Object { keys, .. } => {
+                        if config_text(items[i], "tag").is_empty() {
+                            fail AppError { message: "wrangler.json: \"${path}\" needs a tag" }
+                        }
+                        for j in 0..keys.len() {
+                            if keys[j] == "tag" || keys[j] == "new_classes" || keys[j] == "new_sqlite_classes" {
+                            } else if (keys[j] == "renamed_classes" || keys[j] == "deleted_classes" || keys[j] == "transferred_classes") && empty_list(items[i], keys[j]) {
+                            } else {
+                                refuse_field(path, keys[j])?
+                            }
+                        }
+                    },
+                    _ => fail AppError { message: "wrangler.json: \"${path}\" must be an object" },
+                }
+            }
+        },
+        .Some(_) => fail AppError { message: "wrangler.json: \"migrations\" must be a list" },
+    }
+}
+
+/// The string in field `key` of a config object, or `""`.
+priv fn config_text(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(field) => field.as_str() ?? "", .None => "" }
+}
+
+/// A kind of binding that a built-in class serves.
+priv struct Service { type_name: str, class_name: str, section: str, list: str, target: str, fallback: str }
+
+/// Every kind: where `wrangler.json` lists it, the field that names what is bound, and the field
+/// that names it when `target` is missing — or the binding itself. Wrangler provisions those
+/// itself, so BLADE takes the name the author gave: the `database_name`, else the binding.
+priv fn services() -> Vec<Service> {
+    [
+        Service { type_name: "kv", class_name: "$$KV", section: "", list: "kv_namespaces", target: "id", fallback: "binding" },
+        Service { type_name: "d1", class_name: "$$D1", section: "", list: "d1_databases", target: "database_id", fallback: "database_name" },
+        Service { type_name: "r2", class_name: "$$R2", section: "", list: "r2_buckets", target: "bucket_name", fallback: "binding" },
+        Service { type_name: "queue", class_name: QUEUE_CLASS.clone(), section: "queues", list: "producers", target: "queue", fallback: "" },
+    ]
+}
+
+/// The list at `section.list`, or at `list` when `section` is empty. Missing is empty.
+priv fn config_list(config: std.json.Value, section: str, list: str) -> Vec<std.json.Value> fails { AppError } {
+    let holder = if section.is_empty() { config.clone() } else {
+        match config.get_view(section) { .Some(v) => v.to_owned(), .None => std.json.object().finish() }
+    }
+    match holder.get_view(list) {
+        .None => [],
+        .Some(.List { items }) => [items[i].clone() for i in 0..items.len()],
+        .Some(_) => fail AppError { message: "wrangler.json: ${list} must be a list" },
+    }
+}
+
+priv fn binding_json(type_name: str, name: str, value: std.json.Value) -> str {
+    "{\"type\":\"${type_name}\",\"name\":${std.json.encode<str>(name)},\"value\":${value.encode()}}"
+}
+
+priv fn json_list(items: [std.json.Value]) -> str { "[${std.text.join([v.encode() for v in items], ",")}]" }
+
+/// What `b` binds: `target`, or when that is missing `fallback`, or the binding itself.
+priv fn service_target(b: std.json.Value, name: str, service: Service) -> str {
+    let target = config_text(b, service.target)
+    if !target.is_empty() { return target }
+    if service.fallback.is_empty() || service.fallback == "binding" { return name.clone() }
+    let named = config_text(b, service.fallback)
+    if named.is_empty() { name.clone() } else { named }
+}
+
+/// `b` with `key` set to `value`, added when it is missing, so the runtime finds the name above.
+priv fn with_target(b: std.json.Value, key: str, value: str) -> std.json.Value {
+    if b.get_view(key) is .Some(_) { return b.clone() }
+    match b.clone() {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                out.keys.push(keys[i].clone())
+                out.values.push(values[i].clone())
+            }
+            out.keys.push(key.clone())
+            out.values.push(.Str { value: value.clone() })
+            out.finish()
+        },
+        _ => b,
+    }
+}
+
+priv fn read_config(config: std.json.Value) -> Config fails { AppError } {
+    match config {
+        .Object { .. } => (),
+        _ => fail AppError { message: "wrangler.json: the config must be an object" },
+    }
+    check_top_level(config)?
+    check_sections(config)?
+    check_triggers(config)?
+    check_compat(config)?
+    check_migrations(config)?
+    let bindings: Vec<str> = []
+    let classes: Vec<str> = []
+    match config.get_view("vars") {
+        .None => (),
+        .Some(.Object { keys, values }) => { for i in 0..keys.len() { bindings.push(binding_json("var", keys[i], values[i])) } },
+        .Some(_) => fail AppError { message: "wrangler.json: vars must be an object" },
+    }
+    let n: u64 = 0
+    for b in config_list(config, "durable_objects", "bindings")? {
+        check_do_binding(b, n)?
+        n += 1u64
+        let name = config_text(b, "name")
+        let class_name = config_text(b, "class_name")
+        if name.is_empty() || !is_identifier(class_name) { fail AppError { message: "A Durable Object binding needs a name and a class_name" } }
+        bindings.push(binding_json("object", name, b))
+        classes.push(class_name)
+    }
+    for service in services() {
+        let m: u64 = 0
+        for b in config_list(config, service.section, service.list)? {
+            check_service_entry(b, service.list, m)?
+            m += 1u64
+            let name = config_text(b, "binding")
+            let target = service_target(b, name, service)
+            if name.is_empty() || target.is_empty() {
+                fail AppError { message: "wrangler.json: every entry of ${service.list} needs a binding and a ${service.target}" }
+            }
+            bindings.push(binding_json(service.type_name, name, with_target(b, service.target, target)))
+            if !classes.contains(service.class_name) { classes.push(service.class_name.clone()) }
+        }
+    }
+    let consumers = config_list(config, "queues", "consumers")?
+    for k in 0..consumers.len() {
+        check_consumer(consumers[k], k)?
+    }
+    if !consumers.is_empty() && !classes.contains(QUEUE_CLASS) { classes.push(QUEUE_CLASS.clone()) }
+    let crons = config_list(config, "triggers", "crons")?
+    for i in 0..crons.len() {
+        if crons[i].as_str() is .None { fail AppError { message: "wrangler.json: \"triggers.crons\" must be a list of strings" } }
+    }
+    if !crons.is_empty() { classes.push(CRON_CLASS.clone()) }
+    let json = "{\"bindings\":[${std.text.join(bindings, ",")}],\"consumers\":${json_list(consumers)},\"crons\":${json_list(crons)}}"
+    Config { json, classes }
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// Class names become directory names.
+priv fn is_identifier(s: str) -> bool {
+    if s.is_empty() || s.len() > 100 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(is_letter(b) || b == '_' || (i > 0 && b >= '0' && b <= '9')) { return false }
+    }
+    true
+}

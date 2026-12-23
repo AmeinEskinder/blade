@@ -1,4 +1,5 @@
-/// Reads an app: `wrangler.json` and the modules it reaches become the one program its VMs run.
+/// Links an app: the modules its `main` reaches become the one program its VMs run.
+/// `config.blood` reads and checks `wrangler.json`; what the VMs start with is here.
 namespace cell
 
 /// Changes with anything that changes snapshots: the PsychoScript pin or the host functions. The
@@ -20,15 +21,8 @@ priv struct App {
     build: str
 }
 
-priv const QUEUE_CLASS: str = "$$Queue"
-/// The class of the one object behind an app's cron triggers.
-priv const CRON_CLASS: str = "$$Cron"
-
-/// Whether `cls` is built in. `is_identifier` keeps the mark out of an app's class names.
+/// Whether `cls` is built in. `config.blood` keeps the mark out of an app's class names.
 priv fn is_system(cls: str) -> bool { cls.starts_with("$$") }
-
-/// Why an app cannot start.
-priv struct AppError { pub message: str }
 
 priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { AppError } {
     try { std.sys.Fs.read_text(path)? } catch { _ => fail AppError { message: "Cannot read ${path}" } }
@@ -36,6 +30,9 @@ priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { AppError } {
 
 /// The module `spec` names when `from` imports it, relative to the app's directory.
 priv fn resolve_module(from_file: str, spec: str) -> str fails { AppError } {
+    if spec.starts_with("node:") {
+        fail AppError { message: "${from_file} imports ${spec}: node modules are not supported" }
+    }
     if !(spec.starts_with("./") || spec.starts_with("../")) {
         fail AppError { message: "${from_file} imports ${spec}: only cloudflare:workers and relative files are supported" }
     }
@@ -44,79 +41,6 @@ priv fn resolve_module(from_file: str, spec: str) -> str fails { AppError } {
         fail AppError { message: "${from_file} imports ${spec}, which is outside the app" }
     }
     path
-}
-
-/// The string in field `key` of a config object, or `""`.
-priv fn config_text(v: std.json.Value, key: str) -> str {
-    match v.get_view(key) { .Some(field) => field.as_str() ?? "", .None => "" }
-}
-
-/// What `wrangler.json` says beside the program: `{bindings, consumers, crons}` as JSON, where a
-/// binding is `{type, name, value}`.
-priv struct Config { json: str, classes: Vec<str> }
-
-/// A kind of binding that a built-in class serves.
-priv struct Service { type_name: str, class_name: str, section: str, list: str, target: str }
-
-/// Every kind: where `wrangler.json` lists it, and the field that names what is bound.
-priv fn services() -> Vec<Service> {
-    [
-        Service { type_name: "kv", class_name: "$$KV", section: "", list: "kv_namespaces", target: "id" },
-        Service { type_name: "d1", class_name: "$$D1", section: "", list: "d1_databases", target: "database_id" },
-        Service { type_name: "r2", class_name: "$$R2", section: "", list: "r2_buckets", target: "bucket_name" },
-        Service { type_name: "queue", class_name: QUEUE_CLASS.clone(), section: "queues", list: "producers", target: "queue" },
-    ]
-}
-
-/// The list at `section.list`, or at `list` when `section` is empty. Missing is empty.
-priv fn config_list(config: std.json.Value, section: str, list: str) -> Vec<std.json.Value> fails { AppError } {
-    let holder = if section.is_empty() { config.clone() } else {
-        match config.get_view(section) { .Some(v) => v.to_owned(), .None => std.json.object().finish() }
-    }
-    match holder.get_view(list) {
-        .None => [],
-        .Some(.List { items }) => [items[i].clone() for i in 0..items.len()],
-        .Some(_) => fail AppError { message: "wrangler.json: ${list} must be a list" },
-    }
-}
-
-priv fn binding_json(type_name: str, name: str, value: std.json.Value) -> str {
-    "{\"type\":\"${type_name}\",\"name\":${std.json.encode<str>(name)},\"value\":${value.encode()}}"
-}
-
-priv fn json_list(items: [std.json.Value]) -> str { "[${std.text.join([v.encode() for v in items], ",")}]" }
-
-priv fn read_config(config: std.json.Value) -> Config fails { AppError } {
-    let bindings: Vec<str> = []
-    let classes: Vec<str> = []
-    match config.get_view("vars") {
-        .None => (),
-        .Some(.Object { keys, values }) => { for i in 0..keys.len() { bindings.push(binding_json("var", keys[i], values[i])) } },
-        .Some(_) => fail AppError { message: "wrangler.json: vars must be an object" },
-    }
-    for b in config_list(config, "durable_objects", "bindings")? {
-        let name = config_text(b, "name")
-        let class_name = config_text(b, "class_name")
-        if name.is_empty() || !is_identifier(class_name) { fail AppError { message: "A Durable Object binding needs a name and a class_name" } }
-        bindings.push(binding_json("object", name, b))
-        classes.push(class_name)
-    }
-    for service in services() {
-        for b in config_list(config, service.section, service.list)? {
-            let name = config_text(b, "binding")
-            if name.is_empty() || config_text(b, service.target).is_empty() {
-                fail AppError { message: "wrangler.json: every entry of ${service.list} needs a binding and a ${service.target}" }
-            }
-            bindings.push(binding_json(service.type_name, name, b))
-            if !classes.contains(service.class_name) { classes.push(service.class_name.clone()) }
-        }
-    }
-    let consumers = config_list(config, "queues", "consumers")?
-    if !consumers.is_empty() && !classes.contains(QUEUE_CLASS) { classes.push(QUEUE_CLASS.clone()) }
-    let crons = config_list(config, "triggers", "crons")?
-    if !crons.is_empty() { classes.push(CRON_CLASS.clone()) }
-    let json = "{\"bindings\":[${std.text.join(bindings, ",")}],\"consumers\":${json_list(consumers)},\"crons\":${json_list(crons)}}"
-    Config { json, classes }
 }
 
 /// Every module `main` reaches, as the JavaScript object `js/main.js` loads them from.
@@ -147,8 +71,8 @@ priv fn link_modules(dir: str, main: str) -> str needs { std.sys.Fs } fails { Ap
 
 /// Reads the app in `dir`.
 priv fn load_app(dir: str) -> App needs { std.sys.Fs } fails { AppError } {
-    let config = try { std.json.Value.parse(read_text(std.path.join(dir, "wrangler.json"))?)? } catch {
-        std.json.Bad { .. } => fail AppError { message: "wrangler.json is not valid JSON (comments are not supported)" }
+    let config = try { std.json.Value.parse(strip_jsonc(read_config_file(dir)?)?)? } catch {
+        std.json.Bad { .. } => fail AppError { message: "wrangler.json: the config is not valid JSON" }
         AppError { message } => fail AppError { message }
     }
     let main = config_text(config, "main")
@@ -159,16 +83,4 @@ priv fn load_app(dir: str) -> App needs { std.sys.Fs } fails { AppError } {
     let system = "${SYSTEM_JS}return _startSystem(${json});\n"
     let build = std.enc.hex_32(std.crypto.sha256("${ENGINE_BUILD}\n${source}${system}"))
     App { source, system, classes, build }
-}
-
-priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
-
-/// Class names become directory names.
-priv fn is_identifier(s: str) -> bool {
-    if s.is_empty() || s.len() > 100 { return false }
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if !(is_letter(b) || b == '_' || (i > 0 && b >= '0' && b <= '9')) { return false }
-    }
-    true
 }

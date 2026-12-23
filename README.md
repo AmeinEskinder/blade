@@ -49,7 +49,7 @@ curl localhost:8787/increment
 | `--region NAME` | `AWS_REGION`, or `auto` | |
 | `--advertise ADDR:PORT` | 127.0.0.1:8788 | Where the other nodes reach this one |
 
-An app is a directory with JavaScript or TypeScript modules and a `wrangler.json`, which is plain JSON without comments:
+An app is a directory with JavaScript or TypeScript modules and a `wrangler.json` or `wrangler.jsonc`, which may hold `//` and `/* */` comments and trailing commas. When both exist, `wrangler.json` wins, as in Wrangler. Every key it names must be one BLADE understands — supported, or harmless because it only concerns deploying to Cloudflare — and anything else stops the start with the key named: silently ignoring it would run a different program than the author wrote. Bindings need no ids: without one, the name the author gave identifies the namespace, database or bucket.
 
 ```json
 {
@@ -131,6 +131,7 @@ row, 6 ms to create an object, 9 ms to wake one, 60 MB/s into R2. A cell takes 2
 - Outbound `fetch`: IPv6, compressed answers, request bodies over 8 MiB, a `User-Agent` of your own.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - RPC with functions, stubs or streams as arguments.
+- Config beyond what it runs: service bindings, assets, AI, `rules`, `define`, environments, limits, other Workers' objects (`script_name`), and anything unknown. `compatibility_date` must be a real `YYYY-MM-DD`; `compatibility_flags` are refused by name unless BLADE behaves that way anyway.
 - `crypto.subtle`: AES-CBC, 192-bit keys, ECDH, signing with RSA.
 - R2's checksums; an `etag` is random, not the MD5 of the object.
 

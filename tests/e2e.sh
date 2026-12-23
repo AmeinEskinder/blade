@@ -50,7 +50,10 @@ server=
 trap 'crash; kill $server 2>/dev/null; rm -rf "$work"' EXIT
 
 echo "# units"
-check "blood test" "$(blood test --engine vm pkg/wire pkg/egress pkg/ltx pkg/bucket pkg/fleet 2>&1 | grep -o 'passed=.*')" "passed=34 failed=0 skipped=0 refused=0"
+check "blood test" "$(blood test --engine vm pkg/wire pkg/egress pkg/ltx pkg/bucket pkg/fleet pkg/cell 2>&1 | grep -o 'passed=.*')" "passed=44 failed=0 skipped=0 refused=0"
+
+echo "# config"
+tests/config.sh || failed=1
 
 echo "# counter"
 fresh examples/counter

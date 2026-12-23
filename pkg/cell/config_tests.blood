@@ -1,0 +1,110 @@
+/// Checks for `config.blood`: comment stripping, dates, flags and refused keys. Only strings
+/// and JSON, so they run under `blood test --engine vm`.
+namespace cell
+
+/// `strip_jsonc` as a string: the error it fails with, prefixed, for `assert`.
+priv fn stripped(text: str) -> str {
+    try { strip_jsonc(text)? } catch { AppError { message } => "ERROR ${message}" }
+}
+
+/// `read_config` of parsed `text`: its `json`, or the error it fails with, prefixed.
+priv fn configured(text: str) -> str {
+    let config = try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null }
+    let checked = try { read_config(config)? } catch { AppError { message } => return "ERROR ${message}" }
+    checked.json
+}
+
+test "comments and trailing commas go, strings stay" {
+    assert stripped("{\n// a worker\n\"main\": \"w.js\", /* multi\nline */\n\"vars\": {},\n}") == "{\n\n\"main\": \"w.js\", \n\"vars\": {}\n}"
+    assert stripped("{\"a\": \"// not a comment\", \"b\": \"/* nor this */\"}") == "{\"a\": \"// not a comment\", \"b\": \"/* nor this */\"}"
+    assert stripped("{\"a\": \"an \\\" // escaped quote\", \"b\": [1, 2,],}") == "{\"a\": \"an \\\" // escaped quote\", \"b\": [1, 2]}"
+    assert stripped("{\"a\": [1 /* one */, 2 /* two */]}") == "{\"a\": [1 , 2 ]}"
+    assert stripped("{\"a\": 1,} // trailing") == "{\"a\": 1} "
+    assert stripped("{\"a\": 1 /* never ends") == "ERROR wrangler.json: a comment never ends"
+    assert stripped("{\"a\": \"never ends}") == "ERROR wrangler.json: a string never ends"
+}
+
+test "compatibility_date is a real YYYY-MM-DD" {
+    assert is_real_date("2026-12-23")
+    assert is_real_date("2024-02-29")
+    assert !is_real_date("2023-02-29")
+    assert !is_real_date("2026-13-01")
+    assert !is_real_date("2026-00-10")
+    assert !is_real_date("2026-04-31")
+    assert !is_real_date("2026-12-32")
+    assert !is_real_date("26-12-23")
+    assert !is_real_date("2026-1-23")
+    assert !is_real_date("not a date")
+    assert !is_real_date("")
+}
+
+test "compatibility_flags keep what blade has anyway, refused by name" {
+    assert flag_kept("nodejs_compat")
+    assert flag_kept("nodejs_compat_v2")
+    assert flag_kept("no_nodejs_compat")
+    assert flag_kept("no_nodejs_compat_v2")
+    assert flag_kept("nodejs_als")
+    assert flag_kept("formdata_parser_supports_files")
+    assert flag_kept("streams_enable_constructors")
+    assert !flag_kept("durable_object_get_alarm")
+    assert !flag_kept("")
+}
+
+test "unknown top-level keys stop the start by name" {
+    assert configured("{\"services\": []}") == "ERROR wrangler.json: \"services\" is not supported"
+    assert configured("{\"frobnicate\": 1}") == "ERROR wrangler.json: \"frobnicate\" is not supported"
+    assert configured("{\"assets\": {}}") == "ERROR wrangler.json: \"assets\" is not supported"
+    assert configured("{\"env\": {}}") == "ERROR wrangler.json: \"env\" is not supported"
+    assert configured("{\"limits\": {}}") == "ERROR wrangler.json: \"limits\" is not supported"
+    assert configured("[1, 2]") == "ERROR wrangler.json: the config must be an object"
+    assert configured("{\"main\": 7}") == "ERROR wrangler.json: \"main\" must be a string"
+}
+
+test "harmless top-level keys are accepted without effect" {
+    assert configured("{\"$$schema\": \"x\", \"name\": \"n\", \"compatibility_date\": \"2026-12-23\", \"account_id\": \"a\", \"workers_dev\": false, \"preview_urls\": true, \"routes\": [], \"upload_source_maps\": true, \"minify\": true, \"keep_names\": true, \"keep_vars\": true, \"logpush\": true, \"placement\": {}, \"dev\": {}, \"no_bundle\": true, \"observability\": {}, \"main\": \"w.js\"}") == "{\"bindings\":[],\"consumers\":[],\"crons\":[]}"
+}
+
+test "bindings name what blade cannot reach by name" {
+    assert configured("{\"durable_objects\": {\"bindings\": [{\"name\": \"D\", \"class_name\": \"D\", \"script_name\": \"other\"}]}}") == "ERROR wrangler.json: \"durable_objects.bindings[0].script_name\" is not supported"
+    assert configured("{\"durable_objects\": {\"bindings\": [{\"name\": \"D\", \"class_name\": \"D\", \"environment\": \"prod\"}]}}") == "ERROR wrangler.json: \"durable_objects.bindings[0].environment\" is not supported"
+    assert configured("{\"durable_objects\": {\"bindings\": [{\"name\": \"D\", \"class_name\": \"D\", \"frob\": 1}]}}") == "ERROR wrangler.json: \"durable_objects.bindings[0].frob\" is not supported"
+    assert configured("{\"durable_objects\": []}") == "ERROR wrangler.json: \"durable_objects\" must be an object"
+    assert configured("{\"durable_objects\": {\"bindings\": [], \"code_update_strategy\": \"automatic\"}}") == "ERROR wrangler.json: \"durable_objects.code_update_strategy\" is not supported"
+    assert configured("{\"queues\": {\"producers\": [], \"frob\": 1}}") == "ERROR wrangler.json: \"queues.frob\" is not supported"
+}
+
+test "entries without an id take the name the author gave" {
+    assert configured("{\"d1_databases\": [{\"binding\": \"DB\", \"database_name\": \"app\"}]}") == "{\"bindings\":[{\"type\":\"d1\",\"name\":\"DB\",\"value\":{\"binding\":\"DB\",\"database_name\":\"app\",\"database_id\":\"app\"}}],\"consumers\":[],\"crons\":[]}"
+    assert configured("{\"d1_databases\": [{\"binding\": \"DB\"}]}") == "{\"bindings\":[{\"type\":\"d1\",\"name\":\"DB\",\"value\":{\"binding\":\"DB\",\"database_id\":\"DB\"}}],\"consumers\":[],\"crons\":[]}"
+    assert configured("{\"kv_namespaces\": [{\"binding\": \"KV\"}]}") == "{\"bindings\":[{\"type\":\"kv\",\"name\":\"KV\",\"value\":{\"binding\":\"KV\",\"id\":\"KV\"}}],\"consumers\":[],\"crons\":[]}"
+    assert configured("{\"r2_buckets\": [{\"binding\": \"R\"}]}") == "{\"bindings\":[{\"type\":\"r2\",\"name\":\"R\",\"value\":{\"binding\":\"R\",\"bucket_name\":\"R\"}}],\"consumers\":[],\"crons\":[]}"
+    assert configured("{\"d1_databases\": [{\"binding\": \"DB\", \"database_id\": \"id\", \"frob\": 1}]}") == "ERROR wrangler.json: \"d1_databases[0].frob\" is not supported"
+    assert configured("{\"kv_namespaces\": [{\"binding\": \"KV\", \"preview_id\": \"dev\"}]}") == "{\"bindings\":[{\"type\":\"kv\",\"name\":\"KV\",\"value\":{\"binding\":\"KV\",\"preview_id\":\"dev\",\"id\":\"KV\"}}],\"consumers\":[],\"crons\":[]}"
+}
+
+test "queues and triggers keep what blade runs, refused by name" {
+    assert configured("{\"queues\": {\"consumers\": [{\"queue\": \"q\", \"visibility_timeout_ms\": 1000}]}}") == "ERROR wrangler.json: \"queues.consumers[0].visibility_timeout_ms\" is not supported"
+    assert configured("{\"queues\": {\"consumers\": [{\"queue\": \"q\", \"max_concurrency\": 1}]}}") == "ERROR wrangler.json: \"queues.consumers[0].max_concurrency\" is not supported"
+    assert configured("{\"queues\": {\"consumers\": [{\"queue\": \"q\", \"type\": \"http\"}]}}") == "ERROR wrangler.json: \"queues.consumers[0].type\" is not supported"
+    assert configured("{\"triggers\": {\"events\": []}}") == "ERROR wrangler.json: \"triggers.events\" is not supported"
+    assert configured("{\"triggers\": {\"crons\": [42]}}") == "ERROR wrangler.json: \"triggers.crons\" must be a list of strings"
+    assert configured("{\"queues\": []}") == "ERROR wrangler.json: \"queues\" must be an object"
+}
+
+test "dates and flags are checked, kept ones pass" {
+    assert configured("{\"compatibility_date\": \"2026-13-40\"}") == "ERROR wrangler.json: \"compatibility_date\" \"2026-13-40\" is not a real date (YYYY-MM-DD)"
+    assert configured("{\"compatibility_date\": 2026}") == "ERROR wrangler.json: \"compatibility_date\" 2026 is not a real date (YYYY-MM-DD)"
+    assert configured("{\"compatibility_flags\": [\"nodejs_compat\", \"fancy_future\"]}") == "ERROR wrangler.json: compatibility flag \"fancy_future\" is not supported"
+    assert configured("{\"compatibility_flags\": {}}") == "ERROR wrangler.json: \"compatibility_flags\" must be a list of names"
+    assert configured("{\"compatibility_date\": \"\", \"compatibility_flags\": [\"nodejs_compat\"]}") == "{\"bindings\":[],\"consumers\":[],\"crons\":[]}"
+}
+
+test "migrations accept new classes, refuse moved or dropped data" {
+    assert configured("{\"migrations\": [{\"tag\": \"v1\", \"new_classes\": [\"A\"], \"new_sqlite_classes\": [\"B\"]}]}") == "{\"bindings\":[],\"consumers\":[],\"crons\":[]}"
+    assert configured("{\"migrations\": [{\"tag\": \"v1\", \"renamed_classes\": [{\"from\": \"A\", \"to\": \"B\"}]}]}") == "ERROR wrangler.json: \"migrations[0].renamed_classes\" is not supported"
+    assert configured("{\"migrations\": [{\"tag\": \"v1\", \"deleted_classes\": [\"A\"]}]}") == "ERROR wrangler.json: \"migrations[0].deleted_classes\" is not supported"
+    assert configured("{\"migrations\": [{\"tag\": \"v1\", \"transferred_classes\": []}]}") == "{\"bindings\":[],\"consumers\":[],\"crons\":[]}"
+    assert configured("{\"migrations\": [{\"new_classes\": []}]}") == "ERROR wrangler.json: \"migrations[0]\" needs a tag"
+    assert configured("{\"migrations\": [42]}") == "ERROR wrangler.json: \"migrations[0]\" must be an object"
+    assert configured("{\"migrations\": {}}") == "ERROR wrangler.json: \"migrations\" must be a list"
+}
