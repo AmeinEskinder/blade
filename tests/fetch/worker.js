@@ -38,6 +38,16 @@ const checks = {
     return equal([times.length, times[2] - times[0] > 300], [3, true]);
   },
   async "HEAD has no body"(server) { return equal(await (await fetch(server + "/x", { method: "HEAD" })).text(), ""); },
+  async "205 has a null body"(server) {
+    const r = await fetch(server + "/reset");
+    return equal([r.status, r.body, await r.text()], [205, null, ""]);
+  },
+  async "compressed answers are decoded while keeping their headers"(server) {
+    const gz = await fetch(server + "/gzip");
+    const df = await fetch(server + "/deflate");
+    const broken = await (await fetch(server + "/bad-gzip")).text().catch((e) => e.name);
+    return equal([gz.headers.get("content-encoding"), await gz.text(), await df.text(), broken], ["gzip", "compressed text", "deflated text", "TypeError"]);
+  },
   async "a response that breaks off is an error"(server) {
     const r = await fetch(server + "/broken");
     return equal(await r.text().catch((e) => e.name), "TypeError");

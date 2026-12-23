@@ -48,7 +48,10 @@ extends Array/Map/Promise
 extends Error cause
 fetch-cf-option
 fetch-echo
+fetch-gzip
 fetch-not-found
+fetch-null-body
+fetch-reframe
 fetch-request-redirect-manual-override
 fetch-self
 fixed-length

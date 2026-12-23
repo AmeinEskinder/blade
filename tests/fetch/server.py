@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """What tests/fetch talks to: server.py PORT."""
-import http.server, socketserver, sys, time
+import gzip, http.server, socketserver, sys, time, zlib
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -32,6 +32,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/broken":
             self.send_response(200); self.send_header("content-length", "10"); self.end_headers()
             self.wfile.write(b"half"); self.close_connection = True
+        elif path == "/gzip":
+            self.answer(200, [("content-encoding", "gzip")], gzip.compress(b"compressed text"))
+        elif path == "/deflate":
+            self.answer(200, [("content-encoding", "deflate")], zlib.compress(b"deflated text"))
+        elif path == "/bad-gzip":
+            self.answer(200, [("content-encoding", "gzip")], gzip.compress(b"truncated")[:-4])
+        elif path == "/reset":
+            self.send_response(205); self.end_headers()
         else:
             lines = [f"{self.command} {path}", *(f"{k.lower()}: {v}" for k, v in self.headers.items()), body.decode()]
             self.answer(200, [("set-cookie", "a=1"), ("set-cookie", "b=2")], "\n".join(lines).encode())
