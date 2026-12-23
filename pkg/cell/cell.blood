@@ -16,6 +16,8 @@ priv const READ_BYTES: u64 = 1_048_576
 priv const MAX_DELAY_MS: u64 = 2_147_483_647
 /// Far more than a VM within its limits can need.
 priv const MAX_SNAPSHOT_BYTES: u64 = 268_435_456
+/// How long a cell of the last run may take to end: its turn, and then its files.
+priv const MAX_HANDOVER_MS: u64 = 10_000
 /// Where the worker's VM is in `Cell.vms`.
 priv const WORKER: u64 = 0
 /// One more than the largest `Vm.serial`: with a VM's own 32-bit numbers below it, a number on
@@ -784,6 +786,20 @@ priv fn Cell.serve(mut c: Cell) needs { CellServices, std.sys.Poll } fails { con
     if ran is .None { fail config.AppError { message: "Cannot wait for the link" } }
 }
 
+/// Makes this process the only one that touches the objects of a partition, for as long as it lives.
+/// After a crash a cell of the last run may still be ending, so this waits for the lock.
+priv fn own_partition(data: str, partition: u64) -> std.os.Fd needs { std.sys.Clock, std.sys.Fs } fails { config.AppError } {
+    let path = "${wire.part_dir(data, partition)}/lock"
+    let fd = try { std.sys.Fs.open(path, .ReadWriteCreate)? } catch { _ => fail config.AppError { message: "Cannot write to the data directory" } }
+    let end = mono_ms() + MAX_HANDOVER_MS
+    while mono_ms() < end {
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() { return move fd }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+    }
+    std.sys.Fs.close_quiet(move fd)
+    fail config.AppError { message: "Another blade uses this data directory" }
+}
+
 /// Opens the index of one partition and adds what it holds to `alarms`.
 priv fn open_alarms(data: str, partition: u64, mut alarms: Map<str, i64>) -> bsqlite.Database needs { std.sys.Fs } fails { config.AppError } {
     let path = "${wire.part_dir(data, partition)}/alarms.sqlite"
@@ -822,9 +838,12 @@ priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64, 
     let app = load_app(dir)?
     let index: Vec<bsqlite.Database> = Vec.new_linear<bsqlite.Database>()
     let alarms: Map<str, i64> = Map.new<str, i64>()
+    let locks: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
     let opened = try {
         for partition in 0..wire.PARTITIONS {
+            // With a bucket, what is here is a copy, and the fleet process has the lock.
             if replicated || partition % cells != shard { continue }
+            locks.push_linear(own_partition(data, partition)?)
             let db = open_alarms(data, partition, mut alarms)?
             index.push_linear(move db)
         }
@@ -852,5 +871,6 @@ priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64, 
         }
     }
     std.sync.Shared.release_mutex_with<Host>(move host) { move h => Host.close(move h) }
+    locks.drain_with() { move fd => std.sys.Fs.close_quiet(move fd) }
     ran?
 }

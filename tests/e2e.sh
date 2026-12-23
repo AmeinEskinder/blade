@@ -80,6 +80,12 @@ check "infinite loop is stopped" "$(get loop)" "Internal error"
 check "regex bomb ends" "$(get regex | grep -cE 'Internal error|was stopped|false')" 1
 check "an unfinished turn leaves nothing" "$(get half; get stats)" $'Internal error\n{"stored":5,"inMemory":0,"alarms":1}'
 
+# A cell that the crash did not end yet has its files for a while.
+slow=$(processes cell | head -1); kill -STOP "$slow"; kill -9 "$front"; wait "$front" 2>/dev/null
+(sleep 1; kill -9 "$slow") & start examples/counter --cells 2
+check "a start waits for the cells of the last run" "$(get stats)" '{"stored":5,"inMemory":0,"alarms":1}'
+check "one blade per data directory" "$(timeout 20 ./bin/blade serve examples/counter --port 0 --data "$work/data" 2>&1 | sort -u)" "blade: Another blade uses this data directory"
+
 get alarm >/dev/null; crash; sleep 1.2; start examples/counter --cells 2; sleep 0.5
 check "alarm set before a crash fires after it" "$(get stats)" '{"stored":5,"inMemory":0,"alarms":2}'
 
@@ -182,6 +188,7 @@ crash
 check "a crash leaves its logs behind" "$(find "$work/data" -name '*-wal' | head -1 | grep -c wal)" 1
 # The beta.1 layout again, by moving the new one back.
 for d in "$work/data"/part-*; do
+    rm "$d/lock"
     p=${d##*-}
     for suffix in "" "-wal" "-shm"; do
         [[ -e $d/alarms.sqlite$suffix ]] && mv "$d/alarms.sqlite$suffix" "$work/data/alarms-$((16#$p)).sqlite$suffix"
