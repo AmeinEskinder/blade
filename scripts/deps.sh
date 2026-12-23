@@ -7,7 +7,9 @@ cd "$(dirname "$0")/.."
 ps_commit=430022e57b26604c9ea329e3c05abd0f8b3e83ba
 blood_commit=2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19, the version PsychoScript pins
 
-if [[ -f pkg/.pin && "$(cat pkg/.pin)" == "$ps_commit $blood_commit" ]]; then exit 0; fi
+pin="$ps_commit $blood_commit $(cat patches/*.patch | sha256sum)"
+
+if [[ -f pkg/.pin && "$(cat pkg/.pin)" == "$pin" ]]; then exit 0; fi
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -27,4 +29,5 @@ rm -rf "$stage/blood/psychoscript/host" "$stage/blood/psychoscript/ffi"
 mv "$stage/blood/psychoscript" pkg/psychoscript
 git -C "$stage/ps" show "$ps_commit:LICENSE" > pkg/psychoscript/LICENSE
 git -C "$stage/lang" archive "$blood_commit" pkg/regex pkg/verify | tar xf - -C .
-echo "$ps_commit $blood_commit" > pkg/.pin
+for patch in patches/*.patch; do patch -s -d pkg -p1 <"$patch"; done
+echo "$pin" > pkg/.pin

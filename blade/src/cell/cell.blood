@@ -38,7 +38,8 @@ priv struct Vm {
     sending: Set<u64>
     /// WebSockets it owns, by name.
     sockets: Set<str>
-    timers: u64
+    /// When each of its timers is due, by its own numbers.
+    timers: Map<u64, u64>
     /// How many things it holds that a snapshot would lose.
     holds: u64
     /// Its alarm handler is running.
@@ -46,8 +47,12 @@ priv struct Vm {
     used_ms: u64
 }
 
-@derive(Copy)
+/// Ordered by time, then by who set it first within a VM.
+@derive(Copy, Eq, Ord)
 priv struct Timer { due_ms: u64, serial: u64, id: u64 }
+
+@derive(Eq, Ord)
+priv struct Alarm { due_ms: i64, key: str }
 
 priv struct Cell {
     /// Shared with the `HostOs` layer.
@@ -62,12 +67,11 @@ priv struct Cell {
     /// The VM that answers a request and the VM that reads a stream, by the link's numbers.
     owed: Map<u64, u64>
     receiving: Map<u64, u64>
-    /// Latest first, so the next one is at the end.
-    timers: Vec<Timer>
+    timers: std.BTreeSet<Timer>
     /// When each object's alarm is due, by `class/id`: a copy of the index files.
     alarms: Map<str, i64>
-    /// The earliest of them, or later than any time.
-    next_alarm: i64
+    /// The same alarms in the order they are due.
+    alarm_order: std.BTreeSet<Alarm>
 }
 
 bundle VmServices = { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock }
@@ -91,7 +95,7 @@ priv fn Cell.add_vm(mut c: Cell, cls: str, obj: str) -> Vm needs { std.sys.Clock
     }
     Vm {
         serial: c.next_serial, cls: cls.clone(), obj: obj.clone(), rt: new_runtime(), dead: .None, calls: Set.new<u64>(),
-        sending: Set.new<u64>(), sockets: Set.new<str>(), timers: 0, holds: 0, alarm: false, used_ms: mono_ms(),
+        sending: Set.new<u64>(), sockets: Set.new<str>(), timers: Map.new<u64, u64>(), holds: 0, alarm: false, used_ms: mono_ms(),
     }
 }
 
@@ -178,7 +182,7 @@ priv fn Cell.finish_turn(mut c: Cell, at: u64, out: ps.OutcomeData) needs { Cell
         }
     }
     let vm = c.vms[at]
-    if vm.calls.len() > MAX_UNDER_WAY || vm.sending.len() > MAX_UNDER_WAY || vm.timers > MAX_UNDER_WAY {
+    if vm.calls.len() > MAX_UNDER_WAY || vm.sending.len() > MAX_UNDER_WAY || vm.timers.len() > MAX_UNDER_WAY {
         c.stop_vm(at, "The program has too much under way")
         return
     }
@@ -199,7 +203,7 @@ priv fn alarm_result(posted: [Posted]) -> Option<bool> {
 /// Whether something outside the VM will still run it again.
 priv fn Cell.waits(c: Cell, at: u64) -> bool {
     let vm = c.vms[at]
-    if !vm.calls.is_empty() || !vm.sending.is_empty() || vm.timers > 0 || vm.holds > 0 { return true }
+    if !vm.calls.is_empty() || !vm.sending.is_empty() || !vm.timers.is_empty() || vm.holds > 0 { return true }
     for serial in c.receiving.values_view() { if serial == vm.serial { return true } }
     false
 }
@@ -246,7 +250,7 @@ priv fn Cell.stop_vm(mut c: Cell, at: u64, why: str) needs { std.sys.Fs, std.sys
     for ws in c.vms[at].sockets.items_view() {
         c.send("{\"t\":\"ws-close\",\"ws\":${std.json.encode<str>(ws)},\"code\":1011,\"reason\":\"The program was stopped\"}", [])
     }
-    c.timers = [t for t in c.timers if t.serial != serial]
+    for id in c.vms[at].timers.keys() { c.clear_timer(at, id) }
 }
 
 // ---------------------------------------------------------------------------
@@ -311,20 +315,17 @@ priv fn Cell.send_with_body(mut c: Cell, at: u64, head: std.json.Value, id: u64,
 
 /// Sets the VM's timer `id`, or clears it when there is no delay.
 priv fn Cell.set_timer(mut c: Cell, at: u64, id: u64, delay_ms: Option<u64>) needs { std.sys.Clock } {
-    let serial = c.vms[at].serial
-    let .Some(delay) = delay_ms else {
-        let before = c.timers.len()
-        c.timers = [t for t in c.timers if t.serial != serial || t.id != id]
-        c.vms[at].timers -= before - c.timers.len()
-        return
-    }
+    c.clear_timer(at, id)
+    let .Some(delay) = delay_ms else { return }
     let due_ms = mono_ms() + std.num.min(delay, MAX_DELAY_MS)
-    let i = c.timers.len()
-    // Behind those due at the same time, which were set first.
-    while i > 0 && c.timers[i - 1].due_ms <= due_ms { i -= 1 }
-    // `i` is never past the end.
-    let _ = try c.timers.insert(i, Timer { due_ms, serial, id })
-    c.vms[at].timers += 1
+    c.vms[at].timers.insert(id, due_ms)
+    let _ = c.timers.insert(Timer { due_ms, serial: c.vms[at].serial, id })
+}
+
+priv fn Cell.clear_timer(mut c: Cell, at: u64, id: u64) {
+    if c.vms[at].timers.remove(id) is .Some(due_ms) {
+        let _ = c.timers.remove(Timer { due_ms, serial: c.vms[at].serial, id })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -558,26 +559,23 @@ priv fn Cell.commit(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
         if due.is_some() && !h.index_alarm(key, due) { return (false, .None) }
         ((try h.stores[at - 1].commit()).is_ok(), due)
     })
-    if due is .Some(ms) { c.expect_alarm(key, ms) }
+    if due.is_some() { c.expect_alarm(key, due) }
     ok
 }
 
-priv fn Cell.expect_alarm(mut c: Cell, key: str, due_ms: i64) {
-    c.alarms.insert(key.clone(), due_ms)
-    c.next_alarm = std.num.min(c.next_alarm, due_ms)
+/// Notes when the alarm of the object `key` is due, or that it has none.
+priv fn Cell.expect_alarm(mut c: Cell, key: str, due_ms: Option<i64>) {
+    if c.alarms.remove(key) is .Some(old) { let _ = c.alarm_order.remove(Alarm { due_ms: old, key: key.clone() }) }
+    let .Some(due) = due_ms else { return }
+    c.alarms.insert(key.clone(), due)
+    let _ = c.alarm_order.insert(Alarm { due_ms: due, key: key.clone() })
 }
 
-/// Delivers the earliest alarm if its object's file agrees that it is due.
-priv fn Cell.fire_alarm(mut c: Cell) needs { CellServices } {
+/// Delivers `key`'s alarm if its object's file agrees that it is due.
+priv fn Cell.fire_alarm(mut c: Cell, key: str) needs { CellServices } {
     let now = wall_ms()
-    let key = ""
-    for k in c.alarms.keys_view() { if c.alarms.lookup(k) == .Some(c.next_alarm) { key = k.clone() } }
     // Until something below knows better, so no failure on the way can spin.
-    if !key.is_empty() { c.alarms.insert(key.clone(), now + 60_000) }
-    c.next_alarm = std.i64.MAX
-    for due in c.alarms.values_view() { c.next_alarm = std.num.min(c.next_alarm, due) }
-    // It was cleared, or moved, since.
-    if key.is_empty() { return }
+    c.expect_alarm(key, .Some(now + 60_000))
     let slash = key.find("/") ?? 0
     let cls: str = key[0..slash].clone()
     let id: str = key[slash + 1..key.len()].clone()
@@ -614,13 +612,8 @@ priv fn Cell.finish_alarm(mut c: Cell, at: u64, ok: bool) needs { std.sys.Fs } {
 priv fn Cell.refresh_alarm(mut c: Cell, at: u64) needs { std.sys.Fs } {
     let key = c.vms[at].name()
     let next = std.sync.Shared.with_mutex<Host, Option<i64>>(c.host, |mut h: Host| -> Option<i64> { h.stores[at - 1].alarm() ?? .None })
-    match next {
-        .Some(ms) => c.expect_alarm(key, ms),
-        .None => {
-            let _ = c.alarms.remove(key)
-            std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { let _ = h.index_alarm(key, .None) })
-        },
-    }
+    c.expect_alarm(key, next)
+    if next is .None { std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { let _ = h.index_alarm(key, .None) }) }
 }
 
 // ---------------------------------------------------------------------------
@@ -629,11 +622,11 @@ priv fn Cell.refresh_alarm(mut c: Cell, at: u64) needs { std.sys.Fs } {
 
 /// Runs one timer and one alarm if they are due: more would keep `front` waiting for its `pong`.
 priv fn Cell.run_due(mut c: Cell) needs { CellServices } {
-    if !c.timers.is_empty() && c.timers[c.timers.len() - 1].due_ms <= mono_ms() && (try c.timers.pop()) is .Ok(t) && c.by_serial(t.serial) is .Some(at) {
-        c.vms[at].timers -= 1
+    if c.timers.first_cloned() is .Some(t) && t.due_ms <= mono_ms() && c.by_serial(t.serial) is .Some(at) {
+        c.clear_timer(at, t.id)
         c.deliver(at, "{\"t\":\"timer\",\"id\":${t.id}}", "")
     }
-    if c.next_alarm <= wall_ms() { c.fire_alarm() }
+    if c.alarm_order.first_cloned() is .Some(alarm) && alarm.due_ms <= wall_ms() { c.fire_alarm(alarm.key) }
 }
 
 /// Loads the object behind the app's cron triggers, whose constructor sets its alarm.
@@ -646,8 +639,8 @@ priv fn Cell.start_cron(mut c: Cell, cells: u64) needs { CellServices } {
 /// Nanoseconds until something is due, at most a second.
 priv fn Cell.sleep_ns(c: Cell) -> u64 needs { std.sys.Clock } {
     let ms: u64 = 1000
-    if !c.timers.is_empty() { ms = std.num.min(ms, std.u64.saturating_sub(c.timers[c.timers.len() - 1].due_ms, mono_ms())) }
-    ms = std.num.min(ms, std.num.max(c.next_alarm - wall_ms(), 0).to_u64())
+    if c.timers.first_cloned() is .Some(t) { ms = std.num.min(ms, std.u64.saturating_sub(t.due_ms, mono_ms())) }
+    if c.alarm_order.first_cloned() is .Some(alarm) { ms = std.num.min(ms, std.num.max(alarm.due_ms - wall_ms(), 0).to_u64()) }
     ms * 1_000_000
 }
 
@@ -736,9 +729,10 @@ priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64) 
             provide { HostOs(host) } {
                 let c = Cell {
                     host, app, data: data.clone(), shard, link, vms: [], next_serial: 0, owed: Map.new<u64, u64>(),
-                    receiving: Map.new<u64, u64>(), timers: [], alarms: Map.new<str, i64>(), next_alarm: std.i64.MAX,
+                    receiving: Map.new<u64, u64>(), timers: std.BTreeSet.new<Timer>(),
+                    alarms: Map.new<str, i64>(), alarm_order: std.BTreeSet.new<Alarm>(),
                 }
-                for key in alarms.keys_view() { c.expect_alarm(key, alarms.lookup(key) ?? 0) }
+                for key in alarms.keys_view() { c.expect_alarm(key, alarms.lookup(key)) }
                 let worker = c.add_vm(WORKER_CLASS, "${shard}")
                 c.vms.push(move worker)
                 c.start_vm(WORKER, .None)

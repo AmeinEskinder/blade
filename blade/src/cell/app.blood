@@ -3,7 +3,7 @@ namespace blade
 
 /// Changes with anything that changes snapshots: the PsychoScript pin or the host functions. The
 /// runtime in js/ is part of the program itself.
-priv const ENGINE_BUILD: str = "blade 0.2.0, psychoscript 430022e57b26"
+priv const ENGINE_BUILD: str = "blade 0.2.0, psychoscript 430022e57b26 with patches/"
 
 /// The largest program, runtime included.
 pub const MAX_SOURCE_BYTES: u64 = 4_194_304

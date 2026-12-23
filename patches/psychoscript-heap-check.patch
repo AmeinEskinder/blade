@@ -1,0 +1,16 @@
+Measure the heap after a native call only when that is due, as the function's comment says.
+
+Without this, every JSON.parse, Object.entries and host call of a program with a heap limit walks
+its whole heap: 400 us a call with 10,000 live objects. The limit stays enforced by the check
+between instruction batches.
+
+--- a/psychoscript/src/vm.blood
++++ b/psychoscript/src/vm.blood
+@@ -3969,6 +3969,7 @@
+ priv fn vm_heap_point_slot(mut vm: Vm, val: Slot) -> bool {
+     if !vm.limits.has_max_heap_bytes { return true }
+     if vm.has_fatal { return false }
++    if !gc_meter_needs_measure(vm.meter, vm.heap.objs.len(), vm.strs.entries.len()) { return true }
+     let mark: u64 = vm.stack.len()
+     vm.stack.push(val)
+     let ok: bool = vm_check_heap_limit(mut vm)
