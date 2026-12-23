@@ -1,0 +1,8 @@
+/// Prints a seccomp filter for `tests/escape/`: `blood run seccompgen.main -- ROLE ARCH`.
+/// A build-time helper, not part of the `blade` binary.
+Package {
+    name: "seccompgen"
+    entry: "seccompgen.main"
+    deps: [Dep { name: "front", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}
