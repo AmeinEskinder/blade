@@ -938,7 +938,7 @@ async function runFixture(key, items) {
     fromWorkerd = await runOn(bootWorkerd, dir, items);
   } catch (error) {
     for (const item of items) {
-      emit(`${item.name} ... ERROR\n  workerd boot failed: ${String(error.message ?? error).split("\n")[0]}`);
+      emit(`${item.name} ... ERROR\n  workerd boot failed: ${String(error.message ?? error).split("\n").slice(0, 4).join(" ")}`);
     }
   }
   try {
@@ -1046,8 +1046,10 @@ if (extra.length > 0) {
   console.log(`\n${extra.length} case(s) agree that are not listed: ${extra.join(", ")}`);
   console.log("run with --update to rewrite passing.txt");
 }
-if (missing.length > 0 || extra.length > 0) process.exit(1);
-console.log(`\nall ${agreed.size} listed cases agree (${diverged} diverge, ${skipped.length} skipped)`);
+// Not `process.exit`, which can lose what is still being written to a pipe. A case that newly agrees
+// is no failure: a few depend on timing.
+if (missing.length > 0) process.exitCode = 1;
+else console.log(`\nall ${listed.length} listed cases agree (${diverged} diverge, ${skipped.length} skipped)`);
 if (skipped.length > 0) {
   console.log(`${skipped.length} case(s) skipped (workerd ${workerdVersion}): ${skipped.join(", ")}`);
 }

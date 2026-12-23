@@ -79,9 +79,9 @@ priv fn sockets() -> Vec<Call> {
         on("bind", 49, 200), on("getsockname", 51, 204), on("shutdown", 48, 210), on("sendmsg", 46, 211),
         on("sendmmsg", 307, 269), on("recvmsg", 47, 212), on("recvmmsg", 299, 243),
         on("eventfd2", 290, 19),
-        // `SO_ERROR`; `IP_RECVERR` and `TCP_NODELAY`; `FIONREAD`.
+        // `SO_ERROR`; `IP_RECVERR`, `TCP_NODELAY` and `IPV6_V6ONLY`; `FIONREAD`.
         Call { name: "getsockopt", x86: 55, arm: 209, check: .Option { of: [(1, 4)] } },
-        Call { name: "setsockopt", x86: 54, arm: 208, check: .Option { of: [(0, 11), (6, 1)] } },
+        Call { name: "setsockopt", x86: 54, arm: 208, check: .Option { of: [(0, 11), (6, 1), (41, 26)] } },
         Call { name: "ioctl", x86: 16, arm: 29, check: .Argument { index: 1, values: [0x541b] } },
         // Threads but no processes. The flags of `clone3` cannot be seen, and libc does without it.
         Call { name: "clone", x86: 56, arm: 220, check: .Thread },
