@@ -4,7 +4,9 @@ namespace blade
 
 /// Address space of a cell: well above what the VM limits allow a thousand quiet objects.
 priv const CELL_MEMORY_BYTES: u64 = 2_147_483_648
-priv const EGRESS_MEMORY_BYTES: u64 = 1_073_741_824
+/// Mostly addresses that its threads reserve and never use. What bounds its memory is the number of
+/// requests it takes on.
+priv const EGRESS_MEMORY_BYTES: u64 = 8_589_934_592
 /// Bytes to read from a process at a time.
 priv const LINK_READ_BYTES: u64 = 1_048_576
 

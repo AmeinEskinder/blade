@@ -1,0 +1,23 @@
+namespace blade
+
+test "a rule is a host, the names below one, or anything" {
+    assert host_allowed("Example.com.", ["example.com"])
+    assert !host_allowed("a.example.com", ["example.com"])
+    assert host_allowed("a.b.example.com", ["*.Example.com"])
+    assert !host_allowed("example.com", ["*.example.com"])
+    assert !host_allowed("notexample.com", ["*.example.com"])
+    assert host_allowed("anything.test", ["*"])
+    assert !host_allowed("example.com", [])
+}
+
+test "only a rule that names an address allows a private one" {
+    assert address_allowed("LOCALHOST", ["localhost"])
+    assert address_allowed("[::1]", ["::1"])
+    assert address_allowed("10.0.0.1", ["*", "10.0.0.1"])
+    assert !address_allowed("10.0.0.1", ["*"])
+    assert !address_allowed("localhost", ["*"])
+    // A name is never an address, however it is spelled.
+    assert !address_allowed("2130706433", ["2130706433"])
+    assert !address_allowed("0x7f.1", ["0x7f.1"])
+    assert !address_allowed("internal.example.com", ["internal.example.com"])
+}

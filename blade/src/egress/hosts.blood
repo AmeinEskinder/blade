@@ -1,0 +1,48 @@
+/// Where programs may connect to: the hosts the operator named, and no address inside the
+/// operator's own network unless that is what was named.
+namespace blade
+
+/// A host as rules and URLs are compared: lower case, no brackets, no final dot.
+priv fn plain_host(host: str) -> str {
+    let h = std.text.lower(host)
+    if h.starts_with("[") && h.ends_with("]") { h = h[1..h.len() - 1].clone() }
+    if h.ends_with(".") { h = h[0..h.len() - 1].clone() }
+    h
+}
+
+/// Whether one of `rules` names `host`: a rule is a host, `*.example.com` for the names below one, or
+/// `*`.
+pub fn host_allowed(host: str, rules: [str]) -> bool {
+    let h = plain_host(host)
+    for i in 0..rules.len() {
+        let rule = plain_host(rules[i])
+        if rule == "*" || rule == h || (rule.starts_with("*.") && h.ends_with(rule[1..rule.len()])) { return true }
+    }
+    false
+}
+
+/// Whether a rule names `host` itself, and `host` can only mean one address.
+priv fn address_allowed(host: str, rules: [str]) -> bool {
+    let h = plain_host(host)
+    if h != "localhost" && http.parse_ip(h) is .None { return false }
+    for i in 0..rules.len() { if plain_host(rules[i]) == h { return true } }
+    false
+}
+
+/// Resolves names for the HTTP client, which connects to exactly the addresses this returns: a
+/// name cannot mean one address when it is checked and another when it is used.
+pub layer PublicLookup(rules: std.sync.Shared<std.sync.Mutex<Vec<str>>>): http.HostLookup needs { std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let h = plain_host(host)
+        let named = std.sync.Shared.with_mutex<Vec<str>, bool>(rules, |mut r: Vec<str>| -> bool { address_allowed(host, r.view_of()) })
+        if named { return [if h == "localhost" { "127.0.0.1" } else { h }] }
+        let found = try { std.sys.Dns.resolve(h)? } catch { _ => fail http.FetchError.NoAddress { host: h } }
+        // The client can only dial IPv4.
+        let out: Vec<str> = []
+        for i in 0..found.len() {
+            if !found[i].contains(":") && !http.is_private(found[i]) { out.push(found[i].clone()) }
+        }
+        if out.is_empty() { fail http.FetchError.NoAddress { host: h } }
+        out
+    }
+}

@@ -33,10 +33,11 @@ priv fn parse_options(args: [str]) -> Option<Options> {
     .Some(o)
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { FrontServices } fails { AppError, std.sys.IoError } {
+priv fn run(args: Vec<str>) -> u8 needs { FrontServices, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { AppError, std.sys.IoError } {
     if args.len() == 6 && args[0] == "cell" {
         return cell_main(args[1], args[2], args[3], std.num.parse_u64(args[4]) ?? 0, std.num.parse_u64(args[5]) ?? 1)?
     }
+    if args.len() > 2 && args[0] == "egress" { return egress_main(args[1], args[2..args.len()].to_vec())? }
     if args.is_empty() || args[0] != "serve" { return usage() }
     let .Some(o) = parse_options(args) else { return usage() }
     std.sys.Fs.make_dir_all(o.data)?
@@ -45,7 +46,7 @@ priv fn run(args: Vec<str>) -> u8 needs { FrontServices } fails { AppError, std.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.Random.Live, std.sys.SystemStdio, std.sys.Unix.Live } {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.Random.Live, std.sys.SystemStdio, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks } {
         try { run(std.os.args())? } catch {
             AppError { message } => { std.sys.Stdio.eprintln("blade: ${message}"); 1 },
             std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("blade: I/O error: ${path}"); 1 },

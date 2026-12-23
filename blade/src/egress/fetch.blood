@@ -1,0 +1,164 @@
+/// One outbound request, from its head to the end of its response.
+namespace blade
+
+priv const MAX_REDIRECTS: u64 = 20
+
+/// What a program asked for. Nothing in it can be trusted.
+pub struct Fetch {
+    pub id: u64
+    url: str
+    method: str
+    headers: Vec<(str, str)>
+    redirect: str
+    pub body: Vec<u8>
+}
+
+/// Why a request got no response, for the program to read.
+priv struct FetchFailed { why: str }
+
+/// The fetch a `req` frame asks for, or `None` when its fields make no sense. The body is separate.
+pub fn Fetch.parse(f: Frame, id: u64) -> Option<Fetch> {
+    let headers: Vec<(str, str)> = []
+    let list = f.head.get_view("headers")?
+    for i in 0..list.len() {
+        let pair = list.at_view(i)?
+        headers.push((pair.at_view(0)?.as_str()?, pair.at_view(1)?.as_str()?))
+    }
+    .Some(Fetch { id, url: f.text("url")?, method: f.text("method")?, headers, redirect: f.text("redirect") ?? "follow", body: [] })
+}
+
+priv fn parse_method(name: str) -> Option<http.Method> {
+    for m in [http.Method.Get, http.Method.Head, http.Method.Post, http.Method.Put, http.Method.Delete, http.Method.Patch, http.Method.Options] {
+        if http.method_name(m) == name { return .Some(m) }
+    }
+    .None
+}
+
+/// Headers about the connection, which are this process's to set.
+priv fn is_connection_header(name: str) -> bool {
+    let n = std.text.lower(name)
+    n == "connection" || n == "keep-alive" || n == "proxy-connection" || n == "te" || n == "trailer" || n == "transfer-encoding" || n == "upgrade"
+}
+
+/// `headers` without those that `drop` names.
+priv fn without(headers: [(str, str)], drop: [str]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..headers.len() {
+        let (name, value) = headers[i]
+        let dropped = false
+        for j in 0..drop.len() { dropped = dropped || std.text.eq_ignore_ascii_case(name, drop[j]) }
+        if !dropped { out.push((name.clone(), value.clone())) }
+    }
+    out
+}
+
+priv fn failure(e: http.ClientError) -> FetchFailed {
+    FetchFailed { why: match e {
+        .Request { kind, .. } => match kind {
+            .InvalidUrl { .. } => "the URL is invalid",
+            .InvalidHeader { .. } => "a header is invalid",
+            .Dns { host, .. } => "no public address for ${host}",
+            .Connect { .. } => "the connection was refused",
+            .Tls { .. } => "the certificate or the TLS handshake failed",
+            .Timeout { .. } => "it took too long",
+            .Cancelled => "cancelled",
+            _ => "the connection broke",
+        },
+        .Response { .. } => "the response is malformed",
+    } }
+}
+
+/// Sends the request, following redirects as `f` says. Returns the response and the URL it is from.
+priv fn open(f: Fetch, rules: [str]) -> (http.HttpStream, str) from {} needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchFailed } {
+    let url = f.url.clone()
+    let method = parse_method(f.method) ?? fail FetchFailed { why: "the method ${f.method} is not supported" }
+    // The HTTP client writes these itself, whatever it is given.
+    let headers = without(f.headers, ["host", "content-length", "user-agent"])
+    let send_body = !f.body.is_empty()
+    for hop in 0..=MAX_REDIRECTS {
+        let at = try { http.parse_url(url)? } catch { _ => fail FetchFailed { why: "the URL is invalid" } }
+        if !host_allowed(at.host, rules) { fail FetchFailed { why: "${at.host} is not allowed; start blade with --allow-fetch ${at.host}" } }
+        let r = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 0, idle_ms: 60_000 })
+        for i in 0..headers.len() {
+            if is_connection_header(headers[i].0) { continue }
+            r = try { r.with_added_header(headers[i].0, headers[i].1)? } catch { _ => fail FetchFailed { why: "the header ${headers[i].0} is invalid" } }
+        }
+        if send_body { r = r.with_bytes_body(f.body.clone()) }
+        let config = http.StreamConfig { allow_http: true, allow_private_ips: true, ..http.StreamConfig.default() }
+        let s = try { http.HttpStream.open(r, config)? } catch { e => fail failure(e) }
+        let status = s.status()
+        let location = s.header("location")
+        if f.redirect == "manual" || !http.is_redirect(status) || location is .None { return (move s, url) }
+        s.close()
+        if f.redirect != "follow" { fail FetchFailed { why: "the response is a redirect" } }
+        let to = try { http.resolve_location(at, location ?? "")? } catch { _ => fail FetchFailed { why: "the redirect goes nowhere" } }
+        if http.redirects_to_get(status, method) {
+            method = http.Method.Get
+            send_body = false
+            headers = without(headers, ["content-type", "content-encoding", "content-language", "content-location"])
+        }
+        if !http.same_origin(at, to) { headers = without(headers, ["authorization", "cookie", "proxy-authorization"]) }
+        url = http.url_text(to)
+    }
+    fail FetchFailed { why: "there are more than ${MAX_REDIRECTS} redirects" }
+}
+
+/// Makes the request and passes its response on. Worker `me` runs one at a time.
+pub fn Egress.fetch(e: Egress, f: Fetch, me: u64) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move (try open(f, e.rules)) {
+        .Err(FetchFailed { why }) => e.refuse(f.id, why),
+        .Ok((s, url)) => {
+            e.respond(f, mut s, url, me)
+            s.close()
+        },
+    }
+}
+
+priv fn Egress.respond(e: Egress, f: Fetch, mut s: http.HttpStream, url: str, me: u64) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let id = f.id
+    let status = s.status()
+    let headers: Vec<str> = []
+    let all = s.headers()
+    for h in all.entries() {
+        if is_connection_header(h.name) { continue }
+        headers.push("[${std.json.encode<str>(h.name)},${std.json.encode<str>(std.text.from_utf8_lossy(h.value.view_of()))}]")
+    }
+    // The request's own number is as unique as a stream's has to be.
+    let has_body = f.method != "HEAD" && status != 204 && status != 304
+    let body = if has_body { ",\"body\":${id}" } else { "" }
+    let head = "{\"t\":\"res\",\"id\":${id},\"status\":${status},\"headers\":[${std.text.join(headers, ",")}],\"url\":${std.json.encode<str>(url)},\"redirected\":${url != f.url}${body}}"
+    if status < 200 || head.len() > MAX_HEAD { return e.refuse(id, "the response is malformed") }
+    if !has_body { return e.send(head, []) }
+    e.serving.with(|mut serving: Map<u64, u64>| { serving.insert(id, me) })
+    e.send(head, [])
+    e.stream_body(id, mut s, e.notes[me])
+    e.serving.with(|mut serving: Map<u64, u64>| { let _ = serving.remove(id) })
+}
+
+/// Sends the body as the program makes room for it, until it ends or is not wanted any more.
+priv fn Egress.stream_body(e: Egress, id: u64, mut s: http.HttpStream, notes: std.sync.Channel<Note>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let credit = STREAM_CREDIT
+    loop {
+        let chunk = match try { s.next_chunk()? } catch {
+            err => return e.send("{\"t\":\"end\",\"sid\":${id},\"error\":${std.json.encode<str>(failure(err).why)}}", []),
+        } {
+            .Some(bytes) => bytes,
+            .None => return e.send("{\"t\":\"end\",\"sid\":${id}}", []),
+        }
+        let at: u64 = 0
+        while at < chunk.len() {
+            loop {
+                let note = if credit > 0 { notes.try_recv().ok() } else { (try notes.recv()).ok() }
+                let .Some(n) = note else { break }
+                // One for the request this worker had before.
+                if n.id != id { continue }
+                if n.cancelled { return }
+                credit += n.credit
+            }
+            let n = std.num.min(std.num.min(credit, MAX_PIECE), chunk.len() - at)
+            e.send("{\"t\":\"data\",\"sid\":${id}}", chunk.view_of()[at..at + n])
+            at += n
+            credit -= n
+        }
+    }
+}

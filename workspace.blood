@@ -2,7 +2,7 @@ Workspace {
     members: ["blade", "pkg/*"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http.tls", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["http.tls", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

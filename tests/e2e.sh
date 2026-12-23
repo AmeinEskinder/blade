@@ -46,7 +46,8 @@ check_app() { # name path
     if ! jq -e 'type == "object" and length > 0' >/dev/null 2>&1 <<<"$answer"; then check "$1" "$answer" "a list of checks"; return; fi
     while IFS=$'\t' read -r name result; do check "$1: $name" "$result" ok; done < <(jq -r 'to_entries[] | [.key, .value] | @tsv' <<<"$answer")
 }
-trap 'crash; rm -rf "$work"' EXIT
+server=
+trap 'crash; kill $server 2>/dev/null; rm -rf "$work"' EXIT
 
 echo "# counter"
 fresh examples/counter
@@ -79,11 +80,11 @@ for app in tests/apps/*/; do
     app=${app%/}
     name=$(basename "$app")
     echo "# $name"
-    fresh "$app" --allow-fetch localhost
+    fresh "$app"
     check_app "$name" ""
     check_app "$name again" ""
     if grep -q after-restart "$app/worker.js"; then
-        crash; start "$app" --allow-fetch localhost
+        crash; start "$app"
         check_app "$name after a crash" after-restart
     fi
 done
@@ -95,6 +96,19 @@ fresh "$work/cron"
 check_app cron ""
 for _ in $(seq 70); do [[ $(get runs | jq length) -ge 2 ]] && break; sleep 1; done
 check "a run that fails is made again" "$(get runs)" '[["* * * * *",0],["* * * * *",0]]'
+
+echo "# fetch"
+python3 tests/fetch/server.py 8790 &
+server=$!
+fresh tests/fetch --allow-fetch localhost
+check_app fetch ""
+fresh tests/fetch --allow-fetch '*'
+check "* does not allow the operator's own network" "$(get alone)" "TypeError: fetch failed: no public address for localhost"
+egress=/proc/$(processes egress | tail -1)
+check "jail of egress: neither the app nor its data" "$(ls "$egress/root" | tr '\n' ' ')" "blade dev etc lib lib64 link proc tmp usr "
+fresh tests/fetch
+check "nothing is allowed unless it is asked for" "$(get alone)" "TypeError: Outbound fetch is disabled; start blade with --allow-fetch HOST"
+kill "$server"
 
 echo "# sockets"
 fresh tests/apps/sockets

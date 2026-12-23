@@ -1,0 +1,140 @@
+/// The `blade egress` process: every connection a program makes with `fetch`. It is the only process
+/// with both a network and something a program chose, so it holds neither data nor secrets.
+///
+/// One thread reads the link and puts requests together with their bodies. The others take requests
+/// off a queue, and each works on one at a time.
+namespace blade
+
+priv const WORKERS: u64 = 64
+priv const MAX_WAITING: u64 = 256
+/// A request's body is kept whole, because a redirect may ask for it again.
+priv const MAX_UPLOAD: u64 = 8_388_608
+
+/// What the receiver of a response's body has to say about it.
+pub struct Note { pub id: u64, pub credit: u64, pub cancelled: bool }
+
+/// A request whose body is still coming.
+priv struct Unsent { fetch: Fetch, pieces: Vec<Vec<u8>>, size: u64 }
+
+/// What the threads share.
+pub struct Egress {
+    link: std.os.Fd
+    /// Held while a frame goes out.
+    sending: std.sync.Mutex<()>
+    pub rules: Vec<str>
+    jobs: std.sync.Channel<Fetch>
+    /// Which worker is sending the body of a request.
+    pub serving: std.sync.Mutex<Map<u64, u64>>
+    /// One for each worker.
+    pub notes: Vec<std.sync.Channel<Note>>
+}
+
+pub fn Egress.send(e: Egress, head: str, payload: [u8]) needs { std.sys.Net } {
+    e.sending.with(|mut _held: ()| { send_frame(e.link, head, payload) })
+}
+
+pub fn Egress.refuse(e: Egress, id: u64, why: str) needs { std.sys.Net } {
+    e.send("{\"t\":\"res\",\"id\":${id},\"error\":{\"name\":\"TypeError\",\"message\":${std.json.encode<str>("fetch failed: ${why}")}}}", [])
+}
+
+priv fn Egress.enqueue(e: Egress, move fetch: Fetch) needs { std.sys.Net } {
+    let id = fetch.id
+    if e.jobs.try_send(move fetch).is_err() { e.refuse(id, "too many requests are waiting") }
+}
+
+priv fn Egress.tell(e: Egress, move note: Note) {
+    let worker = e.serving.with(|mut serving: Map<u64, u64>| -> Option<u64> { serving.lookup(note.id) })
+    if worker is .Some(w) { let _ = e.notes[w].try_send(move note) }
+}
+
+/// Handles a frame. The uploads are by the number of their stream.
+priv fn Egress.receive(e: Egress, f: Frame, mut uploads: Map<u64, Unsent>) needs { std.sys.Net } {
+    let t = f.text("t") ?? ""
+    let sid = f.number("sid") ?? 0
+    if t == "ping" {
+        e.send("{\"t\":\"pong\"}", [])
+    } else if t == "req" {
+        let id = f.number("id") ?? 0
+        let .Some(fetch) = Fetch.parse(f, id) else { return e.refuse(id, "the request is malformed") }
+        if f.number("body") is .Some(stream) {
+            uploads.insert(stream, Unsent { fetch, pieces: [], size: 0 })
+        } else {
+            fetch.body = f.payload.clone()
+            e.enqueue(move fetch)
+        }
+    } else if t == "data" {
+        let size = match uploads.get_view(sid) { .Some(u) => u.size, .None => return }
+        if uploads.len() > WORKERS || size + f.payload.len() > MAX_UPLOAD {
+            e.send("{\"t\":\"cancel\",\"sid\":${sid}}", [])
+            let refused = uploads.remove(sid)
+            if refused is .Some(u) { e.refuse(u.fetch.id, "the body is larger than ${MAX_UPLOAD} bytes, or too many are being sent") }
+            return
+        }
+        let _ = uploads.modify(sid, |mut u: Unsent| {
+            u.size += f.payload.len()
+            u.pieces.push(f.payload.clone())
+        })
+        e.send("{\"t\":\"credit\",\"sid\":${sid},\"bytes\":${f.payload.len()}}", [])
+    } else if t == "end" {
+        let .Some(Unsent { fetch, pieces, size }) = uploads.remove(sid) else { return }
+        if f.text("error") is .Some(why) { return e.refuse(fetch.id, why) }
+        fetch.body = Vec.with_capacity<u8>(size)
+        for i in 0..pieces.len() { fetch.body.push_bytes(pieces[i]) }
+        e.enqueue(move fetch)
+    } else if t == "credit" {
+        e.tell(Note { id: sid, credit: f.number("bytes") ?? 0, cancelled: false })
+    } else if t == "cancel" {
+        e.tell(Note { id: sid, credit: 0, cancelled: true })
+    }
+}
+
+/// Reads until the link closes, which ends the process.
+priv fn Egress.read_link(e: Egress) needs { std.sys.Net, std.sys.Process } {
+    // Nobody is left to answer, so nothing is waited for.
+    defer { std.sys.Process.exit(0) }
+    let input = std.bytes.Bytes.new()
+    let uploads: Map<u64, Unsent> = Map.new<u64, Unsent>()
+    loop {
+        if (try { std.sys.Net.recv(e.link, mut input)? } catch { _ => 0 }) == 0 { return }
+        loop {
+            let frame = try { next_frame(mut input)? } catch { _ => return }
+            let .Some(f) = frame else { break }
+            e.receive(f, mut uploads)
+        }
+    }
+}
+
+priv fn Egress.work(e: Egress, me: u64) needs { http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    provide { http.tls.Live } {
+        loop {
+            let f = try { e.jobs.recv()? } catch { _ => return }
+            e.fetch(f, me)
+        }
+    }
+}
+
+pub fn egress_main(link_path: str, rules: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.TlsRoots, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { std.sys.IoError } {
+    let link = std.sys.Unix.connect(link_path)?
+    send_frame(link, "{\"t\":\"hello\",\"role\":\"egress\"}", [])
+    let notes: Vec<std.sync.Channel<Note>> = Vec.new_linear<std.sync.Channel<Note>>()
+    for _ in 0..WORKERS { notes.push_linear(std.sync.Channel.unbounded<Note>()) }
+    let e = Egress {
+        link: move link, sending: std.sync.Mutex.new<()>(()), rules: rules.clone(), jobs: std.sync.Channel.new<Fetch>(MAX_WAITING),
+        serving: std.sync.Mutex.new<Map<u64, u64>>(Map.new<u64, u64>()), notes: move notes,
+    }
+    let shared = std.sync.Shared.new_mutex<Vec<str>>(rules.clone())
+    provide { PublicLookup(shared) } {
+        let _ = std.tasks.run_workers<()>(WORKERS, |me: u64| {
+            if me == 0 { e.read_link() } else { e.work(me) }
+        })
+    }
+    // Only for the compiler: `read_link` has ended the process.
+    let Egress { link, sending, rules: _, jobs, serving, notes } = move e
+    std.sync.Mutex.into_inner(move sending)
+    let _ = std.sync.Mutex.into_inner(move serving)
+    std.sys.Net.close_quiet(move link)
+    jobs.release()
+    Vec.drain_with(move notes) { move n => n.release() }
+    std.sync.Shared.release_mutex(move shared)
+    0
+}
