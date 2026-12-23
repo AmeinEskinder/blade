@@ -184,6 +184,24 @@ export class Probe extends DurableObject {
     return [equal("fired", seen, ["with arguments", "tick", "tick", "tick", "tick"])];
   }
 
+  // The VM collects between turns: what only a resolver, a generator or the code refers to must stay.
+  async garbage() {
+    const seen = [];
+    const wakers = [];
+    const nap = () => new Promise((resolve) => { wakers.push(resolve); });
+    const waiting = async function* () { for (let i = 0; ; i++) { await nap(); yield i; } };
+    (async () => { seen.push("await " + await nap()); })();
+    (async () => { for await (const i of waiting()) seen.push("yield " + i); })();
+    for (let round = 0; round < 2; round++) {
+      for (let i = 0; i < 50; i++) new Uint8Array(200000).fill(1);
+      await scheduler.wait(1);
+      for (const wake of wakers.splice(0)) wake(round);
+      await scheduler.wait(1);
+    }
+    const literals = ["é", "\u{1f600}", `ő${1}`, /ü/.source].map((s) => s.length);
+    return [equal("resumed", seen, ["await 0", "yield 0", "yield 1"]), equal("literals", literals, [1, 2, 2, 1])];
+  }
+
   async waitUntil() {
     const other = this.env.OTHER.getByName("w" + crypto.randomUUID());
     const answer = await other.later();
@@ -227,7 +245,7 @@ export class Probe extends DurableObject {
 }
 
 const CHECKS = ["sql", "kv", "transactions", "alarms", "escapeSql", "escapeVm", "forgedFrames", "random", "calls",
-  "interleaving", "timers", "waitUntil", "gates", "hibernation"];
+  "interleaving", "timers", "garbage", "waitUntil", "gates", "hibernation"];
 
 export default {
   async fetch(request, env) {

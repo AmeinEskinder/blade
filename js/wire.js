@@ -22,8 +22,7 @@ const _answered = (head, payload) => {
   if (!call) return;
   _calls.delete(head.id);
   if (!head.error) return call.resolve({ head, payload });
-  const error = new Error(head.error.message);
-  error.name = head.error.name;
+  const error = _makeError(head.error.name, head.error.message);
   error.remote = true;
   call.reject(error);
 };
