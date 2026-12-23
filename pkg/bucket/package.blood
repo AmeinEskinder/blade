@@ -1,0 +1,9 @@
+/// `bucket`: a small S3 client for one bucket and key prefix, used to hold object state.
+Package {
+    name: "bucket"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+}

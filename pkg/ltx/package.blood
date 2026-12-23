@@ -1,0 +1,6 @@
+/// `ltx`: files with the changes of a SQLite database, as Litestream writes them.
+Package {
+    name: "ltx"
+    caps: []
+    deps: [Dep { name: "lz4", source: .Blood }]
+}

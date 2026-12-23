@@ -1,0 +1,145 @@
+/// Reads a file. Nothing in it is taken for granted: a bucket may give back anything.
+namespace ltx
+
+/// What comes next.
+@derive(Copy, Eq)
+priv enum Part { Header, Page, Index, Trailer, End }
+
+pub struct Decoder {
+    part: Part
+    header: Option<Header>
+    /// Bytes so far.
+    size: u64
+    /// The pages so far, and how many of them the index has named.
+    index: Vec<Place>
+    named: u64
+    index_from: u64
+    crc: Crc
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder { part: .Header, header: .None, size: 0, index: [], named: 0, index_from: 0, crc: Crc.new() }
+}
+
+pub fn Decoder.header(d: Decoder) -> Option<Header> { d.header }
+
+/// Whether the whole file has been read, and is sound.
+pub fn Decoder.is_done(d: Decoder) -> bool { d.part is .End }
+
+/// Takes the next page off `input`. `None` means that more input is needed, or that this was the
+/// end. Input should come in pieces: each page moves what is behind it.
+pub fn Decoder.next(mut d: Decoder, mut input: std.bytes.Bytes) -> Option<Page> fails { Corrupt } {
+    loop {
+        match d.part {
+            .Header => if !d.read_header(mut input)? { return .None },
+            .Page => {
+                if input.len() < PAGES_END_BYTES { return .None }
+                let r = std.bytes.Reader.new(input)
+                if (r.u32_be() ?? 0) == 0 && (r.u16_be() ?? 0) == 0 {
+                    d.take(mut input, PAGES_END_BYTES)
+                    d.index_from = d.size
+                    d.part = .Index
+                } else { return d.read_page(mut input)? }
+            },
+            .Index => if !d.read_index(mut input)? { return .None },
+            .Trailer => if !d.read_trailer(mut input)? { return .None },
+            .End => return .None,
+        }
+    }
+}
+
+/// Moves past `count` bytes that count for the checksum.
+priv fn Decoder.take(mut d: Decoder, mut input: std.bytes.Bytes, count: u64) {
+    d.crc.update(input.view_of()[0..count])
+    d.size += count
+    input.consume(count)
+}
+
+// Each of these returns whether its part was there completely.
+
+priv fn Decoder.read_header(mut d: Decoder, mut input: std.bytes.Bytes) -> bool fails { Corrupt } {
+    if input.len() < HEADER_BYTES { return false }
+    let r = std.bytes.Reader.new(input)
+    if (r.u32_be() ?? 0) != MAGIC { fail Corrupt { why: "this is not an LTX file" } }
+    if (r.u32_be() ?? 0) != NO_DATABASE_CHECKSUM { fail Corrupt { why: "the file has flags that are not supported" } }
+    let page_size = r.u32_be() ?? 0
+    let pages = r.u32_be() ?? 0
+    let min = r.u64_be() ?? 0
+    let max = r.u64_be() ?? 0
+    let timestamp_ms = (r.u64_be() ?? 0).to_i64()
+    if !valid_page_size(page_size) || min == 0 || min > max { fail Corrupt { why: "the header makes no sense" } }
+    d.header = .Some(Header { page_size, pages, min, max, timestamp_ms })
+    d.take(mut input, HEADER_BYTES)
+    d.part = .Page
+    true
+}
+
+priv fn Decoder.read_page(mut d: Decoder, mut input: std.bytes.Bytes) -> Option<Page> fails { Corrupt } {
+    let .Some(h) = d.header else { fail Corrupt { why: "the file has no header" } }
+    if input.len() < PAGE_HEAD_BYTES { return .None }
+    let r = std.bytes.Reader.new(input)
+    let number = r.u32_be() ?? 0
+    let flags = r.u16_be() ?? 0
+    let length = (r.u32_be() ?? 0).to_u64()
+    let last = if d.index.is_empty() { 0u32 } else { d.index[d.index.len() - 1].number }
+    if flags != SIZED_BLOCK || number <= last || number > h.pages || number == lock_page(h.page_size) { fail Corrupt { why: "a page makes no sense" } }
+    // Checked before waiting for it.
+    if length > lz4.compress_bound(h.page_size.to_u64()) { fail Corrupt { why: "a page is too large" } }
+    let size = PAGE_HEAD_BYTES + length
+    if input.len() < size { return .None }
+    let data: Vec<u8> = Vec.with_capacity_u8(h.page_size.to_u64())
+    data.resize_u8(h.page_size.to_u64(), 0)
+    let got = try { lz4.decompress_block_slice(input.view_of()[PAGE_HEAD_BYTES..size], mut data.slice_mut(0, h.page_size.to_u64()))? } catch { _ => 0 }
+    if got != h.page_size.to_u64() { fail Corrupt { why: "a page cannot be decompressed" } }
+    d.crc.update(input.view_of()[0..PAGE_HEAD_BYTES])
+    d.crc.update(data)
+    input.consume(size)
+    d.index.push(Place { number, offset: d.size, size })
+    d.size += size
+    .Some(Page { number, data })
+}
+
+/// Reads one entry of the index, or its end.
+priv fn Decoder.read_index(mut d: Decoder, mut input: std.bytes.Bytes) -> bool fails { Corrupt } {
+    let wrong = Corrupt { why: "the index does not match the pages" }
+    let r = std.bytes.Reader.new(input)
+    let number = read_varint(mut r)? ?? return false
+    if number == 0 {
+        let before = d.size + r.pos() - d.index_from
+        let length = r.u64_be() ?? return false
+        if d.named != d.index.len() || length != before { fail wrong }
+        d.take(mut input, r.pos())
+        d.part = .Trailer
+        return true
+    }
+    let offset = read_varint(mut r)? ?? return false
+    let size = read_varint(mut r)? ?? return false
+    if d.named == d.index.len() { fail wrong }
+    let place = d.index[d.named]
+    if number != place.number.to_u64() || offset != place.offset || size != place.size { fail wrong }
+    d.named += 1
+    d.take(mut input, r.pos())
+    true
+}
+
+priv fn Decoder.read_trailer(mut d: Decoder, mut input: std.bytes.Bytes) -> bool fails { Corrupt } {
+    if input.len() < TRAILER_BYTES { return false }
+    d.take(mut input, 8)
+    let r = std.bytes.Reader.new(input)
+    if (r.u64_be() ?? 0) != d.crc.sum() { fail Corrupt { why: "the checksum is wrong" } }
+    input.consume(8)
+    d.part = .End
+    true
+}
+
+/// `None` means that it is cut off.
+priv fn read_varint(mut r: std.bytes.Reader) -> Option<u64> fails { Corrupt } {
+    let number: u64 = 0
+    for i in 0..9 {
+        let byte = (r.u8() ?? return .None).to_u64()
+        number |= (byte & 127) << (i * 7)
+        if byte < 128 { return .Some(number) }
+    }
+    // Nothing here needs more than 63 bits.
+    fail Corrupt { why: "a number is too large" }
+}

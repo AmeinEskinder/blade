@@ -1,0 +1,6 @@
+{
+  "main": "worker.js",
+  "durable_objects": { "bindings": [{ "name": "THING", "class_name": "Thing" }] },
+  "kv_namespaces": [{ "binding": "KV", "id": "kv" }],
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "files" }]
+}

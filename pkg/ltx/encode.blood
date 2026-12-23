@@ -1,0 +1,78 @@
+/// Writes a file.
+namespace ltx
+
+/// Where a page is in the file.
+@derive(Copy)
+priv struct Place { number: u32, offset: u64, size: u64 }
+
+/// Appends to the `out` it is given each time, which the caller may write away and empty between
+/// calls.
+pub struct Encoder {
+    header: Header
+    /// Bytes so far.
+    size: u64
+    index: Vec<Place>
+    crc: Crc
+    block: Vec<u8>
+    scratch: lz4.CompressScratch
+}
+
+pub fn Encoder.new(h: Header, mut out: std.bytes.Bytes) -> Encoder requires valid_page_size(h.page_size) && h.min > 0 && h.min <= h.max {
+    let from = out.len()
+    out.push_u32_be(MAGIC)
+    out.push_u32_be(NO_DATABASE_CHECKSUM)
+    out.push_u32_be(h.page_size)
+    out.push_u32_be(h.pages)
+    out.push_u64_be(h.min)
+    out.push_u64_be(h.max)
+    out.push_u64_be(h.timestamp_ms.to_u64())
+    // The database's checksum, the change's place in SQLite's log, who made it: not known.
+    while out.len() < from + HEADER_BYTES { out.push_u32_be(0) }
+    let e = Encoder { header: h, size: HEADER_BYTES, index: [], crc: Crc.new(), block: [], scratch: lz4.CompressScratch.new() }
+    e.crc.update(out.view_of()[from..out.len()])
+    e
+}
+
+/// Adds a page. They come in ascending order.
+pub fn Encoder.page(mut e: Encoder, number: u32, data: [u8], mut out: std.bytes.Bytes) requires number > 0 && number <= e.header.pages && data.len() == e.header.page_size.to_u64() {
+    e.block.clear()
+    // Compressing cannot fail for a block this small.
+    try { lz4.compress_block_into(data, mut e.scratch, mut e.block)? } catch { _ => assert false }
+    let from = out.len()
+    out.push_u32_be(number)
+    out.push_u16_be(SIZED_BLOCK)
+    out.push_u32_be(e.block.len().to_u32())
+    e.crc.update(out.view_of()[from..out.len()])
+    e.crc.update(data)
+    out.push_bytes(e.block)
+    let size = PAGE_HEAD_BYTES + e.block.len()
+    e.index.push(Place { number, offset: e.size, size })
+    e.size += size
+}
+
+/// Ends the file.
+pub fn Encoder.finish(mut e: Encoder, mut out: std.bytes.Bytes) {
+    let from = out.len()
+    out.push_u32_be(0)
+    out.push_u16_be(0)
+    let index = out.len()
+    for place in e.index {
+        push_varint(mut out, place.number.to_u64())
+        push_varint(mut out, place.offset)
+        push_varint(mut out, place.size)
+    }
+    push_varint(mut out, 0)
+    out.push_u64_be(out.len() - index)
+    out.push_u64_be(0)
+    e.crc.update(out.view_of()[from..out.len()])
+    out.push_u64_be(e.crc.sum())
+}
+
+priv fn push_varint(mut out: std.bytes.Bytes, number: u64) {
+    let rest = number
+    while rest >= 128 {
+        out.push_byte(((rest & 127) | 128).to_u8())
+        rest >>= 7
+    }
+    out.push_byte(rest.to_u8())
+}

@@ -1,0 +1,112 @@
+/// The links to the other nodes of a fleet. Each node dials those it has requests for. Both ends
+/// prove that they know the fleet's secret, which only someone who can read its bucket has. What
+/// follows is not encrypted.
+namespace front
+
+/// How long the other end has to answer and prove itself.
+priv const MAX_GREETING_MS: u64 = 3000
+/// Silence after which a node is gone. It gets a `ping` every second.
+priv const MAX_NODE_SILENCE_MS: u64 = 5000
+/// How long to wait before asking again where the objects of an unreachable node are.
+priv const ASK_AGAIN_MS: u64 = 500
+priv const NONCE_BYTES: u64 = 16
+/// More links than this wait until others end.
+priv const MAX_NODES: u64 = 256
+
+/// How far a link has got.
+@derive(Copy, Eq)
+priv enum Stage {
+    /// Waits for the TCP connection.
+    Dialing,
+    /// Waits for the other end's challenge, its answer or its proof.
+    Greeting,
+    Ready,
+}
+
+pub linear struct Node {
+    /// Its port in the switch.
+    port: u64
+    /// The name of the node that was dialed, or that the other end proved to be.
+    name: str
+    dialed: bool
+    stage: Stage
+    socket: Socket
+    /// What this end wants signed, and what the other end does.
+    nonce: str
+    theirs: str
+    since_ms: u64
+    heard_ms: u64
+    /// Ports of objects that are on this node, and wait for the link.
+    waiting: Vec<u64>
+}
+
+/// What a node knows about its fleet.
+priv struct Membership {
+    /// This node's own name.
+    name: str
+    secret: Vec<u8>
+}
+
+/// The two ends of a connection and the nonce of each.
+priv struct Ends { dialer: str, listener: str, dialer_nonce: str, listener_nonce: str }
+
+/// What `side` sends as proof of knowing the secret. It is good for this one connection.
+priv fn Membership.sign(m: Membership, side: str, ends: Ends) -> str {
+    std.enc.hex_str(std.crypto.hmac_sha256(m.secret, "blade node link 1\n${side}\n${ends.dialer}\n${ends.listener}\n${ends.dialer_nonce}\n${ends.listener_nonce}"))
+}
+
+priv fn new_nonce() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    try { std.enc.hex_str(std.sys.Random.bytes(NONCE_BYTES)?) } catch { _ => fail std.sys.io_of(std.os.EIO, "") }
+}
+
+/// Starts connecting to the node `name` at `address`.
+pub fn Node.dial(port: u64, name: str, address: std.sys.SocketAddr, now_ms: u64) -> Node needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    let nonce = new_nonce()?
+    let (fd, stage) = match move std.sys.Net.connect_start(address)? {
+        .Connected { fd } => (move fd, Stage.Greeting),
+        .InProgress { fd } => (move fd, Stage.Dialing),
+    }
+    Node { port, name: name.clone(), dialed: true, stage, socket: Socket.new(move fd), nonce, theirs: "", since_ms: now_ms, heard_ms: now_ms, waiting: [] }
+}
+
+/// Takes a connection from another node, and challenges it.
+pub fn Node.accept(port: u64, move fd: std.os.Fd, nonce: str, now_ms: u64) -> Node {
+    let n = Node { port, name: "", dialed: false, stage: .Greeting, socket: Socket.new(move fd), nonce: nonce.clone(), theirs: "", since_ms: now_ms, heard_ms: now_ms, waiting: [] }
+    wire.push(mut n.socket.output, "{\"t\":\"challenge\",\"nonce\":\"${nonce}\"}", [])
+    n
+}
+
+pub fn Node.close(move n: Node) needs { std.sys.Net } {
+    let Node { socket, .. } = move n
+    Socket.close(move socket)
+}
+
+/// The next step towards `Ready`. `false` means the other end is not of this fleet, or not the
+/// node that this address belonged to.
+pub fn Node.greet(mut n: Node, f: wire.Frame, m: Membership) -> bool {
+    let t = f.text("t") ?? ""
+    if n.dialed && t == "challenge" {
+        n.theirs = f.text("nonce") ?? ""
+        wire.push(mut n.socket.output, "{\"t\":\"join\",\"node\":\"${m.name}\",\"nonce\":\"${n.nonce}\",\"proof\":\"${m.sign("dialer", n.ends(m))}\"}", [])
+        return true
+    }
+    if n.dialed && t == "welcome" {
+        if !std.crypto.ct_eq(f.text("proof") ?? "", m.sign("listener", n.ends(m))) { return false }
+    } else if !n.dialed && t == "join" {
+        n.name = f.text("node") ?? ""
+        n.theirs = f.text("nonce") ?? ""
+        if !std.crypto.ct_eq(f.text("proof") ?? "", m.sign("dialer", n.ends(m))) { return false }
+        wire.push(mut n.socket.output, "{\"t\":\"welcome\",\"proof\":\"${m.sign("listener", n.ends(m))}\"}", [])
+    } else { return false }
+    n.stage = .Ready
+    true
+}
+
+priv fn Node.ends(n: Node, m: Membership) -> Ends {
+    if n.dialed { Ends { dialer: m.name.clone(), listener: n.name.clone(), dialer_nonce: n.nonce.clone(), listener_nonce: n.theirs.clone() } }
+    else { Ends { dialer: n.name.clone(), listener: m.name.clone(), dialer_nonce: n.theirs.clone(), listener_nonce: n.nonce.clone() } }
+}
+
+pub fn Node.is_stuck(n: Node, now_ms: u64) -> bool {
+    now_ms >= if n.stage is .Ready { n.heard_ms + MAX_NODE_SILENCE_MS } else { n.since_ms + MAX_GREETING_MS }
+}

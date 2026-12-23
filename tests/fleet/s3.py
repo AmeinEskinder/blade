@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""An S3 server in memory. It takes any bucket name and any signature. Usage: s3.py PORT
+
+POST /_control takes {"delay_ms": N, "fail": N, "down": BOOL}: how long every request takes, how
+many of the next ones get a 503, and whether connections close without an answer."""
+
+import hashlib, json, sys, time, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit, parse_qsl, quote, unquote
+
+STORE, UPLOADS, COUNTS = {}, {}, {}
+CONTROL = {"delay_ms": 0, "fail": 0, "down": False}
+LOCK, SEQ = threading.Lock(), [0]
+def etag(data): return '"%s"' % hashlib.md5(data).hexdigest()
+def err(code, msg): return "<Error><Code>%s</Code><Message>%s</Message></Error>" % (code, msg)
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "FakeS3/1"
+
+    def log_message(self, *a):
+        pass
+
+    def send(self, status, body=b"", extra=None):
+        if isinstance(body, str): body = body.encode()
+        self.send_response(status)
+        if status != 204:
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in (extra or {}).items(): self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+        else: self.end_headers()
+
+    def route(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n) if n else b""
+        if urlsplit(self.path).path == "/_control":
+            return self.control(body)
+        with LOCK:
+            down = CONTROL["down"]
+            delay, fail = CONTROL["delay_ms"], CONTROL["fail"] > 0
+            CONTROL["fail"] = max(0, CONTROL["fail"] - 1)
+            COUNTS[self.command] = COUNTS.get(self.command, 0) + 1
+        if down:
+            self.close_connection = True
+            try: self.connection.shutdown(2)
+            except OSError: pass
+            return
+        if delay: time.sleep(delay / 1000.0)
+        if fail: return self.send(503, "slow down")
+        parts = urlsplit(self.path)
+        q = dict(parse_qsl(parts.query, keep_blank_values=True))
+        segs = parts.path.lstrip("/").split("/", 1)
+        if len(segs) < 2 and "list-type" not in q:
+            return self.send(404, "no bucket")
+        key, c = unquote(segs[1]) if len(segs) > 1 else "", self.command
+        if c == "PUT": return self.put(key, q, body)
+        if c == "GET": return self.list(q) if "list-type" in q else self.get(key)
+        if c == "DELETE": return self.delete(key, q)
+        if c == "POST": return self.post(key, q)
+        return self.send(400, "no such method")
+
+    do_PUT = do_GET = do_DELETE = do_POST = route
+
+    def control(self, body):
+        if self.command == "GET":
+            with LOCK: r = {"requests": dict(COUNTS), "keys": sorted(STORE)}
+            return self.send(200, json.dumps(r))
+        try:
+            cmd = json.loads(body or b"{}")
+        except ValueError:
+            return self.send(400, "bad control")
+        with LOCK:
+            for k in ("delay_ms", "fail"):
+                if k in cmd: CONTROL[k] = int(cmd[k])
+            if "down" in cmd:
+                CONTROL["down"] = bool(cmd["down"])
+        self.send(200, "{}")
+
+    def put(self, key, q, body):
+        copy = self.headers.get("x-amz-copy-source")
+        if copy is not None:
+            src = unquote(copy).lstrip("/").split("/", 1)
+            with LOCK: data = STORE.get(src[1]) if len(src) > 1 else None
+            if data is None: return self.send(404, err("NoSuchKey", "missing"))
+            with LOCK: STORE[key] = data
+            return self.send(200, "<CopyObjectResult><ETag>%s</ETag></CopyObjectResult>" % etag(data))
+        if "uploadId" in q and "partNumber" in q:
+            with LOCK:
+                up = UPLOADS.get(q["uploadId"])
+                ok = up is not None and up[0] == key
+                if ok:
+                    up[1][int(q["partNumber"])] = bytes(body)
+            return self.send(200 if ok else 404, "" if ok else err("NoSuchUpload", "missing"),
+                             {"ETag": etag(body)} if ok else None)
+        new, match = self.headers.get("If-None-Match") == "*", self.headers.get("If-Match")
+        with LOCK:
+            current = STORE.get(key)
+            refused = (new and current is not None) or (match is not None and (current is None or match != etag(current)))
+            if not refused: STORE[key] = body
+        if refused: return self.send(412, err("PreconditionFailed", "the condition does not hold"))
+        self.send(200, "", {"ETag": etag(body)})
+
+    def get(self, key):
+        with LOCK: data = STORE.get(key)
+        if data is None: return self.send(404, err("NoSuchKey", "missing"))
+        self.send(200, data, {"ETag": etag(data)})
+
+    def delete(self, key, q):
+        with LOCK:
+            if "uploadId" in q:
+                UPLOADS.pop(q["uploadId"], None)
+            else:
+                STORE.pop(key, None)
+        self.send(204, "")
+
+    def list(self, q):
+        prefix = unquote(q.get("prefix", "")); start = unquote(q.get("start-after", q.get("continuation-token", "")))
+        urlenc = q.get("encoding-type") == "url"
+        try: maxn = min(int(q.get("max-keys", "1000")), 1000)
+        except ValueError: maxn = 1000
+        with LOCK:
+            names = sorted(k for k in STORE if k.startswith(prefix) and k > start)
+        more, names = len(names) > maxn, names[:maxn]
+        out = ['<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>',
+               "<IsTruncated>%s</IsTruncated>" % ("true" if more else "false")]
+        for k in names:
+            with LOCK:
+                size = len(STORE[k])
+            shown = quote(k, safe="-_.~/") if urlenc else k.replace("&", "&amp;").replace("<", "&lt;")
+            out.append("<Contents><Key>%s</Key><Size>%d</Size></Contents>" % (shown, size))
+        self.send(200, "".join(out) + "</ListBucketResult>")
+
+    def post(self, key, q):
+        if "uploads" in q:
+            with LOCK:
+                SEQ[0] += 1; uid = "upload-%d" % SEQ[0]; UPLOADS[uid] = (key, {})
+            return self.send(200, "<InitiateMultipartUploadResult><UploadId>%s</UploadId></InitiateMultipartUploadResult>" % uid)
+        if "uploadId" in q:
+            with LOCK:
+                up = UPLOADS.pop(q["uploadId"], None)
+            nums = sorted(up[1]) if up is not None and up[0] == key else []
+            if not nums or nums != list(range(1, len(nums) + 1)):
+                return self.send(400, err("InvalidPart", "parts"))
+            data = b"".join(up[1][n] for n in nums)
+            with LOCK:
+                STORE[key] = data
+            tag = '"%s-%d"' % (hashlib.md5(b"".join(hashlib.md5(up[1][n]).digest() for n in nums)).hexdigest(), len(nums))
+            return self.send(200, "<CompleteMultipartUploadResult><ETag>%s</ETag></CompleteMultipartUploadResult>" % tag)
+        return self.send(400, "no such post")
+
+server = ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H)
+server.daemon_threads = True
+server.serve_forever()

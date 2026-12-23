@@ -1,0 +1,209 @@
+/// The objects this node owns, and what it does for them, one job after another.
+namespace fleet
+
+pub enum Job {
+    /// Says at `port` where the object is, after taking it over if nobody has it.
+    Locate { port: u64 },
+    /// Makes this node's epoch the one that holds the database.
+    Adopt,
+    /// Uploads change `number`, which a cell has written.
+    Commit { epoch: u64, number: u64, alarm: Option<i64> },
+    /// Makes one of many small changes.
+    Merge,
+    DropHint { key: str },
+    /// Gives up what this node knows about the object. It takes the object over again when needed.
+    Forget,
+}
+
+/// A change file in the bucket.
+pub struct Piece {
+    from: u64
+    to: u64
+    /// Which size it counts as.
+    level: u64
+    /// Whether it is on this disk too.
+    kept: bool
+}
+
+/// An object that this node owns.
+pub struct Owned {
+    epoch: u64
+    /// Of the ownership record.
+    etag: str
+    /// The database, oldest change first. Each begins where the one before ends.
+    pieces: Vec<Piece>
+    hint: Option<Hint>
+}
+
+pub struct Jobs {
+    waiting: std.VecDeque<Job>
+    busy: bool
+    owned: Option<Owned>
+}
+
+/// Another node owns the object now.
+@derive(Copy)
+pub struct Lost {}
+
+// ---------------------------------------------------------------------------
+// Jobs
+// ---------------------------------------------------------------------------
+
+pub fn Fleet.enqueue(f: Fleet, o: ObjectId, move job: Job) {
+    let key = o.key()
+    let first = f.objects.with(|mut objects: Map<str, Jobs>| -> bool {
+        let jobs = objects.remove(key) ?? Jobs { waiting: std.VecDeque.new<Job>(), busy: false, owned: .None }
+        let first = !jobs.busy
+        jobs.waiting.push_back(move job)
+        jobs.busy = true
+        objects.insert(key.clone(), jobs)
+        first
+    })
+    if first { let _ = f.ready.try_send(o.clone()) }
+}
+
+/// Gives up the objects of a cell that has ended: it may have committed what it never sent.
+pub fn Fleet.forget_shard(f: Fleet, shard: u64) {
+    let keys = f.objects.with(|mut objects: Map<str, Jobs>| -> Vec<str> { objects.keys() })
+    for key in keys {
+        let slash = key.find("/") ?? 0
+        let o = ObjectId { cls: key[0..slash].clone(), id: key[slash + 1..key.len()].clone() }
+        if wire.partition_of(o.id) % f.cells == shard { f.enqueue(o, .Forget) }
+    }
+}
+
+pub fn Fleet.is_busy(f: Fleet) -> bool {
+    f.objects.with(|mut objects: Map<str, Jobs>| -> bool {
+        for jobs in objects.values_view() { if jobs.busy { return true } }
+        false
+    })
+}
+
+/// Does jobs for as long as the process runs.
+pub fn Fleet.work(f: Fleet) needs { FleetServices } {
+    loop {
+        let o = try { f.ready.recv()? } catch { _ => return }
+        let key = o.key()
+        let next = f.objects.with(|mut objects: Map<str, Jobs>| -> Option<(Job, Option<Owned>)> {
+            let jobs = objects.remove(key)?
+            let job = jobs.waiting.pop_front()
+            let owned = std.mem.replace(mut jobs.owned, .None)
+            objects.insert(key.clone(), jobs)
+            match job { .Some(job) => .Some((job, owned)), .None => .None }
+        })
+        let .Some((job, owned)) = next else { continue }
+        let after = f.do_job(o, move job, move owned)
+        let more = f.objects.with(|mut objects: Map<str, Jobs>| -> bool {
+            let jobs = objects.remove(key) ?? return false
+            let more = !jobs.waiting.is_empty()
+            jobs.owned = after
+            jobs.busy = more
+            if more || jobs.owned is .Some(_) { objects.insert(key.clone(), jobs) }
+            more
+        })
+        if more { let _ = f.ready.try_send(o) }
+    }
+}
+
+/// Does one job. Returns what the node has of the object afterwards.
+priv fn Fleet.do_job(f: Fleet, o: ObjectId, move job: Job, move owned: Option<Owned>) -> Option<Owned> needs { FleetServices } {
+    match job {
+        .Locate { port } => match owned {
+            .Some(mine) => {
+                f.say_here(o, port, mine)
+                .Some(mine)
+            },
+            .None => f.locate(o, port),
+        },
+        .Adopt | .Merge => match owned { .Some(mine) => f.keep_trying(o, mine, job), .None => .None },
+        .Commit { epoch, .. } => match owned {
+            .Some(mine) => if mine.epoch == epoch { f.keep_trying(o, mine, job) } else { .Some(mine) },
+            .None => {
+                f.say_lost(o, epoch)
+                .None
+            },
+        },
+        .DropHint { key } => {
+            // Whoever finds it next will try again.
+            let _ = try f.bucket.delete(key)
+            owned
+        },
+        .Forget => {
+            if owned is .Some(mine) { f.remove_files(o, mine) }
+            .None
+        },
+    }
+}
+
+/// Does a job that changes the object in the bucket.
+priv fn Fleet.attempt(f: Fleet, o: ObjectId, mine: Owned, job: Job) -> Owned needs { FleetServices } fails { Lost, BadChanges, bucket.Unavailable, std.sys.IoError } {
+    match job {
+        .Adopt => f.adopt(o, mine)?,
+        .Merge => f.merge(o, mine)?,
+        .Commit { number, alarm, .. } => f.commit(o, mine, number, alarm)?,
+        _ => mine.clone(),
+    }
+}
+
+/// How a try went.
+priv enum Tried { Done { after: Owned }, Again, GivenUp { why: str } }
+
+/// Does `job` until the bucket has answered. What cannot be done at all costs the node the object:
+/// whoever takes it over starts from what the bucket has.
+priv fn Fleet.keep_trying(f: Fleet, o: ObjectId, mine: Owned, job: Job) -> Option<Owned> needs { FleetServices } {
+    loop {
+        let tried = try { Tried.Done { after: f.attempt(o, mine, job)? } } catch {
+            bucket.Unavailable { .. } => Tried.Again,
+            Lost { .. } => Tried.GivenUp { why: "another node has it now" },
+            BadChanges { why } => Tried.GivenUp { why },
+            std.sys.IoError { path, .. } => Tried.GivenUp { why: "I/O error ${path}" },
+        }
+        match tried {
+            .Done { after } => return .Some(after),
+            .Again => {
+                f.check_lease()
+                pause(RETRY_MS)
+            },
+            .GivenUp { why } => {
+                std.sys.Stdio.eprintln("[blade] gave up ${o.key()}: ${why}")
+                f.say_lost(o, mine.epoch)
+                f.remove_files(o, mine)
+                return .None
+            },
+        }
+    }
+}
+
+priv fn Fleet.say_lost(f: Fleet, o: ObjectId, epoch: u64) needs { std.sys.Net } {
+    f.send("{\"t\":\"lost\",${o.fields()},\"epoch\":${epoch}}")
+}
+
+priv fn Fleet.say_here(f: Fleet, o: ObjectId, port: u64, mine: Owned) needs { std.sys.Net } {
+    f.send("{\"t\":\"here\",\"port\":${port},${o.fields()},\"epoch\":${mine.epoch},\"last\":${mine.last()}}")
+}
+
+/// Finds the object's owner, or becomes it, and says so at `port`.
+priv fn Fleet.locate(f: Fleet, o: ObjectId, port: u64) -> Option<Owned> needs { FleetServices } {
+    let found: Result<Whereabouts, str> = try { Result.Ok(f.find_owner(o)?) } catch {
+        bucket.Unavailable { why } => Result.Err(why),
+        BadChanges { why } => Result.Err(why),
+        std.sys.IoError { path, .. } => Result.Err("I/O error ${path}"),
+    }
+    match found {
+        .Ok(.Here { mine, base }) => {
+            // Before the cell hears of the object, so that it comes before what the cell commits.
+            if base != mine.epoch { f.enqueue(o, .Adopt) }
+            f.say_here(o, port, mine)
+            .Some(mine)
+        },
+        .Ok(.There { node, address }) => {
+            f.send("{\"t\":\"there\",\"port\":${port},${o.fields()},\"node\":\"${node}\",\"address\":${std.json.encode<str>(address)}}")
+            .None
+        },
+        .Err(why) => {
+            std.sys.Stdio.eprintln("[blade] cannot find ${o.key()}: ${why}")
+            f.send("{\"t\":\"nowhere\",\"port\":${port},${o.fields()}}")
+            .None
+        },
+    }
+}

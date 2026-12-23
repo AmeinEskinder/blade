@@ -3,3 +3,4 @@ bin/
 .blood/
 .blade/
 pkg/cell/js.blood
+__pycache__/

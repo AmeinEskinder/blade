@@ -1,0 +1,146 @@
+/// The `blade fleet` process. It has the bucket's credentials, which no process with a program has.
+///
+/// One thread reads the link, one keeps the lease, one looks for alarms that are due, and the others
+/// do the jobs of objects. The jobs of one object never run at the same time.
+namespace fleet
+
+priv const WORKERS: u64 = 32
+priv const LINK_READ_BYTES: u64 = 1_048_576
+/// How long a stop waits for uploads that have begun.
+priv const MAX_FINISHING_MS: u64 = 10_000
+
+/// What the threads share.
+pub struct Fleet {
+    link: std.os.Fd
+    /// Held while a frame goes out.
+    sending: std.sync.Mutex<()>
+    bucket: bucket.Bucket
+    data: str
+    cells: u64
+    /// This node's name. Every start makes a new one.
+    node: str
+    address: str
+    lease: std.sync.Mutex<Held>
+    objects: std.sync.Mutex<Map<str, Jobs>>
+    /// Objects that have a job and are not at one.
+    ready: std.sync.Channel<ObjectId>
+    /// The hint behind each question whether an alarm is due, by its number.
+    asked: std.sync.Mutex<Map<u64, Asked>>
+}
+
+/// Every layer that the threads need.
+bundle FleetServices = {
+    http.Tls, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio
+}
+
+pub fn mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+pub fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+pub fn pause(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms.to_i64() * 1_000_000 }) }
+
+/// A failure means `front` is gone, which ends `Fleet.read_link`.
+priv fn send_frame(link: std.os.Fd, head: str) needs { std.sys.Net } { let _ = try std.sys.Net.send(link, wire.encode(head, [])) }
+
+pub fn Fleet.send(f: Fleet, head: str) needs { std.sys.Net } { f.sending.with(|mut _held: ()| { send_frame(f.link, head) }) }
+
+/// Reads until the link closes, which ends the process.
+priv fn Fleet.read_link(f: Fleet, mut input: std.bytes.Bytes) needs { FleetServices } {
+    loop {
+        loop {
+            let frame = try { wire.next(mut input)? } catch { _ => return f.stop() }
+            let .Some(got) = frame else { break }
+            f.receive(got)
+        }
+        if (std.sys.Net.recv_upto(f.link, mut input, LINK_READ_BYTES) ?? 0) == 0 { return f.stop() }
+    }
+}
+
+priv fn Fleet.receive(f: Fleet, frame: wire.Frame) needs { FleetServices } {
+    let t = frame.text("t") ?? ""
+    if t == "ping" {
+        // Every second: often enough to notice that the lease is gone before anyone may take over.
+        f.check_lease()
+        f.send("{\"t\":\"pong\"}")
+    } else if t == "locate" {
+        let port = frame.number("port") ?? 0
+        match ObjectId.of_frame(frame) {
+            .Some(o) => f.enqueue(o, .Locate(port)),
+            .None => f.send("{\"t\":\"nowhere\",\"port\":${port},\"cls\":${std.json.encode<str>(frame.text("cls") ?? "")},\"obj\":${std.json.encode<str>(frame.text("obj") ?? "")}}"),
+        }
+    } else if t == "commit" {
+        let .Some(o) = ObjectId.of_frame(frame) else { return }
+        let alarm: Option<i64> = match frame.head.get_view("alarm") { .Some(v) => v.as_i64(), .None => .None }
+        f.enqueue(o, .Commit { epoch: frame.number("epoch") ?? 0, number: frame.number("number") ?? 0, alarm })
+    } else if t == "lost" {
+        if ObjectId.of_frame(frame) is .Some(o) { f.enqueue(o, .Forget) }
+    } else if t == "forget" {
+        f.forget_shard(frame.number("shard") ?? 0)
+    } else if t == "res" {
+        f.answered(frame)
+    }
+}
+
+/// Ends the process once what has begun is done. Without its lease the node is gone, and others
+/// may take its objects over at once.
+priv fn Fleet.stop(f: Fleet) needs { FleetServices } {
+    let end = mono_ms() + MAX_FINISHING_MS
+    while mono_ms() < end && f.is_busy() { pause(20) }
+    let _ = try f.bucket.delete(lease_key(f.node))
+    std.sys.Process.exit(0)
+}
+
+/// Reads the first frame that has something to say.
+priv fn first_frame(link: std.os.Fd, mut input: std.bytes.Bytes) -> Option<wire.Frame> needs { std.sys.Net } {
+    loop {
+        if (try { wire.next(mut input)? } catch { _ => return .None }) is .Some(f) { return .Some(f) }
+        if (std.sys.Net.recv_upto(link, mut input, LINK_READ_BYTES) ?? 0) == 0 { return .None }
+    }
+}
+
+priv fn Fleet.run_thread(f: Fleet, me: u64, read_already: std.bytes.Bytes) needs { http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    provide { http.tls.Live } {
+        if me == 0 {
+            let input = read_already.clone()
+            f.read_link(mut input)
+        } else if me == 1 { f.keep_lease() } else if me == 2 { f.watch_alarms() } else { f.work() }
+    }
+}
+
+/// Runs the process, over the socket `front` made for it. The local copies of objects go to `data`,
+/// which holds nothing that the bucket does not have.
+pub fn run(link_path: str, data: str, cells: u64) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } fails { std.sys.IoError } {
+    let link = std.sys.Unix.connect(link_path)?
+    send_frame(link, "{\"t\":\"hello\",\"role\":\"fleet\"}")
+    let input = std.bytes.Bytes.new()
+    let joined = try {
+        let start = first_frame(link, mut input) ?? fail CannotJoin { why: "the front process is gone" }
+        provide { http.DnsLookup, http.tls.Live } { join(start, data)? }
+    }
+    let member = match move joined {
+        .Ok(m) => m,
+        .Err(CannotJoin { why }) => {
+            send_frame(link, "{\"t\":\"failed\",\"message\":${std.json.encode<str>(why)}}")
+            std.sys.Net.close_quiet(move link)
+            return 1
+        },
+    }
+    send_frame(link, "{\"t\":\"ready\",\"node\":\"${member.node}\",\"secret\":\"${member.secret}\"}")
+    let Member { bucket, node, address, lease, lock, .. } = move member
+    let f = Fleet {
+        link: move link, sending: std.sync.Mutex.new<()>(()), bucket, data: data.clone(), cells, node, address,
+        lease: std.sync.Mutex.new<Held>(lease), objects: std.sync.Mutex.new<Map<str, Jobs>>(Map.new<str, Jobs>()),
+        ready: std.sync.Channel.unbounded<ObjectId>(), asked: std.sync.Mutex.new<Map<u64, Asked>>(Map.new<u64, Asked>()),
+    }
+    provide { http.DnsLookup } {
+        let _ = std.tasks.run_workers<()>(WORKERS + 3, |me: u64| { f.run_thread(me, input) })
+    }
+    // Only for the compiler: `stop` has ended the process.
+    let Fleet { link, sending, lease, objects, ready, asked, .. } = move f
+    std.sys.Net.close_quiet(move link)
+    std.sync.Mutex.into_inner(move sending)
+    let _ = std.sync.Mutex.into_inner(move lease)
+    let _ = std.sync.Mutex.into_inner(move objects)
+    let _ = std.sync.Mutex.into_inner(move asked)
+    ready.release()
+    std.sys.Fs.close(move lock)?
+    0
+}

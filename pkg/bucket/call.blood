@@ -1,0 +1,151 @@
+/// One call to S3: signed, and made again when that is safe and may help.
+namespace bucket
+
+bundle BucketServices = { http.Tls, http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+
+priv const TRIES: u64 = 4
+/// The pause before the second try. Each further one is twice as long.
+priv const FIRST_PAUSE_MS: u64 = 100
+/// The longest answer that is taken whole.
+priv const MAX_REPLY_BYTES: u64 = MAX_OBJECT_BYTES
+
+pub struct Call {
+    method: http.Method
+    /// With the prefix. Empty for the bucket itself.
+    key: str
+    query: Vec<(str, str)>
+    /// Besides those that every call has. Their names are in lower case.
+    headers: Vec<(str, str)>
+    body: Vec<u8>
+    /// It must not be made again when it may have been carried out: a conditional write would then
+    /// be refused because of itself.
+    once: bool
+}
+
+pub struct Reply { status: u16, etag: str, body: Vec<u8> }
+
+/// Why there is no reply, and whether the call may have reached the server.
+priv struct Failure { why: str, sent: bool }
+
+priv fn failure_of(e: http.ClientError) -> Failure {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Dns { host, .. } => Failure { why: "no address for ${host}", sent: false },
+            .Connect { .. } => Failure { why: "the connection was refused", sent: false },
+            .Tls { .. } => Failure { why: "the certificate or the TLS handshake failed", sent: false },
+            .Timeout { phase } => Failure { why: "it took too long", sent: !(phase is .Connect) },
+            _ => Failure { why: "the connection broke", sent: true },
+        },
+        .Response { .. } => Failure { why: "the answer is malformed", sent: true },
+    }
+}
+
+/// Fails unless it worked. S3 can also report an error after it has said 200.
+pub fn Reply.expect_ok(r: Reply) fails { Unavailable } {
+    let error = error_of(r.body)
+    if r.status >= 200 && r.status < 300 && error is .None { return }
+    fail Unavailable { why: "S3 said ${r.status} ${error ?? ""}" }
+}
+
+/// Whether the server is only busy. It has done nothing in the first two cases.
+priv fn is_passing(status: u16, once: bool) -> bool {
+    status == 429 || status == 503 || (!once && (status == 500 || status == 502 || status == 504))
+}
+
+priv fn pause(tries: u64) needs { std.sys.Clock, std.sys.Random } {
+    let most = FIRST_PAUSE_MS << tries
+    // Nodes that failed together should not come back together.
+    let random = match (try std.sys.Random.bytes(1)) { .Ok(bytes) => bytes[0].to_u64(), .Err(_) => 255 }
+    std.sys.Clock.sleep(std.time.Duration { ns: (most * (128 + random / 2) / 256 * 1_000_000).to_i64() })
+}
+
+/// Makes the call and takes the whole reply.
+pub fn Bucket.call(b: Bucket, c: Call) -> Reply needs { BucketServices } fails { Unavailable } {
+    for tries in 0..TRIES {
+        let last = tries + 1 == TRIES
+        match (try b.call_once(c)) {
+            .Ok(reply) => if last || !is_passing(reply.status, c.once) { return reply },
+            .Err(Failure { why, sent }) => if last || (sent && c.once) { fail Unavailable { why } },
+        }
+        pause(tries)
+    }
+    fail Unavailable { why: "S3 is busy" }
+}
+
+/// Makes the call and writes the object it gives to `file`. `false`: there is no such object.
+pub fn Bucket.download(b: Bucket, c: Call, file: std.os.Fd) -> bool needs { BucketServices, std.sys.Fs } fails { Unavailable, std.sys.IoError } {
+    for tries in 0..TRIES {
+        let last = tries + 1 == TRIES
+        std.sys.Fs.truncate(file, 0)?
+        let got: Result<u16, str> = try { Result.Ok(b.download_once(c, file)?) } catch {
+            Failure { why, .. } => Result.Err(why),
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        match got {
+            .Ok(status) => {
+                if status == 200 { return true }
+                if status == 404 { return false }
+                if last || !is_passing(status, false) { fail Unavailable { why: "S3 said ${status}" } }
+            },
+            .Err(why) => if last { fail Unavailable { why } },
+        }
+        pause(tries)
+    }
+    fail Unavailable { why: "S3 is busy" }
+}
+
+priv fn Bucket.call_once(b: Bucket, c: Call) -> Reply needs { http.Tls, http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    let s = b.open(c)?
+    defer s.close()
+    let body = std.bytes.Bytes.new()
+    while (try { s.next_chunk()? } catch { e => fail failure_of(e) }) is .Some(chunk) {
+        if body.len() + chunk.len() > MAX_REPLY_BYTES { fail Failure { why: "the answer is too large", sent: true } }
+        body.push_bytes(chunk)
+    }
+    Reply { status: s.status(), etag: s.header("etag") ?? "", body: body.into_vec() }
+}
+
+priv fn Bucket.download_once(b: Bucket, c: Call, file: std.os.Fd) -> u16 needs { http.Tls, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Failure, std.sys.IoError } {
+    let s = b.open(c)?
+    defer s.close()
+    if s.status() != 200 { return s.status() }
+    let at: u64 = 0
+    while (try { s.next_chunk()? } catch { e => fail failure_of(e) }) is .Some(chunk) {
+        let _ = std.sys.Fs.write_at(file, at, chunk)?
+        at += chunk.len()
+    }
+    if s.header("content-length") is .Some(length) && length != "${at}" { fail Failure { why: "the object was cut off", sent: true } }
+    200
+}
+
+/// Sends the call and returns once the reply has begun.
+priv fn Bucket.open(b: Bucket, c: Call) -> http.HttpStream from {} needs { http.Tls, http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    let (url, headers) = b.sign(c, std.sys.Clock.wall())
+    let r = http.ClientRequest.new(c.method, url).with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 10_000, total_ms: 0, idle_ms: 15_000 }).with_bytes_body(c.body.clone())
+    for (name, value) in headers { r = try { r.with_header(name, value)? } catch { _ => fail Failure { why: "a header is invalid", sent: false } } }
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, ..http.StreamConfig.default() }
+    try { http.HttpStream.open(r, config)? } catch { e => fail failure_of(e) }
+}
+
+/// The URL of the call and its headers, with the signature. `host` is signed too, but the HTTP
+/// client writes it itself.
+priv fn Bucket.sign(b: Bucket, c: Call, now: std.time.Timestamp) -> (str, Vec<(str, str)>) {
+    let (time, day) = amz_dates(now)
+    let hash = sha256_hex(c.body)
+    let headers: Vec<(str, str)> = c.headers.clone()
+    headers.push(("x-amz-date", time.clone()))
+    if b.token is .Some(token) { headers.push(("x-amz-security-token", token.clone())) }
+    headers.push(("x-amz-content-sha256", hash.clone()))
+    let scheme_end = (b.endpoint.find("://") ?? 0) + 3
+    let signed: Vec<(str, str)> = headers.clone()
+    signed.push(("host", b.endpoint[scheme_end..b.endpoint.len()].clone()))
+    signed.sort()
+    let names = std.text.join([h.0.clone() for h in signed], ";")
+    let path = if c.key.is_empty() { "/${b.name}" } else { "/${b.name}/${encode_path(c.key)}" }
+    let query = query_string(c.query)
+    let scope_text = cred_scope(day, b.zone, "s3")
+    let text = canonical_request(http.method_name(c.method), path, query, signed, names, hash)
+    let signature = signature_hex(derive_key(b.secret, day, b.zone, "s3"), string_to_sign(time, scope_text, text))
+    headers.push(("authorization", authorization(b.access_key, scope_text, names, signature)))
+    (if query.is_empty() { "${b.endpoint}${path}" } else { "${b.endpoint}${path}?${query}" }, headers)
+}

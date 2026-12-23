@@ -4,24 +4,37 @@ namespace front
 
 /// Address space of a cell: twice what as many quiet objects as it may hold take.
 priv const CELL_MEMORY_BYTES: u64 = 2_147_483_648
-/// Mostly addresses that its threads reserve and never use. What bounds its memory is the number of
-/// requests it takes on.
-priv const EGRESS_MEMORY_BYTES: u64 = 8_589_934_592
-/// Bytes to read from a process at a time.
-priv const LINK_READ_BYTES: u64 = 1_048_576
-
+/// For a process with a network. Mostly addresses that its threads reserve and never use. What bounds
+/// its memory is the number of requests it takes on.
+priv const NETWORK_MEMORY_BYTES: u64 = 8_589_934_592
 /// Silence after which a process is stuck: longer than one turn and what it may overrun.
 priv const MAX_SILENCE_MS: u64 = 3000
-/// Loading and compiling the app.
-priv const MAX_START_MS: u64 = 10_000
+/// Loading and compiling the app, or making sure of the bucket.
+priv const MAX_START_MS: u64 = 30_000
 
 pub struct Options {
     app: str
     data: str
+    /// The IPv4 address and the port to serve HTTP on.
+    address: std.sys.Ipv4Addr
     port: u16
     cells: u64
     /// Hosts that programs may fetch from.
     allowed: Vec<str>
+    bucket: Option<BucketOptions>
+}
+
+/// Where the nodes of a fleet keep their objects.
+pub struct BucketOptions {
+    /// `s3://name` or `s3://name/prefix`.
+    url: str
+    endpoint: str
+    zone: str
+    access_key: str
+    secret: str
+    token: Option<str>
+    /// Where other nodes reach this one.
+    advertise: std.sys.SocketAddr
 }
 
 /// One child process and the socket to it.
@@ -30,20 +43,15 @@ pub linear struct Process {
     port: u64
     child: std.sys.IoChild
     /// The listener it will connect to; from then on the connection.
-    fd: std.os.Fd
+    socket: Socket
     connected: bool
     ready: bool
     /// Where the listener's socket file is, until it has served.
     socket_dir: str
-    input: std.bytes.Bytes
-    output: std.bytes.Bytes
     started_ms: u64
     /// When it last showed that it is alive.
     heard_ms: u64
 }
-
-/// What came out of reading from a process.
-priv enum LinkRead { Frames { frames: Vec<wire.Frame> }, Broken }
 
 /// The jail: no other processes in sight, no capabilities, no files but the system's libraries and
 /// those in `binds`. PsychoScript already denies programs all of it; this is what remains if
@@ -60,18 +68,30 @@ priv fn jail(own: str, socket: str, memory: u64, move binds: Vec<str>, move args
 
 priv fn cell_command(o: Options, own: str, socket: str, shard: u64) -> std.sys.Command {
     jail(own, socket, CELL_MEMORY_BYTES, ["--ro-bind", o.app.clone(), "/app", "--bind", o.data.clone(), "/data"],
-        ["cell", "/link", "/app", "/data", "${shard}", "${o.cells}"])
+        ["cell", "/link", "/app", "/data", "${shard}", "${o.cells}", if o.bucket is .Some(_) { "replicated" } else { "local" }])
 }
 
-/// The one process with a network, and with what name resolution and certificates need.
-priv fn egress_command(o: Options, own: str, socket: str) -> std.sys.Command {
+/// The network, with what name resolution and certificates need.
+priv fn network() -> Vec<str> {
     let binds: Vec<str> = ["--share-net"]
     for path in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/ssl", "/etc/ca-certificates", "/etc/pki"] {
         binds.append_move(["--ro-bind-try", path.clone(), path.clone()])
     }
+    binds
+}
+
+/// The only process with both a network and something a program chose. It gets no data.
+priv fn egress_command(o: Options, own: str, socket: str) -> std.sys.Command {
     let args: Vec<str> = ["egress", "/link"]
     args.append_move(o.allowed.clone())
-    jail(own, socket, EGRESS_MEMORY_BYTES, move binds, move args)
+    jail(own, socket, NETWORK_MEMORY_BYTES, network(), move args)
+}
+
+/// Has the data and the network, but no program and nothing of the app.
+priv fn fleet_command(o: Options, own: str, socket: str) -> std.sys.Command {
+    let binds = network()
+    binds.append_move(["--bind", o.data.clone(), "/data"])
+    jail(own, socket, NETWORK_MEMORY_BYTES, move binds, ["fleet", "/link", "/data", "${o.cells}"])
 }
 
 /// Fails with what is missing on this machine.
@@ -81,13 +101,15 @@ priv fn check_tools() needs { std.sys.Fs } fails { StartError } {
     }
 }
 
-/// Starts the process for `port`: that shard's cell, or after the last one the egress process.
+/// Starts the process for `port`: that shard's cell, or after the last one the egress or the fleet process.
 pub fn Process.start(o: Options, port: u64, now_ms: u64) -> Process needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Unix } fails { StartError } {
     let own = try { std.sys.Process.self_path()? } catch { _ => fail StartError { message: "Cannot find the blade binary" } }
     let socket_dir = make_socket_dir()?
     let socket = "${socket_dir}/link"
     let fd = try { std.sys.Unix.listen(socket, 1)? } catch { _ => fail StartError { message: "Cannot listen on ${socket}" } }
-    let command = if port < o.cells { cell_command(o, own, socket, port) } else { egress_command(o, own, socket) }
+    let command = if port < o.cells { cell_command(o, own, socket, port) }
+        else if port == egress_port(o.cells) { egress_command(o, own, socket) }
+        else { fleet_command(o, own, socket) }
     // `detached` gives the jail a session of its own, so it has no terminal to type into and one
     // kill of its process group reaches every process in it.
     let options = std.sys.SpawnOptions {
@@ -95,8 +117,8 @@ pub fn Process.start(o: Options, port: u64, now_ms: u64) -> Process needs { std.
     }
     match move (try std.sys.spawn_io(command, options)) {
         .Ok(child) => Process {
-            port, child: move child, fd: move fd, connected: false, ready: false, socket_dir, input: std.bytes.Bytes.new(),
-            output: std.bytes.Bytes.new(), started_ms: now_ms, heard_ms: now_ms,
+            port, child: move child, socket: Socket.new(move fd), connected: false, ready: false, socket_dir,
+            started_ms: now_ms, heard_ms: now_ms,
         },
         .Err(_) => {
             std.sys.Net.close_quiet(move fd)
@@ -118,43 +140,20 @@ priv fn make_socket_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random
 
 /// Kills the process and everything in its jail.
 pub fn Process.kill(move p: Process) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
-    let Process { child, fd, connected, socket_dir, .. } = move p
+    let Process { child, socket, connected, socket_dir, .. } = move p
     std.sys.IoChild.abort(move child)
-    std.sys.Net.close_quiet(move fd)
+    Socket.close(move socket)
     // Nothing depends on the directory being gone.
     if !connected { let _ = try std.sys.Fs.remove_tree(socket_dir) }
 }
 
 /// Takes the connection the listener was for, and swaps it in.
 pub fn Process.connect(mut p: Process) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
-    let link = std.sys.Unix.accept(p.fd)?
-    std.sys.Net.close_quiet(move std.mem.replace(mut p.fd, move link))
+    let link = std.sys.Unix.accept(p.socket.fd)?
+    std.sys.Net.close_quiet(move std.mem.replace(mut p.socket.fd, move link))
     p.connected = true
     std.sys.Fs.remove_tree(p.socket_dir)?
-    std.sys.Net.set_nonblocking(p.fd, true)?
-}
-
-/// Reads what the process sent. `Broken` means it is gone, or not one of ours any more.
-pub fn Process.read(mut p: Process, now_ms: u64) -> LinkRead needs { std.sys.Net } {
-    let got = try std.sys.Net.recv_upto(p.fd, mut p.input, LINK_READ_BYTES)
-    match got {
-        .Ok(n) => if n == 0 { return .Broken },
-        .Err(e) => return if e.kind is .WouldBlock { .Frames { frames: [] } } else { .Broken },
-    }
-    p.heard_ms = now_ms
-    let frames: Vec<wire.Frame> = []
-    let parsed = try { while wire.next(mut p.input)? is .Some(f) { frames.push(move f) } }
-    if parsed.is_err() { .Broken } else { .Frames { frames } }
-}
-
-/// Sends what the socket will take. A failure shows up as the end of the next read.
-pub fn Process.flush(mut p: Process) needs { std.sys.Net } {
-    if !p.connected { return }
-    while !p.output.is_empty() {
-        let n = std.sys.Net.send_from(p.fd, p.output, 0) ?? 0
-        if n == 0 { return }
-        p.output.consume(n)
-    }
+    std.sys.Net.set_nonblocking(p.socket.fd, true)?
 }
 
 /// Whether the process has been silent for too long, or ended before it ever spoke.

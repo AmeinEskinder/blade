@@ -2,9 +2,11 @@
 namespace blade
 
 priv const DEFAULT_CELLS: u64 = 4
+priv const DEFAULT_NODE_PORT: u16 = 8788
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: blade serve APP_DIR [--port N] [--data DIR] [--cells N] [--allow-fetch HOST]...")
+    std.sys.Stdio.eprintln("usage: blade serve APP_DIR [--port N] [--host ADDR] [--data DIR] [--cells N] [--allow-fetch HOST]...")
+    std.sys.Stdio.eprintln("                   [--bucket s3://NAME --endpoint URL [--region NAME] [--advertise ADDR:PORT]]")
     2
 }
 
@@ -13,33 +15,48 @@ priv fn number(text: str, least: u64, most: u64) -> Option<u64> {
     if n < least || n > most { .None } else { .Some(n) }
 }
 
-/// The options of `blade serve`, or `None` when they make no sense.
-priv fn parse_options(args: [str]) -> Option<front.Options> {
+/// The options of `blade serve`, or `None` when they make no sense. The bucket's credentials are in
+/// the environment, under the names every S3 tool uses.
+priv fn parse_options(args: [str]) -> Option<front.Options> needs { std.sys.Env } {
     if args.len() < 2 || args.len() % 2 != 0 { return .None }
     let o = front.Options {
-        app: args[1].clone(), data: std.path.join(args[1], ".blade"), port: 8787,
-        cells: DEFAULT_CELLS, allowed: [],
+        app: args[1].clone(), data: std.path.join(args[1], ".blade"), address: std.sys.Ipv4Addr.LOCALHOST, port: 8787,
+        cells: DEFAULT_CELLS, allowed: [], bucket: .None,
+    }
+    let b = front.BucketOptions {
+        url: "", endpoint: "", zone: std.sys.Env.var("AWS_REGION") ?? "auto", access_key: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "",
+        secret: std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? "", token: std.sys.Env.var("AWS_SESSION_TOKEN"), advertise: std.sys.SocketAddr.localhost(DEFAULT_NODE_PORT),
     }
     let i: u64 = 2
     while i < args.len() {
         let value = args[i + 1]
         if args[i] == "--port" { o.port = (number(value, 0, 65535) ?? return .None).to_u16() }
+        else if args[i] == "--host" { o.address = std.sys.Ipv4Addr.parse(value) ?? return .None }
         else if args[i] == "--data" { o.data = value.clone() }
         else if args[i] == "--cells" { o.cells = number(value, 1, wire.PARTITIONS) ?? return .None }
         else if args[i] == "--allow-fetch" { o.allowed.push(value.clone()) }
+        else if args[i] == "--bucket" { b.url = value.clone() }
+        else if args[i] == "--endpoint" { b.endpoint = value.clone() }
+        else if args[i] == "--region" { b.zone = value.clone() }
+        else if args[i] == "--advertise" { b.advertise = std.sys.SocketAddr.parse(value) ?? return .None }
         else { return .None }
         i += 2
     }
+    if b.url.is_empty() != b.endpoint.is_empty() { return .None }
+    if !b.url.is_empty() { o.bucket = .Some(b) }
     .Some(o)
 }
 
 priv fn run(args: Vec<str>) -> u8 needs { front.FrontServices, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { front.StartError, std.sys.IoError } {
-    if args.len() == 6 && args[0] == "cell" {
-        return cell.run(args[1], args[2], args[3], std.num.parse_u64(args[4]) ?? 0, std.num.parse_u64(args[5]) ?? 1)?
+    if args.len() == 7 && args[0] == "cell" {
+        return cell.run(args[1], args[2], args[3], std.num.parse_u64(args[4]) ?? 0, std.num.parse_u64(args[5]) ?? 1, args[6] == "replicated")?
     }
+    if args.len() == 4 && args[0] == "fleet" { return fleet.run(args[1], args[2], std.num.parse_u64(args[3]) ?? 1)? }
     if args.len() > 2 && args[0] == "egress" { return egress.run(args[1], args[2..args.len()].to_vec())? }
     if args.is_empty() || args[0] != "serve" { return usage() }
     let .Some(o) = parse_options(args) else { return usage() }
+    // A directory of its own: the copies there are deleted at every start.
+    if o.bucket is .Some(_) { o.data = std.path.join(o.data, "replicas") }
     std.sys.Fs.make_dir_all(o.data)?
     front.serve(move front.Options { app: std.sys.Fs.resolve(o.app)?, data: std.sys.Fs.resolve(o.data)?, ..o })?
     0

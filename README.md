@@ -17,15 +17,20 @@ Linux x86-64 with Blood 0.0.19, clang, git, `bwrap` (bubblewrap) and `prlimit` (
 ./scripts/build.sh
 ./bin/blade serve examples/counter       # http://127.0.0.1:8787
 curl localhost:8787/increment
-./tests/e2e.sh                           # about two minutes; also needs curl, jq and python3
+./tests/e2e.sh                           # about three minutes; also needs curl, jq and python3
 ```
 
 | Option | Default | |
 |---|---|---|
-| `--port N` | 8787 | On 127.0.0.1 |
+| `--port N` | 8787 | |
+| `--host ADDR` | 127.0.0.1 | The IPv4 address to serve on |
 | `--data DIR` | `APP/.blade` | |
 | `--cells N` | 4 | Processes that run the app, 1 to 16. May change between runs |
 | `--allow-fetch HOST` | none | A host that programs may `fetch`, or `*.example.com`, or `*` for all public ones. Repeatable |
+| `--bucket s3://NAME[/PREFIX]` | none | Keep all data in this bucket, and share it with every other node that uses it |
+| `--endpoint URL` | | Of the S3 server. Needed with `--bucket` |
+| `--region NAME` | `AWS_REGION`, or `auto` | |
+| `--advertise ADDR:PORT` | 127.0.0.1:8788 | Where the other nodes reach this one |
 
 An app is a directory with JavaScript or TypeScript modules and a `wrangler.json`, which is plain JSON without comments:
 
@@ -42,6 +47,34 @@ An app is a directory with JavaScript or TypeScript modules and a `wrangler.json
 }
 ```
 
+## More than one machine
+
+Start BLADE on each machine with the same app and the same bucket, on an S3 server that supports conditional writes (tested with RustFS):
+
+```sh
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
+./bin/blade serve app --host 0.0.0.0 --bucket s3://my-app --endpoint https://ACCOUNT.r2.cloudflarestorage.com \
+  --advertise 10.0.0.1:8788
+```
+
+Any node answers any request. It works as [Cello](https://github.com/ryuzcorp/cello) does with a bucket:
+
+- **One owner:** every object runs on one node, and the others pass its requests on. Nodes find each other through the
+  bucket; there is no other server.
+- **Nothing is said before it is safe:** an object's changes go to the bucket as [LTX](https://github.com/superfly/ltx)
+  files. An answer, a call or a WebSocket message that depends on a write leaves once the bucket has it. A write
+  therefore takes as long as two requests to the bucket. One that only reads does not wait.
+- **A node that dies** loses nothing it confirmed. The others take over its objects as they are needed, after about ten
+  seconds; after a clean stop at once. Alarms that were due run then.
+- **A node that cannot reach the bucket** for 5 to 8 seconds stops, so run it under something that starts it again.
+
+Use a private network for `--advertise`. Nodes prove to each other that they know a secret from the bucket, but what
+they send is not encrypted.
+
+What Cello has and this has not: confirming a write once other nodes have it, which is faster than a bucket; moving
+objects to spread the load; loading a large database page by page (here it is downloaded whole, on the first request
+after a move); and deploying the app through the bucket.
+
 ## How it works
 
 - **Front process:** serves HTTP and WebSockets, routes, and kills any other process that is silent for 3 seconds. Runs
@@ -49,6 +82,7 @@ An app is a directory with JavaScript or TypeScript modules and a `wrangler.json
 - **Cell processes:** each in a `bwrap` jail with no network, no capabilities, 2 GB of address space, and no files but
   the app, its data and `/usr`. A cell holds one VM for the worker and one per object, and owns its share of the objects.
 - **Egress process:** outbound `fetch`, only if a host is allowed. It can't see the app or its data.
+- **Fleet process:** only with a bucket. It has the credentials, and sees neither the app nor any program.
 - **Storage:** one SQLite file per object. What an event writes until its next `await` is one transaction, committed
   before any answer or call leaves. An event stopped by a limit leaves nothing it had not committed.
 - **Events interleave** at every `await`, as on Cloudflare. `blockConcurrencyWhile` holds the others back.
@@ -76,7 +110,6 @@ row, 6 ms to create an object, 9 ms to wake one, 60 MB/s into R2. A cell takes 2
 
 ## Doesn't
 
-- More than one machine.
 - `#private` fields, `Proxy`, `Symbol()`, `WeakRef`, `Intl`, WebAssembly, `node:` modules, and so most npm packages.
 - Outbound `fetch`: IPv6, compressed answers, request bodies over 8 MiB, a `User-Agent` of your own.
 - Inbound: TLS and HTTP/2. Put a proxy in front.

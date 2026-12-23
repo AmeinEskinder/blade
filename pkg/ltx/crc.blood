@@ -1,0 +1,32 @@
+/// The checksum of LTX files: CRC-64/ISO, as Go's `crc64.ISO` computes it.
+namespace ltx
+
+/// Set in every checksum, so that none is 0.
+priv const CHECKSUM_FLAG: u64 = 0x8000_0000_0000_0000
+priv const POLYNOMIAL: u64 = 0xD800_0000_0000_0000
+
+priv const TABLE: [u64; 256] = make_table()
+
+priv fn make_table() -> [u64; 256] {
+    let table = [0u64; 256]
+    for byte in 0..256 {
+        let c: u64 = byte
+        for _ in 0..8 { c = if c & 1 == 1 { (c >> 1) ^ POLYNOMIAL } else { c >> 1 } }
+        table[byte] = c
+    }
+    table
+}
+
+@derive(Copy)
+pub struct Crc { value: u64 }
+
+pub fn Crc.new() -> Crc { Crc { value: 0 } }
+
+pub fn Crc.update(mut c: Crc, bytes: [u8]) {
+    let value = c.value ^ std.u64.MAX
+    for i in 0..bytes.len() { value = TABLE[(value ^ bytes[i].to_u64()) & 255] ^ (value >> 8) }
+    c.value = value ^ std.u64.MAX
+}
+
+/// The checksum as a file holds it.
+pub fn Crc.sum(c: Crc) -> u64 { c.value | CHECKSUM_FLAG }

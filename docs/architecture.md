@@ -6,18 +6,22 @@ flowchart LR
   F <--> S0[cell 0]
   F <--> S1[cell 1]
   F <--> N[egress]
+  F <--> L[fleet]
+  F <--> O[front of another node]
+  L <--> B[(S3 bucket)]
   N <--> I[Internet]
   S0 --> D[(one SQLite file per object)]
   S1 --> D
 ```
 
-Three kinds of process, all the same binary. They talk only through **links**: Unix sockets that carry the frames below.
+Four kinds of process, all the same binary. They talk only through **links**: Unix sockets that carry the frames below.
 
 | Process | Runs | Can reach |
 |---|---|---|
 | `front` | No program code. Serves HTTP and WebSockets, routes frames, watches the others | Everything the user can |
 | `cell` | Every VM of its shard | Its link, the app (read-only), the data directory |
 | `egress` | Outbound `fetch`, only when a host is allowed | Its link and the network |
+| `fleet` | Everything about the bucket, only when there is one | Its link, the data directory and the network |
 
 Trust runs one way. `front` treats every frame as hostile input, `cell` treats every host call as hostile input, and
 nothing in JavaScript is a security boundary.
@@ -74,6 +78,45 @@ link-local ones. It checks redirects the same way.
 At least once, with six retries. The retry is committed before the handler runs, so a handler that takes the process
 down still backs off.
 
+## Several nodes
+
+With `--bucket`, everything an object has is in the bucket, and a node's disk only holds copies. One node owns an object
+at a time. `fleet.blood` and the files around it do this; Cello's bucket mode is the model.
+
+| Key | |
+|---|---|
+| `fleet.json` | The format of all this, and the secret that nodes prove to each other |
+| `nodes/NAME.json` | A node's lease, which it renews. Every start of a node makes a new name |
+| `cells/CLASS/ID/own.json` | The object's owner: `node`, `epoch`, and `base`, the epoch whose changes are the database |
+| `cells/CLASS/ID/ltx/eEPOCH/FROM-TO.ltx` | The database: the pages that the changes `FROM` to `TO` left |
+| `wake/DUE-EPOCH-NUMBER-CLASS-ID` | A hint that the object has an alarm |
+
+**A write.** The turn commits to SQLite, whose log then holds the changed pages. The cell writes them to an LTX file,
+keeps the turn's frames and sends `commit`. The fleet process uploads the file, reads `own.json` again and, if the object
+is still its own, sends `durable`; then the frames leave. Changes of one object go one at a time, and what is committed
+meanwhile goes with the next. When sixteen files have grown to one size, they become one.
+
+**Taking over.** A node asked for an object that nobody owns, or whose owner's lease has expired, replaces `own.json` on
+the condition that nobody else did, with the next epoch. Only then does it list the changes of `base` and build the
+database. So whatever the old owner uploaded before that is found, and whatever it uploads later it cannot confirm. The
+new owner copies the database to its own epoch before it adds to it, points `base` there and deletes the older ones.
+
+**Leases** only decide when others may try. A node that cannot renew its lease ends a second and a half before it
+expires, by the monotonic and by the wall clock. Writes stay correct whatever clocks do. Reads do not wait for the
+bucket, so a node that was frozen past its lease can answer some from old state in the moment before it ends.
+
+**Finding an object.** A front process that doesn't know where an object is holds the frames for it and asks its fleet
+process (`locate`). It remembers the answer until the object moves: a node that is asked for an object it does not have
+finds it, passes the request on and tells the sender (`moved`). Links between nodes carry the same frames as those to
+processes, once both ends have proven that they know the secret.
+
+**Alarms.** A hint is written before the change that sets an alarm, and deleted after the next one. Every node looks for
+hints that are due and asks the object, wherever it is, which loads it. The object's own database has the truth.
+
+**When something ends.** Without its fleet process a node owns nothing for certain, so the front process ends too.
+Without a cell, the objects of that cell are taken over again from the bucket. A node that stops finishes its uploads
+and deletes its lease, so nobody waits for it to expire. Unlike with one node, objects in memory are not saved then.
+
 ## Watchdog
 
 `front` pings each cell every second. A cell answers between turns, so one that is silent for three seconds is stuck
@@ -92,12 +135,12 @@ refuses any other nonsense at the expense of that program alone.
 
 | `t` | From | Fields |
 |---|---|---|
-| `hello` | cell, egress | `role`: `"cell"` or `"egress"`; `shard`: number, for a cell. First frame on a link |
+| `hello` | cell, egress, fleet | `role`: `"cell"`, `"egress"` or `"fleet"`; `shard`: number, for a cell. First frame on a link |
 | `ready` | cell | The app loaded and requests can come |
 | `failed` | cell | `message`: why the app cannot start. The cell then exits |
 | `ping`, `pong` | front, then back | |
 
-A cell or egress process ends when its link closes. A cell first hibernates what it can.
+A process ends when its link closes. Without a bucket a cell first hibernates what it can.
 
 ### Requests
 
@@ -151,6 +194,30 @@ The owner sends nothing before `ws-open`. After a `ws-close` in either direction
 that isn't loaded loads it. `front` answers protocol pings itself. When an owner's cell dies, its sockets are closed
 with 1012.
 
+### Fleet
+
+An object is named by `cls` and `obj` here.
+
+| `t` | From, to | Fields | Meaning |
+|---|---|---|---|
+| `start` | front, fleet | `url`, `endpoint`, `region`, `access`, `secret`, `token`, `address` | What the process works with. It answers `ready` with the node's name as `node` and the fleet's `secret` |
+| `locate` | front, fleet | object, `port` | Where is it? `port` comes back in the answer |
+| `here` | fleet, front | object, `port`, `epoch`, `last` | On this node, since `epoch`, with the changes up to `last` |
+| `there` | fleet, front | object, `port`, `node`, `address` | On that node |
+| `nowhere` | fleet, front | object, `port` | It could not be found out |
+| `own` | front, cell | object, `epoch`, `last` | The cell has the object now. Comes before any other frame for it |
+| `commit` | cell, fleet | object, `epoch`, `number`, `alarm` | Change `number` is in its file. The alarm is due then, or `null` |
+| `durable` | fleet, cell | object, `epoch`, `number` | The bucket has the changes up to that one |
+| `lost` | either way | object, `epoch` | The object is not this node's any more |
+| `forget` | front, fleet | `shard` | That cell has ended |
+| `moved` | front, another front | object | It is not on this node; look again next time |
+
+A `req` of the `kind` `wake` loads an object. Its `res` has `alarm`, when the object's alarm is due.
+
+Between nodes, the one that was dialed sends `challenge` with a `nonce`. The other answers with `join`: its name as
+`node`, a `nonce` and a `proof`. `welcome` with a `proof` ends the greeting. A proof is an HMAC over both names and both
+nonces, and differs by side.
+
 ## Source
 
 A package's `caps` list the access to the system (`.Fs`, `.Net` and so on) that it may open for itself, and the compiler
@@ -161,10 +228,15 @@ flowchart TD
   blade --> front
   blade --> cell
   blade --> egress
+  blade --> fleet
   front --> wire
   cell --> wire
   egress --> wire
+  fleet --> wire
+  fleet --> bucket
+  fleet --> ltx
   cell --> storage
+  storage --> ltx
   cell --> crypto
 ```
 
@@ -172,11 +244,14 @@ flowchart TD
 |---|---|
 | `pkg/blade` | The binary: its command line, and which process it is |
 | `pkg/wire` | Frames, and the names of objects in them. No capabilities |
-| `pkg/front` | `front.blood` main loop, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `spawn.blood` jails and links |
-| `pkg/cell` | `cell.blood` main loop and turns, `vm.blood` a VM's limits and host functions, `app.blood` loading an app |
-| `pkg/storage` | An object's SQLite file, with its alarm and snapshot |
+| `pkg/front` | `front.blood` main loop, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `spawn.blood` jails and links; for several nodes `routes.blood` where objects are, `nodes.blood` and `fleet.blood` the links to other nodes |
+| `pkg/cell` | `cell.blood` main loop and turns, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `replicate.blood` waiting for the bucket |
+| `pkg/fleet` | `fleet.blood` the link and the threads, `objects.blood` one job after another per object, `replica.blood` taking over, committing and merging, `lease.blood`, `wake.blood` alarms, `records.blood` what the bucket holds |
+| `pkg/bucket` | An S3 client |
+| `pkg/ltx` | Reading and writing LTX files. No capabilities |
+| `pkg/storage` | An object's SQLite file, with its alarm and snapshot. `capture.blood` takes changes out of SQLite's log |
 | `pkg/crypto` | The arithmetic of `crypto.subtle` |
 | `pkg/egress` | `egress.blood` the link and the threads, `fetch.blood` one request, `hosts.blood` which hosts and addresses are allowed |
 | `js/` | The runtime every VM starts with, and in `js/system/` the built-in objects. `scripts/js.sh` embeds both in `pkg/cell` |
 | `vendor/` | PsychoScript and what it needs. Not in the repository: `scripts/deps.sh` fetches the pinned sources and applies `patches/`, where each patch says why it is needed |
-| `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves |
+| `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves, `fleet.py` runs several nodes on `fleet/s3.py`, an S3 server in memory |

@@ -1,0 +1,242 @@
+namespace ltx
+
+priv fn zeros(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(n)
+    v.resize_u8(n, 0u8)
+    v
+}
+
+priv fn text_page(n: u64) -> Vec<u8> {
+    let pat: [u8] = b"The quick brown fox jumps over the lazy dog! 0123456789 abcdefghijklmnopqrstuvwxyz.\n"
+    let v: Vec<u8> = Vec.with_capacity_u8(n)
+    for i in 0u64..n { v.push(pat[i % pat.len]) }
+    v
+}
+
+priv fn prng(n: u64, seed: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(n)
+    let s: u64 = seed
+    for _: u64 in 0u64..n {
+        s ^= s << 13u64
+        s ^= s >> 7u64
+        s ^= s << 17u64
+        v.push((s >> 56u64).to_u8())
+    }
+    v
+}
+
+/// Small on purpose: the split and truncation tests below walk every byte.
+priv fn split_file() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let h = Header { page_size: 512u32, pages: 2u32, min: 1u64, max: 1u64, timestamp_ms: 1_760_000_000_000i64 }
+    let e = Encoder.new(h, mut out)
+    e.page(1u32, zeros(512u64).view_of(), mut out)
+    e.page(2u32, text_page(512u64).view_of(), mut out)
+    e.finish(mut out)
+    out
+}
+
+/// Flips are refused only where they change what the checksums cover, so the
+/// flip file holds one incompressible page: every compressed byte matters.
+priv fn flip_file() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let h = Header { page_size: 512u32, pages: 1u32, min: 1u64, max: 1u64, timestamp_ms: 0i64 }
+    let e = Encoder.new(h, mut out)
+    e.page(1u32, prng(512u64, 0x1234_5678_9abc_def0u64).view_of(), mut out)
+    e.finish(mut out)
+    out
+}
+
+priv fn drain(mut d: Decoder, mut input: std.bytes.Bytes) -> Vec<Page> fails { Corrupt } {
+    let out: Vec<Page> = []
+    let n: u64 = 0u64
+    while d.next(mut input)? is .Some(p) {
+        out.push(p)
+        n += 1u64
+    }
+    assert n == out.len()
+    out
+}
+
+priv fn decode_all(raw: [u8]) -> (Header, Vec<Page>) fails { Corrupt } {
+    let d = Decoder.new()
+    assert d.header() is .None
+    assert !d.is_done()
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(raw)
+    let pages = drain(mut d, mut input)?
+    assert d.is_done()
+    assert input.is_empty()
+    let .Some(h) = d.header() else { fail Corrupt { why: "no header" } }
+    (h, pages)
+}
+
+priv fn check_pages(got: Vec<Page>, want: Vec<Vec<u8>>, first: u32) {
+    assert got.len() == want.len()
+    for i in 0u64..got.len() {
+        assert got[i].number == first + i.to_u32()
+        assert got[i].data.view_of() == want[i].view_of()
+    }
+}
+
+/// Damages each byte in turn. The file must never pass as a whole one.
+priv fn flips_refused(raw: [u8], from: u64, to: u64) {
+    for pos in from..to {
+        let bad: Vec<u8> = raw.to_vec()
+        bad[pos] = bad[pos] ^ 255u8
+        let d = Decoder.new()
+        let input = std.bytes.Bytes.new()
+        input.push_bytes(bad.view_of())
+        let ok = try { drain(mut d, mut input)?; d.is_done() } catch { Corrupt { .. } => false }
+        assert !ok
+    }
+}
+
+test "crc matches the reference values" {
+    let c = Crc.new()
+    c.update(b"123456789")
+    assert c.value == 0xB909_56C7_75A4_1001u64
+    let a = Crc.new()
+    a.update(b"a")
+    assert a.value == 0x3420_0000_0000_0000u64
+}
+
+test "file names round trip" {
+    assert file_name(1u64, 1u64) == "0000000000000001-0000000000000001.ltx"
+    assert file_name(1u64, 0xABCDEFu64) == "0000000000000001-0000000000abcdef.ltx"
+    assert file_name(0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64) == "ffffffffffffffff-ffffffffffffffff.ltx"
+    let (a, b) = parse_name("0000000000000001-0000000000000001.ltx") ?? (0u64, 0u64)
+    assert a == 1u64 && b == 1u64
+    let (c, e) = parse_name(file_name(7u64, 42u64)) ?? (0u64, 0u64)
+    assert c == 7u64 && e == 42u64
+    assert parse_name("") is .None
+    assert parse_name("0000000000000001-0000000000000001.ltx ") is .None
+    assert parse_name("0000000000000001-0000000000000001") is .None
+    assert parse_name("0000000000000001_0000000000000001.ltx") is .None
+    assert parse_name("000000000000000g-0000000000000001.ltx") is .None
+    assert parse_name("000000000000001-0000000000000001.ltx") is .None
+}
+
+test "lock page" {
+    assert lock_page(512u32) == 2_097_153u32
+    assert lock_page(4096u32) == 262_145u32
+    assert lock_page(65536u32) == 16_385u32
+}
+
+test "snapshot pages survive any split" {
+    let file = split_file()
+    let raw: [u8] = file.view_of()
+    let want: Vec<Vec<u8>> = []
+    want.push(zeros(512u64))
+    want.push(text_page(512u64))
+    for cut in 0u64..file.len() + 1u64 {
+        let d = Decoder.new()
+        let input = std.bytes.Bytes.new()
+        input.push_bytes(raw[0..cut])
+        let pages = drain(mut d, mut input)?
+        input.push_bytes(raw[cut..file.len()])
+        for p in move drain(mut d, mut input)? { pages.push(p) }
+        assert d.is_done()
+        assert input.is_empty()
+        let .Some(h) = d.header() else { assert false }
+        assert h.page_size == 512u32 && h.pages == 2u32 && h.min == 1u64 && h.max == 1u64
+        check_pages(pages, want, 1u32)
+    }
+}
+
+test "an empty change round trips" {
+    let out = std.bytes.Bytes.new()
+    let h = Header { page_size: 4096u32, pages: 5u32, min: 2u64, max: 2u64, timestamp_ms: 0i64 }
+    let e = Encoder.new(h, mut out)
+    e.finish(mut out)
+    let (back, pages) = decode_all(out.view_of())?
+    assert back.page_size == 4096u32 && back.pages == 5u32 && back.min == 2u64 && back.max == 2u64
+    assert pages.is_empty()
+}
+
+test "an incremental file round trips" {
+    let out = std.bytes.Bytes.new()
+    let h = Header { page_size: 512u32, pages: 10u32, min: 2u64, max: 5u64, timestamp_ms: -5i64 }
+    let e = Encoder.new(h, mut out)
+    e.page(2u32, zeros(512u64).view_of(), mut out)
+    e.page(5u32, prng(512u64, 99u64).view_of(), mut out)
+    e.page(9u32, text_page(512u64).view_of(), mut out)
+    e.finish(mut out)
+    let (back, pages) = decode_all(out.view_of())?
+    assert back.timestamp_ms == -5i64
+    assert pages.len() == 3u64
+    assert pages[0].number == 2u32
+    assert pages[1].number == 5u32
+    assert pages[2].number == 9u32
+    assert pages[0].data.view_of() == zeros(512u64).view_of()
+    assert pages[1].data.view_of() == prng(512u64, 99u64).view_of()
+    assert pages[2].data.view_of() == text_page(512u64).view_of()
+}
+
+test "flipped bytes are refused 1/2" {
+    let file = flip_file()
+    flips_refused(file.view_of(), 0u64, file.len() / 2u64)
+}
+
+test "flipped bytes are refused 2/2" {
+    let file = flip_file()
+    flips_refused(file.view_of(), file.len() / 2u64, file.len())
+}
+
+test "a file written by the reference decodes" {
+    // Snapshot, one text page, written by the reference encoder (crates/ltx).
+    let raw: Vec<u8> = [
+        0x4cu8, 0x54u8, 0x58u8, 0x31u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+        0x00u8, 0x6au8, 0xffu8, 0x45u8, 0x54u8, 0x68u8, 0x65u8, 0x20u8, 0x71u8, 0x75u8, 0x69u8, 0x63u8,
+        0x6bu8, 0x20u8, 0x62u8, 0x72u8, 0x6fu8, 0x77u8, 0x6eu8, 0x20u8, 0x66u8, 0x6fu8, 0x78u8, 0x20u8,
+        0x6au8, 0x75u8, 0x6du8, 0x70u8, 0x73u8, 0x20u8, 0x6fu8, 0x76u8, 0x65u8, 0x72u8, 0x20u8, 0x74u8,
+        0x68u8, 0x65u8, 0x20u8, 0x6cu8, 0x61u8, 0x7au8, 0x79u8, 0x20u8, 0x64u8, 0x6fu8, 0x67u8, 0x21u8,
+        0x20u8, 0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8, 0x20u8,
+        0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8, 0x69u8, 0x6au8, 0x6bu8, 0x6cu8,
+        0x6du8, 0x6eu8, 0x6fu8, 0x70u8, 0x71u8, 0x72u8, 0x73u8, 0x74u8, 0x75u8, 0x76u8, 0x77u8, 0x78u8,
+        0x79u8, 0x7au8, 0x2eu8, 0x0au8, 0x54u8, 0x00u8, 0xffu8, 0x8au8, 0x00u8, 0xa4u8, 0x01u8, 0xc0u8,
+        0x79u8, 0x7au8, 0x2eu8, 0x0au8, 0x54u8, 0x68u8, 0x65u8, 0x20u8, 0x71u8, 0x75u8, 0x69u8, 0x63u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x64u8, 0x74u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0xd3u8, 0x49u8, 0x3bu8, 0x10u8, 0xfau8, 0x69u8, 0x00u8, 0x0cu8,
+    ].to_vec()
+    assert raw.len() == 250u64
+    let (h, pages) = decode_all(raw.view_of())?
+    assert h.page_size == 512u32 && h.pages == 1u32 && h.min == 1u64 && h.max == 1u64
+    assert pages.len() == 1u64 && pages[0].number == 1u32
+    assert pages[0].data.view_of() == text_page(512u64).view_of()
+}
+
+test "a cut-off file is never done" {
+    let file = split_file()
+    for cut in 0u64..file.len() {
+        let d = Decoder.new()
+        let input = std.bytes.Bytes.new()
+        input.push_bytes(file.view_of()[0..cut])
+        drain(mut d, mut input)?
+        assert !d.is_done()
+    }
+}
+
+test "the output can be written away in pieces" {
+    let whole = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let e = Encoder.new(Header { page_size: 512, pages: 3, min: 1, max: 4, timestamp_ms: 7 }, mut out)
+    for number in 1u32..4u32 {
+        e.page(number, prng(512, number.to_u64()), mut out)
+        whole.push_bytes(out.view_of())
+        out.clear()
+    }
+    e.finish(mut out)
+    whole.push_bytes(out.view_of())
+    let (_, pages) = decode_all(whole.view_of())?
+    check_pages(pages, [prng(512, 1), prng(512, 2), prng(512, 3)], 1)
+}

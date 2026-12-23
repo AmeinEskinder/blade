@@ -1,0 +1,93 @@
+/// Where objects are when several nodes share a bucket. The fleet process knows, and takes an
+/// object over when no other node has it. Frames for an object that is still being found wait at a
+/// port of their own, and move to the right one together.
+namespace front
+
+/// How long to look for an object: until the lease of a node that died has expired, and more.
+priv const MAX_FINDING_MS: u64 = 25_000
+
+priv fn route_key(cls: str, id: str) -> str { "${cls}/${id}" }
+
+/// The key of the object that `f` names in its own head.
+priv fn named_key(f: wire.Frame) -> str { route_key(f.text("cls") ?? "", f.text("obj") ?? "") }
+
+/// The port for frames to the object `cls/id`.
+pub fn Switch.port_of(mut s: Switch, cls: str, id: str, now_ms: u64) -> u64 {
+    if !s.replicated { return wire.partition_of(id) % s.cells }
+    let key = route_key(cls, id)
+    if s.routes.lookup(key) is .Some(port) { return port }
+    let port = s.open_port(MAX_FINDING_MS)
+    s.links[port].finds = .Some(Sought { cls: cls.clone(), id: id.clone() })
+    s.routes.insert(key, port)
+    s.locate(port, now_ms)
+    port
+}
+
+/// Asks the fleet process where the object that `port` stands for is.
+pub fn Switch.locate(mut s: Switch, port: u64, now_ms: u64) {
+    let .Some(Sought { cls, id }) = s.links[port].finds.clone() else { return }
+    s.say(fleet_port(s.cells), "{\"t\":\"locate\",\"port\":${port},\"cls\":${std.json.encode<str>(cls)},\"obj\":\"${id}\"}", now_ms)
+}
+
+/// Whether an answer about `port` is still wanted: `f` names the object it stood for then.
+pub fn Switch.is_finding(s: Switch, port: u64, f: wire.Frame) -> bool {
+    if port >= s.links.len() { return false }
+    match s.links[port].finds { .Some(sought) => route_key(sought.cls, sought.id) == named_key(f), .None => false }
+}
+
+/// The object is on this node: its cell learns so before anything else about it.
+pub fn Switch.here(mut s: Switch, port: u64, f: wire.Frame, now_ms: u64) {
+    let cell = wire.partition_of(f.text("obj") ?? "") % s.cells
+    let epoch = f.number("epoch") ?? 0
+    let last = f.number("last") ?? 0
+    s.say(cell, "{\"t\":\"own\",\"cls\":${std.json.encode<str>(f.text("cls") ?? "")},\"obj\":\"${f.text("obj") ?? ""}\",\"epoch\":${epoch},\"last\":${last}}", now_ms)
+    s.found(port, cell, now_ms)
+}
+
+/// Everything that waits at `port` for its object goes to `to`.
+pub fn Switch.found(mut s: Switch, port: u64, to: u64, now_ms: u64) {
+    let .Some(sought) = std.mem.replace(mut s.links[port].finds, .None) else { return }
+    s.routes.insert(route_key(sought.cls, sought.id), to)
+    for number in s.requests.keys() {
+        if s.requests.lookup(number) is .Some(r) && r.to == port {
+            s.requests.insert(number, Request { to, ..r })
+            s.redirect(r.from, to, sought, now_ms)
+        }
+    }
+    for number in s.streams.keys() {
+        if s.streams.lookup(number) is .Some(stream) && stream.to == port { s.streams.insert(number, Stream { to, ..stream }) }
+    }
+    let held = std.mem.replace(mut s.links[port].held, std.VecDeque.new<wire.Frame>())
+    s.links[port].used = false
+    while held.pop_front() is .Some(frame) { s.send(to, move frame, now_ms) }
+}
+
+/// Tells the node at `from` that it asked the wrong one, so that it looks again next time.
+pub fn Switch.redirect(mut s: Switch, from: u64, to: u64, object: Sought, now_ms: u64) {
+    if !s.is_node(from) || to < s.cells { return }
+    s.say(from, "{\"t\":\"moved\",\"cls\":${std.json.encode<str>(object.cls)},\"obj\":\"${object.id}\"}", now_ms)
+}
+
+/// The node at `port` does not have the object that `f` names.
+pub fn Switch.moved(mut s: Switch, port: u64, f: wire.Frame) {
+    let key = named_key(f)
+    if s.routes.lookup(key) == .Some(port) { let _ = s.routes.remove(key) }
+}
+
+/// This node does not own the object any more. Its WebSockets close; their clients connect again.
+pub fn Switch.lost(mut s: Switch, f: wire.Frame, now_ms: u64) {
+    let key = named_key(f)
+    let port = s.routes.lookup(key) ?? return
+    if port >= s.cells { return }
+    let _ = s.routes.remove(key)
+    for ws in s.sockets.keys() {
+        if ws.starts_with("${key}/") && s.sockets.remove(ws) is .Some(client) { s.close_socket(client, ws, 1012, STOPPED, now_ms) }
+    }
+}
+
+/// Forgets every object at `port`, which is gone.
+pub fn Switch.forget_routes(mut s: Switch, port: u64) {
+    for key in s.routes.keys() {
+        if s.routes.lookup(key) == .Some(port) { let _ = s.routes.remove(key) }
+    }
+}

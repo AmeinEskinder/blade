@@ -1,0 +1,118 @@
+/// Work on change files on this disk: many into one, or into the database they describe.
+namespace fleet
+
+/// Bytes to write at a time.
+priv const IO_BYTES: u64 = 262_144
+
+/// The changes do not fit together, or one of them is damaged or cannot be read or written.
+pub struct BadChanges { why: str }
+
+priv fn disk_failure(e: std.sys.IoError) -> BadChanges { BadChanges { why: "I/O error ${e.path}" } }
+
+/// Goes through the pages of one file in order.
+priv linear struct Pages {
+    fd: std.os.Fd
+    decoder: ltx.Decoder
+    input: std.bytes.Bytes
+    /// The page it is at. `None` is the end.
+    page: Option<ltx.Page>
+}
+
+priv fn Pages.open(path: str) -> Pages needs { std.sys.Fs } fails { BadChanges } {
+    let p = Pages { fd: (try { std.sys.Fs.open(path, .Read)? } catch { e => fail disk_failure(e) }), decoder: ltx.Decoder.new(), input: std.bytes.Bytes.new(), page: .None }
+    let begun = try p.advance()
+    if begun is .Err(e) {
+        Pages.close(move p)
+        fail e
+    }
+    move p
+}
+
+priv fn Pages.close(move p: Pages) needs { std.sys.Fs } {
+    let Pages { fd, .. } = move p
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn Pages.advance(mut p: Pages) needs { std.sys.Fs } fails { BadChanges } {
+    loop {
+        let page = try { p.decoder.next(mut p.input)? } catch { ltx.Corrupt { why } => fail BadChanges { why } }
+        if page is .Some(_) || p.decoder.is_done() {
+            p.page = page
+            return
+        }
+        if (try { std.sys.Fs.read_some(p.fd, mut p.input)? } catch { e => fail disk_failure(e) }) == 0 { fail BadChanges { why: "the file is cut off" } }
+    }
+}
+
+priv fn Pages.header(p: Pages) -> ltx.Header fails { BadChanges } {
+    p.decoder.header() ?? fail BadChanges { why: "the file has no header" }
+}
+
+/// Makes the change files `paths`, oldest first and without gaps, one file at `to`.
+pub fn merge_changes(paths: [str], to: str) needs { std.sys.Fs } fails { BadChanges } requires paths.len() > 0 {
+    let sources: Vec<Pages> = Vec.new_linear<Pages>()
+    let done = try {
+        for i in 0..paths.len() { sources.push_linear(Pages.open(paths[i])?) }
+        merge_sources(mut sources, to)?
+    }
+    std.Vec.drain_with<Pages>(move sources) { move p => Pages.close(move p) }
+    done?
+}
+
+priv fn merge_sources(mut sources: Vec<Pages>, to: str) needs { std.sys.Fs } fails { BadChanges } {
+    let first = sources[0].header()?
+    let last = sources[sources.len() - 1].header()?
+    let file = (try { std.sys.Fs.open(to, .Truncate)? } catch { e => fail disk_failure(e) })
+    defer std.sys.Fs.close_quiet(move file)
+    let out = std.bytes.Bytes.new()
+    let encoder = ltx.Encoder.new(ltx.Header { page_size: last.page_size, pages: last.pages, min: first.min, max: last.max, timestamp_ms: last.timestamp_ms }, mut out)
+    let filled: u32 = 0
+    loop {
+        // The lowest page any file is at. Of several versions the last file's counts.
+        let next: Option<(u32, u64)> = .None
+        for i in 0..sources.len() {
+            let .Some(page) = sources[i].page else { continue }
+            let comes_first = match next { .Some((number, _)) => page.number <= number, .None => true }
+            if comes_first { next = .Some((page.number, i)) }
+        }
+        let .Some((number, newest)) = next else { break }
+        // The database may have shrunk since.
+        if number <= last.pages && sources[newest].page is .Some(page) {
+            // Files that begin with the first change have to have every page.
+            while first.min == 1 && filled + 1 < number {
+                filled += 1
+                if filled != ltx.lock_page(last.page_size) { encoder.page(filled, std.Vec.filled<u8>(last.page_size.to_u64(), 0), mut out) }
+            }
+            encoder.page(number, page.data, mut out)
+            filled = number
+        }
+        for i in 0..sources.len() {
+            if sources[i].page is .Some(page) && page.number == number { sources[i].advance()? }
+        }
+        if out.len() >= IO_BYTES {
+            (try { std.sys.Fs.write_all(file, out.view_of())? } catch { e => fail disk_failure(e) })
+            out.clear()
+        }
+    }
+    encoder.finish(mut out)
+    (try { std.sys.Fs.write_all(file, out.view_of())? } catch { e => fail disk_failure(e) })
+}
+
+/// Writes the database that the change files `paths` describe to `to`.
+pub fn build_database(paths: [str], to: str) needs { std.sys.Fs } fails { BadChanges } {
+    let db = (try { std.sys.Fs.open(to, .Truncate)? } catch { e => fail disk_failure(e) })
+    defer std.sys.Fs.close_quiet(move db)
+    for i in 0..paths.len() {
+        let pages = Pages.open(paths[i])?
+        let done = try {
+            let h = pages.header()?
+            while std.mem.replace(mut pages.page, .None) is .Some(page) {
+                let _ = (try { std.sys.Fs.write_at(db, (page.number - 1).to_u64() * h.page_size.to_u64(), page.data)? } catch { e => fail disk_failure(e) })
+                pages.advance()?
+            }
+            (try { std.sys.Fs.truncate(db, h.pages.to_u64() * h.page_size.to_u64())? } catch { e => fail disk_failure(e) })
+        }
+        Pages.close(move pages)
+        done?
+    }
+}

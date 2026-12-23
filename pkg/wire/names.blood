@@ -28,3 +28,11 @@ pub fn partition_of(id: str) -> u64 {
     let b = id.byte(0)
     if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else if b >= '0' && b <= '9' { (b - '0').to_u64() } else { 0 }
 }
+
+/// The local copy of an object's database in a node that owns it in `epoch`.
+pub fn local_file(data: str, cls: str, id: str, epoch: u64) -> str { "${data}/${cls}/${id}.${epoch}.sqlite" }
+
+/// Where a cell leaves the changes `from` to `to` of an object for the upload.
+pub fn change_file(data: str, cls: str, id: str, epoch: u64, from: u64, to: u64) -> str {
+    "${data}/${cls}/${id}.${epoch}.${from}-${to}.ltx"
+}

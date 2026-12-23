@@ -1,0 +1,44 @@
+/// A connection that carries frames, to a process or to another node.
+namespace front
+
+/// Bytes to read at a time.
+priv const READ_BYTES: u64 = 1_048_576
+
+pub linear struct Socket {
+    fd: std.os.Fd
+    input: std.bytes.Bytes
+    output: std.bytes.Bytes
+}
+
+/// What came out of reading.
+priv enum Received { Frames { frames: Vec<wire.Frame> }, Broken }
+
+pub fn Socket.new(move fd: std.os.Fd) -> Socket {
+    Socket { fd: move fd, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new() }
+}
+
+pub fn Socket.close(move s: Socket) needs { std.sys.Net } {
+    let Socket { fd, .. } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// `Broken` means the other end is gone, or not one of ours any more.
+pub fn Socket.read(mut s: Socket) -> Received needs { std.sys.Net } {
+    let got = try std.sys.Net.recv_upto(s.fd, mut s.input, READ_BYTES)
+    match got {
+        .Ok(n) => if n == 0 { return .Broken },
+        .Err(e) => return if e.kind is .WouldBlock { .Frames { frames: [] } } else { .Broken },
+    }
+    let frames: Vec<wire.Frame> = []
+    let parsed = try { while wire.next(mut s.input)? is .Some(f) { frames.push(move f) } }
+    if parsed.is_err() { .Broken } else { .Frames { frames } }
+}
+
+/// Sends what the socket will take. A failure shows up as the end of the next read.
+pub fn Socket.flush(mut s: Socket) needs { std.sys.Net } {
+    while !s.output.is_empty() {
+        let n = std.sys.Net.send_from(s.fd, s.output, 0) ?? 0
+        if n == 0 { return }
+        s.output.consume(n)
+    }
+}

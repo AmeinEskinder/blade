@@ -1,0 +1,128 @@
+/// Takes what an object committed out of SQLite's log, as LTX files: each holds the last version of
+/// every page that changed since the one before it.
+namespace storage
+
+priv const LOG_HEADER_BYTES: u64 = 32
+priv const FRAME_HEADER_BYTES: u64 = 24
+/// The log's size past which its pages move into the database file.
+priv const MAX_LOG_BYTES: u64 = 4_194_304
+/// Bytes of a change file to collect before writing them.
+priv const WRITE_BYTES: u64 = 1_048_576
+
+/// The pages in the log that no change file has yet.
+priv struct Changes {
+    page_size: u32
+    /// The database's size, in pages.
+    pages: u32
+    /// Where the last version of each page is in the log.
+    places: std.BTreeMap<u32, u64>
+    /// Where the log ended.
+    end: u64
+}
+
+/// Sets the database up to be captured: only `Store.capture` moves pages out of the log, and the
+/// disk need not be waited for, because the bucket has what counts.
+priv fn prepare_capture(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA wal_autocheckpoint=0")?
+    let _ = db.exec("PRAGMA synchronous=OFF")?
+    // What an earlier opening left in the log was captured then.
+    let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+}
+
+priv fn log_path(path: str) -> str { "${path}-wal" }
+
+priv fn log_size(path: str) -> u64 needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat(log_path(path))
+    match found { .Some(stat) => stat.len, .None => 0 }
+}
+
+/// Whether anything was committed that no change file has.
+pub fn Store.has_changes(s: Store) -> bool needs { std.sys.Fs } { log_size(s.path) > s.captured }
+
+/// Writes everything committed since the last call to the LTX file `to`, as change `number`. The
+/// first change holds the whole database.
+pub fn Store.capture(mut s: Store, to: str, number: u64, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } requires !s.in_tx {
+    let log = std.sys.Fs.open(log_path(s.path), .Read)?
+    defer std.sys.Fs.close_quiet(move log)
+    let changes = read_changes(log, s.captured)?
+    write_changes(s.path, log, to, number, now_ms, changes)?
+    s.captured = changes.end
+    if s.captured > MAX_LOG_BYTES {
+        let _ = s.db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        // SQLite would start over in the same file, and `captured` would mean nothing.
+        if log_size(s.path) > 0 { fail std.sys.io_of(std.os.EBUSY, log_path(s.path)) }
+        s.captured = 0
+    }
+}
+
+/// The big-endian number at `at`, 0 past the end.
+priv fn u32_at(bytes: std.bytes.Bytes, at: u64) -> u32 {
+    if at + 4 > bytes.len() { return 0 }
+    let reader = std.bytes.Reader.new(bytes.view_of()[at..at + 4])
+    reader.u32_be() ?? 0
+}
+
+/// Finds the committed pages from offset `from` of the log on.
+priv fn read_changes(log: std.os.Fd, from: u64) -> Changes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(log, 0, LOG_HEADER_BYTES, mut head)?
+    let page_size = u32_at(head, 8)
+    let stride = FRAME_HEADER_BYTES + page_size.to_u64()
+    let size = std.sys.Fs.size(log)?
+    let changes = Changes { page_size, pages: 0, places: std.BTreeMap.new<u32, u64>(), end: std.num.max(from, LOG_HEADER_BYTES) }
+    // Pages of a transaction whose last frame has not been seen.
+    let open: Vec<(u32, u64)> = []
+    let at = changes.end
+    while page_size > 0 && at + stride <= size {
+        let frame = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(log, at, FRAME_HEADER_BYTES, mut frame)?
+        open.push((u32_at(frame, 0), at + FRAME_HEADER_BYTES))
+        at += stride
+        let pages = u32_at(frame, 4)
+        // Only the last frame of a transaction has the size.
+        if pages == 0 { continue }
+        for (page, place) in std.mem.replace(mut open, []) { changes.places.insert(page, place) }
+        changes.pages = pages
+        changes.end = at
+    }
+    changes
+}
+
+priv fn write_changes(path: str, log: std.os.Fd, to: str, number: u64, now_ms: i64, changes: Changes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(to, .Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    let out = std.bytes.Bytes.new()
+    let encoder = ltx.Encoder.new(ltx.Header { page_size: changes.page_size, pages: changes.pages, min: number, max: number, timestamp_ms: now_ms }, mut out)
+    if number == 1 {
+        // Pages from before the log, like the first of a new database.
+        let db = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move db)
+        for page in 1..=changes.pages {
+            if page == ltx.lock_page(changes.page_size) { continue }
+            match changes.places.get_cloned(page) {
+                .Some(place) => put_page(mut encoder, page, log, place, changes.page_size, file, mut out)?,
+                .None => put_page(mut encoder, page, db, (page - 1).to_u64() * changes.page_size.to_u64(), changes.page_size, file, mut out)?,
+            }
+        }
+    } else {
+        for (page, place) in changes.places.entries_cloned() {
+            // The database may have shrunk since.
+            if page <= changes.pages { put_page(mut encoder, page, log, place, changes.page_size, file, mut out)? }
+        }
+    }
+    encoder.finish(mut out)
+    std.sys.Fs.write_all(file, out.view_of())?
+}
+
+/// Copies one page from offset `place` of `from` to the change file.
+priv fn put_page(mut encoder: ltx.Encoder, page: u32, from: std.os.Fd, place: u64, page_size: u32, file: std.os.Fd, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(from, place, page_size.to_u64(), mut data)?
+    // SQLite doesn't write a page that was added and freed again, so the file may end before it.
+    data.push_bytes(std.Vec.filled<u8>(page_size.to_u64() - data.len(), 0))
+    encoder.page(page, data.view_of(), mut out)
+    if out.len() >= WRITE_BYTES {
+        std.sys.Fs.write_all(file, out.view_of())?
+        out.clear()
+    }
+}

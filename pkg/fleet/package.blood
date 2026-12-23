@@ -1,0 +1,13 @@
+/// `fleet`: the process that keeps every object in a bucket. It knows which node of the fleet owns
+/// an object, takes over those that nobody does, and uploads what they change.
+Package {
+    name: "fleet"
+    deps: [
+        Dep { name: "wire", caps: [] }
+        Dep { name: "ltx", caps: [] }
+        Dep { name: "bucket", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}

@@ -1,0 +1,54 @@
+/// Alarms of objects that no node may have loaded. Every node looks for hints that are due, and has
+/// the object loaded wherever it is; its cell then runs the alarm.
+namespace fleet
+
+priv const LOOK_MS: u64 = 10_000
+/// How many hints to list at a time.
+priv const HINTS: u64 = 1000
+/// How long a hint is left alone after its object was asked.
+priv const ASK_AGAIN_MS: u64 = 30_000
+
+/// A question to an object about one of its hints.
+priv struct Asked { hint: Hint, object: ObjectId }
+
+/// The questions so far: how many, and until when to leave a hint alone.
+priv struct Watch { count: u64, recently: Map<str, u64> }
+
+pub fn Fleet.watch_alarms(f: Fleet) needs { FleetServices } {
+    let w = Watch { count: 0, recently: Map.new<str, u64>() }
+    while true { pause(f.ask_due(mut w)) }
+}
+
+/// Asks about the hints that are due. Returns how long to wait before looking again.
+priv fn Fleet.ask_due(f: Fleet, mut w: Watch) -> u64 needs { FleetServices } {
+    let now = wall_ms()
+    for key in w.recently.keys() { if (w.recently.lookup(key) ?? 0) <= now { let _ = w.recently.remove(key) } }
+    let after: Option<str> = .None
+    // If the bucket does not answer now, it may next time.
+    while (try f.bucket.list(WAKE_PREFIX, after, HINTS)) is .Ok(found) {
+        for entry in found.entries {
+            after = .Some(entry.key.clone())
+            let .Some((hint, object)) = Hint.parse(entry.key) else { continue }
+            let due = hint.due_ms.to_u64()
+            if due > now { return std.num.min(LOOK_MS, due - now) }
+            if w.recently.contains(hint.key) { continue }
+            w.recently.insert(hint.key.clone(), now + ASK_AGAIN_MS)
+            w.count += 1
+            let number = w.count
+            let question = "{\"t\":\"req\",\"id\":${number},\"kind\":\"wake\",\"to\":{${object.fields()}}}"
+            f.asked.with(|mut asked: Map<u64, Asked>| { asked.insert(number, Asked { hint: hint.clone(), object: object.clone() }) })
+            f.send(question)
+        }
+        if !found.more { break }
+    }
+    LOOK_MS
+}
+
+/// An object says when its alarm is due. A hint for any other time is an old one.
+pub fn Fleet.answered(f: Fleet, frame: wire.Frame) needs { std.sys.Net } {
+    let number = frame.number("id") ?? 0
+    let asked = f.asked.with(|mut asked: Map<u64, Asked>| -> Option<Asked> { asked.remove(number) })
+    let .Some(Asked { hint, object }) = asked else { return }
+    let .Some(alarm) = frame.head.get_view("alarm") else { return }
+    if alarm.as_i64() != .Some(hint.due_ms) { f.enqueue(object, .DropHint(hint.key)) }
+}

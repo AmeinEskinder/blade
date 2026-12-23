@@ -1,0 +1,94 @@
+/// What the bucket holds, and under which keys:
+///
+/// - `fleet.json`: the format of all this, and the secret that nodes prove to each other
+/// - `nodes/NAME.json`: a node's lease
+/// - `cells/CLASS/ID/own.json`: who owns an object
+/// - `cells/CLASS/ID/ltx/eEPOCH/FROM-TO.ltx`: its database, as changes
+/// - `wake/DUE-EPOCH-NUMBER-CLASS-ID`: its alarm
+namespace fleet
+
+pub const FLEET_KEY: str = "fleet.json"
+pub const FORMAT: u64 = 1
+priv const DUE_DIGITS: u64 = 16
+
+/// A Durable Object, or one of the built-in ones.
+@derive(Eq)
+pub struct ObjectId { cls: str, id: str }
+
+/// Both parts become part of keys and paths, and come from a cell.
+pub fn ObjectId.parse(cls: str, id: str) -> Option<ObjectId> {
+    let name = if cls.starts_with("$$") { cls[1..cls.len()] } else { cls[0..cls.len()] }
+    if name.is_empty() || name.len() > 100 || !wire.valid_object_id(id) { return .None }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') { return .None }
+    }
+    .Some(ObjectId { cls: cls.clone(), id: id.clone() })
+}
+
+pub fn ObjectId.of_frame(f: wire.Frame) -> Option<ObjectId> { ObjectId.parse(f.text("cls") ?? "", f.text("obj") ?? "") }
+
+pub fn ObjectId.key(o: ObjectId) -> str { "${o.cls}/${o.id}" }
+pub fn ObjectId.owner_key(o: ObjectId) -> str { "cells/${o.key()}/own.json" }
+/// Below it are the changes of every epoch.
+pub fn ObjectId.changes_prefix(o: ObjectId) -> str { "cells/${o.key()}/ltx/" }
+pub fn ObjectId.epoch_prefix(o: ObjectId, epoch: u64) -> str { "${o.changes_prefix()}e${epoch}/" }
+
+/// The fields that name the object in a frame.
+pub fn ObjectId.fields(o: ObjectId) -> str { "\"cls\":${std.json.encode<str>(o.cls)},\"obj\":\"${o.id}\"" }
+
+/// Who owns an object. Its `epoch` goes up with every owner, so nothing an earlier one still does
+/// can be taken for the work of a later one.
+@derive(Eq)
+pub struct Owner {
+    node: str
+    epoch: u64
+    /// The epoch whose changes are the object's database. An owner starts with those of the one
+    /// before, until it has copied them to its own.
+    base: u64
+}
+
+pub fn Owner.encode(o: Owner) -> str { "{\"node\":\"${o.node}\",\"epoch\":${o.epoch},\"base\":${o.base}}" }
+
+pub fn Owner.parse(bytes: [u8]) -> Option<Owner> {
+    let v = (try std.json.Value.parse_bytes(bytes)).ok()?
+    .Some(Owner { node: v.get_view("node")?.as_str()?, epoch: v.get_view("epoch")?.as_u64()?, base: v.get_view("base")?.as_u64()? })
+}
+
+/// A node's promise to be gone at `expires_ms` unless it renews it.
+@derive(Eq)
+pub struct Lease { node: str, address: str, expires_ms: u64 }
+
+pub fn lease_key(node: str) -> str { "nodes/${node}.json" }
+
+pub fn Lease.encode(l: Lease) -> str { "{\"node\":\"${l.node}\",\"address\":${std.json.encode<str>(l.address)},\"expires_ms\":${l.expires_ms}}" }
+
+pub fn Lease.parse(bytes: [u8]) -> Option<Lease> {
+    let v = (try std.json.Value.parse_bytes(bytes)).ok()?
+    .Some(Lease { node: v.get_view("node")?.as_str()?, address: v.get_view("address")?.as_str()?, expires_ms: v.get_view("expires_ms")?.as_u64()? })
+}
+
+/// The note that an object has an alarm, for whichever node is alive then. The object's own
+/// database has the truth: a hint may be one too many, never one too few.
+@derive(Eq)
+pub struct Hint { key: str, due_ms: i64 }
+
+/// No two hints share a key, so deleting an old one cannot hit a new one.
+pub fn Hint.new(o: ObjectId, due_ms: i64, epoch: u64, number: u64) -> Hint {
+    let due = std.num.max(due_ms, 0)
+    let digits = "${due}"
+    while digits.len() < DUE_DIGITS { digits = "0${digits}" }
+    Hint { key: "${WAKE_PREFIX}${digits}-${epoch}-${number}-${o.cls}-${o.id}", due_ms: due }
+}
+
+/// In the order of these keys, the alarm that is due first comes first.
+pub const WAKE_PREFIX: str = "wake/"
+
+pub fn Hint.parse(key: str) -> Option<(Hint, ObjectId)> {
+    if !key.starts_with(WAKE_PREFIX) { return .None }
+    let parts: Vec<str> = key[WAKE_PREFIX.len()..key.len()].clone().split("-")
+    if parts.len() != 5 { return .None }
+    let object = ObjectId.parse(parts[3], parts[4])?
+    let due_ms = (std.num.parse_u64(parts[0]) ?? return .None).to_i64()
+    .Some((Hint { key: key.clone(), due_ms }, object))
+}

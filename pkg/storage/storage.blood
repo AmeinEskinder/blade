@@ -13,6 +13,7 @@ priv const MAX_RESULT_BYTES: u64 = 8_388_608
 priv const RESERVED: str = "_blade_"
 
 pub linear struct Store {
+    path: str
     db: bsqlite.Database
     in_tx: bool
     /// The file holds a snapshot. The first write deletes it in the same
@@ -24,17 +25,20 @@ pub linear struct Store {
     alarm_changed: bool
     /// The alarm the index must know about before this transaction commits.
     hint: Option<i64>
+    /// Up to where the log has been captured.
+    captured: u64
 }
 
 priv fn store_fail(what: str, e: bsqlite.Error) -> Error {
     Error { message: "${what}: ${bsqlite.error_text(e)}" }
 }
 
-/// Opens (or creates) the object's file. `None` means `path` does not hold a usable database.
-pub fn Store.open(path: str, name: Option<str>) -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
+/// Opens (or creates) the object's file. `replicated` ones are captured with `Store.capture`.
+pub fn Store.open(path: str, name: Option<str>, replicated: bool) -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_writer(path, std.path.parent(path) ?? ".")?
     let ready: Result<bool, bsqlite.Error> = try {
         let _ = db.exec("PRAGMA journal_mode=WAL")?
+        if replicated { prepare_capture(mut db)? }
         let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_meta(id INTEGER PRIMARY KEY, name TEXT, alarm INTEGER, attempts INTEGER NOT NULL, build TEXT, snapshot BLOB)")?
         let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_kv(k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID")?
         let known: bsqlite.OwnedVal = match name { .Some(n) => bsqlite.OwnedVal.text(n), .None => .Null }
@@ -49,7 +53,7 @@ pub fn Store.open(path: str, name: Option<str>) -> Store needs { std.sys.Fs } fa
             fail e
         },
     }
-    Store { db, in_tx: false, snapshot_stale, firing: false, alarm_changed: false, hint: .None }
+    Store { path: path.clone(), db, in_tx: false, snapshot_stale, firing: false, alarm_changed: false, hint: .None, captured: 0 }
 }
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {

@@ -1,0 +1,66 @@
+/// LTX version 3 files, in the form that Litestream 0.5 writes. A file holds the pages that changed
+/// from one point in a SQLite database's life to another:
+///
+/// - a header of 100 bytes
+/// - each page: number, flags and compressed size, then the page as an LZ4 block
+/// - six zero bytes
+/// - an index: number, offset and size of each page as varints, a zero, and its own length
+/// - a trailer of 16 bytes, whose last eight are the checksum of everything before, with the pages
+///   uncompressed
+///
+/// Every number is big-endian. The checksum of the whole database, which the format can hold too, is
+/// neither written nor accepted: it would take reading every page at each change.
+namespace ltx
+
+priv const MAGIC: u32 = 0x4c54_5831
+priv const HEADER_BYTES: u64 = 100
+/// Of a page's number, flags and size.
+priv const PAGE_HEAD_BYTES: u64 = 10
+/// What follows the last page: a number and flags of 0.
+priv const PAGES_END_BYTES: u64 = 6
+priv const TRAILER_BYTES: u64 = 16
+/// The header's flag for no checksum of the database.
+priv const NO_DATABASE_CHECKSUM: u32 = 2
+/// The page flag for "a size and an LZ4 block follow", the only form since LTX 0.5.2.
+priv const SIZED_BLOCK: u16 = 1
+/// Where SQLite keeps its locks: the page there never has content.
+priv const LOCK_BYTE: u64 = 0x4000_0000
+
+/// The file is damaged, or is not one of these.
+pub struct Corrupt { pub why: str }
+
+@derive(Copy)
+pub struct Header {
+    pub page_size: u32
+    /// The size of the database after the changes, in pages.
+    pub pages: u32
+    /// The first and the last change in the file. One that begins with change 1 has every page.
+    pub min: u64
+    pub max: u64
+    pub timestamp_ms: i64
+}
+
+pub struct Page { pub number: u32, pub data: Vec<u8> }
+
+/// The number of the page that SQLite keeps its locks on, which no file holds.
+pub fn lock_page(page_size: u32) -> u32 requires page_size > 0 { (LOCK_BYTE / page_size.to_u64()).to_u32() + 1 }
+
+priv fn valid_page_size(size: u32) -> bool { size >= 512 && size <= 65536 && size & (size - 1) == 0 }
+
+/// The name of the file with the changes `min` to `max`. Names sort by where the files begin.
+pub fn file_name(min: u64, max: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(min, 16, .Lower)
+    out.push_str("-")
+    out.push_hex(max, 16, .Lower)
+    out.push_str(".ltx")
+    out.into_str_lossy()
+}
+
+/// The first and last change that `file_name` made `name` from.
+pub fn parse_name(name: str) -> Option<(u64, u64)> {
+    if name.len() != 37 || name[16..17] != "-" || name[33..37] != ".ltx" { return .None }
+    let min = std.num.parse_u64_radix(name[0..16], 16) ?? return .None
+    let max = std.num.parse_u64_radix(name[17..33], 16) ?? return .None
+    .Some((min, max))
+}

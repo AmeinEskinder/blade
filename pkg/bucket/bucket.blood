@@ -1,0 +1,175 @@
+/// What can be done with a bucket. `Bucket.call` in call.blood does the talking.
+namespace bucket
+
+/// A bucket, or the part of one below a prefix. Only data, so threads can share it.
+pub struct Bucket {
+    /// Scheme, host and port.
+    endpoint: str
+    zone: str
+    name: str
+    prefix: str
+    access_key: str
+    secret: str
+    token: Option<str>
+}
+
+/// No answer, or one that settles nothing, although it was tried more than once.
+pub struct Unavailable { pub why: str }
+
+/// What has to be so for a write to happen.
+pub enum Condition { Any, New, Matches { etag: str } }
+
+/// `Refused` means that the condition did not hold.
+pub enum Written { Stored { etag: str }, Refused }
+
+pub struct Object { pub body: Vec<u8>, pub etag: str }
+
+pub struct Entry { pub key: str, pub size: u64 }
+
+/// Some entries in the order of their keys, and whether there are more.
+pub struct Listing { pub entries: Vec<Entry>, pub more: bool }
+
+/// The largest object `Bucket.get` takes.
+priv const MAX_OBJECT_BYTES: u64 = 16_777_216
+/// The most entries a listing gives, which is S3's own limit.
+priv const MAX_ENTRIES: u64 = 1000
+/// Files are sent in parts of this size, or whole if they are not larger.
+priv const PART_BYTES: u64 = 8_388_608
+
+/// `url` is `s3://name` or `s3://name/prefix`. `None` if something makes no sense.
+pub fn Bucket.new(url: str, endpoint: str, zone: str, access_key: str, secret: str, token: Option<str>) -> Option<Bucket> {
+    if !url.starts_with("s3://") || zone.is_empty() || access_key.is_empty() || secret.is_empty() { return .None }
+    let parts: Vec<str> = url[5..url.len()].clone().split("/")
+    let folders: Vec<str> = []
+    for i in 1..parts.len() { if !parts[i].is_empty() { folders.push(parts[i].clone()) } }
+    if !valid_name(parts[0]) { return .None }
+    let base = clean_endpoint(endpoint) ?? return .None
+    .Some(Bucket {
+        endpoint: base, zone: zone.clone(), name: parts[0].clone(),
+        prefix: std.text.join(folders, "/"), access_key: access_key.clone(), secret: secret.clone(), token: token.clone(),
+    })
+}
+
+/// The endpoint as the HTTP client will write its host, which the signature covers.
+priv fn clean_endpoint(endpoint: str) -> Option<str> {
+    let secure = endpoint.starts_with("https://")
+    if !secure && !endpoint.starts_with("http://") { return .None }
+    let scheme = if secure { "https://" } else { "http://" }
+    let host = endpoint[scheme.len()..endpoint.len()].clone()
+    if host.ends_with("/") { host = host[0..host.len() - 1].clone() }
+    let parts: Vec<str> = host.split(":")
+    if parts.len() > 2 || !valid_name(parts[0]) { return .None }
+    if parts.len() == 1 { return .Some("${scheme}${host}") }
+    let port = std.num.parse_u64(parts[1]) ?? 0
+    if port == 0 || port > 65535 { return .None }
+    .Some(if port == (if secure { 443 } else { 80 }) { "${scheme}${parts[0]}" } else { "${scheme}${host}" })
+}
+
+/// Whether `name` can be a host's name or a bucket's, which becomes part of every path.
+priv fn valid_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.') { return false }
+    }
+    !name.is_empty() && name.len() <= 63 && !name.contains("..")
+}
+
+priv fn Bucket.full_key(b: Bucket, key: str) -> str { if b.prefix.is_empty() { key.clone() } else { "${b.prefix}/${key}" } }
+
+pub fn Bucket.put(b: Bucket, key: str, body: [u8], condition: Condition) -> Written needs { BucketServices } fails { Unavailable } {
+    let headers: Vec<(str, str)> = match condition {
+        .Any => [],
+        .New => [("if-none-match", "*")],
+        .Matches { etag } => [("if-match", etag.clone())],
+    }
+    let reply = b.call(Call { method: .Put, key: b.full_key(key), query: [], headers, body: body.to_vec(), once: !(condition is .Any) })?
+    // 409: another conditional write of the same key was under way.
+    if !(condition is .Any) && (reply.status == 412 || reply.status == 409) { return .Refused }
+    reply.expect_ok()?
+    .Stored { etag: reply.etag }
+}
+
+/// `None`: there is no such object.
+pub fn Bucket.get(b: Bucket, key: str) -> Option<Object> needs { BucketServices } fails { Unavailable } {
+    let reply = b.call(b.plain(.Get, key))?
+    if reply.status == 404 { return .None }
+    reply.expect_ok()?
+    .Some(Object { body: reply.body, etag: reply.etag })
+}
+
+/// Also succeeds when there was no such object.
+pub fn Bucket.delete(b: Bucket, key: str) needs { BucketServices } fails { Unavailable } {
+    let reply = b.call(b.plain(.Delete, key))?
+    if reply.status != 404 { reply.expect_ok()? }
+}
+
+/// Copies an object within the bucket.
+pub fn Bucket.copy_object(b: Bucket, from: str, to: str) needs { BucketServices } fails { Unavailable } {
+    let source = "/${b.name}/${encode_path(b.full_key(from))}"
+    b.call(Call { headers: [("x-amz-copy-source", source)], ..b.plain(.Put, to) })?.expect_ok()?
+}
+
+/// The objects whose keys start with `prefix`, after the key `after` if it is given.
+pub fn Bucket.list(b: Bucket, prefix: str, after: Option<str>, limit: u64) -> Listing needs { BucketServices } fails { Unavailable } {
+    let query: Vec<(str, str)> = [("list-type", "2"), ("encoding-type", "url"), ("max-keys", "${std.num.min(limit, MAX_ENTRIES)}"), ("prefix", b.full_key(prefix))]
+    if after is .Some(key) { query.push(("start-after", b.full_key(key))) }
+    let reply = b.call(Call { method: .Get, key: "", query, headers: [], body: [], once: false })?
+    reply.expect_ok()?
+    let found = parse_list(reply.body)?
+    let skip = b.full_key("").len()
+    for i in 0..found.entries.len() {
+        let key = found.entries[i].key.clone()
+        // S3 gives only what was asked for.
+        found.entries[i].key = key[std.num.min(skip, key.len())..key.len()].clone()
+    }
+    found
+}
+
+/// Stores the file at `path`.
+pub fn Bucket.put_file(b: Bucket, key: str, path: str) needs { BucketServices, std.sys.Fs } fails { Unavailable, std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let size = std.sys.Fs.size(file)?
+    if size <= PART_BYTES {
+        b.call(Call { body: read_part(file, 0, size)?, ..b.plain(.Put, key) })?.expect_ok()?
+        return
+    }
+    let begun = b.call(Call { query: [("uploads", "")], ..b.plain(.Post, key) })?
+    begun.expect_ok()?
+    let upload = tag_text(std.text.from_utf8_lossy(begun.body), "UploadId") ?? fail Unavailable { why: "S3 began an upload without an id" }
+    let sent = try {
+        let etags: Vec<str> = []
+        let at: u64 = 0
+        while at < size {
+            let body = read_part(file, at, std.num.min(PART_BYTES, size - at))?
+            at += body.len()
+            let part = b.call(Call { query: [("partNumber", "${etags.len() + 1}"), ("uploadId", upload.clone())], body, ..b.plain(.Put, key) })?
+            part.expect_ok()?
+            etags.push(part.etag)
+        }
+        b.call(Call { query: [("uploadId", upload.clone())], body: std.bytes.of_str(complete_xml(etags)), ..b.plain(.Post, key) })?.expect_ok()?
+    } catch { e => {
+        // The parts would stay, and cost money.
+        let _ = try b.call(Call { query: [("uploadId", upload.clone())], ..b.plain(.Delete, key) })
+        fail e
+    } }
+    sent
+}
+
+priv fn read_part(file: std.os.Fd, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let part = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(file, at, size, mut part)? != size { fail std.sys.io_of(std.os.EIO, "") }
+    part.into_vec()
+}
+
+/// Stores the object in a file at `path`. `false`: there is no such object.
+pub fn Bucket.get_file(b: Bucket, key: str, path: str) -> bool needs { BucketServices, std.sys.Fs } fails { Unavailable, std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    b.download(b.plain(.Get, key), file)?
+}
+
+/// A call without anything special.
+priv fn Bucket.plain(b: Bucket, method: http.Method, key: str) -> Call {
+    Call { method, key: b.full_key(key), query: [], headers: [], body: [], once: false }
+}

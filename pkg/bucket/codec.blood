@@ -1,0 +1,119 @@
+/// Text as S3 writes it: keys in URLs, and the little XML there is.
+namespace bucket
+
+priv const HEX: str = "0123456789ABCDEF"
+
+/// Escapes `s` for a SigV4 canonical query string or `x-amz-copy-source`: only letters,
+/// digits and `-` `_` `.` `~` stay. Bytes become uppercase `%XX`.
+pub fn encode_query(s: str) -> str {
+    encode_bytes(s, false)
+}
+
+/// Like `encode_query`, but a `/` stays a `/`: for the path part of a canonical URI.
+pub fn encode_path(s: str) -> str {
+    encode_bytes(s, true)
+}
+
+priv fn encode_bytes(s: str, slash: bool) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8
+            || (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        if plain || (slash && c == 47u8) {
+            out.push(s[i..i + 1u64])
+        } else {
+            let hi = (c / 16u8).to_u64()
+            let lo = (c % 16u8).to_u64()
+            out.push("%")
+            out.push(HEX[hi..hi + 1u64])
+            out.push(HEX[lo..lo + 1u64])
+        }
+    }
+    out
+}
+
+/// Encodes `pairs` as a canonical query string: names and values escaped, sorted by encoded
+/// name then encoded value, joined with `&`. An empty value stays `name=`.
+pub fn query_string(pairs: [(str, str)]) -> str {
+    let cooked: Vec<str> = []
+    for i in 0..pairs.len() {
+        let (name, value) = pairs[i]
+        cooked.push("${encode_query(name)}=${encode_query(value)}")
+    }
+    cooked.sort()
+    std.text.join(cooked, "&")
+}
+
+/// Decodes `%XX` escapes; `+` stays a plus. Fails on a stray `%` or non-hex digits.
+pub fn percent_decode(s: str) -> str needs {} fails { std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != 37u8 {
+            buf.push_byte(s.byte(i))
+            i += 1
+        } else {
+            if i + 2u64 >= s.len() { fail std.Malformed { at: i } }
+            let hi = match std.enc.hex_nibble(s.byte(i + 1u64)) {
+                .Some(v) => v,
+                .None => fail std.Malformed { at: i + 1u64 },
+            }
+            let lo = match std.enc.hex_nibble(s.byte(i + 2u64)) {
+                .Some(v) => v,
+                .None => fail std.Malformed { at: i + 2u64 },
+            }
+            buf.push_byte(hi * 16u8 + lo)
+            i += 3u64
+        }
+    }
+    buf.to_str()?
+}
+
+/// `s` without XML's five entities. S3 percent-encodes everything else that is odd in a key.
+priv fn entity_decode(s: str) -> str {
+    let out = s.clone()
+    for (entity, plain) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")] { out = out.replace(entity, plain) }
+    out
+}
+
+/// The text between `<tag>` and `</tag>`, the first time they are in `text`.
+pub fn tag_text(text: str, tag: str) -> Option<str> {
+    let from = (text.find("<${tag}>") ?? return .None) + tag.len() + 2
+    let to = text.find_from("</${tag}>", from) ?? return .None
+    .Some(text[from..to].clone())
+}
+
+/// What went wrong, if `body` says that something did.
+pub fn error_of(body: [u8]) -> Option<str> {
+    // Large bodies are objects. S3's errors are short.
+    if body.len() > 65536 { return .None }
+    let text = std.text.from_utf8_lossy(body)
+    let start = text.find("<Error>") ?? return .None
+    let error = text[start..text.len()].clone()
+    .Some("${tag_text(error, "Code") ?? "Error"}: ${entity_decode(tag_text(error, "Message") ?? "")}")
+}
+
+/// The objects in the answer to a listing.
+pub fn parse_list(body: [u8]) -> Listing fails { Unavailable } {
+    let malformed = Unavailable { why: "S3's list of objects is malformed" }
+    let text = std.text.from_utf8_lossy(body)
+    let more = tag_text(text, "IsTruncated") ?? ""
+    if more != "true" && more != "false" { fail malformed }
+    let entries: Vec<Entry> = []
+    let parts: Vec<str> = text.split("<Contents>")
+    for i in 1..parts.len() {
+        let name = tag_text(parts[i], "Key") ?? fail malformed
+        let key = try { percent_decode(entity_decode(name))? } catch { _ => fail malformed }
+        let size = std.num.parse_u64(tag_text(parts[i], "Size") ?? "") ?? fail malformed
+        entries.push(Entry { key, size })
+    }
+    Listing { entries, more: more == "true" }
+}
+
+/// What ends an upload in parts.
+pub fn complete_xml(etags: [str]) -> str {
+    let out = "<CompleteMultipartUpload>"
+    for i in 0..etags.len() { out = "${out}<Part><PartNumber>${i + 1}</PartNumber><ETag>${etags[i]}</ETag></Part>" }
+    "${out}</CompleteMultipartUpload>"
+}

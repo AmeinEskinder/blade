@@ -1,0 +1,178 @@
+/// Joining a fleet, and staying in it. A node owns what its lease covers. When it cannot renew the
+/// lease, it ends before others may take its objects over.
+namespace fleet
+
+/// Short enough for a dead node's objects to be back soon, long enough for a bucket that stalls.
+priv const LEASE_MS: u64 = 10_000
+/// How long this node itself relies on it: it has ended before others find the lease expired.
+priv const RELY_MS: u64 = 8500
+priv const RENEW_MS: u64 = 3000
+priv const RETRY_MS: u64 = 500
+priv const LOCK_RETRY_MS: u64 = 50
+/// How far the clocks of two nodes may be apart without one of them losing objects needlessly.
+/// Nothing depends on it for being correct: an owner whose object was taken cannot confirm a write.
+priv const CLOCK_SLACK_MS: u64 = 1000
+priv const NAME_BYTES: u64 = 16
+priv const SECRET_BYTES: u64 = 32
+
+/// This node's lease.
+pub struct Held {
+    etag: str
+    /// Until when this node relies on it. By both clocks: one stops while the machine sleeps, the
+    /// other can be set back.
+    until_ms: u64
+    until_wall_ms: u64
+}
+
+/// The lease that is about to be written. The write may take its time, and that counts.
+priv fn Held.starting_now() -> Held needs { std.sys.Clock } { Held { etag: "", until_ms: mono_ms() + RELY_MS, until_wall_ms: wall_ms() + RELY_MS } }
+
+/// Why this node cannot be part of the fleet.
+pub struct CannotJoin { why: str }
+
+/// A node that has joined.
+pub linear struct Member {
+    bucket: bucket.Bucket
+    node: str
+    address: str
+    secret: str
+    lease: Held
+    /// Locked for as long as the process lives: the data directory has one user.
+    lock: std.os.Fd
+}
+
+/// Joins the fleet that `start` describes, with `data` as the place for local copies.
+pub fn join(start: wire.Frame, data: str) -> Member needs { FleetServices } fails { CannotJoin } {
+    let token = start.text("token") ?? ""
+    let b = bucket.Bucket.new(start.text("url") ?? "", start.text("endpoint") ?? "", start.text("region") ?? "", start.text("access") ?? "", start.text("secret") ?? "", if token.is_empty() { .None } else { .Some(token) })
+        ?? fail CannotJoin { why: "The bucket's address or its credentials make no sense" }
+    let address = start.text("address") ?? ""
+    let node = random_hex(NAME_BYTES)?
+    let lock = lock_data(data)?
+    let joined: Result<(str, Held), str> = try {
+        probe(b, node)?
+        let secret = fleet_secret(b)?
+        clear_data(b, data, node)?
+        let held = Held.starting_now()
+        let .Stored(etag) = b.put(lease_key(node), new_lease(node, address), .New)? else { fail CannotJoin { why: "Another node has the same name" } }
+        Result.Ok((secret, Held { etag, ..held }))
+    } catch {
+        CannotJoin { why } => Result.Err(why),
+        bucket.Unavailable { why } => Result.Err("Cannot use the bucket: ${why}"),
+        std.sys.IoError { path, .. } => Result.Err("I/O error ${path}"),
+    }
+    match joined {
+        .Ok((secret, lease)) => Member { bucket: b, node, address, secret, lease, lock: move lock },
+        .Err(why) => {
+            std.sys.Fs.close_quiet(move lock)
+            fail CannotJoin { why }
+        },
+    }
+}
+
+priv fn random_hex(bytes: u64) -> str needs { std.sys.Random } fails { CannotJoin } {
+    try { std.enc.hex_str(std.sys.Random.bytes(bytes)?) } catch { _ => fail CannotJoin { why: "No random source" } }
+}
+
+/// Locks the data directory. The process of a run that has just ended may still be finishing.
+priv fn lock_data(data: str) -> std.os.Fd needs { std.sys.Clock, std.sys.Fs } fails { CannotJoin } {
+    let fd = try { std.sys.Fs.open("${data}/lock", .ReadWriteCreate)? } catch { _ => fail CannotJoin { why: "Cannot write to the data directory" } }
+    let end = mono_ms() + MAX_FINISHING_MS + 2 * RETRY_MS
+    while mono_ms() < end {
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() { return move fd }
+        pause(LOCK_RETRY_MS)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    fail CannotJoin { why: "Another blade uses this data directory" }
+}
+
+/// Makes sure that the bucket refuses a write whose condition does not hold. Everything rests on it.
+priv fn probe(b: bucket.Bucket, node: str) needs { FleetServices } fails { CannotJoin, bucket.Unavailable } {
+    let key = "probe/${node}"
+    let first = b.put(key, "1", .New)?
+    let second = b.put(key, "2", .New)?
+    // The second time, the object is not the one that `etag` stands for any more.
+    let etag = match first { .Stored(etag) => etag, .Refused => "" }
+    let third = b.put(key, "3", .Matches { etag: etag.clone() })?
+    let fourth = b.put(key, "4", .Matches { etag })?
+    b.delete(key)?
+    if !(second is .Refused) || !(third is .Stored(_)) || !(fourth is .Refused) { fail CannotJoin { why: "The bucket does not support conditional writes" } }
+}
+
+/// The secret that the fleet's nodes share. The first node makes it.
+priv fn fleet_secret(b: bucket.Bucket) -> str needs { FleetServices } fails { CannotJoin, bucket.Unavailable } {
+    let made = random_hex(SECRET_BYTES)?
+    let _ = b.put(FLEET_KEY, "{\"format\":${FORMAT},\"secret\":\"${made}\"}", .New)?
+    let known = b.get(FLEET_KEY)? ?? fail CannotJoin { why: "${FLEET_KEY} is gone from the bucket" }
+    let v = std.json.Value.parse_bytes(known.body) ?? .Null
+    let format = match v.get_view("format") { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+    if format != FORMAT { fail CannotJoin { why: "The bucket belongs to another version of blade" } }
+    match v.get_view("secret") { .Some(x) => x.as_str() ?? "", .None => "" }
+}
+
+/// Deletes the copies of the last run, whose process has ended: this one has its lock. With that
+/// its lease has no meaning either, and what it owned need not wait for the lease to end.
+priv fn clear_data(b: bucket.Bucket, data: str, node: str) needs { FleetServices } fails { bucket.Unavailable, std.sys.IoError } {
+    let last = std.sys.Fs.read_text("${data}/node") ?? ""
+    for entry in std.sys.Fs.list(data)? { if entry.name != "lock" { std.sys.Fs.remove_tree("${data}/${entry.name}")? } }
+    if last.len() == NAME_BYTES * 2 { b.delete(lease_key(last))? }
+    std.sys.Fs.write("${data}/node", std.bytes.of_str(node))?
+}
+
+priv fn new_lease(node: str, address: str) -> str needs { std.sys.Clock } {
+    Lease { node: node.clone(), address: address.clone(), expires_ms: wall_ms() + LEASE_MS }.encode()
+}
+
+/// Renews the lease for as long as the process runs.
+pub fn Fleet.keep_lease(f: Fleet) needs { FleetServices } {
+    while true {
+        pause(RENEW_MS)
+        while !f.renew() { pause(RETRY_MS) }
+    }
+}
+
+/// `false` means it is not known whether that worked.
+priv fn Fleet.renew(f: Fleet) -> bool needs { FleetServices } {
+    f.check_lease()
+    let etag = f.lease.with(|mut h: Held| -> str { h.etag.clone() })
+    let next = Held.starting_now()
+    let body = new_lease(f.node, f.address)
+    match (try f.bucket.put(lease_key(f.node), body, .Matches { etag })) {
+        .Ok(.Stored(new)) => {
+            f.lease.with(|mut h: Held| { h = Held { etag: new.clone(), ..next } })
+            true
+        },
+        .Ok(.Refused) => {
+            // An attempt that seemed to fail may have been written after all.
+            let found = try f.bucket.get(lease_key(f.node))
+            match found {
+                .Ok(.Some(o)) => if Lease.parse(o.body) is .Some(l) && l.address == f.address {
+                    f.lease.with(|mut h: Held| { h.etag = o.etag.clone() })
+                } else { f.fence("its lease was overwritten") },
+                .Ok(.None) => f.fence("its lease was deleted"),
+                .Err(_) => (),
+            }
+            false
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Ends the process if its lease has run out.
+pub fn Fleet.check_lease(f: Fleet) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let (mono, wall) = (mono_ms(), wall_ms())
+    if f.lease.with(|mut h: Held| -> bool { mono >= h.until_ms || wall >= h.until_wall_ms }) { f.fence("it could not renew its lease in the bucket") }
+}
+
+/// Stops at once: others may own what this node has. `front` ends with this process.
+priv fn Fleet.fence(_f: Fleet, why: str) needs { std.sys.Process, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[blade] this node stops: ${why}")
+    std.sys.Process.exit(3)
+}
+
+/// Where the node `name` is, or `None` when it is gone.
+pub fn Fleet.address_of(f: Fleet, name: str) -> Option<str> needs { FleetServices } fails { bucket.Unavailable } {
+    let .Some(found) = f.bucket.get(lease_key(name))? else { return .None }
+    let .Some(l) = Lease.parse(found.body) else { return .None }
+    if l.expires_ms + CLOCK_SLACK_MS < wall_ms() { .None } else { .Some(l.address) }
+}

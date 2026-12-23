@@ -14,8 +14,10 @@ priv const HEALTHY_MS: u64 = 60_000
 priv const BUSY_LINK_BYTES: u64 = 4_194_304
 /// Bytes to read from a client at a time.
 priv const CLIENT_READ_BYTES: u64 = 262_144
-/// The poller's name for the socket clients connect to. Processes and clients go by port.
+/// The poller's names for the sockets that clients and other nodes connect to. Everything else goes
+/// by port.
 priv const LISTENER: u64 = FIRST_CLIENT - 1
+priv const NODE_LISTENER: u64 = FIRST_CLIENT - 2
 
 /// A client's connection with its socket.
 priv linear struct Peer {
@@ -36,7 +38,7 @@ pub struct StartError { pub message: str }
 @derive(Copy)
 priv struct Restart { port: u64, at_ms: u64 }
 
-priv linear struct Front {
+pub linear struct Front {
     options: Options
     switch: Switch
     poller: std.sys.Poller
@@ -49,6 +51,7 @@ priv linear struct Front {
     /// Where each client is in `peers`.
     places: Map<u64, u64>
     next_client: u64
+    fleet: Fleet
     /// The time of the current round of the loop.
     now: http.Now
     pinged_ms: u64
@@ -60,7 +63,8 @@ bundle FrontServices = {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Unix
 }
 
-priv fn watch(reads: bool, writes: bool) -> std.sys.Interest {
+/// What the poller should report about a socket.
+pub fn watch(reads: bool, writes: bool) -> std.sys.Interest {
     let interest = if reads { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() }
     if writes { interest.with(.Writable) } else { interest }
 }
@@ -71,7 +75,7 @@ priv fn watch(reads: bool, writes: bool) -> std.sys.Interest {
 
 priv fn Front.start_process(mut f: Front, port: u64) needs { FrontServices } fails { StartError, std.sys.IoError } {
     let p = Process.start(f.options, port, f.now.ms)?
-    let watched = try std.sys.Poll.register_fd(mut f.poller, p.fd.borrow(), std.sys.Token { raw: port }, watch(true, false))
+    let watched = try std.sys.Poll.register_fd(mut f.poller, p.socket.fd.borrow(), std.sys.Token { raw: port }, watch(true, false))
     f.processes.push_linear(move p)
     watched?
 }
@@ -82,8 +86,10 @@ priv fn Front.place_of_process(f: Front, port: u64) -> Option<u64> {
 }
 
 /// Kills a process, tells everyone who waits for it, and plans its replacement.
-priv fn Front.stop_process(mut f: Front, port: u64, why: str) needs { FrontServices } {
+priv fn Front.stop_process(mut f: Front, port: u64, why: str) needs { FrontServices } fails { StartError } {
     let .Some(i) = f.place_of_process(port) else { return }
+    // Without the lease that the fleet process held, another node may have every object already.
+    if port == fleet_port(f.options.cells) { fail StartError { message: "The fleet process ${why}, so this node owns nothing any more" } }
     let p = match move (try f.processes.swap_remove(i)) { .Ok(p) => p, .Err(_) => return }
     if f.now.ms >= p.started_ms + HEALTHY_MS { f.backoff_ms[port] = MIN_BACKOFF_MS }
     Process.kill(move p)
@@ -92,9 +98,12 @@ priv fn Front.stop_process(mut f: Front, port: u64, why: str) needs { FrontServi
     std.sys.Stdio.eprintln("[blade] ${f.process_name(port)} ${why}; starting it again in ${wait} ms")
     f.restarts.push(Restart { port, at_ms: f.now.ms + wait })
     f.switch.drop_port(port, f.now.ms)
+    if port < f.options.cells && f.switch.replicated { f.switch.say(fleet_port(f.options.cells), "{\"t\":\"forget\",\"shard\":${port}}", f.now.ms) }
 }
 
-priv fn Front.process_name(f: Front, port: u64) -> str { if port < f.options.cells { "cell ${port}" } else { "egress" } }
+priv fn Front.process_name(f: Front, port: u64) -> str {
+    if port < f.options.cells { "cell ${port}" } else if port == egress_port(f.options.cells) { "egress" } else { "fleet" }
+}
 
 /// Handles a process's socket becoming readable.
 priv fn Front.read_process(mut f: Front, port: u64) needs { FrontServices } fails { StartError } {
@@ -102,17 +111,18 @@ priv fn Front.read_process(mut f: Front, port: u64) needs { FrontServices } fail
     if !f.processes[i].connected {
         let joined = try {
             f.processes[i].connect()?
-            std.sys.Poll.register_fd(mut f.poller, f.processes[i].fd.borrow(), std.sys.Token { raw: port }, watch(true, false))?
+            std.sys.Poll.register_fd(mut f.poller, f.processes[i].socket.fd.borrow(), std.sys.Token { raw: port }, watch(true, false))?
         }
-        if joined.is_err() { f.stop_process(port, "could not connect") }
+        if joined.is_err() { f.stop_process(port, "could not connect")? }
         return
     }
-    match f.processes[i].read(f.now.ms) {
+    match f.processes[i].socket.read() {
         .Broken => {
             if !f.serving && !f.processes[i].ready { fail StartError { message: "The app did not start" } }
-            f.stop_process(port, "ended")
+            f.stop_process(port, "ended")?
         },
         .Frames { frames } => {
+            f.processes[i].heard_ms = f.now.ms
             for frame in frames { if !f.take_from_process(i, port, frame)? { return } }
         },
     }
@@ -122,8 +132,14 @@ priv fn Front.read_process(mut f: Front, port: u64) needs { FrontServices } fail
 priv fn Front.take_from_process(mut f: Front, i: u64, port: u64, frame: wire.Frame) -> bool needs { FrontServices } fails { StartError } {
     let t = frame.text("t") ?? ""
     if t == "pong" { return true }
-    if t == "ready" || (t == "hello" && port == f.options.cells) {
+    let is_fleet = port == fleet_port(f.options.cells)
+    if t == "hello" && is_fleet {
+        if f.options.bucket is .Some(b) { wire.push(mut f.processes[i].socket.output, start_frame(b), []) }
+        return true
+    }
+    if t == "ready" || (t == "hello" && port == egress_port(f.options.cells)) {
         f.processes[i].ready = true
+        if is_fleet { f.join_fleet(frame) }
         f.switch.set_ready(port)
         return true
     }
@@ -131,11 +147,17 @@ priv fn Front.take_from_process(mut f: Front, i: u64, port: u64, frame: wire.Fra
     if t == "failed" {
         let message = frame.text("message") ?? ""
         if !f.serving { fail StartError { message } }
-        f.stop_process(port, "could not load the app: ${message}")
+        f.stop_process(port, "could not load the app: ${message}")?
         return false
     }
+    if is_fleet && f.take_from_fleet(t, frame) { return true }
+    if port < f.options.cells && f.switch.replicated && (t == "commit" || t == "lost") {
+        if t == "lost" { f.switch.lost(frame, f.now.ms) }
+        f.switch.send(fleet_port(f.options.cells), frame.clone(), f.now.ms)
+        return true
+    }
     let routed = try f.switch.accept(port, frame.clone(), f.now.ms)
-    if routed.is_err() { f.stop_process(port, "sent a frame that makes no sense") }
+    if routed.is_err() { f.stop_process(port, "sent a frame that makes no sense")? }
     routed.is_ok()
 }
 
@@ -213,7 +235,9 @@ priv fn Front.deliver(mut f: Front) {
                 f.route_from_client(i)
             }
         } else if f.place_of_process(routed.port) is .Some(i) {
-            wire.push(mut f.processes[i].output, routed.frame.head.encode(), routed.frame.payload)
+            wire.push(mut f.processes[i].socket.output, routed.frame.head.encode(), routed.frame.payload)
+        } else if f.place_of_node(routed.port) is .Some(i) {
+            wire.push(mut f.fleet.nodes[i].socket.output, routed.frame.head.encode(), routed.frame.payload)
         }
     }
 }
@@ -222,11 +246,12 @@ priv fn Front.deliver(mut f: Front) {
 priv fn Front.flush(mut f: Front) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let busy = false
     for i in 0..f.processes.len() {
-        f.processes[i].flush()
+        if f.processes[i].connected { f.processes[i].socket.flush() }
         let p = f.processes[i]
-        busy = busy || p.output.len() > BUSY_LINK_BYTES
-        std.sys.Poll.modify_fd(mut f.poller, p.fd.borrow(), std.sys.Token { raw: p.port }, watch(true, p.connected && !p.output.is_empty()))?
+        busy = busy || p.socket.output.len() > BUSY_LINK_BYTES
+        std.sys.Poll.modify_fd(mut f.poller, p.socket.fd.borrow(), std.sys.Token { raw: p.port }, watch(true, p.connected && !p.socket.output.is_empty()))?
     }
+    busy = f.flush_nodes()? || busy
     for i in 0..f.peers.len() {
         while !f.peers[i].client.output.is_empty() {
             let n = std.sys.Net.send_from(f.peers[i].fd, f.peers[i].client.output, 0) ?? 0
@@ -264,14 +289,15 @@ priv fn Front.tick(mut f: Front) needs { FrontServices } fails { StartError, std
     if ping { f.pinged_ms = f.now.ms }
     let stuck: Vec<u64> = []
     for i in 0..f.processes.len() {
-        if ping && f.processes[i].ready { wire.push(mut f.processes[i].output, "{\"t\":\"ping\"}", []) }
+        if ping && f.processes[i].ready { wire.push(mut f.processes[i].socket.output, "{\"t\":\"ping\"}", []) }
         if f.processes[i].is_stuck(f.now.ms) { stuck.push(f.processes[i].port) }
     }
     if !stuck.is_empty() && !f.serving { fail StartError { message: "The app did not start" } }
-    for port in stuck { f.stop_process(port, "is stuck") }
+    for port in stuck { f.stop_process(port, "is stuck")? }
     for restart in std.mem.replace(mut f.restarts, []) {
-        if restart.at_ms > f.now.ms { f.restarts.push(restart.clone()) } else { f.start_process(restart.port)? }
+        if restart.at_ms > f.now.ms { f.restarts.push(restart) } else { f.start_process(restart.port)? }
     }
+    f.tick_nodes(ping)
     f.switch.expire(f.now.ms)
     let late: Vec<u64> = []
     for i in 0..f.peers.len() {
@@ -281,7 +307,10 @@ priv fn Front.tick(mut f: Front) needs { FrontServices } fails { StartError, std
 }
 
 priv fn Front.run(mut f: Front, listener: std.os.Fd) needs { FrontServices } fails { StartError, std.sys.IoError } {
-    for port in 0..f.backoff_ms.len() { f.start_process(port)? }
+    for port in 0..f.backoff_ms.len() { if f.wants(port) { f.start_process(port)? } }
+    if !f.fleet.listener.is_empty() {
+        std.sys.Poll.register_fd(mut f.poller, f.fleet.listener[0].borrow(), std.sys.Token { raw: NODE_LISTENER }, watch(true, false))?
+    }
     let events: Vec<std.sys.PollEvent> = []
     while true {
         let _ = std.sys.Poll.wait(mut f.poller, mut events, .Some(TICK_MS * 1_000_000))?
@@ -289,7 +318,9 @@ priv fn Front.run(mut f: Front, listener: std.os.Fd) needs { FrontServices } fai
         for event in events {
             let port = event.token.raw
             if port == LISTENER { f.accept_clients(listener) }
-            else if port < LISTENER { if event.readable { f.read_process(port)? } }
+            else if port == NODE_LISTENER { f.accept_nodes() }
+            else if port <= fleet_port(f.options.cells) { if event.readable { f.read_process(port)? } }
+            else if port < NODE_LISTENER { f.hear_node(port) }
             else if event.readable { f.read_client(port) }
         }
         f.tick()?
@@ -300,30 +331,37 @@ priv fn Front.run(mut f: Front, listener: std.os.Fd) needs { FrontServices } fai
         if !f.serving && f.all_ready() {
             f.serving = true
             std.sys.Poll.register_fd(mut f.poller, listener.borrow(), std.sys.Token { raw: LISTENER }, watch(true, false))?
-            std.sys.Stdio.eprintln("[blade] listening on http://127.0.0.1:${std.sys.Net.local_port(listener)?}")
+            std.sys.Stdio.eprintln("[blade] listening on http://${f.options.address.text()}:${std.sys.Net.local_port(listener)?}")
         }
     }
 }
 
-priv fn Front.all_ready(f: Front) -> bool {
-    for i in 0..f.processes.len() { if !f.processes[i].ready { return false } }
-    f.processes.len() == f.backoff_ms.len()
+/// Whether there has to be a process at `port`.
+priv fn Front.wants(f: Front, port: u64) -> bool {
+    port < f.options.cells || (port == egress_port(f.options.cells) && f.switch.egress) || (port == fleet_port(f.options.cells) && f.switch.replicated)
 }
 
-/// Serves `o.app` on 127.0.0.1. It only returns by failing.
+priv fn Front.all_ready(f: Front) -> bool {
+    for port in 0..f.backoff_ms.len() {
+        if !f.wants(port) { continue }
+        let ready = match f.place_of_process(port) { .Some(i) => f.processes[i].ready, .None => false }
+        if !ready { return false }
+    }
+    true
+}
+
+/// Serves `o.app`. It only returns by failing.
 pub fn serve(move o: Options) needs { FrontServices } fails { StartError, std.sys.IoError } requires o.cells > 0 && o.cells <= wire.PARTITIONS {
     check_tools()?
-    let egress = !o.allowed.is_empty()
-    let count = if egress { o.cells + 1 } else { o.cells }
-    let listener = http.listen(o.port)?
+    let listener = http.listen_on(o.address.bits(), o.port)?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
     let date = http.DateCache.new()
     let now = date.now()
     let poller = std.sys.Poll.open()?
     let f = Front {
-        switch: Switch.new(o.cells, egress), options: o, poller: move poller, date,
-        processes: Vec.new_linear<Process>(), restarts: [], backoff_ms: [MIN_BACKOFF_MS for _ in 0..count],
+        switch: Switch.new(o.cells, !o.allowed.is_empty(), o.bucket is .Some(_)), fleet: Fleet.new(o.bucket)?, options: o, poller: move poller, date,
+        processes: Vec.new_linear<Process>(), restarts: [], backoff_ms: [MIN_BACKOFF_MS for _ in 0..=fleet_port(o.cells)],
         peers: Vec.new_linear<Peer>(), places: Map.new<u64, u64>(), next_client: FIRST_CLIENT, now,
         pinged_ms: 0, serving: false,
     }
@@ -334,7 +372,8 @@ pub fn serve(move o: Options) needs { FrontServices } fails { StartError, std.sy
         StartError { message } => message,
         std.sys.IoError { path, .. } => "I/O error ${path}",
     }
-    let Front { processes, peers, poller, .. } = move f
+    let Front { processes, peers, poller, fleet, .. } = move f
+    Fleet.close(move fleet)
     std.Vec.drain_with<Process>(move processes) { move p => Process.kill(move p) }
     std.Vec.drain_with<Peer>(move peers) { move peer =>
         let Peer { fd, .. } = move peer

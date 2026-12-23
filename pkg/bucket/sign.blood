@@ -1,0 +1,67 @@
+/// AWS Signature Version 4, step by step.
+namespace bucket
+
+/// Lowercase hex of `data`, two digits a byte. A small loop instead of `std.enc.push_hex`,
+/// which needs native execution and would keep these tests out of the VM.
+pub fn hex_of(data: [u8]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..data.len {
+        let hi = (data[i] / 16u8).to_u64()
+        let lo = (data[i] % 16u8).to_u64()
+        out.push(digits[hi..hi + 1u64])
+        out.push(digits[lo..lo + 1u64])
+    }
+    out
+}
+
+/// Lowercase hex of SHA-256 over `data`: the `x-amz-content-sha256` of a request, or the hash
+/// of a canonical request below it.
+pub fn sha256_hex(data: [u8]) -> str {
+    hex_of(std.crypto.sha256(data))
+}
+
+/// The two date strings SigV4 stamps on a request, from one wall-clock reading.
+pub fn amz_dates(t: std.time.Timestamp) -> (str, str) {
+    let dt = std.time.utc(t)
+    (std.time.format_civil(dt, "%Y%m%dT%H%M%SZ"), std.time.format_civil(dt, "%Y%m%d"))
+}
+
+/// The exact bytes that are signed: method, URI, query, signed headers and payload hash,
+/// each on its own line. `headers` must already hold lowercase names in ascending order.
+pub fn canonical_request(method: str, uri: str, query: str, headers: [(str, str)], signed: str, payload_hash: str) -> str {
+    let head: str = ""
+    for i in 0..headers.len() {
+        let (name, value) = headers[i]
+        head.push("${name}:${value}\n")
+    }
+    "${method}\n${uri}\n${query}\n${head}\n${signed}\n${payload_hash}"
+}
+
+/// `stamp/region/service/aws4_request`: the signing scope after the date line.
+pub fn cred_scope(stamp: str, r#region: str, service: str) -> str {
+    "${stamp}/${r#region}/${service}/aws4_request"
+}
+
+/// The exact bytes the key signs: the algorithm, the date, the scope and the canonical hash.
+pub fn string_to_sign(amz: str, scope_text: str, canonical: str) -> str {
+    "AWS4-HMAC-SHA256\n${amz}\n${scope_text}\n${sha256_hex(canonical)}"
+}
+
+/// The four HMAC-SHA256 rounds from the secret: date, region, service, `aws4_request`.
+pub fn derive_key(secret: str, stamp: str, r#region: str, service: str) -> Vec<u8> {
+    let date = std.crypto.hmac_sha256("AWS4${secret}", stamp)
+    let rgn = std.crypto.hmac_sha256(date, r#region)
+    let svc = std.crypto.hmac_sha256(rgn, service)
+    std.slice.to_vec(std.crypto.hmac_sha256(svc, "aws4_request"))
+}
+
+/// Lowercase hex of HMAC-SHA256 over `text`: the signature from a derived key.
+pub fn signature_hex(key: [u8], text: str) -> str {
+    hex_of(std.crypto.hmac_sha256(key, text))
+}
+
+/// The `Authorization` header value for the request.
+pub fn authorization(access_key: str, scope_text: str, signed: str, sig: str) -> str {
+    "AWS4-HMAC-SHA256 Credential=${access_key}/${scope_text}, SignedHeaders=${signed}, Signature=${sig}"
+}

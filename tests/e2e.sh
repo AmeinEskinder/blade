@@ -50,7 +50,7 @@ server=
 trap 'crash; kill $server 2>/dev/null; rm -rf "$work"' EXIT
 
 echo "# units"
-check "blood test" "$(blood test --engine vm pkg/wire pkg/egress 2>&1 | grep -o 'passed=.*')" "passed=4 failed=0 skipped=0 refused=0"
+check "blood test" "$(blood test --engine vm pkg/wire pkg/egress pkg/ltx pkg/bucket pkg/fleet 2>&1 | grep -o 'passed=.*')" "passed=34 failed=0 skipped=0 refused=0"
 
 echo "# counter"
 fresh examples/counter
@@ -143,6 +143,9 @@ kill -9 "$front"; wait "$front" 2>/dev/null
 for _ in $(seq 40); do kill -0 "$cell" 2>/dev/null || break; sleep 0.05; done
 check "cells end with the front process" "$(kill -0 "$cell" 2>&1 | grep -c 'No such process')" 1
 front=""
+
+echo "# several nodes on one bucket"
+python3 tests/fleet.py || failed=1
 
 [[ $failed == 0 ]] && echo "all passed" || { echo "--- log"; tail -60 "$work/log"; }
 exit $failed

@@ -1,5 +1,5 @@
-/// Routes frames between ports. A port is anything that speaks frames: a cell, the egress
-/// process, or a client's connection. Every port numbers its own requests and streams, so the
+/// Routes frames between ports. A port is anything that speaks frames: a cell, another process,
+/// another node, or a client's connection. Every port numbers its own requests and streams, so the
 /// switch gives each one that passes a number of its own and translates both ways.
 ///
 /// It does no I/O. A program can make its cell send any head it likes, so what makes no sense is
@@ -7,8 +7,9 @@
 /// a cell itself guarantees, whatever its programs do, is a `Violation`.
 namespace front
 
-/// Ports below this are links: the cells, by shard, then the egress process.
-priv const FIRST_CLIENT: u64 = 1000
+/// Ports below this are links: the cells, by shard, then the egress and the fleet process, then
+/// other nodes and objects that are being looked for, in any order.
+priv const FIRST_CLIENT: u64 = 4_294_967_296
 /// How long frames wait for a cell that is starting.
 priv const MAX_HELD_MS: u64 = 5000
 priv const MAX_HELD_FRAMES: u64 = 10_000
@@ -37,17 +38,37 @@ priv struct Stream { from: u64, from_sid: u64, to: u64, credit: u64 }
 @derive(Copy, Eq, Hash)
 priv struct Sender { port: u64, sid: u64 }
 
-priv struct Link {
+/// An object that is being looked for.
+pub struct Sought { cls: str, id: str }
+
+pub struct Link {
+    used: bool
     ready: bool
-    /// Frames from before it was ready, and since when.
+    /// Frames from before it was ready, since when, and how long they may wait.
     held: std.VecDeque<wire.Frame>
     held_since: u64
+    patience_ms: u64
+    /// The object whose place this port keeps until it is found.
+    finds: Option<Sought>
+}
+
+priv fn egress_port(cells: u64) -> u64 { cells }
+priv fn fleet_port(cells: u64) -> u64 { cells + 1 }
+
+priv fn Link.new(patience_ms: u64) -> Link {
+    Link { used: true, ready: false, held: std.VecDeque.new<wire.Frame>(), held_since: 0, patience_ms, finds: .None }
 }
 
 pub struct Switch {
-    /// The cells, then the egress process if there is one.
+    /// By port.
     links: Vec<Link>
     cells: u64
+    /// Programs may fetch.
+    egress: bool
+    /// Objects can be on other nodes.
+    replicated: bool
+    /// The port of each object that is found or being looked for, by `class/id`.
+    routes: Map<str, u64>
     /// The cell that got the last request for a worker.
     turn: u64
     last_number: u64
@@ -55,22 +76,36 @@ pub struct Switch {
     requests: Map<u64, Request>
     streams: Map<u64, Stream>
     senders: Map<Sender, u64>
-    /// The client of each open WebSocket, by the socket's name.
+    /// The client, or the node it is connected to, of each open WebSocket, by the socket's name.
     sockets: Map<str, u64>
     /// Frames to deliver, in order.
     out: std.VecDeque<Routed>
 }
 
-pub fn Switch.new(cells: u64, egress: bool) -> Switch requires cells > 0 && cells <= wire.PARTITIONS {
-    let count = if egress { cells + 1 } else { cells }
+pub fn Switch.new(cells: u64, egress: bool, replicated: bool) -> Switch requires cells > 0 && cells <= wire.PARTITIONS {
     Switch {
-        links: [Link { ready: false, held: std.VecDeque.new<wire.Frame>(), held_since: 0 } for _ in 0..count], cells, turn: 0, last_number: 0,
+        links: [Link.new(MAX_HELD_MS) for _ in 0..=fleet_port(cells)], cells, egress, replicated, routes: Map.new<str, u64>(), turn: 0, last_number: 0,
         requests: Map.new<u64, Request>(), streams: Map.new<u64, Stream>(), senders: Map.new<Sender, u64>(),
         sockets: Map.new<str, u64>(), out: std.VecDeque.new<Routed>(),
     }
 }
 
-priv fn Switch.send(mut s: Switch, port: u64, move frame: wire.Frame, now_ms: u64) {
+/// A new port below `FIRST_CLIENT`.
+pub fn Switch.open_port(mut s: Switch, patience_ms: u64) -> u64 {
+    for port in fleet_port(s.cells) + 1..s.links.len() {
+        if !s.links[port].used {
+            s.links[port] = Link.new(patience_ms)
+            return port
+        }
+    }
+    s.links.push(Link.new(patience_ms))
+    s.links.len() - 1
+}
+
+/// Whether another node is at `port`.
+pub fn Switch.is_node(s: Switch, port: u64) -> bool { port > fleet_port(s.cells) && port < s.links.len() }
+
+pub fn Switch.send(mut s: Switch, port: u64, move frame: wire.Frame, now_ms: u64) {
     if port < s.links.len() && !s.links[port].ready {
         if s.links[port].held.is_empty() { s.links[port].held_since = now_ms }
         s.links[port].held.push_back(move frame)
@@ -80,13 +115,13 @@ priv fn Switch.send(mut s: Switch, port: u64, move frame: wire.Frame, now_ms: u6
 }
 
 /// Sends a frame made here. `head` is JSON.
-priv fn Switch.say(mut s: Switch, port: u64, head: str, now_ms: u64) {
+pub fn Switch.say(mut s: Switch, port: u64, head: str, now_ms: u64) {
     // Every caller writes valid JSON.
     let value = std.json.Value.parse(head) ?? return
     s.send(port, wire.Frame { head: value, payload: [] }, now_ms)
 }
 
-priv fn Switch.refuse(mut s: Switch, port: u64, id: u64, name: str, why: str, now_ms: u64) {
+pub fn Switch.refuse(mut s: Switch, port: u64, id: u64, name: str, why: str, now_ms: u64) {
     s.say(port, "{\"t\":\"res\",\"id\":${id},\"error\":{\"name\":\"${name}\",\"message\":${std.json.encode<str>(why)}}}", now_ms)
 }
 
@@ -101,7 +136,7 @@ pub fn Switch.expire(mut s: Switch, now_ms: u64) {
     for port in 0..s.links.len() {
         let link = s.links[port]
         if link.held.is_empty() { continue }
-        if link.held_since + MAX_HELD_MS <= now_ms || link.held.len() > MAX_HELD_FRAMES { s.drop_port(port, now_ms) }
+        if link.held_since + link.patience_ms <= now_ms || link.held.len() > MAX_HELD_FRAMES { s.drop_port(port, now_ms) }
     }
 }
 
@@ -110,6 +145,8 @@ pub fn Switch.drop_port(mut s: Switch, port: u64, now_ms: u64) {
     if port < s.links.len() {
         s.links[port].ready = false
         s.links[port].held.clear()
+        s.links[port].finds = .None
+        s.links[port].used = port <= fleet_port(s.cells)
     }
     for number in s.requests.keys() {
         if s.requests.lookup(number) is .Some(r) && (r.from == port || r.to == port) {
@@ -135,9 +172,10 @@ pub fn Switch.drop_port(mut s: Switch, port: u64, now_ms: u64) {
             s.close_socket(client, ws, 1012, STOPPED, now_ms)
         }
     }
+    s.forget_routes(port)
 }
 
-priv fn Switch.close_socket(mut s: Switch, port: u64, ws: str, code: u64, reason: str, now_ms: u64) {
+pub fn Switch.close_socket(mut s: Switch, port: u64, ws: str, code: u64, reason: str, now_ms: u64) {
     s.say(port, "{\"t\":\"ws-close\",\"ws\":${std.json.encode<str>(ws)},\"code\":${code},\"reason\":${std.json.encode<str>(reason)}}", now_ms)
 }
 
@@ -149,6 +187,8 @@ pub fn Switch.accept(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) 
     else if t == "data" || t == "end" { s.body(port, move f, t == "end", now_ms)? }
     else if t == "credit" || t == "cancel" { s.reader(port, move f, t == "cancel", now_ms)? }
     else if t == "ws-msg" || t == "ws-close" { s.socket(port, move f, t == "ws-close", now_ms)? }
+    else if t == "ws-open" && s.is_node(port) { s.open_remote_socket(port, move f, now_ms)? }
+    else if t == "moved" && s.is_node(port) { s.moved(port, f) }
     else { fail Violation {} }
 }
 
@@ -156,9 +196,11 @@ pub fn Switch.accept(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) 
 // Requests and answers
 // ---------------------------------------------------------------------------
 
-/// The port a request is for, or why it cannot go anywhere.
-priv fn Switch.destination(mut s: Switch, f: wire.Frame) -> Result<u64, str> {
+/// The port a request from `from` is for, or why it cannot go anywhere.
+priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64) -> Result<u64, str> {
     let .Some(to) = f.head.get_view("to") else { return .Err(wire.NO_OBJECT) }
+    // Another node has a worker and a way out of its own.
+    if s.is_node(from) && !to.is_object() { return .Err(wire.NO_OBJECT) }
     if to.as_str() == .Some("worker") {
         for _ in 0..s.cells {
             s.turn = (s.turn + 1) % s.cells
@@ -166,14 +208,18 @@ priv fn Switch.destination(mut s: Switch, f: wire.Frame) -> Result<u64, str> {
         }
         return .Ok(s.turn)
     }
-    if to.as_str() == .Some("net") { return if s.links.len() > s.cells { .Ok(s.cells) } else { .Err(NO_FETCH) } }
+    if to.as_str() == .Some("net") { return if s.egress { .Ok(egress_port(s.cells)) } else { .Err(NO_FETCH) } }
     let obj = match to.get_view("obj") { .Some(v) => v.as_str() ?? "", .None => "" }
-    if wire.valid_object_id(obj) { .Ok(wire.partition_of(obj) % s.cells) } else { .Err(wire.NO_OBJECT) }
+    let cls = match to.get_view("cls") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if !wire.valid_object_id(obj) || cls.is_empty() { return .Err(wire.NO_OBJECT) }
+    let port = s.port_of(cls, obj, now_ms)
+    if s.links[port].finds is .None { s.redirect(from, port, Sought { cls, id: obj }, now_ms) }
+    .Ok(port)
 }
 
 priv fn Switch.request(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) fails { Violation } {
     let .Some(id) = f.number("id") else { fail Violation {} }
-    match s.destination(f) {
+    match s.destination(port, f, now_ms) {
         .Ok(to) => {
             s.last_number += 1
             let number = s.last_number
@@ -282,7 +328,8 @@ priv fn Switch.reader(mut s: Switch, port: u64, move f: wire.Frame, cancel: bool
 // WebSockets
 // ---------------------------------------------------------------------------
 
-/// The link whose VM owns the socket, by its name: `class/id/n`, or `@/shard/n` for a worker's.
+/// The link that leads to the VM that owns the socket, by its name: `class/id/n`, or `@/shard/n`
+/// for a worker's.
 priv fn Switch.owner(s: Switch, ws: str) -> Option<u64> {
     let parts = ws.split("/")
     if parts.len() != 3 { return .None }
@@ -290,7 +337,24 @@ priv fn Switch.owner(s: Switch, ws: str) -> Option<u64> {
         let shard = std.num.parse_u64(parts[1]) ?? s.cells
         return if shard < s.cells { .Some(shard) } else { .None }
     }
-    if wire.valid_object_id(parts[1]) { .Some(wire.partition_of(parts[1]) % s.cells) } else { .None }
+    if !wire.valid_object_id(parts[1]) { return .None }
+    if !s.replicated { return .Some(wire.partition_of(parts[1]) % s.cells) }
+    match s.routes.lookup("${parts[0]}/${parts[1]}") {
+        .Some(port) => if s.links[port].finds is .None { .Some(port) } else { .None },
+        .None => .None,
+    }
+}
+
+/// A client of the node at `port` is connected to an object here.
+priv fn Switch.open_remote_socket(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) fails { Violation } {
+    let .Some(ws) = f.text("ws") else { fail Violation {} }
+    let owner: Option<u64> = if s.sockets.contains(ws) || ws.starts_with(wire.WORKER_CLASS) { .None } else { s.owner(ws) }
+    if owner is .Some(cell) && cell < s.cells {
+        s.sockets.insert(ws, port)
+        s.send(cell, move f, now_ms)
+    } else {
+        s.close_socket(port, ws, 1012, STOPPED, now_ms)
+    }
 }
 
 /// A message or a close, from either end. One for a socket that is closed already is late.

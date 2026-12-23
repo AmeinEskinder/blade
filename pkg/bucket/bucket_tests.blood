@@ -1,0 +1,165 @@
+/// The signatures are those of AWS's own test suite and documentation.
+namespace bucket
+
+priv const SUITE_SECRET: str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+priv const SUITE_KEY: str = "AKIDEXAMPLE"
+
+test "suite get-vanilla canonical request" {
+    let got = canonical_request("GET", "/", "", [("host", "example.amazonaws.com"), ("x-amz-date", "20150830T123600Z")], "host;x-amz-date", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert got == "GET\n/\n\nhost:example.amazonaws.com\nx-amz-date:20150830T123600Z\n\nhost;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+
+test "suite get-utf8 canonical request" {
+    assert encode_path("/ሴ") == "/%E1%88%B4"
+    let got = canonical_request("GET", "/%E1%88%B4", "", [("host", "example.amazonaws.com"), ("x-amz-date", "20150830T123600Z")], "host;x-amz-date", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert got == "GET\n/%E1%88%B4\n\nhost:example.amazonaws.com\nx-amz-date:20150830T123600Z\n\nhost;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+
+test "suite query order and utf8 query" {
+    assert query_string([("Param1", "value2"), ("Param1", "Value1")]) == "Param1=Value1&Param1=value2"
+    assert query_string([("ሴ", "bar")]) == "%E1%88%B4=bar"
+    assert query_string([("Param1", "value1")]) == "Param1=value1"
+}
+
+test "suite string to sign and signature" {
+    let canonical = "GET\n/\n\nhost:example.amazonaws.com\nx-amz-date:20150830T123600Z\n\nhost;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let scope_text = cred_scope("20150830", "us-east-1", "service")
+    assert scope_text == "20150830/us-east-1/service/aws4_request"
+    let sts = string_to_sign("20150830T123600Z", scope_text, canonical)
+    assert sts == "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\nbb579772317eb040ac9ed261061d46c1f17a8133879d6129b6e1c25292927e63"
+    let key = derive_key(SUITE_SECRET, "20150830", "us-east-1", "service")
+    assert signature_hex(key, sts) == "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+    assert authorization(SUITE_KEY, scope_text, "host;x-amz-date", "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31") == "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+}
+
+test "s3 get object signature" {
+    let empty = sha256_hex([])
+    assert empty == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let canonical = canonical_request("GET", "/examplebucket/test.txt", "", [("host", "examplebucket.s3.amazonaws.com"), ("x-amz-content-sha256", empty.clone()), ("x-amz-date", "20130524T000000Z")], "host;x-amz-content-sha256;x-amz-date", empty)
+    assert canonical == "GET\n/examplebucket/test.txt\n\nhost:examplebucket.s3.amazonaws.com\nx-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nx-amz-date:20130524T000000Z\n\nhost;x-amz-content-sha256;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let scope_text = cred_scope("20130524", "us-east-1", "s3")
+    let key = derive_key(SUITE_SECRET, "20130524", "us-east-1", "s3")
+    assert signature_hex(key, string_to_sign("20130524T000000Z", scope_text, canonical)) == "e262308ffddff051393fc1e4f15361c623b2f8157cc41c3a1441cdba342e744d"
+}
+
+test "s3 put dollar key signature" {
+    assert encode_path("/examplebucket/test$$file.txt") == "/examplebucket/test%24file.txt"
+    let payload = sha256_hex("hello")
+    assert payload == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    let canonical = canonical_request("PUT", "/examplebucket/test%24file.txt", "", [("host", "examplebucket.s3.amazonaws.com"), ("x-amz-content-sha256", payload.clone()), ("x-amz-date", "20130524T000000Z")], "host;x-amz-content-sha256;x-amz-date", payload)
+    assert canonical == "PUT\n/examplebucket/test%24file.txt\n\nhost:examplebucket.s3.amazonaws.com\nx-amz-content-sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\nx-amz-date:20130524T000000Z\n\nhost;x-amz-content-sha256;x-amz-date\n2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    let key = derive_key(SUITE_SECRET, "20130524", "us-east-1", "s3")
+    let scope_text = cred_scope("20130524", "us-east-1", "s3")
+    assert signature_hex(key, string_to_sign("20130524T000000Z", scope_text, canonical)) == "cc9852ec9fc926b31bbc5c8385e7ca36bf8ffac8e0402d5e676120f2fdd727a8"
+}
+
+test "s3 list query signature" {
+    let qs = query_string([("list-type", "2"), ("encoding-type", "url"), ("max-keys", "2"), ("prefix", "photos/2006/February/")])
+    assert qs == "encoding-type=url&list-type=2&max-keys=2&prefix=photos%2F2006%2FFebruary%2F"
+    let empty = sha256_hex([])
+    let canonical = canonical_request("GET", "/examplebucket", qs, [("host", "examplebucket.s3.amazonaws.com"), ("x-amz-content-sha256", empty.clone()), ("x-amz-date", "20130524T000000Z")], "host;x-amz-content-sha256;x-amz-date", empty)
+    assert canonical == "GET\n/examplebucket\nencoding-type=url&list-type=2&max-keys=2&prefix=photos%2F2006%2FFebruary%2F\nhost:examplebucket.s3.amazonaws.com\nx-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nx-amz-date:20130524T000000Z\n\nhost;x-amz-content-sha256;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let key = derive_key(SUITE_SECRET, "20130524", "us-east-1", "s3")
+    let scope_text = cred_scope("20130524", "us-east-1", "s3")
+    assert signature_hex(key, string_to_sign("20130524T000000Z", scope_text, canonical)) == "3c3a1fb7e567be800dd581a8fb2bab083d3cec372d874efc3c2d06776e724be0"
+}
+
+test "dates from the fixed clock" {
+    provide { std.sys.Clock.Fixed } {
+        let (amz, stamp) = amz_dates(std.sys.Clock.wall())
+        assert amz == "19700101T000000Z"
+        assert stamp == "19700101"
+    }
+}
+
+test "bucket urls parse" {
+    let .Some(b) = Bucket.new("s3://photos", "https://s3.eu-central-1.amazonaws.com", "eu-central-1", "key", "secret", .None) else {
+        assert false
+        return
+    }
+    assert b.name == "photos"
+    assert b.prefix == ""
+    assert b.endpoint == "https://s3.eu-central-1.amazonaws.com"
+    assert b.token.is_none()
+    let .Some(p) = Bucket.new("s3://photos/2006/February/", "http://127.0.0.1:9000/", "us-east-1", "key", "secret", .None) else {
+        assert false
+        return
+    }
+    assert p.prefix == "2006/February"
+    assert p.endpoint == "http://127.0.0.1:9000"
+    assert p.token.is_none()
+    let .Some(t) = Bucket.new("s3://photos", "https://s3.eu-central-1.amazonaws.com", "eu-central-1", "key", "secret", .Some("tok")) else {
+        assert false
+        return
+    }
+    assert t.token == .Some("tok")
+}
+
+test "bucket urls refuse nonsense" {
+    let bad = ["http://photos", "s3://", "s3:///prefix", "s3://UPPER", "s3://has space", "s3://do..ts"]
+    for i in 0..bad.len() {
+        assert Bucket.new(bad[i], "https://s3.eu-central-1.amazonaws.com", "eu-central-1", "key", "secret", .None).is_none()
+    }
+    let endpoints = ["s3.eu-central-1.amazonaws.com", "ftp://h", "https://", "https:///path", "https://h/path", "https://h:0", "https://h:99999", "https://h:notaport", "https://user@h", "http://h:80x"]
+    for i in 0..endpoints.len() {
+        assert Bucket.new("s3://photos", endpoints[i], "eu-central-1", "key", "secret", .None).is_none()
+    }
+    assert Bucket.new("s3://photos", "https://s3.eu-central-1.amazonaws.com", "", "key", "secret", .None).is_none()
+    assert Bucket.new("s3://photos", "https://s3.eu-central-1.amazonaws.com", "eu-central-1", "", "secret", .None).is_none()
+    assert Bucket.new("s3://photos", "https://s3.eu-central-1.amazonaws.com", "eu-central-1", "key", "", .None).is_none()
+    let .Some(d) = Bucket.new("s3://photos", "https://h:443", "us-east-1", "key", "secret", .None) else {
+        assert false
+        return
+    }
+    assert d.endpoint == "https://h"
+}
+
+test "percent keeps round trips" {
+    let keys = ["a/b", "a b", "test$$file.txt", "100%@_", "-._~", "ünïcödé/✓", "a+b=c?d&e"]
+    for i in 0..keys.len() {
+        assert percent_decode(encode_path(keys[i]))? == keys[i]
+        assert percent_decode(encode_query(keys[i]))? == keys[i]
+    }
+    assert encode_path("a/b") == "a/b"
+    assert encode_query("a/b") == "a%2Fb"
+    assert encode_path("a b") == "a%20b"
+    assert encode_path("-._~") == "-._~"
+    let bad = try { percent_decode("%zz")?; false } catch { std.Malformed { .. } => true }
+    assert bad
+    let cut = try { percent_decode("abc%")?; false } catch { std.Malformed { .. } => true }
+    assert cut
+    let plus = percent_decode("a+b")?
+    assert plus == "a+b"
+}
+
+test "entities decode" {
+    assert entity_decode("fish &amp; chips") == "fish & chips"
+    assert entity_decode("&lt;a href=&quot;x&quot;&gt;") == "<a href=\"x\">"
+    assert entity_decode("it&apos;s") == "it's"
+    assert entity_decode("plain") == "plain"
+    assert entity_decode("a &unknown; b") == "a &unknown; b"
+}
+
+test "list xml parses" {
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>photos</Name><Prefix>2006%2F</Prefix><KeyCount>2</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>true</IsTruncated><Contents><Key>2006%2FFebruary%2Fsample.jpg</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>\"abc\"</ETag><Size>123</Size></Contents><Contents><Key>2006%2Fa%26b.txt</Key><Size>0</Size></Contents></ListBucketResult>"
+    let parsed = parse_list(body)?
+    assert parsed.more
+    assert parsed.entries.len() == 2u64
+    assert parsed.entries[0].key == "2006/February/sample.jpg"
+    assert parsed.entries[0].size == 123u64
+    assert parsed.entries[1].key == "2006/a&b.txt"
+    assert parsed.entries[1].size == 0u64
+    let flat = parse_list("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a</Key><Size>7</Size></Contents></ListBucketResult>")?
+    assert !flat.more
+    assert flat.entries.len() == 1u64
+    let err = try { parse_list("<Error><Code>NoSuchBucket</Code><Message>nope</Message></Error>")?; false } catch { Unavailable { .. } => true }
+    assert err
+    let garbage = try { parse_list("<ListBucketResult><IsTruncated>maybe</IsTruncated></ListBucketResult>")?; false } catch { Unavailable { .. } => true }
+    assert garbage
+    let short = try { parse_list("<ListBucketResult>")?; false } catch { Unavailable { .. } => true }
+    assert short
+}
+
+test "an upload in parts ends with every etag" {
+    assert complete_xml(["\"one\"", "\"two\""]) == "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"one\"</ETag></Part><Part><PartNumber>2</PartNumber><ETag>\"two\"</ETag></Part></CompleteMultipartUpload>"
+}

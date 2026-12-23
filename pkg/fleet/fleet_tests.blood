@@ -1,0 +1,54 @@
+/// The parts that only compute. `tests/fleet.py` has the rest.
+namespace fleet
+
+priv const ID: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn piece(from: u64, to: u64, level: u64) -> Piece { Piece { from, to, level, kept: true } }
+
+/// The pieces that `choose_pieces` picks, as text.
+priv fn chosen(found: [Piece]) -> str {
+    match choose_pieces(found) { .Some(pieces) => std.text.join(["${p.from}-${p.to}" for p in pieces], " "), .None => "incomplete" }
+}
+
+test "a merged change counts, not those it covers" {
+    assert chosen([]) == ""
+    assert chosen([piece(1, 1, 0), piece(1, 3, 1), piece(2, 2, 0), piece(3, 3, 0), piece(4, 4, 0)]) == "1-3 4-4"
+    assert chosen([piece(1, 1, 0), piece(3, 3, 0)]) == "incomplete"
+    assert chosen([piece(2, 2, 0)]) == "incomplete"
+}
+
+test "sixteen changes of one size are merged" {
+    let pieces: Vec<Piece> = [piece(1, 100, 2)]
+    for i in 0..15 { pieces.push(piece(101 + i, 101 + i, 0)) }
+    assert merge_start(pieces) == .None
+    pieces.push(piece(116, 116, 0))
+    assert merge_start(pieces) == .Some(1)
+    // Larger ones wait for more of their own size.
+    let larger: Vec<Piece> = [piece(1, 1, 1) for _ in 0..15]
+    for _ in 0..15 { larger.push(piece(2, 2, 0)) }
+    assert merge_start(larger) == .None
+    larger.push(piece(3, 3, 1))
+    assert merge_start(larger) == .Some(0)
+}
+
+test "hints come in the order of their alarms and lead back to the object" {
+    let o = ObjectId { cls: "$$Cron", id: ID }
+    let soon = Hint.new(o, 999, 3, 7)
+    assert soon.key < Hint.new(o, 1000, 1, 1).key
+    assert Hint.parse(soon.key) == .Some((soon, o))
+    assert Hint.parse("wake/12-1-1-Thing-short") is .None
+}
+
+test "names that could leave their directory are refused" {
+    for cls in ["", "..", "a/b", "$$", "a.b", "a-b"] { assert ObjectId.parse(cls, ID) is .None }
+    assert ObjectId.parse("Thing", "../../etc/passwd") is .None
+    for cls in ["Thing_2", "$$KV"] { assert ObjectId.parse(cls, ID) is .Some(_) }
+}
+
+test "records survive the bucket" {
+    let owner = Owner { node: "ab", epoch: 7, base: 6 }
+    assert Owner.parse(std.bytes.of_str(owner.encode())) == .Some(owner)
+    let lease = Lease { node: "ab", address: "10.0.0.1:8788", expires_ms: 5 }
+    assert Lease.parse(std.bytes.of_str(lease.encode())) == .Some(lease)
+    assert Owner.parse("{\"node\":\"ab\"}") is .None
+}
