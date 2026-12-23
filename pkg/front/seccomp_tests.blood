@@ -73,32 +73,82 @@ test "only the machine's own calls" {
 
 test "each cell mounts only the partitions of its shard" {
     for cells in [1u64, 2, 3, 4, 16] {
-        let options = Options {
-            app: "/host/app", data: "/host/data", address: std.sys.Ipv4Addr.LOCALHOST, port: 8787,
-            cells, allowed: [], bucket: .None,
-        }
-        let mounted: Vec<u64> = [0u64 for _ in 0..wire.PARTITIONS]
-        for shard in 0..cells {
-            let jail = cell_jail(options, shard)
-            assert !jail.binds.contains("/data")
-            let i: u64 = 0
-            while i + 2 < jail.binds.len() {
-                if jail.binds[i] == "--bind" {
-                    for partition in 0..wire.PARTITIONS {
-                        if jail.binds[i + 2] == "/data/${partition}" {
-                            assert partition % cells == shard
-                            assert jail.binds[i + 1] == "/host/data/${partition}"
-                            mounted[partition] += 1
+        for data in ["/host/data", "/host/app/.blade", "/host/app/var/state", "/host/app-data"] {
+            let options = Options {
+                app: "/host/app", data: data.clone(), address: std.sys.Ipv4Addr.LOCALHOST, port: 8787,
+                cells, allowed: [], bucket: .None,
+            }
+            let mounted: Vec<u64> = [0u64 for _ in 0..wire.PARTITIONS]
+            for shard in 0..cells {
+                let jail = cell_jail(options, shard)
+                assert !jail.binds.contains("/data")
+                let masked = false
+                let i: u64 = 0
+                while i < jail.binds.len() {
+                    if jail.binds[i] == "--bind" || jail.binds[i] == "--ro-bind" {
+                        if jail.binds[i] == "--bind" {
+                            for partition in 0..wire.PARTITIONS {
+                                if jail.binds[i + 2] == "/data/${partition}" {
+                                    assert partition % cells == shard
+                                    assert jail.binds[i + 1] == "${data}/${partition}"
+                                    mounted[partition] += 1
+                                }
+                            }
                         }
+                        i += 3
+                    } else if jail.binds[i] == "--tmpfs" {
+                        assert i + 3 < jail.binds.len()
+                        assert jail.binds[i + 2] == "--remount-ro" && jail.binds[i + 3] == jail.binds[i + 1]
+                        if data == "/host/app/.blade" { assert jail.binds[i + 1] == "/app/.blade" }
+                        if data == "/host/app/var/state" { assert jail.binds[i + 1] == "/app/var/state" }
+                        masked = true
+                        i += 4
+                    } else {
+                        assert false
                     }
                 }
-                i += 3
+                assert masked == (data == "/host/app/.blade" || data == "/host/app/var/state")
             }
+            for partition in 0..wire.PARTITIONS { assert mounted[partition] == 1 }
+            let fleet = fleet_jail(options)
+            assert fleet.binds.contains("/data") && !fleet.binds.contains("/app")
+            let egress = egress_jail(options)
+            assert !egress.binds.contains("/data") && !egress.binds.contains("/app")
         }
-        for partition in 0..wire.PARTITIONS { assert mounted[partition] == 1 }
-        let fleet = fleet_jail(options)
-        assert fleet.binds.contains("/data") && !fleet.binds.contains("/app")
-        let egress = egress_jail(options)
-        assert !egress.binds.contains("/data") && !egress.binds.contains("/app")
     }
+    let bucket = BucketOptions {
+        url: "s3://b", endpoint: "http://127.0.0.1:9000", zone: "auto", access_key: "a", secret: "s", token: .None,
+        advertise: std.sys.SocketAddr.localhost(8788),
+    }
+    let replicated = Options {
+        app: "/host/app", data: "/host/app/.blade/replicas", address: std.sys.Ipv4Addr.LOCALHOST, port: 8787,
+        cells: 2, allowed: [], bucket: .Some(bucket),
+    }
+    assert cell_jail(replicated, 0).binds.contains("/app/.blade")
+    for bad in ["/host/app", "/host"] {
+        let wrong = Options {
+            app: "/host/app", data: bad.clone(), address: std.sys.Ipv4Addr.LOCALHOST, port: 8787,
+            cells: 1, allowed: [], bucket: .None,
+        }
+        assert (try check_paths(wrong)).is_err()
+    }
+}
+
+test "existing local object files map to their partitions and sidecars are deduplicated" {
+    let a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    let planned = plan_class_migration("/data", "Room", [
+        ("${a}.sqlite", true),
+        ("${a}.sqlite-wal", true),
+        ("${a}.sqlite-shm", true),
+        ("${b}.sqlite", true),
+        ("${b}.sqlite-journal", true),
+    ])?
+    assert planned == [
+        ("/data/Room/${a}.sqlite", "/data/0/Room/${a}.sqlite"),
+        ("/data/Room/${b}.sqlite", "/data/15/Room/${b}.sqlite"),
+    ]
+    assert (try plan_class_migration("/data", "Room", [("${a}.sqlite", false)])).is_err()
+    assert (try plan_class_migration("/data", "Room", [("unexpected.txt", true)])).is_err()
+    assert (try plan_class_migration("/data", "Room", [("${a}.sqlite-tmp", true)])).is_err()
 }

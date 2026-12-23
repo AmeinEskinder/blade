@@ -50,7 +50,7 @@ server=
 trap 'crash; kill $server 2>/dev/null; rm -rf "$work"' EXIT
 
 echo "# units"
-check "blood test" "$(blood test --engine vm pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/cell pkg/front 2>&1 | grep -o 'passed=.*')" "passed=49 failed=0 skipped=0 refused=0"
+check "blood test" "$(blood test --engine vm pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/cell pkg/front 2>&1 | grep -o 'passed=.*')" "passed=50 failed=0 skipped=0 refused=0"
 
 echo "# config"
 tests/config.sh "$port" || failed=1
@@ -79,8 +79,18 @@ check "infinite loop is stopped" "$(get loop)" "Internal error"
 check "regex bomb ends" "$(get regex | grep -cE 'Internal error|was stopped|false')" 1
 check "an unfinished turn leaves nothing" "$(get half; get stats)" $'Internal error\n{"stored":5,"inMemory":0,"alarms":1}'
 
-get alarm >/dev/null; crash; sleep 1.2; start examples/counter --cells 2; sleep 0.5
-check "alarm set before a crash fires after it" "$(get stats)" '{"stored":5,"inMemory":0,"alarms":2}'
+get alarm >/dev/null; crash
+for p in $(seq 0 15); do
+    for f in "$work/data/$p"/alarms.sqlite*; do [[ -e $f ]] && mv "$f" "$work/data/alarms-$p.sqlite${f#*alarms.sqlite}"; done
+    if [[ -d "$work/data/$p/Counter" ]]; then
+        mkdir -p "$work/data/Counter"
+        mv "$work/data/$p/Counter/"* "$work/data/Counter/"
+        rmdir "$work/data/$p/Counter"
+    fi
+    rmdir "$work/data/$p"
+done
+sleep 1.2; start examples/counter --cells 2; sleep 0.5
+check "alarm set before a crash fires after it, including across an upgrade" "$(get stats)" '{"stored":5,"inMemory":0,"alarms":2}'
 
 for app in tests/apps/*/; do
     app=${app%/}

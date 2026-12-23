@@ -3,7 +3,7 @@
 
 blade runs with a `bwrap` that only writes down how it was called and the filter it got. Then the real
 one makes the same jails around tests/escape.c instead of blade."""
-import os, signal, socket, subprocess, sys, tempfile, time
+import os, shutil, signal, socket, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLADE = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else f"{ROOT}/bin/blade")
@@ -35,11 +35,15 @@ def jails():
         f.write(f"""#!/bin/bash
 role=; for arg in "$@"; do [[ $last == /blade ]] && role=$arg; last=$arg; done
 [[ -e {work.name}/$role.args ]] && exit 1
-cat > {work.name}/$role.filter
-printf '%s\\0' "$@" > {work.name}/$role.new && mv {work.name}/$role.new {work.name}/$role.args
+cat > {work.name}/$role.$$.filter
+printf '%s\\0' "$@" > {work.name}/$role.$$.args
+if ln {work.name}/$role.$$.filter {work.name}/$role.filter 2>/dev/null; then
+    ln {work.name}/$role.$$.args {work.name}/$role.args
+fi
+rm -f {work.name}/$role.$$.filter {work.name}/$role.$$.args
 """)
     os.chmod("bwrap", 0o755)
-    os.mkdir("data")
+    shutil.copytree(f"{ROOT}/examples/counter", "app")
     record(["cell", "egress"], ["--allow-fetch", "example.com"])
     # The others only start once the fleet process has reached the bucket.
     record(["fleet"], ["--bucket", "s3://none", "--endpoint", "http://127.0.0.1:1", "--advertise", f"127.0.0.1:{free_port()}"])
@@ -49,8 +53,8 @@ printf '%s\\0' "$@" > {work.name}/$role.new && mv {work.name}/$role.new {work.na
 def record(roles, flags):
     """Runs blade until it has started a process for each of `roles`."""
     blade = subprocess.Popen(
-        [BWRAP, "--dev-bind", "/", "/", "--ro-bind", "bwrap", BWRAP, "--die-with-parent", BLADE, "serve", f"{ROOT}/examples/counter",
-         "--port", "0", "--data", "data", "--cells", "2", *flags],
+        [BWRAP, "--dev-bind", "/", "/", "--ro-bind", "bwrap", BWRAP, "--die-with-parent", BLADE, "serve", "app",
+         "--port", "0", "--cells", "2", *flags],
         stderr=subprocess.DEVNULL, env={**os.environ, "AWS_ACCESS_KEY_ID": "a", "AWS_SECRET_ACCESS_KEY": "b"})
     for _ in range(200):
         if all(os.path.exists(f"{role}.args") for role in roles): break
@@ -65,7 +69,7 @@ def attempt(args, name, filtered, role, *extra):
     """Runs one attempt in the jail that `args` make."""
     args = args[:args.index("--") + 1] + ["/blade", name, *extra]
     for i, arg in enumerate(args):
-        if args[i - 2] in ("--ro-bind", "--bind"):
+        if i >= 2 and args[i - 2] in ("--ro-bind", "--bind"):
             if arg == "/blade": args[i - 1] = f"{work.name}/escape"
             # The socket was gone with its listener.
             if arg == "/link": args[i - 1] = f"{work.name}/escape"
@@ -96,10 +100,14 @@ for role, args in recorded.items():
 cell = recorded["cell"]
 shard = int(cell[cell.index("cell") + 4])
 for p in range(16):
-    with open(f"data/{p}/secret", "w") as f: f.write("x")
+    with open(f"app/.blade/{p}/secret", "w") as f: f.write("x")
 own = {p for p in range(16) if p % 2 == shard}
 read = {p for p in range(16) if attempt(cell, "read", True, "cell", f"/data/{p}/secret").returncode == WORKED}
 wrote = {p for p in range(16) if attempt(cell, "write", True, "cell", f"/data/{p}/probe").returncode == WORKED}
+hidden = {p for p in range(16) if attempt(cell, "read", True, "cell", f"/app/.blade/{p}/secret").returncode == WORKED}
 check("cell: sees and writes only its own shard's partitions", read == own and wrote == own, f"own {sorted(own)}, read {sorted(read)}, wrote {sorted(wrote)}")
+check("cell: hides APP/.blade under /app while keeping app files",
+      not hidden and attempt(cell, "read", True, "cell", "/app/worker.js").returncode == WORKED and attempt(cell, "write", True, "cell", "/app/.blade/probe").returncode == FAILED,
+      f"visible in /app/.blade: {sorted(hidden)}")
 check("cell: cannot write to /data outside its partitions", attempt(cell, "write", True, "cell", "/data/probe").returncode == FAILED)
 raise SystemExit(bad != 0)
