@@ -816,6 +816,8 @@ async function probeDir(probe) {
     name: "probe",
     main: "worker.js",
     compatibility_date: "2026-12-01",
+    // Else workerd looks for esbuild.
+    no_bundle: true,
   }));
   return dir;
 }
