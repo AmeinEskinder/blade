@@ -1,0 +1,242 @@
+/// One VM: its limits, and the only functions through which a program reaches the outside.
+namespace blade
+
+/// What one turn may spend inside the VM. The watchdog in `front` covers what the VM cannot
+/// interrupt (one regex match, one SQL statement).
+priv const TURN_TIMEOUT_MS: u64 = 1000
+priv const HEAP_BYTES: u64 = 67_108_864
+/// Log lines one turn may print.
+priv const MAX_LOG_LINES: u64 = 1000
+/// Bytes one turn may queue for sending.
+priv const MAX_OUTBOX_BYTES: u64 = 33_554_432
+
+/// PsychoScript never calls a `cb_fn` below 4096 as a pointer. Nothing here is a pointer either:
+/// `HostOs.invoke` tells the functions apart by `user_data`.
+priv const HOST_CB: u64 = 4096
+priv const FN_SQL: u64 = 1
+priv const FN_KV: u64 = 2
+priv const FN_ALARM: u64 = 3
+priv const FN_SAVEPOINT: u64 = 4
+priv const FN_ID: u64 = 5
+priv const FN_RANDOM: u64 = 6
+priv const FN_LOG: u64 = 7
+priv const FN_SEND: u64 = 8
+priv const FN_TIMER: u64 = 9
+priv const FN_HOLD: u64 = 10
+
+priv const CB_FAILED: i64 = -2
+priv const CB_REPLY: i64 = -102
+
+/// How the VM says that a host call lent it no bytes.
+priv const LENT_NOTHING: u32 = 255
+
+/// What a turn asked for. It happens once the turn has committed.
+pub enum Posted {
+    Send { head: std.json.Value, payload: Vec<u8> },
+    /// Runs timer `id` after `delay_ms`, or not at all.
+    Timer { id: u64, delay_ms: Option<u64> },
+    /// The VM holds something that cannot be saved, or let go of one.
+    Hold { on: bool },
+}
+
+/// What the host functions of the running VM may touch.
+pub linear struct Host {
+    /// The storage of the objects in memory, in the order of `Cell.objects`.
+    stores: Vec<Store>
+    /// The object whose VM is running; `None` while the worker's is.
+    active: Option<u64>
+    outbox: Vec<Posted>
+    outbox_bytes: u64
+    log_lines: u64
+    /// An answer too long for the VM's buffer, until the VM fetches it.
+    reply: std.bytes.Bytes
+    /// Which objects may have an alarm due, by partition, so a restart need not open every file.
+    /// Each object's own file has the truth.
+    alarms: Vec<bsqlite.Database>
+    /// How many cells share the partitions.
+    cells: u64
+}
+
+pub fn Host.new(move alarms: Vec<bsqlite.Database>, cells: u64) -> Host {
+    Host {
+        stores: Vec.new_linear<Store>(), active: .None, outbox: [], outbox_bytes: 0, log_lines: 0,
+        reply: std.bytes.Bytes.new(), alarms: move alarms, cells,
+    }
+}
+
+pub fn Host.close(move h: Host) needs { std.sys.Fs } {
+    let Host { stores, alarms, .. } = move h
+    std.Vec.drain_with<Store>(move stores) { move s => Store.close(move s) }
+    std.Vec.drain_with<bsqlite.Database>(move alarms) { move db => bsqlite.Database.close(move db) }
+}
+
+/// The id `idFromName` gives: a hash, so every name is a valid file name.
+pub fn name_id(cls: str, name: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(cls)
+    h.update(b"\0")
+    h.update(name)
+    std.enc.hex_32(h.finish())
+}
+
+/// A program's text without the control bytes that could drive the operator's terminal.
+pub fn printable(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..std.num.min(text.len(), 8192) {
+        let b = text.byte(i)
+        out.push_byte(if b == '\n' || (b >= 32 && b != 127) { b } else { ' ' })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn Host.post(mut h: Host, move what: Posted, size: u64) -> str fails { StoreError } {
+    // An entry costs memory even when it carries nothing.
+    h.outbox_bytes += size + 256
+    if h.outbox_bytes > MAX_OUTBOX_BYTES { fail StoreError { message: "Too much was sent at once" } }
+    h.outbox.push(move what)
+    "null"
+}
+
+priv fn Host.send(mut h: Host, args: [std.json.Value], lent: Option<Vec<u8>>) -> str fails { StoreError } {
+    let payload: Vec<u8> = match lent { .Some(bytes) => bytes.clone(), .None => std.bytes.of_str(arg_text(args, 0) ?? "") }
+    let text = arg_text(args, 1) ?? ""
+    if payload.len() > MAX_PAYLOAD || text.len() > MAX_HEAD / 2 {
+        fail StoreError { message: "The message is too large: 1 MiB, and 32 KiB of headers, is the most" }
+    }
+    let head = try { std.json.Value.parse(text)? } catch { _ => fail StoreError { message: "Bad frame" } }
+    let size = payload.len() + text.len()
+    h.post(.Send { head, payload }, size)?
+}
+
+priv fn random_base64(count: u64) -> str needs { std.sys.Random } fails { StoreError } {
+    if count > 65536 { fail StoreError { message: "Too many random bytes" } }
+    let bytes = try { std.sys.Random.bytes(count)? } catch {
+        std.os.Errno { .. } => fail StoreError { message: "No random source" }
+    }
+    std.enc.base64_str(bytes, .Standard)
+}
+
+priv fn arg_number(args: [std.json.Value], i: u64) -> Option<u64> {
+    if i < args.len() { args[i].as_u64() } else { .None }
+}
+
+/// The storage call `op` names, or `None` for a function that needs no open object.
+priv fn store_op(op: u64) -> Option<StoreOp> {
+    if op == FN_SQL { .Some(.Sql) } else if op == FN_KV { .Some(.Kv) } else if op == FN_ALARM { .Some(.Alarm) }
+    else if op == FN_SAVEPOINT { .Some(.Savepoint) } else { .None }
+}
+
+priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec<u8>>) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { StoreError } {
+    if store_op(op) is .Some(kind) {
+        let .Some(at) = h.active else { fail StoreError { message: "Only a Durable Object has storage" } }
+        return h.stores[at].call(kind, args)?
+    }
+    let text = if op == FN_SEND {
+        h.send(args, lent)?
+    } else if op == FN_TIMER {
+        h.post(.Timer { id: arg_number(args, 0) ?? 0, delay_ms: arg_number(args, 1) }, 0)?
+    } else if op == FN_HOLD {
+        h.post(.Hold { on: args.len() > 0 && (args[0].as_bool() ?? false) }, 0)?
+    } else if op == FN_ID {
+        std.json.encode<str>(name_id(arg_text(args, 0) ?? "", arg_text(args, 1) ?? ""))
+    } else if op == FN_RANDOM {
+        std.json.encode<str>(random_base64(arg_number(args, 0) ?? 0)?)
+    } else {
+        h.log_lines += 1
+        if h.log_lines <= MAX_LOG_LINES {
+            std.sys.Stdio.eprintln("[${arg_text(args, 0) ?? "log"}] ${printable(arg_text(args, 1) ?? "")}")
+        }
+        "null"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
+/// One host call's outcome: a return code for the VM, or `Text` to write into its buffer.
+priv enum Answer {
+    Code { code: i64 },
+    Json { text: std.bytes.Bytes },
+    Failed { message: str },
+}
+
+priv fn Host.answer(mut h: Host, op: u64, args_json: [u8], lent: Option<Vec<u8>>, room: u64) -> Answer needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let parsed = try { std.json.Value.parse_bytes(args_json)? } catch {
+        std.json.Bad { .. } => return Answer.Failed { message: "Bad host call" }
+    }
+    let args: Vec<std.json.Value> = []
+    for i in 0..parsed.len() {
+        if parsed.at_view(i) is .Some(v) { args.push(v.to_owned()) }
+    }
+    let answer = try { h.call(op, args, lent)? } catch {
+        StoreError { message } => return Answer.Failed { message }
+    }
+    if answer.len() > room {
+        h.reply = move answer
+        return Answer.Code { code: CB_REPLY }
+    }
+    Answer.Json { text: move answer }
+}
+
+/// The only OS access a VM has. Every operation not listed keeps `ps.NoOs`'s refusal.
+pub layer HostOs(state: std.sync.Shared<std.sync.Mutex<Host>>): ps.OsAbi needs { ps.OsAbi, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    fn invoke(_fp: u64, user_data: u64, _call_id: u64, _path: [u8], args_json: [u8], lent: [u8], kind: u32, mut out_buf: [u8]) -> i64 {
+        let room = out_buf.len()
+        let answer = std.sync.Shared.with_mutex<Host, Answer>(state, |mut h: Host| -> Answer {
+            let bytes: Option<Vec<u8>> = if kind == LENT_NOTHING { .None } else { .Some(lent.to_vec()) }
+            h.answer(user_data, args_json, bytes, room)
+        })
+        match answer {
+            .Code(code) => code,
+            .Json(text) => std.slice.copy_bytes(mut out_buf, text).to_i64(),
+            .Failed(message) => {
+                // The VM reads a failure's text from byte 0 up to a NUL.
+                let n = std.slice.copy_bytes(mut out_buf, message)
+                out_buf[std.num.min(n, room - 1)] = 0
+                CB_FAILED
+            },
+        }
+    }
+    fn reply_len() -> i64 {
+        std.sync.Shared.with_mutex<Host, i64>(state, |mut h: Host| -> i64 { h.reply.len().to_i64() })
+    }
+    fn take_reply(mut out_buf: [u8]) -> i64 {
+        let reply = std.sync.Shared.with_mutex<Host, std.bytes.Bytes>(state, |mut h: Host| -> std.bytes.Bytes {
+            std.mem.replace(mut h.reply, std.bytes.Bytes.new())
+        })
+        std.slice.copy_bytes(mut out_buf, reply).to_i64()
+    }
+    ..
+}
+
+pub fn new_runtime() -> ps.Runtime needs { std.sys.Clock } {
+    let rt = ps.rt_new()
+    let limits = ps.diag_limits_default()
+    limits.has_timeout_ms = true
+    limits.timeout_ms = TURN_TIMEOUT_MS
+    limits.has_max_heap_bytes = true
+    limits.max_heap_bytes = HEAP_BYTES
+    limits.max_source_bytes = MAX_SOURCE_BYTES
+    // The console is replaced, so nothing legitimate fills the VM's own log.
+    limits.has_max_output_bytes = false
+    let _ = ps.rt_set_limits(mut rt, limits)
+    let sync = ps.HOST_FLAG_SYNC
+    ps.rt_register_host_fn(mut rt, "__blade_sql", 2, sync, HOST_CB, FN_SQL)
+    ps.rt_register_host_fn(mut rt, "__blade_kv", 7, sync, HOST_CB, FN_KV)
+    ps.rt_register_host_fn(mut rt, "__blade_alarm", 2, sync, HOST_CB, FN_ALARM)
+    ps.rt_register_host_fn(mut rt, "__blade_savepoint", 1, sync, HOST_CB, FN_SAVEPOINT)
+    ps.rt_register_host_fn(mut rt, "__blade_id", 2, sync, HOST_CB, FN_ID)
+    ps.rt_register_host_fn(mut rt, "__blade_random", 1, sync, HOST_CB, FN_RANDOM)
+    ps.rt_register_host_fn(mut rt, "__blade_log", 2, sync, HOST_CB, FN_LOG)
+    ps.rt_register_host_fn(mut rt, "__blade_send", 2, sync, HOST_CB, FN_SEND)
+    ps.rt_register_host_fn(mut rt, "__blade_timer", 2, sync, HOST_CB, FN_TIMER)
+    ps.rt_register_host_fn(mut rt, "__blade_hold", 1, sync, HOST_CB, FN_HOLD)
+    rt
+}
+
+/// Whether a failed outcome is a limit, after which the VM is unusable.
+pub fn is_limit(out: ps.OutcomeData) -> bool {
+    // TimeoutExceeded, SliceExceeded, MemoryLimitExceeded, StepExceeded, ObjectLimitExceeded, StringLimitExceeded.
+    let k = out.error.kind
+    !out.ok && ((k >= 3 && k <= 6) || k == 10 || k == 11)
+}

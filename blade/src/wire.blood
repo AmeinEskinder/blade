@@ -9,7 +9,7 @@ pub const MAX_PIECE: u64 = 65_536
 pub const STREAM_CREDIT: u64 = 262_144
 
 /// The largest head, and the headroom of a frame above its payload.
-priv const MAX_HEAD: u64 = 65_536
+pub const MAX_HEAD: u64 = 65_536
 priv const LENGTHS: u64 = 8
 
 pub struct Frame {
@@ -55,4 +55,14 @@ pub fn Frame.text(f: Frame, key: str) -> Option<str> {
 /// The whole number in field `key`, or `None` when it is missing or something else.
 pub fn Frame.number(f: Frame, key: str) -> Option<u64> {
     match f.head.get_view(key) { .Some(v) => v.as_u64(), .None => .None }
+}
+
+/// `head` with the number in field `key` replaced.
+pub fn renumber(head: std.json.Value, key: str, number: u64) -> std.json.Value {
+    let .Object { keys, values } = head else { return head.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] == key { out.push(keys[i], std.json.Value.from_u64(number)) } else { out.push(keys[i], values[i].clone()) }
+    }
+    out.finish()
 }

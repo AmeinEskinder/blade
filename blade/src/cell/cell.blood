@@ -1,0 +1,722 @@
+/// The cell process: every VM and every open object of one shard. It runs one turn at a time;
+/// `docs/architecture.md` describes turns and the frames on its link.
+namespace blade
+
+/// How long an object with nothing outstanding stays in memory.
+priv const IDLE_MS: u64 = 10_000
+/// Objects in memory at once. Past it, idle ones are hibernated early.
+priv const MAX_OBJECTS: u64 = 1000
+/// Objects are spread over this many partitions, whatever the number of cells.
+pub const PARTITIONS: u64 = 16
+/// Bytes to read from the link at a time.
+priv const READ_BYTES: u64 = 1_048_576
+/// The class part of a worker's name, which no class can have.
+priv const WORKER_CLASS: str = "@"
+/// Where the worker's VM is in `Cell.vms`.
+priv const WORKER: u64 = 0
+/// One more than the largest `Vm.serial`: with a VM's own 32-bit numbers below it, a number on
+/// the link stays exact as a JSON number.
+priv const SERIALS: u64 = 2_097_152
+
+priv struct Vm {
+    /// No other VM in this process has it. It is part of every number the VM sends on the link.
+    serial: u64
+    cls: str
+    /// The object's hex id, or the shard for the worker.
+    obj: str
+    rt: ps.Runtime
+    /// Why it was stopped. It never runs again and is dropped after the current message.
+    dead: Option<str>
+    /// Requests it sent that have no answer yet, by its own numbers.
+    calls: Set<u64>
+    /// Streams it is sending, by its own numbers.
+    sending: Set<u64>
+    /// WebSockets it owns, by name.
+    sockets: Set<str>
+    /// How many things it holds that a snapshot would lose.
+    holds: u64
+    /// Its alarm handler is running.
+    alarm: bool
+    used_ms: u64
+}
+
+@derive(Copy)
+priv struct Timer { due_ms: u64, serial: u64, id: u64 }
+
+priv struct Cell {
+    /// Shared with the `HostOs` layer.
+    host: view std.sync.Shared<std.sync.Mutex<Host>>
+    app: App
+    data: str
+    shard: u64
+    link: view std.os.Fd
+    /// The worker's VM, then the open objects: `vms[i + 1]` runs over `Host.stores[i]`.
+    vms: Vec<Vm>
+    next_serial: u64
+    /// The VM that answers a request and the VM that reads a stream, by the link's numbers.
+    owed: Map<u64, u64>
+    receiving: Map<u64, u64>
+    /// Latest first, so the next one is at the end.
+    timers: Vec<Timer>
+    /// When each object's alarm is due, by `class/id`: a copy of the index files.
+    alarms: Map<str, i64>
+}
+
+bundle VmServices = { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock }
+bundle CellServices = { VmServices, std.sys.Fs, std.sys.Net, std.sys.Stdio }
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+priv fn mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn Vm.name(vm: Vm) -> str { "${vm.cls}/${vm.obj}" }
+
+/// A VM's own number as it appears on the link.
+priv fn link_number(serial: u64, own: u64) -> u64 { serial << 32 | (own & 0xffff_ffff) }
+priv fn serial_of(number: u64) -> u64 { number >> 32 }
+priv fn own_number(number: u64) -> u64 { number & 0xffff_ffff }
+
+priv fn Cell.add_vm(mut c: Cell, cls: str, obj: str) -> Vm needs { std.sys.Clock } {
+    // Wrapping takes two million loads, by when the first ones are long gone or few.
+    while true {
+        c.next_serial = if c.next_serial + 1 < SERIALS { c.next_serial + 1 } else { 1 }
+        if c.by_serial(c.next_serial) is .None { break }
+    }
+    Vm {
+        serial: c.next_serial, cls: cls.clone(), obj: obj.clone(), rt: new_runtime(), dead: .None, calls: Set.new<u64>(),
+        sending: Set.new<u64>(), sockets: Set.new<str>(), holds: 0, alarm: false, used_ms: mono_ms(),
+    }
+}
+
+priv fn Cell.by_serial(c: Cell, serial: u64) -> Option<u64> {
+    for at in 0..c.vms.len() {
+        if c.vms[at].serial == serial { return .Some(at) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// The link
+// ---------------------------------------------------------------------------
+
+/// Sends a frame. A failure means `front` is gone, which the next read reports.
+priv fn send_frame(link: std.os.Fd, head: str, payload: [u8]) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    push_frame(mut out, head, payload)
+    let _ = try std.sys.Net.send(link, out)
+}
+
+priv fn Cell.send(c: Cell, head: str, payload: [u8]) needs { std.sys.Net } { send_frame(c.link, head, payload) }
+
+priv fn Cell.refuse(c: Cell, id: u64, why: str) needs { std.sys.Net } {
+    c.send("{\"t\":\"res\",\"id\":${id},\"error\":{\"name\":\"Error\",\"message\":${std.json.encode<str>(why)}}}", [])
+}
+
+// ---------------------------------------------------------------------------
+// Turns
+// ---------------------------------------------------------------------------
+
+/// Points the host functions at the VM about to run.
+priv fn Cell.activate(c: Cell, at: u64) needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns
+    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
+        h.log_lines = 0
+        h.active = if at == WORKER { .None } else { .Some(at - 1) }
+        // bsqlite's own clock is a constant unless it is set.
+        if at != WORKER { h.stores[at - 1].db.set_clock_wall_ns(wall) }
+    })
+}
+
+/// Runs what the VM does for one message, then commits it and sends what it posted.
+priv fn Cell.turn(mut c: Cell, at: u64, export: str, args: str) needs { CellServices } {
+    if c.vms[at].dead is .Some(_) { return }
+    c.activate(at)
+    let out = ps.rt_session_call(mut c.vms[at].rt, export, args)
+    c.finish_turn(at, out)
+}
+
+priv fn Cell.finish_turn(mut c: Cell, at: u64, out: ps.OutcomeData) needs { CellServices } {
+    let posted = std.sync.Shared.with_mutex<Host, Vec<Posted>>(c.host, |mut h: Host| -> Vec<Posted> {
+        h.outbox_bytes = 0
+        std.mem.replace(mut h.outbox, [])
+    })
+    if is_limit(out) {
+        std.sys.Stdio.eprintln("[limit] ${c.vms[at].name()}: ${printable(out.error.message)}")
+        c.stop_vm(at, "The program exceeded a limit: ${out.error.message}")
+        return
+    }
+    if !out.ok {
+        c.stop_vm(at, out.error.message)
+        return
+    }
+    if at != WORKER {
+        if alarm_result(posted) is .Some(ok) { c.finish_alarm(at, ok) }
+        if !c.commit(at) {
+            // The VM now remembers writes the disk refused.
+            c.stop_vm(at, "Storage could not be saved")
+            return
+        }
+    }
+    for what in posted {
+        if c.vms[at].dead is .Some(_) { break }
+        match what {
+            .Send { head, payload } => c.dispatch(at, head, payload),
+            .Timer { id, delay_ms } => c.set_timer(c.vms[at].serial, id, delay_ms),
+            .Hold(on) => {
+                let holds = c.vms[at].holds
+                c.vms[at].holds = if on { holds + 1 } else { std.u64.saturating_sub(holds, 1) }
+            },
+        }
+    }
+    c.vms[at].used_ms = mono_ms()
+    c.fail_unsettled(at)
+}
+
+/// Whether the turn ended the alarm handler, and how.
+priv fn alarm_result(posted: [Posted]) -> Option<bool> {
+    for what in posted {
+        if what is .Send { head, .. } && head_text(head, "t") == "alarm-done" {
+            return .Some(match head.get_view("ok") { .Some(v) => v.as_bool() ?? false, .None => false })
+        }
+    }
+    .None
+}
+
+/// Whether something outside the VM will still run it again.
+priv fn Cell.waits(c: Cell, at: u64) -> bool {
+    let vm = c.vms[at]
+    if !vm.calls.is_empty() || !vm.sending.is_empty() || vm.holds > 0 { return true }
+    for t in c.timers { if t.serial == vm.serial { return true } }
+    for serial in c.receiving.values_view() { if serial == vm.serial { return true } }
+    false
+}
+
+/// Ends the events of a VM that nothing will wake again.
+priv fn Cell.fail_unsettled(mut c: Cell, at: u64) needs { std.sys.Fs, std.sys.Net } {
+    // A WebSocket message may be what the handler waits for.
+    if !c.vms[at].sockets.is_empty() || c.waits(at) { return }
+    if c.vms[at].alarm { c.finish_alarm(at, false) }
+    c.fail_owed(c.vms[at].serial, "The event never settled: it waits for something that will not happen")
+}
+
+priv fn Cell.fail_owed(mut c: Cell, serial: u64, why: str) needs { std.sys.Net } {
+    for id in c.owed.keys() {
+        if c.owed.lookup(id) is .Some(s) && s == serial {
+            let _ = c.owed.remove(id)
+            c.refuse(id, why)
+        }
+    }
+}
+
+/// Ends a VM that cannot go on: its turn leaves nothing on disk, and everyone who waits for it
+/// is told why.
+priv fn Cell.stop_vm(mut c: Cell, at: u64, why: str) needs { std.sys.Fs, std.sys.Net } {
+    if c.vms[at].dead is .Some(_) { return }
+    c.vms[at].dead = .Some(why.clone())
+    if at != WORKER {
+        std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.stores[at - 1].rollback() })
+    }
+    let serial = c.vms[at].serial
+    c.fail_owed(serial, why)
+    for sid in c.receiving.keys() {
+        if c.receiving.lookup(sid) is .Some(s) && s == serial {
+            let _ = c.receiving.remove(sid)
+            c.send("{\"t\":\"cancel\",\"sid\":${sid}}", [])
+        }
+    }
+    for own in c.vms[at].sending.items_view() {
+        c.send("{\"t\":\"end\",\"sid\":${link_number(serial, own)},\"error\":${std.json.encode<str>(why)}}", [])
+    }
+    for ws in c.vms[at].sockets.items_view() {
+        c.send("{\"t\":\"ws-close\",\"ws\":${std.json.encode<str>(ws)},\"code\":1011,\"reason\":\"The program was stopped\"}", [])
+    }
+    c.timers = [t for t in c.timers if t.serial != serial]
+}
+
+// ---------------------------------------------------------------------------
+// What a VM sends
+// ---------------------------------------------------------------------------
+
+priv fn head_text(head: std.json.Value, key: str) -> str {
+    match head.get_view(key) { .Some(v) => v.as_str() ?? "", .None => "" }
+}
+priv fn head_number(head: std.json.Value, key: str) -> Option<u64> {
+    match head.get_view(key) { .Some(v) => v.as_u64(), .None => .None }
+}
+
+/// Puts a frame of the VM's on the link, with the link's numbers for its own. A frame about
+/// something the VM does not have (any more) is dropped: a request it was failed for, a stream
+/// whose reader left.
+priv fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) needs { std.sys.Fs, std.sys.Net } {
+    let t = head_text(head, "t")
+    let serial = c.vms[at].serial
+    if t == "broken" {
+        c.stop_vm(at, head_text(head, "message"))
+        return
+    }
+    if t == "req" {
+        // Only a built-in object has events for the worker.
+        if head_text(head, "to") == "worker" && !is_system(c.vms[at].cls) { return }
+        let own = own_number(head_number(head, "id") ?? 0)
+        c.vms[at].calls.insert(own)
+        c.send_with_body(at, head, link_number(serial, own), payload)
+    } else if t == "res" {
+        let id = head_number(head, "id") ?? 0
+        if c.owed.lookup(id) != .Some(serial) { return }
+        let _ = c.owed.remove(id)
+        c.send_with_body(at, head, id, payload)
+    } else if t == "data" || t == "end" {
+        let own = own_number(head_number(head, "sid") ?? 0)
+        if !c.vms[at].sending.contains(own) { return }
+        if t == "end" { c.vms[at].sending.remove(own) }
+        c.send(renumber(head, "sid", link_number(serial, own)).encode(), payload)
+    } else if t == "credit" || t == "cancel" {
+        let sid = head_number(head, "sid") ?? 0
+        if c.receiving.lookup(sid) != .Some(serial) { return }
+        if t == "cancel" { let _ = c.receiving.remove(sid) }
+        c.send(head.encode(), [])
+    } else if t == "ws-msg" || t == "ws-close" {
+        let ws = head_text(head, "ws")
+        if !ws.starts_with("${c.vms[at].name()}/") { return }
+        if t == "ws-close" { c.vms[at].sockets.remove(ws) }
+        c.send(head.encode(), payload)
+    }
+}
+
+/// Sends a request or an answer, and starts the stream it announces.
+priv fn Cell.send_with_body(mut c: Cell, at: u64, head: std.json.Value, id: u64, payload: [u8]) needs { std.sys.Net } {
+    let out = renumber(head, "id", id)
+    if head_number(head, "body") is .Some(own) {
+        c.vms[at].sending.insert(own_number(own))
+        out = renumber(out, "body", link_number(c.vms[at].serial, own))
+    }
+    c.send(out.encode(), payload)
+}
+
+priv fn Cell.set_timer(mut c: Cell, serial: u64, id: u64, delay_ms: Option<u64>) needs { std.sys.Clock } {
+    let .Some(delay) = delay_ms else {
+        c.timers = [t for t in c.timers if t.serial != serial || t.id != id]
+        return
+    }
+    let due_ms = mono_ms() + delay
+    let i = c.timers.len()
+    // Behind those due at the same time, which were set first.
+    while i > 0 && c.timers[i - 1].due_ms <= due_ms { i -= 1 }
+    // `i` is never past the end.
+    let _ = try c.timers.insert(i, Timer { due_ms, serial, id })
+}
+
+// ---------------------------------------------------------------------------
+// What a VM receives
+// ---------------------------------------------------------------------------
+
+/// Whether a frame's payload reaches the VM as bytes, not text.
+priv fn is_binary(f: Frame) -> bool {
+    let t = f.text("t") ?? ""
+    t == "data" || f.head.get_view("body") is .Some(_)
+        || (t == "ws-msg" && match f.head.get_view("text") { .Some(v) => v.as_bool() != .Some(true), .None => true })
+}
+
+/// Hands a message to the VM as one turn.
+priv fn Cell.deliver(mut c: Cell, at: u64, head: str, payload: str) needs { CellServices } {
+    c.turn(at, "deliver", "[${head},${std.json.encode<str>(payload)}]")
+}
+
+priv fn Cell.deliver_frame(mut c: Cell, at: u64, f: Frame) needs { CellServices } {
+    let payload = if is_binary(f) { std.enc.base64_str(f.payload, .Standard) } else { std.text.from_utf8_lossy(f.payload) }
+    c.deliver(at, f.head.encode(), payload)
+}
+
+/// Handles one frame from `front`, which knows what this process holds: a frame about anything
+/// else is late, and dropped.
+priv fn Cell.handle(mut c: Cell, f: Frame) needs { CellServices } {
+    let t = f.text("t") ?? ""
+    if t == "req" {
+        c.handle_request(f)
+    } else if t == "res" {
+        let id = f.number("id") ?? 0
+        let .Some(at) = c.by_serial(serial_of(id)) else { return }
+        c.vms[at].calls.remove(own_number(id))
+        if f.number("body") is .Some(sid) { c.receiving.insert(sid, serial_of(id)) }
+        c.deliver_frame(at, Frame { head: renumber(f.head, "id", own_number(id)), payload: f.payload.clone() })
+    } else if t == "data" || t == "end" {
+        let sid = f.number("sid") ?? 0
+        let .Some(serial) = c.receiving.lookup(sid) else { return }
+        if t == "end" { let _ = c.receiving.remove(sid) }
+        if c.by_serial(serial) is .Some(at) { c.deliver_frame(at, f) }
+    } else if t == "credit" || t == "cancel" {
+        let sid = f.number("sid") ?? 0
+        let .Some(at) = c.by_serial(serial_of(sid)) else { return }
+        if t == "cancel" { c.vms[at].sending.remove(own_number(sid)) }
+        c.deliver_frame(at, Frame { head: renumber(f.head, "sid", own_number(sid)), payload: [] })
+    } else if t == "ws-open" || t == "ws-msg" || t == "ws-close" {
+        c.handle_socket(f, t)
+    }
+}
+
+priv fn Cell.handle_request(mut c: Cell, f: Frame) needs { CellServices } {
+    let id = f.number("id") ?? 0
+    let opened: Result<u64, str> = match f.head.get_view("to") {
+        .Some(to) => if to.is_object() { c.open_object(head_text(to, "cls"), head_text(to, "obj"), head_text(to, "name")) } else { c.open_worker() },
+        .None => .Err("No such object"),
+    }
+    match opened {
+        .Ok(at) => {
+            let serial = c.vms[at].serial
+            c.owed.insert(id, serial)
+            if f.number("body") is .Some(sid) { c.receiving.insert(sid, serial) }
+            c.deliver_frame(at, f)
+        },
+        .Err(why) => {
+            c.refuse(id, why)
+            if f.number("body") is .Some(sid) { c.send("{\"t\":\"cancel\",\"sid\":${sid}}", []) }
+        },
+    }
+}
+
+/// A WebSocket's name starts with that of the VM that owns it, which may have to be loaded.
+priv fn Cell.handle_socket(mut c: Cell, f: Frame, t: str) needs { CellServices } {
+    let ws = f.text("ws") ?? ""
+    let parts = ws.split("/")
+    if parts.len() != 3 { return }
+    let opened = if parts[0] == WORKER_CLASS { c.open_worker() } else { c.open_object(parts[0], parts[1], "") }
+    match opened {
+        .Ok(at) => {
+            if t == "ws-close" { c.vms[at].sockets.remove(ws) } else { c.vms[at].sockets.insert(ws.clone()) }
+            c.deliver_frame(at, f)
+        },
+        .Err(_) => {
+            if t != "ws-close" { c.send("{\"t\":\"ws-close\",\"ws\":${std.json.encode<str>(ws)},\"code\":1011,\"reason\":\"The object could not be loaded\"}", []) }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loading and dropping VMs
+// ---------------------------------------------------------------------------
+
+/// Runs the program in a fresh VM, up to the end of its constructor's first turn.
+priv fn Cell.start_vm(mut c: Cell, at: u64, name: Option<str>) needs { CellServices } {
+    c.activate(at)
+    let out = ps.rt_session_start(mut c.vms[at].rt, if is_system(c.vms[at].cls) { c.app.system } else { c.app.source })
+    c.finish_turn(at, out)
+    let vm = c.vms[at]
+    let head = "{\"t\":\"boot\",\"cls\":${std.json.encode<str>(vm.cls)},\"obj\":${std.json.encode<str>(vm.obj)},\"name\":${std.json.encode<Option<str>>(name)}}"
+    c.deliver(at, head, "")
+}
+
+/// Where the worker is, once it runs. `Err` says why it cannot.
+priv fn Cell.open_worker(mut c: Cell) -> Result<u64, str> needs { CellServices } {
+    if c.vms[WORKER].dead is .Some(_) {
+        c.vms[WORKER] = c.add_vm(WORKER_CLASS, "${c.shard}")
+        c.start_vm(WORKER, .None)
+    }
+    match c.vms[WORKER].dead { .Some(why) => .Err(why.clone()), .None => .Ok(WORKER) }
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id.len() != 64 { return false }
+    for i in 0..64 {
+        let b = id.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// Where the object is, loading it if needed: from its snapshot when this program wrote one,
+/// else by running its constructor. `Err` says why it cannot be used.
+priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u64, str> needs { CellServices } {
+    // Both become part of a path.
+    if !c.app.classes.contains(cls) || !valid_id(id) { return .Err("No such Durable Object") }
+    for at in 1..c.vms.len() {
+        if c.vms[at].obj == id && c.vms[at].cls == cls { return .Ok(at) }
+    }
+    if c.vms.len() > MAX_OBJECTS && !c.make_room() { return .Err("Too many Durable Objects are busy") }
+    // A failure here shows up as one to open the file.
+    let _ = try std.sys.Fs.make_dir_all("${c.data}/${cls}")
+    let store = match move (try Store.open("${c.data}/${cls}/${id}.sqlite", if name.is_empty() { .None } else { .Some(name.clone()) })) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("Storage could not be opened: ${bsqlite.error_text(e)}"),
+    }
+    let saved = store.load_snapshot(c.app.build) ?? .None
+    let known = store.name() ?? .None
+    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.stores.push_linear(move store) })
+    let at = c.vms.len()
+    let vm = c.add_vm(cls, id)
+    c.vms.push(move vm)
+    if saved is .Some(bytes) {
+        match ps.rt_snapshot_from_bytes(mut c.vms[at].rt, bytes) {
+            .None => return .Ok(at),
+            .Some(why) => std.sys.Stdio.eprintln("[blade] snapshot of ${cls}/${id} not used: ${why}"),
+        }
+    }
+    c.start_vm(at, known)
+    match c.vms[at].dead { .Some(why) => .Err(why.clone()), .None => .Ok(at) }
+}
+
+/// Whether the VM can be saved or dropped without anyone noticing.
+priv fn Cell.is_idle(c: Cell, at: u64) -> bool {
+    let vm = c.vms[at]
+    if vm.alarm || c.waits(at) { return false }
+    for serial in c.owed.values_view() { if serial == vm.serial { return false } }
+    true
+}
+
+/// Hibernates the idle object used least recently, if there is one.
+priv fn Cell.make_room(mut c: Cell) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let oldest: Option<u64> = .None
+    for at in 1..c.vms.len() {
+        let older = match oldest { .Some(o) => c.vms[at].used_ms < c.vms[o].used_ms, .None => true }
+        if older && c.is_idle(at) { oldest = .Some(at) }
+    }
+    let .Some(at) = oldest else { return false }
+    c.close_object(at)
+    true
+}
+
+/// Removes an object from memory, first saving its VM beside its storage if it is idle.
+priv fn Cell.close_object(mut c: Cell, at: u64) needs { std.sys.Fs, std.sys.Stdio } requires at != WORKER {
+    let save = c.vms[at].dead is .None && c.is_idle(at)
+    let vm = match move (try c.vms.swap_remove(at)) { .Ok(x) => x, .Err(_) => return }
+    let bytes: Option<Vec<u8>> = if save { ps.rt_snapshot_to_bytes(vm.rt).ok() } else { .None }
+    let build = c.app.build.clone()
+    let saved = std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool {
+        let store = match move (try h.stores.swap_remove(at - 1)) { .Ok(x) => x, .Err(_) => return false }
+        let saved = match move bytes {
+            .Some(b) => (try store.save_snapshot(build, move b)).is_ok(),
+            .None => false,
+        }
+        Store.close(move store)
+        saved
+    })
+    if saved { std.sys.Stdio.eprintln("[blade] hibernated ${vm.name()}") }
+}
+
+/// Drops the objects that were stopped or have been idle.
+priv fn Cell.sweep(mut c: Cell) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let now = mono_ms()
+    let at: u64 = 1
+    while at < c.vms.len() {
+        if c.vms[at].dead is .Some(_) || (c.vms[at].used_ms + IDLE_MS <= now && c.is_idle(at)) {
+            c.close_object(at)
+        } else { at += 1 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Storage and alarms
+// ---------------------------------------------------------------------------
+
+/// Records in the index when `key`'s alarm is due.
+priv fn Host.index_alarm(mut h: Host, key: str, due: Option<i64>) -> bool needs { std.sys.Fs } {
+    let slash = key.find("/") ?? 0
+    let partition = partition_of(key[slash + 1..key.len()])
+    let k = bsqlite.OwnedVal.text(key)
+    // This process has every `cells`-th partition, in order.
+    let at = partition / h.cells
+    let done = match due {
+        .Some(ms) => try h.alarms[at].exec_params("INSERT INTO alarms(k, due) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET due = excluded.due", [k, .Int(ms)]),
+        .None => try h.alarms[at].exec_params("DELETE FROM alarms WHERE k = ?", [k]),
+    }
+    done.is_ok()
+}
+
+/// The partition of an object: the first digit of its id.
+pub fn partition_of(id: str) -> u64 {
+    if id.is_empty() { return 0 }
+    let b = id.byte(0)
+    if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else if b >= '0' && b <= '9' { (b - '0').to_u64() } else { 0 }
+}
+
+/// Makes an object's writes durable. Runs before anyone outside it can see their effect.
+priv fn Cell.commit(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
+    let key = c.vms[at].name()
+    let (ok, due) = std.sync.Shared.with_mutex<Host, (bool, Option<i64>)>(c.host, |mut h: Host| -> (bool, Option<i64>) {
+        let due = std.mem.replace(mut h.stores[at - 1].hint, .None)
+        // First, so a crash between the two leaves an index entry too many, never one too few.
+        if due.is_some() && !h.index_alarm(key, due) { return (false, .None) }
+        ((try h.stores[at - 1].commit()).is_ok(), due)
+    })
+    if due is .Some(ms) { c.alarms.insert(key, ms) }
+    ok
+}
+
+/// Delivers `key`'s alarm if its file agrees one is due.
+priv fn Cell.fire_alarm(mut c: Cell, key: str) needs { CellServices } {
+    let now = wall_ms()
+    // Until something below knows better, so no failure on the way can spin.
+    c.alarms.insert(key.clone(), now + 60_000)
+    let slash = key.find("/") ?? 0
+    let cls: str = key[0..slash].clone()
+    let id: str = key[slash + 1..key.len()].clone()
+    let at = match c.open_object(cls, id, "") {
+        .Ok(at) => at,
+        .Err(why) => {
+            std.sys.Stdio.eprintln("[blade] alarm of ${key} delayed: ${why}")
+            return
+        },
+    }
+    // The handler outlasted its own retry. Its end puts the right time back.
+    if c.vms[at].alarm { return }
+    let due = std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool { h.stores[at - 1].begin_alarm(now) ?? false })
+    if !c.commit(at) { return }
+    if due {
+        c.vms[at].alarm = true
+        c.deliver(at, "{\"t\":\"alarm\"}", "")
+    } else {
+        c.refresh_alarm(at)
+    }
+}
+
+/// Ends the alarm handler's delivery, inside the turn's transaction.
+priv fn Cell.finish_alarm(mut c: Cell, at: u64, ok: bool) needs { std.sys.Fs } {
+    c.vms[at].alarm = false
+    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { let _ = try h.stores[at - 1].finish_alarm(ok) })
+    c.refresh_alarm(at)
+}
+
+/// Brings the index in line with the object's own file.
+priv fn Cell.refresh_alarm(mut c: Cell, at: u64) needs { std.sys.Fs } {
+    let key = c.vms[at].name()
+    let next = std.sync.Shared.with_mutex<Host, Option<i64>>(c.host, |mut h: Host| -> Option<i64> { h.stores[at - 1].alarm() ?? .None })
+    match next {
+        .Some(ms) => { c.alarms.insert(key, ms) },
+        .None => {
+            let _ = c.alarms.remove(key)
+            std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { let _ = h.index_alarm(key, .None) })
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The process
+// ---------------------------------------------------------------------------
+
+/// Runs the timers and alarms that are due.
+priv fn Cell.run_due(mut c: Cell) needs { CellServices } {
+    let now = mono_ms()
+    while !c.timers.is_empty() && c.timers[c.timers.len() - 1].due_ms <= now {
+        let .Ok(t) = (try c.timers.pop()) else { break }
+        if c.by_serial(t.serial) is .Some(at) { c.deliver(at, "{\"t\":\"timer\",\"id\":${t.id}}", "") }
+    }
+    let wall = wall_ms()
+    for key in c.alarms.keys() {
+        if c.alarms.lookup(key) is .Some(due) && due <= wall { c.fire_alarm(key) }
+    }
+}
+
+/// Loads the object behind the app's cron triggers, whose constructor sets its alarm.
+priv fn Cell.start_cron(mut c: Cell, cells: u64) needs { CellServices } {
+    let id = name_id(CRON_CLASS, "")
+    if !c.app.classes.contains(CRON_CLASS) || partition_of(id) % cells != c.shard { return }
+    if c.open_object(CRON_CLASS, id, "") is .Err(why) { std.sys.Stdio.eprintln("[blade] cron triggers will not run: ${why}") }
+}
+
+/// Nanoseconds until something is due, at most a second.
+priv fn Cell.sleep_ns(c: Cell) -> u64 needs { std.sys.Clock } {
+    let ms: u64 = 1000
+    if !c.timers.is_empty() { ms = std.num.min(ms, std.u64.saturating_sub(c.timers[c.timers.len() - 1].due_ms, mono_ms())) }
+    let wall = wall_ms()
+    for due in c.alarms.values_view() { ms = std.num.min(ms, std.num.max(due - wall, 0).to_u64()) }
+    ms * 1_000_000
+}
+
+/// Runs until the link closes.
+priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { CellServices, std.sys.Poll } fails { BadFrame, std.sys.IoError } {
+    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(c.link), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let input = std.bytes.Bytes.new()
+    let inbox: std.VecDeque<Frame> = std.VecDeque.new<Frame>()
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if inbox.is_empty() { c.sleep_ns() } else { 0 }))?
+        if !events.is_empty() {
+            if std.sys.Net.recv_upto(c.link, mut input, READ_BYTES)? == 0 { return }
+            while next_frame(mut input)? is .Some(f) {
+                // Between turns, however long the queue: it says this process is alive.
+                if f.text("t") == .Some("ping") { c.send("{\"t\":\"pong\"}", []) } else { inbox.push_back(move f) }
+            }
+        }
+        if inbox.pop_front() is .Some(f) { c.handle(f) }
+        c.run_due()
+        c.sweep()
+    }
+}
+
+/// Serves the shard, then saves what is idle in memory: the link's end is a clean stop.
+priv fn Cell.serve(mut c: Cell) needs { CellServices, std.sys.Poll } fails { AppError } {
+    let ran: Option<()> = try {
+        let poller = std.sys.Poll.open()?
+        let clean: Option<()> = try c.run(mut poller)
+        if clean is .None { std.sys.Stdio.eprintln("[blade] cell ${c.shard}: the link broke") }
+        std.sys.Poll.close(mut poller)?
+    }
+    while c.vms.len() > 1 { c.close_object(c.vms.len() - 1) }
+    if ran is .None { fail AppError { message: "Cannot wait for the link" } }
+}
+
+/// Opens the index of one partition and adds what it holds to `alarms`.
+priv fn open_alarms(data: str, partition: u64, mut alarms: Map<str, i64>) -> bsqlite.Database needs { std.sys.Fs } fails { AppError } {
+    let path = "${data}/alarms-${partition}.sqlite"
+    let db = try { bsqlite.Database.open_writer(path, data)? } catch { e => fail AppError { message: "Cannot open ${path}: ${bsqlite.error_text(e)}" } }
+    let read = try {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS alarms(k TEXT PRIMARY KEY, due INTEGER NOT NULL) WITHOUT ROWID")?
+        db.query("SELECT k, due FROM alarms")?
+    }
+    match read {
+        .Ok(rows) => {
+            for i in 0..rows.len() {
+                if rows.cell(i, 0) is .Some(k) && rows.cell(i, 1) is .Some(due) { alarms.insert(k.as_str() ?? "", due.as_i64() ?? 0) }
+            }
+        },
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail AppError { message: "Cannot use ${path}: ${bsqlite.error_text(e)}" }
+        },
+    }
+    db
+}
+
+/// The `blade cell` process: shard `shard` of `cells`, over the socket `front` made for it.
+pub fn cell_main(link_path: str, dir: str, data: str, shard: u64, cells: u64) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix } fails { AppError, std.sys.IoError } {
+    let link = std.sys.Unix.connect(link_path)?
+    send_frame(link, "{\"t\":\"hello\",\"role\":\"cell\",\"shard\":${shard}}", [])
+    let done = try run_shard(link, dir, data, shard, cells)
+    if done is .Err(AppError { message }) { send_frame(link, "{\"t\":\"failed\",\"message\":${std.json.encode<str>(message)}}", []) }
+    std.sys.Net.close_quiet(move link)
+    if done.is_ok() { 0 } else { 1 }
+}
+
+priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { AppError } {
+    let app = load_app(dir)?
+    let index: Vec<bsqlite.Database> = Vec.new_linear<bsqlite.Database>()
+    let alarms: Map<str, i64> = Map.new<str, i64>()
+    let opened = try {
+        for partition in 0..PARTITIONS {
+            if partition % cells != shard { continue }
+            let db = open_alarms(data, partition, mut alarms)?
+            index.push_linear(move db)
+        }
+    }
+    let host = std.sync.Shared.new_mutex<Host>(Host.new(move index, cells))
+    let ran = try {
+        opened?
+        provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+            provide { HostOs(host) } {
+                let c = Cell {
+                    host, app, data: data.clone(), shard, link, vms: [], next_serial: 0, owed: Map.new<u64, u64>(),
+                    receiving: Map.new<u64, u64>(), timers: [], alarms,
+                }
+                let worker = c.add_vm(WORKER_CLASS, "${shard}")
+                c.vms.push(move worker)
+                c.start_vm(WORKER, .None)
+                if c.vms[WORKER].dead is .Some(why) { fail AppError { message: why.clone() } }
+                c.send("{\"t\":\"ready\"}", [])
+                c.start_cron(cells)
+                c.serve()?
+            }
+        }
+    }
+    std.sync.Shared.release_mutex_with<Host>(move host) { move h => Host.close(move h) }
+    ran?
+}

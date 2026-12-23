@@ -53,6 +53,12 @@ message resumes it without running the constructor. The first write afterwards d
 transaction, so a crash can lose memory but never pair old memory with newer storage. A snapshot loads only in the
 build and app that wrote it.
 
+## Built-in objects
+
+KV namespaces, D1 databases, R2 buckets, queues and cron triggers are Durable Objects too, with classes like `$KV` that
+an app cannot name. They run in the same cells under the same limits, but from a program of their own
+(`js/system/`), which holds no code of the app. The value in `env` is a client that calls them.
+
 ## Alarms
 
 At least once, with six retries. The retry is committed before the handler runs, so a handler that takes the process
@@ -96,7 +102,7 @@ its own numbers. `front` gives a request it passes on an id of its own.
 | `kind` | `req` fields | `res` fields |
 |---|---|---|
 | `http` | `url`, `method`, `headers`: `[[name, value]]`, `body` | `status`, `headers`, `body`, `ws` with status 101 |
-| `rpc` | `method`; payload: the encoded argument list | payload: the encoded value |
+| `rpc` | `method`; payload: the encoded argument list, or `body` when it is over 1 MiB | the encoded value, likewise |
 | `event` | `method`: `"queue"` or `"scheduled"`; payload as for `rpc`. Only to `"worker"`, only from a built-in class | as for `rpc` |
 
 ### Bodies and streams
@@ -141,4 +147,4 @@ with 1012.
 | `front/` | `front.blood` main loop, `http.blood` connections, `switch.blood` routing, `spawn.blood` jails and watchdog |
 | `cell/` | `cell.blood` main loop and turns, `vm.blood` a VM and its host functions, `app.blood` loading an app, `store.blood` an object's file |
 | `egress.blood` | Outbound HTTP |
-| `js/` | The runtime every VM starts with. `scripts/js.sh` embeds it in the binary |
+| `js/` | The runtime every VM starts with, and in `js/system/` the built-in objects. `scripts/js.sh` embeds both in the binary |

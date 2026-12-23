@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Embeds js/ in the binary: Blood has no way to include a file, so this writes js.blood.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# In dependency order: a class must come after the one it extends.
+runtime=(web clone streams base wire websocket http storage object bindings main)
+system=(system/classes system/start)
+
+out=blade/src/js.blood
+new=$(mktemp)
+trap 'rm -f "$new"' EXIT
+
+constant() {
+    local name=$1
+    shift
+    echo "pub const $name: str = r####\""
+    for file in "$@"; do cat "js/$file.js"; done
+    echo '"####'
+}
+{
+    echo '/// Written by scripts/js.sh from js/. Do not edit.'
+    echo 'namespace blade'
+    echo
+    echo '/// What every VM of an app starts with, before the modules of the program.'
+    constant RUNTIME_JS open "${runtime[@]}" close
+    echo
+    echo '/// The program of the built-in objects, up to the call that starts it.'
+    constant SYSTEM_JS "${runtime[@]}" "${system[@]}"
+} >"$new"
+# An unchanged file keeps its time stamp and its place in the compiler's cache.
+cmp -s "$new" "$out" || cp "$new" "$out"

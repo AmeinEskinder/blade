@@ -2,3 +2,4 @@ pkg/
 bin/
 .blood/
 .blade/
+blade/src/js.blood
