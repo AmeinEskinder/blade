@@ -1,0 +1,6 @@
+{
+  "main": "worker.js",
+  "durable_objects": {
+    "bindings": [{ "name": "WEB", "class_name": "Web" }]
+  }
+}

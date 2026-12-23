@@ -1,0 +1,627 @@
+// Checks for streams.js, against the program-visible classes.
+import { assert, eq, same, throws, collect } from "./helpers.js";
+
+export const checks = [
+  ["start, enqueue, close and read", async () => {
+    let started = false;
+    const s = new ReadableStream({
+      start(c) {
+        started = true;
+        c.enqueue("a");
+        c.enqueue("b");
+        c.close();
+      },
+    });
+    assert(started, "start ran");
+    assert(!s.locked, "unlocked");
+    same(await collect(s), ["a", "b"]);
+  }],
+
+  ["pull runs when read", async () => {
+    let pulls = 0;
+    const s = new ReadableStream({
+      pull(c) {
+        pulls++;
+        c.enqueue(pulls);
+        if (pulls === 3) c.close();
+      },
+    });
+    const r = s.getReader();
+    assert(s.locked, "locked");
+    same((await r.read()).value, 1);
+    same((await r.read()).value, 2);
+    same((await r.read()).value, 3);
+    assert((await r.read()).done, "done");
+    r.releaseLock();
+    assert(!s.locked, "unlocked");
+    eq(pulls, 3);
+  }],
+
+  ["highWaterMark prefetches", async () => {
+    let pulls = 0;
+    const seen = [];
+    const s = new ReadableStream({
+      pull(c) {
+        pulls++;
+        seen.push(c.desiredSize);
+        c.enqueue("x");
+      },
+    }, { highWaterMark: 2 });
+    for (let i = 0; i < 20 && pulls < 2; i++) await Promise.resolve();
+    eq(pulls, 2);
+    eq(seen[0], 2);
+    const r = s.getReader();
+    await r.read();
+    r.releaseLock();
+  }],
+
+  ["desiredSize follows the queue", async () => {
+    let ctrl = null;
+    const s = new ReadableStream({
+      start(c) {
+        ctrl = c;
+      },
+    }, { highWaterMark: 3 });
+    eq(ctrl.desiredSize, 3);
+    ctrl.enqueue("a");
+    eq(ctrl.desiredSize, 2);
+    const r = s.getReader();
+    await r.read();
+    eq(ctrl.desiredSize, 3);
+    ctrl.error(new Error("x"));
+    eq(ctrl.desiredSize, null);
+    r.releaseLock();
+  }],
+
+  ["errors reach pending and later reads", async () => {
+    let ctrl = null;
+    const s = new ReadableStream({
+      start(c) {
+        ctrl = c;
+      },
+    });
+    const r = s.getReader();
+    const p = r.read();
+    ctrl.error(new Error("boom"));
+    await throws(() => p, Error, "boom");
+    await throws(() => r.read(), Error, "boom");
+    await throws(() => r.closed, Error, "boom");
+    r.releaseLock();
+  }],
+
+  ["a throwing pull errors the stream", async () => {
+    const s = new ReadableStream({
+      pull() {
+        throw new Error("nope");
+      },
+    });
+    const r = s.getReader();
+    await throws(() => r.read(), Error, "nope");
+    r.releaseLock();
+  }],
+
+  ["cancel tells the source and ends reads", async () => {
+    let cancelled = null;
+    const s = new ReadableStream({
+      start(c) {
+        c.enqueue(1);
+      },
+      cancel(r) {
+        cancelled = r;
+      },
+    });
+    const r = s.getReader();
+    same((await r.read()).value, 1);
+    await r.cancel("stop");
+    eq(cancelled, "stop");
+    assert((await r.read()).done, "done after cancel");
+    r.releaseLock();
+  }],
+
+  ["cancel on a closed stream resolves", async () => {
+    const s = new ReadableStream({
+      start(c) {
+        c.close();
+      },
+    });
+    await s.cancel("x");
+    const r = s.getReader();
+    assert((await r.read()).done, "done");
+    r.releaseLock();
+  }],
+
+  ["getReader refuses locks and BYOB", async () => {
+    const s = new ReadableStream({
+      start(c) {
+        c.enqueue(1);
+      },
+    });
+    const r = s.getReader();
+    await throws(() => s.getReader(), TypeError);
+    await throws(() => s.getReader({ mode: "byob" }), TypeError, "BYOB");
+    await throws(() => s.getReader({ mode: "x" }), TypeError);
+    r.releaseLock();
+    await throws(() => r.read(), TypeError, "released");
+    r.releaseLock();
+  }],
+
+  ["releaseLock with a pending read throws", async () => {
+    const s = new ReadableStream({});
+    const r = s.getReader();
+    const p = r.read();
+    // Observed so a deviating engine cannot fail the whole run with an unhandled rejection.
+    p.then(undefined, () => {});
+    await throws(() => r.releaseLock(), TypeError);
+    await r.cancel();
+    same(await p, { value: undefined, done: true });
+    r.releaseLock();
+  }],
+
+  ["writer backpressure and ordering", async () => {
+    const seen = [];
+    let release = null;
+    const w = new WritableStream({
+      write(c) {
+        seen.push(c);
+        return new Promise((res) => {
+          release = res;
+        });
+      },
+    });
+    const wr = w.getWriter();
+    eq(wr.desiredSize, 1);
+    const p1 = wr.write("a");
+    eq(wr.desiredSize, 0);
+    let second = false;
+    const p2 = wr.write("b").then(() => {
+      second = true;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert(!second, "second waits");
+    release();
+    await p1;
+    assert(!second, "still waiting on b");
+    release();
+    await p2;
+    assert(second, "b through");
+    same(seen, ["a", "b"]);
+  }],
+
+  ["writes after close and errors reject", async () => {
+    const w = new WritableStream({});
+    const wr = w.getWriter();
+    await wr.close();
+    await throws(() => wr.write("x"), TypeError);
+    await throws(() => wr.close(), TypeError);
+    eq(wr.desiredSize, 0);
+    const w2 = new WritableStream({
+      write() {
+        throw new Error("bad sink");
+      },
+    });
+    const wr2 = w2.getWriter();
+    await throws(() => wr2.write("x"), Error, "bad sink");
+    await throws(() => wr2.write("y"), Error, "bad sink");
+    eq(wr2.desiredSize, null);
+  }],
+
+  ["abort rejects queued writes and runs the aborter", async () => {
+    let aborted = null;
+    let release = null;
+    const w = new WritableStream({
+      write() {
+        return new Promise((res) => {
+          release = res;
+        });
+      },
+      abort(r) {
+        aborted = r;
+      },
+    });
+    const wr = w.getWriter();
+    const p1 = wr.write("a");
+    const p2 = wr.write("b");
+    await wr.abort("stop");
+    eq(aborted, "stop");
+    // Abort rejects with the raw reason, not an Error.
+    eq(await p1.then(() => "resolved", (e) => e), "stop");
+    eq(await p2.then(() => "resolved", (e) => e), "stop");
+    eq(await wr.closed.then(() => "resolved", (e) => e), "stop");
+  }],
+
+  ["close waits for queued writes", async () => {
+    const seen = [];
+    const w = new WritableStream({
+      write(c) {
+        seen.push(c);
+      },
+    });
+    const wr = w.getWriter();
+    const p1 = wr.write("a");
+    const p2 = wr.write("b");
+    const pc = wr.close();
+    await pc;
+    await p1;
+    await p2;
+    same(seen, ["a", "b"]);
+    await wr.closed;
+  }],
+
+  ["transform maps and propagates", async () => {
+    const t = new TransformStream({
+      transform(c, ctrl) {
+        ctrl.enqueue(String(c).toUpperCase());
+      },
+    });
+    const wr = t.writable.getWriter();
+    const rd = t.readable.getReader();
+    const p = wr.write("a");
+    same((await rd.read()).value, "A");
+    await p;
+    await wr.close();
+    assert((await rd.read()).done, "done");
+    rd.releaseLock();
+    wr.releaseLock();
+  }],
+
+  ["transform errors reach both sides", async () => {
+    const t = new TransformStream({
+      transform() {
+        throw new Error("bad map");
+      },
+    });
+    const wr = t.writable.getWriter();
+    const rd = t.readable.getReader();
+    await throws(() => wr.write("a"), Error, "bad map");
+    await throws(() => rd.read(), Error, "bad map");
+    wr.releaseLock();
+    rd.releaseLock();
+  }],
+
+  ["transform backpressure holds writes", async () => {
+    const t = new TransformStream({
+      transform(c, ctrl) {
+        ctrl.enqueue(c);
+      },
+    });
+    const wr = t.writable.getWriter();
+    const rd = t.readable.getReader();
+    const p1 = wr.write("a");
+    let done1 = false;
+    p1.then(() => {
+      done1 = true;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert(!done1, "write waits for room");
+    same((await rd.read()).value, "a");
+    await p1;
+    assert(done1, "write through");
+    rd.releaseLock();
+    wr.releaseLock();
+  }],
+
+  ["pipeTo moves chunks and closes", async () => {
+    const src = ReadableStream.from([1, 2, 3]);
+    const seen = [];
+    const dst = new WritableStream({
+      write(c) {
+        seen.push(c);
+      },
+    });
+    await src.pipeTo(dst);
+    same(seen, [1, 2, 3]);
+  }],
+
+  ["pipeTo carries errors and honors preventClose", async () => {
+    let aborted = null;
+    const src = new ReadableStream({
+      start(c) {
+        c.error(new Error("src down"));
+      },
+    });
+    const dst = new WritableStream({
+      abort(r) {
+        aborted = r;
+      },
+    });
+    await throws(() => src.pipeTo(dst), Error, "src down");
+    assert(aborted instanceof Error && aborted.message === "src down", "dest aborted");
+    const src3 = ReadableStream.from([1]);
+    const seen3 = [];
+    const dst3 = new WritableStream({
+      write(c) {
+        seen3.push(c);
+      },
+    });
+    await src3.pipeTo(dst3, { preventClose: true });
+    same(seen3, [1]);
+    const w3 = dst3.getWriter();
+    eq(w3.desiredSize, 1);
+    w3.releaseLock();
+  }],
+
+  ["pipeTo abort signal stops both sides", async () => {
+    const ctl = new AbortController();
+    let cancelled = null;
+    let aborted = null;
+    const src = new ReadableStream({
+      pull() {
+        return new Promise(() => {});
+      },
+      cancel(r) {
+        cancelled = r;
+      },
+    });
+    const dst = new WritableStream({
+      abort(r) {
+        aborted = r;
+      },
+    });
+    const p = src.pipeTo(dst, { signal: ctl.signal });
+    ctl.abort("halt");
+    eq(await p.then(() => "resolved", (e) => e), "halt");
+    eq(cancelled, "halt");
+    eq(aborted, "halt");
+  }],
+
+  ["pipeThrough returns the readable side", async () => {
+    const upper = new TransformStream({
+      transform(c, ctrl) {
+        ctrl.enqueue(String(c).toUpperCase());
+      },
+    });
+    same(await collect(ReadableStream.from(["a", "b"]).pipeThrough(upper)), ["A", "B"]);
+  }],
+
+  ["tee splits and survives one cancelled branch", async () => {
+    const src = ReadableStream.from([1, 2, 3]);
+    const [a, b] = src.tee();
+    assert(src.locked, "source stays locked");
+    const ra = a.getReader();
+    await ra.cancel();
+    ra.releaseLock();
+    same(await collect(b), [1, 2, 3]);
+  }],
+
+  ["tee cancels the source only when both branches go", async () => {
+    let cancelled = null;
+    const src = new ReadableStream({
+      pull(c) {
+        c.enqueue("x");
+      },
+      cancel(r) {
+        cancelled = r;
+      },
+    });
+    const [a, b] = src.tee();
+    await a.cancel("no-a");
+    eq(cancelled, null);
+    await b.cancel("no-b");
+    assert(Array.isArray(cancelled) && cancelled[0] === "no-a" && cancelled[1] === "no-b", "composite reason");
+  }],
+
+  ["tee errors reach both branches", async () => {
+    const src = new ReadableStream({
+      start(c) {
+        c.error(new Error("src down"));
+      },
+    });
+    const [a, b] = src.tee();
+    const ra = a.getReader();
+    const rb = b.getReader();
+    await throws(() => ra.read(), Error, "src down");
+    await throws(() => rb.read(), Error, "src down");
+    ra.releaseLock();
+    rb.releaseLock();
+  }],
+
+  ["tee clones chunks between branches", async () => {
+    const src = ReadableStream.from([{ x: 1 }]);
+    const [a, b] = src.tee();
+    const ra = a.getReader();
+    const rb = b.getReader();
+    const va = (await ra.read()).value;
+    const vb = (await rb.read()).value;
+    same(va, vb);
+    assert(va !== vb, "copies, not aliases");
+    va.x = 2;
+    eq(vb.x, 1);
+    ra.releaseLock();
+    rb.releaseLock();
+  }],
+
+  ["async iterator collects and early exit cancels", async () => {
+    let cancelled = false;
+    const src = new ReadableStream({
+      start(c) {
+        c.enqueue(1);
+        c.enqueue(2);
+        c.enqueue(3);
+        c.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const seen = [];
+    for await (const x of src) seen.push(x);
+    same(seen, [1, 2, 3]);
+    let cancelled2 = false;
+    const src2 = new ReadableStream({
+      pull(c) {
+        c.enqueue("x");
+      },
+      cancel() {
+        cancelled2 = true;
+      },
+    });
+    for await (const x of src2) break;
+    assert(cancelled2, "cancelled on break");
+  }],
+
+  ["values with preventCancel leaves the source alone", async () => {
+    let cancelled = false;
+    const src = new ReadableStream({
+      start(c) {
+        c.enqueue(1);
+        c.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const seen = [];
+    for await (const x of src.values({ preventCancel: true })) {
+      seen.push(x);
+      break;
+    }
+    same(seen, [1]);
+    assert(!cancelled, "not cancelled");
+  }],
+
+  ["ReadableStream.from iterates and returns", async () => {
+    same(await collect(ReadableStream.from([1, 2])), [1, 2]);
+    async function* gen() {
+      yield "a";
+      yield "b";
+    }
+    same(await collect(ReadableStream.from(gen())), ["a", "b"]);
+    let returned = false;
+    const it = {
+      next: () => ({ value: 1, done: false }),
+      return: () => {
+        returned = true;
+        return {};
+      },
+    };
+    it[Symbol.iterator] = () => it;
+    const s = ReadableStream.from(it);
+    const r = s.getReader();
+    same((await r.read()).value, 1);
+    await r.cancel();
+    assert(returned, "iterator returned");
+    r.releaseLock();
+    await throws(() => ReadableStream.from(42), TypeError);
+  }],
+
+  ["type bytes is a default stream, BYOB is refused", async () => {
+    const got = await collect(new ReadableStream({
+      start(c) {
+        c.enqueue(new Uint8Array([7]));
+        c.close();
+      },
+    }, { highWaterMark: 0 }));
+    eq(got.length, 1);
+    assert(got[0] instanceof Uint8Array, "bytes");
+    await throws(() => new ReadableStream({ type: "x" }), TypeError);
+  }],
+
+  ["strategies count and weigh", async () => {
+    let ctrl = null;
+    const s = new ReadableStream({
+      start(c) {
+        ctrl = c;
+      },
+    }, new CountQueuingStrategy({ highWaterMark: 5 }));
+    eq(ctrl.desiredSize, 5);
+    ctrl.enqueue("abc");
+    eq(ctrl.desiredSize, 4);
+    const r = s.getReader();
+    await r.read();
+    r.releaseLock();
+    let bctrl = null;
+    const bs = new ReadableStream({
+      start(c) {
+        bctrl = c;
+      },
+    }, new ByteLengthQueuingStrategy({ highWaterMark: 10 }));
+    bctrl.enqueue(new Uint8Array(6));
+    eq(bctrl.desiredSize, 4);
+    const rb = bs.getReader();
+    await rb.read();
+    rb.releaseLock();
+    await throws(() => new CountQueuingStrategy(), TypeError);
+    await throws(() => new CountQueuingStrategy({ highWaterMark: -1 }), RangeError);
+  }],
+
+  ["encoder and decoder streams round-trip split text", async () => {
+    const enc = new TextEncoderStream();
+    const dec = new TextDecoderStream();
+    const piped = enc.readable.pipeTo(dec.writable);
+    const wr = enc.writable.getWriter();
+    const out = [];
+    const reading = (async () => {
+      const r = dec.readable.getReader();
+      for (;;) {
+        const x = await r.read();
+        if (x.done) break;
+        out.push(x.value);
+      }
+      r.releaseLock();
+    })();
+    await wr.write("a");
+    await wr.write("€".slice(0, 1));
+    await wr.write("€".slice(1) + "b");
+    await wr.close();
+    await reading;
+    await piped;
+    eq(out.join(""), "a€b");
+    wr.releaseLock();
+  }],
+
+  ["decoder keeps partial sequences", async () => {
+    const dec = new TextDecoderStream();
+    const wr = dec.writable.getWriter();
+    const rd = dec.readable.getReader();
+    // The first seven bytes hold "héllo" plus the first byte of €; the rest finishes it.
+    // (A streaming decode buffers its first bytes for BOM sniffing, so the head is past three.)
+    const bytes = new TextEncoder().encode("héllo€");
+    const p1 = wr.write(bytes.slice(0, 7));
+    same((await rd.read()).value, "héllo");
+    await p1;
+    const p2 = wr.write(bytes.slice(7));
+    same((await rd.read()).value, "€");
+    await p2;
+    await wr.close();
+    assert((await rd.read()).done, "done");
+    rd.releaseLock();
+    wr.releaseLock();
+  }],
+
+  ["fixed length takes exactly its bytes", async () => {
+    const f = new FixedLengthStream(4);
+    const wr = f.writable.getWriter();
+    const rd = f.readable.getReader();
+    const p = wr.write(new Uint8Array([1, 2]));
+    same([...(await rd.read()).value], [1, 2]);
+    await p;
+    const p2 = wr.write(new Uint8Array([3, 4]));
+    same([...(await rd.read()).value], [3, 4]);
+    await p2;
+    assert((await rd.read()).done, "closed at length");
+    rd.releaseLock();
+    wr.releaseLock();
+    const over = new FixedLengthStream(1);
+    const wo = over.writable.getWriter();
+    await throws(() => wo.write(new Uint8Array([1, 2])), RangeError);
+    wo.releaseLock();
+    const under = new FixedLengthStream(2);
+    const wu = under.writable.getWriter();
+    const ru = under.readable.getReader();
+    const pu = wu.write(new Uint8Array([1]));
+    same([...(await ru.read()).value], [1]);
+    await pu;
+    await throws(() => wu.close(), RangeError);
+    wu.releaseLock();
+    ru.releaseLock();
+  }],
+];
+
+// IdentityTransformStream and FixedLengthStream exist in the runtime but not in every
+// engine, so an oracle only runs the identity check where the name coincides.
+if (typeof IdentityTransformStream !== "undefined") checks.push(["identity passes bytes through", async () => {
+  const t = new IdentityTransformStream();
+  same(await collect(ReadableStream.from([1]).pipeThrough(t)), [1]);
+}]);
