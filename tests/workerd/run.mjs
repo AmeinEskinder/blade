@@ -869,7 +869,7 @@ function differences(a, b, path = "", out = []) {
 // Every runnable: the corpus cases plus one single-request case per probe.
 const every = [
   ...cases.map((item) => ({ ...item, group: item.fixture })),
-  ...probes.map((probe) => ({ name: probe.name, group: probe.group, probe })),
+  ...probes.map((probe) => ({ name: probe.name, group: `probe/${probe.group}`, probe })),
 ];
 
 // A case that names no request would compare two empty transcripts and pass,
