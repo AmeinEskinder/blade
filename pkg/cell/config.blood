@@ -25,9 +25,9 @@ priv const HARMLESS: [str; 25] = [
     "keep_vars", "no_bundle", "base_dir", "find_additional_modules", "preserve_file_names", "tsconfig", "jsx_factory", "jsx_fragment",
 ]
 /// Flags for what BLADE does anyway, or has none of. `node:` modules are refused where they are imported.
-priv const FLAGS: [str; 7] = [
+priv const FLAGS: [str; 8] = [
     "nodejs_compat", "nodejs_compat_v2", "no_nodejs_compat", "no_nodejs_compat_v2", "nodejs_als",
-    "formdata_parser_supports_files", "streams_enable_constructors",
+    "formdata_parser_supports_files", "streams_enable_constructors", "offpeak_location_hint",
 ]
 priv const CONSUMER: [str; 7] = ["queue", "type", "max_batch_size", "max_batch_timeout", "max_retries", "retry_delay", "dead_letter_queue"]
 /// Without effect if the list is empty. Else BLADE would keep or lose data that the author did not mean to.

@@ -146,7 +146,7 @@ function startHelper() {
       res.end(body);
     } else if (url.pathname === "/no-content") {
       // 204/205/304 carry no body and no Content-Length on the wire; a
-      // fetched Response for one has `body === null` in workerd (#165).
+      // fetched Response for one has `body === null` in workerd.
       res.writeHead(204, { "x-helper": "yes" });
       res.end();
     } else if (url.pathname === "/reset-content") {
@@ -159,7 +159,7 @@ function startHelper() {
       const headers = {};
       for (let i = 0; i < req.rawHeaders.length; i += 2) headers[req.rawHeaders[i].toLowerCase()] = req.rawHeaders[i + 1];
       // The body is measured, not just ignored: a replayed Content-Length
-      // would frame it wrongly and a strict client would stall (#180).
+      // would frame it wrongly and a strict client would stall.
       let bodyBytes = 0;
       req.on("data", (chunk) => { bodyBytes += chunk.length; });
       let responded = false;
@@ -362,15 +362,6 @@ async function fixtureDir(name) {
   if (existsSync(configPath)) {
     const config = JSON.parse(await readFile(configPath, "utf8"));
     config.vars = { ...(config.vars ?? {}), HELPER: helperOrigin };
-    // BLADE's config names the D1 id `database_id`; the corpus writes the
-    // `database_name` spelling workerd also accepts. The value is unchanged,
-    // so both runtimes bind the same database.
-    for (const entry of config.d1_databases ?? []) {
-      if (entry.database_id === undefined && entry.database_name !== undefined) {
-        entry.database_id = entry.database_name;
-        delete entry.database_name;
-      }
-    }
     await writeFile(configPath, JSON.stringify(config, null, 2));
   }
   const capnpPath = join(dir, "workerd.capnp");
@@ -497,7 +488,7 @@ async function bootBlade(dir) {
       child.once("error", reject);
       // An app blade cannot start fails fast instead of timing out: the
       // fixture's cases all fail and the run goes on.
-      child.once("exit", (code) => reject(new Error(`blade exited ${code}:\n${stderr}`)));
+      child.once("exit", (code) => reject(new Error(stderr.match(/^blade: .*/m)?.[0] ?? `blade exited ${code}`)));
     });
     await waitListening(addr);
     return { addr, stop: () => release(child) };
@@ -536,7 +527,7 @@ function exchange(addr, spec) {
     });
     socket.once("connect", () => {
       // The head is assembled from Buffers: most values are strings, but
-      // a `{ bytes: [...] }` value (issue #295) carries raw wire bytes
+      // a `{ bytes: [...] }` value carries raw wire bytes
       // that bypass string encoding, so lone non-UTF-8 bytes reach the
       // server exactly.
       const head = [
@@ -552,7 +543,7 @@ function exchange(addr, spec) {
       if (chunks.length === 0) {
         // A request with no body at all carries no framing header. Sending
         // `Content-Length: 0` instead frames an empty body, which workerd
-        // reports as a present body stream rather than `null` (#142).
+        // reports as a present body stream rather than `null`.
         if (!noFraming) head.push(Buffer.from("Content-Length: 0\r\n"));
         socket.write(Buffer.concat([...head, Buffer.from("\r\n")]));
         return;
