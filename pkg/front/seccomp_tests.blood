@@ -70,3 +70,35 @@ test "only the machine's own calls" {
     assert on_x86(.Cell, X32, []) == KILL
     assert on_x86(.Cell, X32 | 1, []) == KILL
 }
+
+test "each cell mounts only the partitions of its shard" {
+    for cells in [1u64, 2, 3, 4, 16] {
+        let options = Options {
+            app: "/host/app", data: "/host/data", address: std.sys.Ipv4Addr.LOCALHOST, port: 8787,
+            cells, allowed: [], bucket: .None,
+        }
+        let mounted: Vec<u64> = [0u64 for _ in 0..wire.PARTITIONS]
+        for shard in 0..cells {
+            let jail = cell_jail(options, shard)
+            assert !jail.binds.contains("/data")
+            let i: u64 = 0
+            while i + 2 < jail.binds.len() {
+                if jail.binds[i] == "--bind" {
+                    for partition in 0..wire.PARTITIONS {
+                        if jail.binds[i + 2] == "/data/${partition}" {
+                            assert partition % cells == shard
+                            assert jail.binds[i + 1] == "/host/data/${partition}"
+                            mounted[partition] += 1
+                        }
+                    }
+                }
+                i += 3
+            }
+        }
+        for partition in 0..wire.PARTITIONS { assert mounted[partition] == 1 }
+        let fleet = fleet_jail(options)
+        assert fleet.binds.contains("/data") && !fleet.binds.contains("/app")
+        let egress = egress_jail(options)
+        assert !egress.binds.contains("/data") && !egress.binds.contains("/app")
+    }
+}

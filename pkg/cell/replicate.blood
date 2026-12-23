@@ -22,7 +22,7 @@ priv struct Gated { after: u64, head: std.json.Value, payload: Vec<u8> }
 /// The local file of an object. Without a bucket it is the only one; with one, `None` means that
 /// this node does not own the object.
 pub fn Cell.file_of(c: Cell, cls: str, id: str) -> Option<str> {
-    if !c.replicated { return .Some("${c.data}/${cls}/${id}.sqlite") }
+    if !c.replicated { return .Some(wire.object_file(c.data, cls, id)) }
     match c.replicas.get_view("${cls}/${id}") {
         .Some(r) => .Some(wire.local_file(c.data, cls, id, r.epoch)),
         .None => .None,
@@ -31,7 +31,9 @@ pub fn Cell.file_of(c: Cell, cls: str, id: str) -> Option<str> {
 
 /// `front` gives this cell an object. Its file is in place, unless the object is new.
 pub fn Cell.own(mut c: Cell, f: wire.Frame) {
-    let key = "${f.text("cls") ?? ""}/${f.text("obj") ?? ""}"
+    let id = f.text("obj") ?? ""
+    if !wire.valid_object_id(id) || wire.partition_of(id) % c.cells != c.shard { return }
+    let key = "${f.text("cls") ?? ""}/${id}"
     let epoch = f.number("epoch") ?? 0
     // Told twice: what this cell knows of it is newer.
     if c.replicas.get_view(key) is .Some(r) && r.epoch == epoch { return }

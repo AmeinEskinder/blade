@@ -50,7 +50,7 @@ server=
 trap 'crash; kill $server 2>/dev/null; rm -rf "$work"' EXIT
 
 echo "# units"
-check "blood test" "$(blood test --engine vm pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/cell pkg/front 2>&1 | grep -o 'passed=.*')" "passed=47 failed=0 skipped=0 refused=0"
+check "blood test" "$(blood test --engine vm pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/cell pkg/front 2>&1 | grep -o 'passed=.*')" "passed=49 failed=0 skipped=0 refused=0"
 
 echo "# config"
 tests/config.sh "$port" || failed=1
@@ -126,7 +126,7 @@ tests/escape.py || failed=1
 echo "# engine limits and jail"
 fresh tests/apps/engine --cells 2
 get "" >/dev/null
-check "no object outside its class" "$(find "$work/data" -type d -printf '%P\n' | sort | xargs)" "Other Plain Probe Slow"
+check "no object outside its class" "$(find "$work/data" -mindepth 1 -type d -printf '%P\n' | sed -E 's#^(1[0-5]|[0-9])(/|$)##' | grep . | sort -u | xargs)" "Other Plain Probe Slow"
 check "errors hide their text" "$(get throw)" "Internal error"
 check "an event that never settles ends" "$(get never)" "Internal error"
 check "memory hog is stopped" "$(get hog)" "Internal error"
@@ -144,6 +144,8 @@ check "an alarm that never returns is stopped" "$(get poisoned)" 0
 cell=$(processes cell | head -1); jail="/proc/$cell"
 check "jail: no network" "$(awk 'NR>2 && $1!="lo:"' "$jail/net/dev" | wc -l)" 0
 check "jail: no files of the system" "$(ls "$jail/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "app blade data link "
+shard=$(tr '\0' '\n' <"$jail/cmdline" | sed -n '6p')
+check "jail: only its own shard's data" "$(ls "$jail/root/data" | sort -n | xargs)" "$(seq "$shard" 2 15 | xargs)"
 check "jail: no capabilities" "$(awk '/CapEff/{print $2}' "$jail/status")" 0000000000000000
 check "jail: a filter for system calls" "$(awk '/^Seccomp:/{print $2}' "$jail/status")" 2
 check "jail: no terminal" "$(ps -o tty= -p "$cell" | tr -d ' ')" "?"

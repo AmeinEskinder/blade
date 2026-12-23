@@ -102,9 +102,24 @@ priv fn Jailed.command(j: Jailed, binary: Binary, socket: str) -> std.sys.Comman
     std.sys.argv_command(argv)
 }
 
+/// Creates the directories under `data`, one per partition, so each cell can mount only its own.
+pub fn create_partitions(data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for partition in 0..wire.PARTITIONS { std.sys.Fs.make_dir_all(wire.partition_dir(data, partition))? }
+}
+
+priv fn cell_binds(o: Options, shard: u64) -> Vec<str> {
+    let binds: Vec<str> = ["--ro-bind", o.app.clone(), "/app"]
+    for partition in 0..wire.PARTITIONS {
+        if partition % o.cells == shard {
+            binds.append_move(["--bind", wire.partition_dir(o.data, partition), wire.partition_dir("/data", partition)])
+        }
+    }
+    binds
+}
+
 priv fn cell_jail(o: Options, shard: u64) -> Jailed {
     Jailed {
-        role: .Cell, memory: CELL_MEMORY_BYTES, binds: ["--ro-bind", o.app.clone(), "/app", "--bind", o.data.clone(), "/data"],
+        role: .Cell, memory: CELL_MEMORY_BYTES, binds: cell_binds(o, shard),
         args: ["cell", "/link", "/app", "/data", "${shard}", "${o.cells}", if o.bucket is .Some(_) { "replicated" } else { "local" }],
     }
 }

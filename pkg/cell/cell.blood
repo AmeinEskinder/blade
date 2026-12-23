@@ -63,6 +63,7 @@ pub struct Cell {
     app: App
     data: str
     shard: u64
+    cells: u64
     /// Every change goes to a bucket, through `front`.
     replicated: bool
     /// The objects this node owns, by `class/id`. Empty without a bucket.
@@ -509,7 +510,7 @@ priv fn Cell.open_worker(mut c: Cell) -> Result<u64, str> needs { CellServices }
 /// goes to the bucket with the next turn, or `Cell.replicate`.
 priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u64, str> needs { CellServices } {
     // Both become part of a path.
-    if !c.app.classes.contains(cls) || !wire.valid_object_id(id) { return .Err(wire.NO_OBJECT) }
+    if !c.app.classes.contains(cls) || !wire.valid_object_id(id) || wire.partition_of(id) % c.cells != c.shard { return .Err(wire.NO_OBJECT) }
     for at in 1..c.vms.len() {
         if c.vms[at].obj == id && c.vms[at].cls == cls {
             return match c.vms[at].dead { .Some(why) => .Err(why.clone()), .None => .Ok(at) }
@@ -519,7 +520,7 @@ priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u6
     let fresh = match move c.copy_program(cls) { .Ok(rt) => rt, .Err(why) => return .Err(why) }
     if c.vms.len() > MAX_OBJECTS && !c.make_room() { return .Err("Too many Durable Objects are busy") }
     // A failure here shows up as one to open the file.
-    let _ = try std.sys.Fs.make_dir_all("${c.data}/${cls}")
+    let _ = try std.sys.Fs.make_dir_all(wire.class_dir(c.data, cls, id))
     let store = match move (try storage.Store.open(path, if name.is_empty() { .None } else { .Some(name.clone()) }, c.replicated)) {
         .Ok(s) => s,
         .Err(e) => return .Err("Storage could not be opened: ${bsqlite.error_text(e)}"),
@@ -759,8 +760,12 @@ priv fn Cell.serve(mut c: Cell) needs { CellServices, std.sys.Poll } fails { App
 
 /// Opens the index of one partition and adds what it holds to `alarms`.
 priv fn open_alarms(data: str, partition: u64, mut alarms: Map<str, i64>) -> bsqlite.Database needs { std.sys.Fs } fails { AppError } {
-    let path = "${data}/alarms-${partition}.sqlite"
-    let db = try { bsqlite.Database.open_writer(path, data)? } catch { e => fail AppError { message: "Cannot open ${path}: ${bsqlite.error_text(e)}" } }
+    let dir = wire.partition_dir(data, partition)
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        try { std.sys.Fs.make_dir_all(dir)? } catch { _ => fail AppError { message: "Cannot create ${dir}" } }
+    }
+    let path = "${dir}/alarms.sqlite"
+    let db = try { bsqlite.Database.open_writer(path, dir)? } catch { e => fail AppError { message: "Cannot open ${path}: ${bsqlite.error_text(e)}" } }
     let read = try {
         let _ = db.exec("PRAGMA journal_mode=WAL")?
         let _ = db.exec("CREATE TABLE IF NOT EXISTS alarms(k TEXT PRIMARY KEY, due INTEGER NOT NULL) WITHOUT ROWID")?
@@ -808,7 +813,7 @@ priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64, 
         provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
             provide { HostOs(host) } {
                 let c = Cell {
-                    host, app, data: data.clone(), shard, replicated, replicas: Map.new<str, Replica>(), link, vms: [], next_serial: 0, app_program: .None, system_program: .None, owed: Map.new<u64, u64>(),
+                    host, app, data: data.clone(), shard, cells, replicated, replicas: Map.new<str, Replica>(), link, vms: [], next_serial: 0, app_program: .None, system_program: .None, owed: Map.new<u64, u64>(),
                     receiving: Map.new<u64, u64>(), timers: std.BTreeSet.new<Timer>(),
                     alarms: Map.new<str, i64>(), alarm_order: std.BTreeSet.new<Alarm>(),
                 }

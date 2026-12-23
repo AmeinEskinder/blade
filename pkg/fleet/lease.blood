@@ -111,11 +111,25 @@ priv fn fleet_secret(b: bucket.Bucket) -> str needs { FleetServices } fails { Ca
     match v.get_view("secret") { .Some(x) => x.as_str() ?? "", .None => "" }
 }
 
+priv fn is_partition_dir(name: str) -> bool {
+    for partition in 0..wire.PARTITIONS { if name == "${partition}" { return true } }
+    false
+}
+
 /// Deletes the copies of the last run, whose process has ended: this one has its lock. With that
-/// its lease has no meaning either, and what it owned need not wait for the lease to end.
+/// its lease has no meaning either, and what it owned need not wait for the lease to end. The
+/// partition directories themselves stay, because the cells have already mounted them.
 priv fn clear_data(b: bucket.Bucket, data: str, node: str) needs { FleetServices } fails { bucket.Unavailable, std.sys.IoError } {
     let last = std.sys.Fs.read_text("${data}/node") ?? ""
-    for entry in std.sys.Fs.list(data)? { if entry.name != "lock" { std.sys.Fs.remove_tree("${data}/${entry.name}")? } }
+    for entry in std.sys.Fs.list(data)? {
+        let path = "${data}/${entry.name}"
+        if is_partition_dir(entry.name) {
+            for child in std.sys.Fs.list(path)? { std.sys.Fs.remove_tree("${path}/${child.name}")? }
+        } else if entry.name != "lock" {
+            std.sys.Fs.remove_tree(path)?
+        }
+    }
+    for partition in 0..wire.PARTITIONS { std.sys.Fs.make_dir_all(wire.partition_dir(data, partition))? }
     if last.len() == NAME_BYTES * 2 { b.delete(lease_key(last))? }
     std.sys.Fs.write("${data}/node", std.bytes.of_str(node))?
 }

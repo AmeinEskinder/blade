@@ -79,7 +79,7 @@ pub fn Fleet.find_owner(f: Fleet, o: ObjectId) -> Whereabouts needs { FleetServi
 
 /// Fetches the changes of the epoch `owner.base` and builds the local database from them.
 priv fn Fleet.restore(f: Fleet, o: ObjectId, owner: Owner) -> Vec<Piece> needs { FleetServices } fails { BadChanges, bucket.Unavailable, std.sys.IoError } {
-    std.sys.Fs.make_dir_all("${f.data}/${o.cls}")?
+    std.sys.Fs.make_dir_all(wire.class_dir(f.data, o.cls, o.id))?
     for _ in 0..MAX_TRIES {
         let pieces = f.list_pieces(o, owner.base)?
         if pieces is .Some(found) && f.fetch(o, owner, found)? {
@@ -297,7 +297,7 @@ priv fn Fleet.remove_file(_f: Fleet, path: str) needs { std.sys.Fs } { let _ = t
 
 /// Deletes everything this node has of the object in its epoch.
 pub fn Fleet.remove_files(f: Fleet, o: ObjectId, mine: Owned) needs { std.sys.Fs } {
-    let dir = "${f.data}/${o.cls}"
+    let dir = wire.class_dir(f.data, o.cls, o.id)
     for entry in std.sys.Fs.list(dir) ?? [] {
         if entry.name.starts_with("${o.id}.${mine.epoch}.") { f.remove_file("${dir}/${entry.name}") }
     }

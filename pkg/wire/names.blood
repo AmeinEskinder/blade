@@ -29,10 +29,19 @@ pub fn partition_of(id: str) -> u64 {
     if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else if b >= '0' && b <= '9' { (b - '0').to_u64() } else { 0 }
 }
 
+/// Where `data` holds the objects and the alarm index of `partition`.
+pub fn partition_dir(data: str, partition: u64) -> str { "${data}/${partition}" }
+
+/// Where `data` holds the objects of `cls` in the partition of `id`.
+pub fn class_dir(data: str, cls: str, id: str) -> str { "${partition_dir(data, partition_of(id))}/${cls}" }
+
+/// The file of an object when there is no bucket.
+pub fn object_file(data: str, cls: str, id: str) -> str { "${class_dir(data, cls, id)}/${id}.sqlite" }
+
 /// The local copy of an object's database in a node that owns it in `epoch`.
-pub fn local_file(data: str, cls: str, id: str, epoch: u64) -> str { "${data}/${cls}/${id}.${epoch}.sqlite" }
+pub fn local_file(data: str, cls: str, id: str, epoch: u64) -> str { "${class_dir(data, cls, id)}/${id}.${epoch}.sqlite" }
 
 /// Where a cell leaves the changes `from` to `to` of an object for the upload.
 pub fn change_file(data: str, cls: str, id: str, epoch: u64, from: u64, to: u64) -> str {
-    "${data}/${cls}/${id}.${epoch}.${from}-${to}.ltx"
+    "${class_dir(data, cls, id)}/${id}.${epoch}.${from}-${to}.ltx"
 }

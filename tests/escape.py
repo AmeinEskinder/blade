@@ -50,7 +50,7 @@ def record(roles, flags):
     """Runs blade until it has started a process for each of `roles`."""
     blade = subprocess.Popen(
         [BWRAP, "--dev-bind", "/", "/", "--ro-bind", "bwrap", BWRAP, "--die-with-parent", BLADE, "serve", f"{ROOT}/examples/counter",
-         "--port", "0", "--data", "data", "--cells", "1", *flags],
+         "--port", "0", "--data", "data", "--cells", "2", *flags],
         stderr=subprocess.DEVNULL, env={**os.environ, "AWS_ACCESS_KEY_ID": "a", "AWS_SECRET_ACCESS_KEY": "b"})
     for _ in range(200):
         if all(os.path.exists(f"{role}.args") for role in roles): break
@@ -61,9 +61,9 @@ def record(roles, flags):
     blade.wait()
 
 
-def attempt(args, name, filtered, role):
+def attempt(args, name, filtered, role, *extra):
     """Runs one attempt in the jail that `args` make."""
-    args = args[:args.index("--") + 1] + ["/blade", name]
+    args = args[:args.index("--") + 1] + ["/blade", name, *extra]
     for i, arg in enumerate(args):
         if args[i - 2] in ("--ro-bind", "--bind"):
             if arg == "/blade": args[i - 1] = f"{work.name}/escape"
@@ -81,7 +81,8 @@ names = subprocess.run(["./escape"], check=True, capture_output=True, text=True)
 # Without a jail everything works, or the attempts would prove nothing.
 free = {name for name in names if subprocess.run(["./escape", name], stderr=subprocess.DEVNULL).returncode == WORKED}
 check("every attempt works without a jail", free == set(names), f"these do not: {sorted(set(names) - free)}")
-for role, args in jails().items():
+recorded = jails()
+for role, args in recorded.items():
     dynamic = "LD_LIBRARY_PATH" in args
     ended = {name: attempt(args, name, True, role) for name in names}
     granted = GRANTED[role] | (IF_DYNAMIC if dynamic else set())
@@ -91,4 +92,14 @@ for role, args in jails().items():
     killed = {n for n, r in ended.items() if r.returncode == KILLED}
     unfiltered = {n for n in killed if attempt(args, n, False, role).returncode == WORKED}
     check(f"{role}: the filter is what stops {len(killed)} of them", len(killed) >= 18 and killed == unfiltered, f"killed {sorted(killed)}, else worked {sorted(unfiltered)}")
+
+cell = recorded["cell"]
+shard = int(cell[cell.index("cell") + 4])
+for p in range(16):
+    with open(f"data/{p}/secret", "w") as f: f.write("x")
+own = {p for p in range(16) if p % 2 == shard}
+read = {p for p in range(16) if attempt(cell, "read", True, "cell", f"/data/{p}/secret").returncode == WORKED}
+wrote = {p for p in range(16) if attempt(cell, "write", True, "cell", f"/data/{p}/probe").returncode == WORKED}
+check("cell: sees and writes only its own shard's partitions", read == own and wrote == own, f"own {sorted(own)}, read {sorted(read)}, wrote {sorted(wrote)}")
+check("cell: cannot write to /data outside its partitions", attempt(cell, "write", True, "cell", "/data/probe").returncode == FAILED)
 raise SystemExit(bad != 0)

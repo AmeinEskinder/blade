@@ -19,7 +19,7 @@ Four kinds of process, all the same binary. They talk only through **links**: Un
 | Process | Runs | Can reach |
 |---|---|---|
 | `front` | No program code. Serves HTTP and WebSockets, routes frames, watches the others | Everything the user can |
-| `cell` | Every VM of its shard | Its link, the app (read-only), the data directory |
+| `cell` | Every VM of its shard | Its link, the app (read-only), its shard's partitions in the data directory |
 | `egress` | Outbound `fetch`, only when a host is allowed | Its link and the network |
 | `fleet` | Everything about the bucket, only when there is one | Its link, the data directory and the network |
 
@@ -29,16 +29,15 @@ calls that each role may make. Any other ends the process: nothing in the jail c
 that the role has no use for, or reach the parts of the kernel where most of its holes were. A released binary is static,
 so its jail holds no library, and nothing in it may make memory executable. `tests/escape.py` tries to get out.
 
-What a jail does not do yet: a cell can read the data of other shards.
-
 Trust runs one way. `front` treats every frame as hostile input, `cell` treats every host call as hostile input, and
 nothing in JavaScript is a security boundary.
 
 ## Objects and shards
 
 An object is a class and a 64-digit hex id. The id's first digit is its **partition** (0 to 15), and partition modulo
-the number of cells is the cell that owns it. One process owns an object at a time, so its file has one writer. The
-alarm index has one file per partition, so the number of cells can change between runs.
+the number of cells is the cell that owns it. One process owns an object at a time, so its file has one writer. Each
+partition has its own directory and alarm index, so a cell only mounts the partitions of its shard and the number of cells
+can change between runs.
 
 Every cell also has a worker VM. `front` hands HTTP requests to the cells in turn.
 

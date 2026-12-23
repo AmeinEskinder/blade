@@ -353,6 +353,7 @@ priv fn Front.all_ready(f: Front) -> bool {
 /// Serves `o.app`. It only returns by failing.
 pub fn serve(move o: Options) needs { FrontServices } fails { StartError, std.sys.IoError } requires o.cells > 0 && o.cells <= wire.PARTITIONS {
     check_tools()?
+    create_partitions(o.data)?
     let listener = http.listen_on(o.address.bits(), o.port)?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?

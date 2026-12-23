@@ -36,3 +36,13 @@ test "lengths that lie are refused before anything is buffered" {
     assert refused(6, 2, "{x")
     assert !refused(6, 2, "{}")
 }
+
+test "object files live under the directory of their partition" {
+    let a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    assert partition_of(a) == 0
+    assert partition_of(b) == 15
+    assert object_file("/data", "Room", a) == "/data/0/Room/${a}.sqlite"
+    assert local_file("/data", "Room", b, 3) == "/data/15/Room/${b}.3.sqlite"
+    assert change_file("/data", "Room", b, 3, 1, 4) == "/data/15/Room/${b}.3.1-4.ltx"
+}

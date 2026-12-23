@@ -97,6 +97,8 @@ static const struct { const char *name; int (*attempt)(void); } attempts[] = {
 };
 
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "read") == 0) return open(argv[2], O_RDONLY) >= 0 ? 0 : 1;
+    if (argc == 3 && strcmp(argv[1], "write") == 0) return open(argv[2], O_CREAT | O_WRONLY, 0600) >= 0 ? 0 : 1;
     for (size_t i = 0; i < sizeof attempts / sizeof *attempts; i++) {
         if (argc < 2) puts(attempts[i].name);
         else if (strcmp(argv[1], attempts[i].name) == 0) return attempts[i].attempt() ? 0 : 1;
