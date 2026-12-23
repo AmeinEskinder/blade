@@ -76,8 +76,8 @@ pub fn Front.place_of_node(f: Front, port: u64) -> Option<u64> {
 /// Sends what waits at `sought` to the node `name`, over a link that may have to be made first.
 priv fn Front.reach(mut f: Front, sought: u64, name: str, address: str) needs { FrontServices } {
     for i in 0..f.fleet.nodes.len() {
-        if f.fleet.nodes[i].name != name { continue }
-        if f.fleet.nodes[i].stage is .Ready { f.switch.found(sought, f.fleet.nodes[i].port, f.now.ms) } else { f.fleet.nodes[i].waiting.push(sought) }
+        if f.fleet.nodes[i].link.name != name { continue }
+        if f.fleet.nodes[i].link.stage is .Ready { f.switch.found(sought, f.fleet.nodes[i].port, f.now.ms) } else { f.fleet.nodes[i].waiting.push(sought) }
         return
     }
     let to = try { std.sys.SocketAddr.parse(address)? } catch { std.Malformed { .. } => return f.ask_again(sought) }
@@ -108,8 +108,8 @@ pub fn Front.accept_nodes(mut f: Front) needs { FrontServices } {
     while f.fleet.nodes.len() < MAX_NODES {
         if f.fleet.listener.is_empty() { return }
         let fd = match move (try std.sys.Net.accept_nonblocking(f.fleet.listener[0])) { .Ok(fd) => fd, .Err(_) => return }
-        match (try new_nonce()) {
-            .Ok(nonce) => f.add_node(move Node.accept(f.switch.open_port(MAX_GREETING_MS), move fd, nonce, f.now.ms)),
+        match (try new_keypair()) {
+            .Ok((sk, _)) => f.add_node(move Node.accept(f.switch.open_port(MAX_GREETING_MS), move fd, sk, f.now.ms)),
             .Err(_) => std.sys.Net.close_quiet(move fd),
         }
     }
@@ -118,34 +118,37 @@ pub fn Front.accept_nodes(mut f: Front) needs { FrontServices } {
 /// Something happened on the link to the node at `port`.
 pub fn Front.hear_node(mut f: Front, port: u64) needs { FrontServices } {
     let .Some(i) = f.place_of_node(port) else { return }
-    if f.fleet.nodes[i].stage is .Dialing {
+    if f.fleet.nodes[i].link.stage is .Dialing {
         if (try std.sys.Net.connect_finish(f.fleet.nodes[i].socket.fd)).is_err() { return f.drop_node(port) }
-        f.fleet.nodes[i].stage = .Greeting
+        f.fleet.nodes[i].link.stage = .Challenge
         return
     }
-    match f.fleet.nodes[i].socket.read() {
-        .Broken => f.drop_node(port),
-        .Frames { frames } => {
-            if !frames.is_empty() { f.fleet.nodes[i].heard_ms = f.now.ms }
-            for frame in frames { if !f.take_from_node(i, port, frame) { return f.drop_node(port) } }
-        },
+    if !f.fleet.nodes[i].receive() { return f.drop_node(port) }
+    loop {
+        let was_ready = f.fleet.nodes[i].link.stage is .Ready
+        let frame = match f.fleet.nodes[i].next_frame(f.fleet.membership) {
+            .Some(.Ok(got)) => got,
+            .Some(.Err(_)) => return f.drop_node(port),
+            .None => break,
+        }
+        f.fleet.nodes[i].heard_ms = f.now.ms
+        if !was_ready {
+            if f.fleet.nodes[i].link.stage is .Ready {
+                f.switch.set_ready(port)
+                for sought in std.mem.replace(mut f.fleet.nodes[i].waiting, []) { f.switch.found(sought, port, f.now.ms) }
+            }
+            continue
+        }
+        if !f.take_from_node(i, port, frame) { return f.drop_node(port) }
     }
 }
 
-/// Handles one frame of node `i`. `false` means it breaks the rules.
+/// Handles one decrypted frame of node `i`. `false` means it breaks the rules.
 priv fn Front.take_from_node(mut f: Front, i: u64, port: u64, frame: wire.Frame) -> bool {
-    if !(f.fleet.nodes[i].stage is .Ready) {
-        if !f.fleet.nodes[i].greet(frame, f.fleet.membership) { return false }
-        if f.fleet.nodes[i].stage is .Ready {
-            f.switch.set_ready(port)
-            for sought in std.mem.replace(mut f.fleet.nodes[i].waiting, []) { f.switch.found(sought, port, f.now.ms) }
-        }
-        return true
-    }
     let t = frame.text("t") ?? ""
     if t == "pong" { return true }
     if t == "ping" {
-        wire.push(mut f.fleet.nodes[i].socket.output, "{\"t\":\"pong\"}", [])
+        f.fleet.nodes[i].send("{\"t\":\"pong\"}", [])
         return true
     }
     (try f.switch.accept(port, frame.clone(), f.now.ms)).is_ok()
@@ -161,22 +164,28 @@ priv fn Front.drop_node(mut f: Front, port: u64) needs { std.sys.Net } {
 
 /// Writes what can be written. Returns whether a node has too much waiting for it.
 pub fn Front.flush_nodes(mut f: Front) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let broken: Vec<u64> = []
     let busy = false
     for i in 0..f.fleet.nodes.len() {
-        let dialing = f.fleet.nodes[i].stage is .Dialing
+        if f.fleet.nodes[i].link.broken {
+            broken.push(f.fleet.nodes[i].port)
+            continue
+        }
+        let dialing = f.fleet.nodes[i].link.stage is .Dialing
         if !dialing { f.fleet.nodes[i].socket.flush() }
         let n = f.fleet.nodes[i]
         busy = busy || n.socket.output.len() > BUSY_LINK_BYTES
         std.sys.Poll.modify_fd(mut f.poller, n.socket.fd.borrow(), std.sys.Token { raw: n.port }, watch(!dialing, dialing || !n.socket.output.is_empty()))?
     }
+    for port in broken { f.drop_node(port) }
     busy
 }
 
 pub fn Front.tick_nodes(mut f: Front, ping: bool) needs { std.sys.Net } {
     let stuck: Vec<u64> = []
     for i in 0..f.fleet.nodes.len() {
-        if ping && f.fleet.nodes[i].stage is .Ready { wire.push(mut f.fleet.nodes[i].socket.output, "{\"t\":\"ping\"}", []) }
-        if f.fleet.nodes[i].is_stuck(f.now.ms) { stuck.push(f.fleet.nodes[i].port) }
+        if ping && f.fleet.nodes[i].link.stage is .Ready { f.fleet.nodes[i].send("{\"t\":\"ping\"}", []) }
+        if f.fleet.nodes[i].link.broken || f.fleet.nodes[i].is_stuck(f.now.ms) { stuck.push(f.fleet.nodes[i].port) }
     }
     for port in stuck { f.drop_node(port) }
     for asked in std.mem.replace(mut f.fleet.unreachable, []) {

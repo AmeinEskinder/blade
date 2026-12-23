@@ -237,7 +237,7 @@ priv fn Front.deliver(mut f: Front) {
         } else if f.place_of_process(routed.port) is .Some(i) {
             wire.push(mut f.processes[i].socket.output, routed.frame.head.encode(), routed.frame.payload)
         } else if f.place_of_node(routed.port) is .Some(i) {
-            wire.push(mut f.fleet.nodes[i].socket.output, routed.frame.head.encode(), routed.frame.payload)
+            f.fleet.nodes[i].send(routed.frame.head.encode(), routed.frame.payload)
         }
     }
 }

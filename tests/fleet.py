@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs several nodes on one bucket and takes them away in every way."""
 import json, os, signal, socket, struct, threading, time
-from nodes import Node, bucket, in_background, run, took
+from nodes import ENDPOINT, Node, bucket, in_background, run, took
 from websocket import Socket
 
 failed = False
@@ -40,9 +40,74 @@ def together():
     a.get("add/talk/first")
     stranger = socket.create_connection(("127.0.0.1", 8901), 5)
     stranger.recv(1000)
-    head = json.dumps({"t": "join", "node": "someone", "nonce": "00", "proof": "00" * 32}).encode()
+    head = json.dumps({"t": "join", "node": "someone", "key": "11" * 32, "proof": "00" * 32}).encode()
     stranger.sendall(struct.pack(">II", len(head) + 4, len(head)) + head)
     check("a node that does not know the secret is turned away", stranger.recv(1000), b"")
+
+    if not ENDPOINT:
+        tap = socket.create_server(("127.0.0.1", 0))
+        tap_port = tap.getsockname()[1]
+        tap_lock = threading.Lock()
+        seen, tamper = [], [False]
+
+        def pipe(src, dst, outbound):
+            greeted = 0
+            buf = bytearray()
+            try:
+                while chunk := src.recv(65536):
+                    buf += chunk
+                    while greeted < (1 if outbound else 2) and len(buf) >= 8:
+                        rest, = struct.unpack(">I", buf[:4])
+                        if len(buf) < 4 + rest: break
+                        dst.sendall(buf[:4 + rest])
+                        del buf[:4 + rest]
+                        greeted += 1
+                    if greeted >= (1 if outbound else 2) and buf:
+                        raw = bytearray(buf)
+                        buf.clear()
+                        with tap_lock:
+                            seen.append(bytes(raw))
+                            if tamper[0]:
+                                raw[-1] ^= 1
+                                tamper[0] = False
+                        dst.sendall(raw)
+            except OSError:
+                pass
+            finally:
+                for s in (src, dst):
+                    try: s.shutdown(socket.SHUT_RDWR)
+                    except OSError: pass
+                src.close()
+
+        def accept_tap():
+            while True:
+                try: client, _ = tap.accept()
+                except OSError: return
+                try:
+                    upstream = socket.create_connection(("127.0.0.1", 8901), 5)
+                except OSError:
+                    client.close()
+                    continue
+                threading.Thread(target=pipe, args=(client, upstream, True), daemon=True).start()
+                threading.Thread(target=pipe, args=(upstream, client, False), daemon=True).start()
+
+        threading.Thread(target=accept_tap, daemon=True).start()
+        bucket(rewrite={"127.0.0.1:8901": f"127.0.0.1:{tap_port}"})
+        a.get("add/confidential/plain-secret-value")
+        c_tap = Node(5)
+        got = c_tap.get("list/confidential")
+        with tap_lock: post_greeting = b"".join(seen)
+        check("frames between nodes carry no cleartext heads or bodies",
+              got == "plain-secret-value" and len(post_greeting) > 0
+              and b"plain-secret-value" not in post_greeting and b"confidential" not in post_greeting and b'"t":' not in post_greeting)
+        with tap_lock: tamper[0] = True
+        refused = c_tap.get("list/confidential")
+        recovered = c_tap.get("list/confidential")
+        check("a tampered frame drops the link and a fresh link recovers",
+              refused != "plain-secret-value" and recovered == "plain-secret-value", (refused, recovered))
+        c_tap.stop()
+        bucket(rewrite={})
+        tap.close()
 
     near, far = Socket(a.port, "/fetch/talk"), Socket(b.port, "/fetch/talk")
     check("WebSockets through another node", [near.echo(b"hi"), far.echo(b"ho"), near.echo(b"hm")], [(1, b"hi 2"), (1, b"ho 3"), (1, b"hm 4")])
