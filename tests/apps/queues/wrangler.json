@@ -1,0 +1,14 @@
+{
+  "main": "worker.js",
+  "queues": {
+    "producers": [
+      { "binding": "JOBS", "queue": "jobs" },
+      { "binding": "UNREAD", "queue": "unread" }
+    ],
+    "consumers": [
+      { "queue": "jobs", "max_batch_size": 5, "max_batch_timeout": 0.3, "max_retries": 2, "dead_letter_queue": "dead" },
+      { "queue": "dead", "max_batch_timeout": 0 }
+    ]
+  },
+  "durable_objects": { "bindings": [{ "name": "SEEN", "class_name": "Seen" }] }
+}

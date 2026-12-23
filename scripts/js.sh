@@ -4,8 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # In dependency order: a class must come after the one it extends.
-runtime=(web clone streams base wire websocket http storage object bindings main)
-system=(system/classes system/start)
+runtime=(web clone streams base wire websocket http storage object bindings queue scheduled main)
+system=(system/classes system/queue system/schedule system/cron system/start)
 
 out=blade/src/js.blood
 new=$(mktemp)

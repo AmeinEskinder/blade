@@ -1,0 +1,44 @@
+// The one object behind the app's cron triggers. It keeps the next run, whose alarm it sets.
+// A run that was due while blade was stopped happens once, when it starts again.
+
+const _CRON_TRIES = 4;
+// When a run is made again whose cell stopped before it ended.
+const _RERUN_MS = 60000;
+
+_SYSTEM.$Cron = class $Cron extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    // The triggers may have changed since the run was planned.
+    ctx.blockConcurrencyWhile(async () => {
+      const planned = ctx.storage.kv.get("run");
+      if (planned?.triggers !== JSON.stringify(_config.crons) || await ctx.storage.getAlarm() === null) await this._plan();
+    });
+  }
+
+  async _plan() {
+    const { storage } = this.ctx;
+    const now = Date.now();
+    const next = _config.crons.map((cron) => ({ cron, at: _nextRun(_parseCron(cron), now) }));
+    if (next.length === 0) return await storage.deleteAlarm();
+    const at = Math.min(...next.map((run) => run.at));
+    storage.kv.put("run", { at, crons: next.filter((run) => run.at === at).map((run) => run.cron), tries: 0, triggers: JSON.stringify(_config.crons) });
+    await storage.setAlarm(at);
+  }
+
+  async alarm() {
+    const { storage } = this.ctx;
+    const run = storage.kv.get("run");
+    if (run.tries >= _CRON_TRIES) return await this._plan();
+    run.tries++;
+    storage.kv.put("run", run);
+    await storage.setAlarm(Date.now() + _RERUN_MS);
+    const over = await Promise.all(run.crons.map((cron) => _callWorker("scheduled", cron, run.at).catch((e) => {
+      console.error("The cron trigger " + cron + " could not be run", e);
+      return false;
+    })));
+    run.crons = run.crons.filter((_, i) => !over[i]);
+    if (run.crons.length === 0 || run.tries >= _CRON_TRIES) return await this._plan();
+    storage.kv.put("run", run);
+    await storage.setAlarm(Date.now() + 1000 * 2 ** run.tries);
+  }
+};

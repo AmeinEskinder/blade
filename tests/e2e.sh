@@ -88,6 +88,14 @@ for app in tests/apps/*/; do
     fi
 done
 
+echo "# cron"
+cp -r tests/cron "$work/cron"
+{ cat js/system/schedule.js; echo 'export { _nextRun, _parseCron };'; } >"$work/cron/schedule.js"
+fresh "$work/cron"
+check_app cron ""
+for _ in $(seq 70); do [[ $(get runs | jq length) -ge 2 ]] && break; sleep 1; done
+check "a run that fails is made again" "$(get runs)" '[["* * * * *",0],["* * * * *",0]]'
+
 echo "# sockets"
 fresh tests/apps/sockets
 python3 tests/sockets.py "$port" --hibernate || failed=1
