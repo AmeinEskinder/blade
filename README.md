@@ -50,3 +50,7 @@ Per event: 1 second and 64 MB in the VM.
   cycle of calls fails instead of deadlocking.
 - `waitUntil` work after the answer: the answer waits for it.
 - More than one machine.
+
+## License
+
+[Apache-2.0](LICENSE). The build fetches PsychoScript (MIT) and Blood packages under their own licenses.
