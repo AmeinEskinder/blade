@@ -126,7 +126,7 @@ tests/escape.py || failed=1
 echo "# engine limits and jail"
 fresh tests/apps/engine --cells 2
 get "" >/dev/null
-check "no object outside its class" "$(find "$work/data" -type d -printf '%P\n' | sort | xargs)" "Other Probe Slow"
+check "no object outside its class" "$(find "$work/data" -type d -printf '%P\n' | sort | xargs)" "Other Plain Probe Slow"
 check "errors hide their text" "$(get throw)" "Internal error"
 check "an event that never settles ends" "$(get never)" "Internal error"
 check "memory hog is stopped" "$(get hog)" "Internal error"

@@ -77,7 +77,7 @@ def wrong(name):
 def test():
     choose = random.Random(SEED)
     for number in (1, 2, 3): live[number] = Node(number)
-    clients = [threading.Thread(target=client, args=(number,)) for number in range(CLIENTS)]
+    clients = [threading.Thread(target=client, args=(number,), daemon=True) for number in range(CLIENTS)]
     for thread in clients: thread.start()
     end = time.monotonic() + SECONDS
     disturbances = 0

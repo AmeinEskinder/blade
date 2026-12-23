@@ -159,7 +159,7 @@ export class Probe extends DurableObject {
   }
 
   async plain() {
-    const stub = this.env.PLAIN.getByName("p");
+    const stub = this.env.PLAIN.get(this.env.PLAIN.newUniqueId());
     const first = await (await stub.fetch("http://do/a")).json();
     const second = await (await stub.fetch("http://do/b")).json();
     return [

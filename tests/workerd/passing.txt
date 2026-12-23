@@ -28,6 +28,12 @@ chunk-shadow-response-dataview
 chunk-shadow-response-tight
 clone-both
 do-offpeak-hint-allowed
+do/alarm-handler
+do/nested-hold-crossfail
+do/storage-basics
+do/storage-delete
+do/storage-list
+do/storage-sync
 error-in-stream
 eval is refused
 extends Error cause

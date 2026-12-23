@@ -35,7 +35,7 @@ const nativeWorkerd = join(here, `node_modules/@cloudflare/workerd-${platform}-$
 const workerdBin = resolve(process.env.WORKERD_BIN ?? nativeWorkerd);
 const bladeBin = resolve(process.env.BLADE_BIN ?? join(here, "..", "..", "bin", "blade"));
 const bootDeadlineMs = 10_000;
-const requestDeadlineMs = 15_000;
+const requestDeadlineMs = 4_000;
 
 // Headers that differ per run or per host and carry no Worker behaviour.
 const volatileHeaders = new Set(["date", "server", "cf-ray", "nel", "report-to"]);
