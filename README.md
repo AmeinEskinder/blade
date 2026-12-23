@@ -1,4 +1,5 @@
-# blade
+<p align="center"><img src="docs/logo.svg" alt="A winged sword with a drop of blood below its tip" height="280"></p>
+<h1 align="center">blade</h1>
 
 Durable Objects for code you don't trust, written in [Blood](https://blood-lang.org). Programs run in
 [PsychoScript](https://github.com/anomalyco/psychoscript), a JavaScript interpreter with no access to anything it isn't
