@@ -53,22 +53,60 @@ pub linear struct Process {
     heard_ms: u64
 }
 
-/// The jail: no other processes in sight, no capabilities, no files but the system's libraries and
-/// those in `binds`. PsychoScript already denies programs all of it; this is what remains if
-/// PsychoScript or Blood has a hole.
-priv fn jail(own: str, socket: str, memory: u64, move binds: Vec<str>, move args: Vec<str>) -> std.sys.Command {
-    let argv: Vec<str> = ["/usr/bin/bwrap", "--unshare-all", "--clearenv", "--cap-drop", "ALL",
-        "--ro-bind", "/usr", "/usr", "--ro-bind-try", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
-        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", own.clone(), "/blade", "--ro-bind", socket.clone(), "/link"]
-    argv.append_move(move binds)
-    argv.append_move(["/usr/bin/prlimit", "--as=${memory}", "--core=0", "--nofile=4096", "--", "/blade"])
-    argv.append_move(move args)
+/// The binary that runs in every jail, and what it needs there.
+priv struct Binary {
+    path: str
+    machine: Machine
+    /// Its shared libraries, with the one that loads them. A released binary has none.
+    libraries: Vec<str>
+}
+
+priv fn Binary.find() -> Binary needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { StartError } {
+    let path = try { std.sys.Process.self_path()? } catch { _ => fail StartError { message: "Cannot find the blade binary" } }
+    let machine = match std.os.host_arch() { .Some(.X86_64) => Machine.X86, .Some(.Aarch64) => Machine.Arm, _ => fail StartError { message: "blade runs on x86-64 and arm64" } }
+    let maps = try { std.sys.Fs.read_text("/proc/self/maps")? } catch { _ => fail StartError { message: "Cannot read /proc/self/maps" } }
+    let libraries: Vec<str> = []
+    for line in maps.split("\n") {
+        let at = line.find("/") ?? continue
+        let file = line[at..line.len()].clone()
+        if file != path && !libraries.contains(file) { libraries.push(file) }
+    }
+    Binary { path, machine, libraries }
+}
+
+/// The binary at `/blade` and its libraries in `/lib`, wherever this system has them.
+priv fn Binary.binds(b: Binary) -> Vec<str> {
+    let binds: Vec<str> = ["--ro-bind", b.path.clone(), "/blade"]
+    for file in b.libraries {
+        let name = std.path.file_name(file) ?? continue
+        binds.append_move(["--ro-bind", file.clone(), "/lib/${name}"])
+        // Its path is part of the binary.
+        if name.starts_with("ld-") { binds.append_move(["--ro-bind", file.clone(), if b.machine is .X86 { "/lib64/ld-linux-x86-64.so.2" } else { "/lib/ld-linux-aarch64.so.1" }]) }
+    }
+    if !b.libraries.is_empty() { binds.append_move(["--setenv", "LD_LIBRARY_PATH", "/lib"]) }
+    binds
+}
+
+/// A process in its jail: no files but the binary and `binds`, no other processes in sight, no
+/// capabilities, and only the system calls of its role. PsychoScript already denies programs all of
+/// it; this is what remains if PsychoScript or Blood has a hole.
+priv struct Jailed { role: Role, memory: u64, binds: Vec<str>, args: Vec<str> }
+
+priv fn Jailed.command(j: Jailed, binary: Binary, socket: str) -> std.sys.Command {
+    let argv: Vec<str> = ["/usr/bin/prlimit", "--as=${j.memory}", "--core=0", "--nofile=4096", "--",
+        "/usr/bin/bwrap", "--unshare-all", "--as-pid-1", "--clearenv", "--cap-drop", "ALL", "--seccomp", "0", "--ro-bind", socket.clone(), "/link"]
+    argv.append_move(binary.binds())
+    argv.append_move(j.binds.clone())
+    argv.append_move(["--remount-ro", "/", "--", "/blade"])
+    argv.append_move(j.args.clone())
     std.sys.argv_command(argv)
 }
 
-priv fn cell_command(o: Options, own: str, socket: str, shard: u64) -> std.sys.Command {
-    jail(own, socket, CELL_MEMORY_BYTES, ["--ro-bind", o.app.clone(), "/app", "--bind", o.data.clone(), "/data"],
-        ["cell", "/link", "/app", "/data", "${shard}", "${o.cells}", if o.bucket is .Some(_) { "replicated" } else { "local" }])
+priv fn cell_jail(o: Options, shard: u64) -> Jailed {
+    Jailed {
+        role: .Cell, memory: CELL_MEMORY_BYTES, binds: ["--ro-bind", o.app.clone(), "/app", "--bind", o.data.clone(), "/data"],
+        args: ["cell", "/link", "/app", "/data", "${shard}", "${o.cells}", if o.bucket is .Some(_) { "replicated" } else { "local" }],
+    }
 }
 
 /// The network, with what name resolution and certificates need.
@@ -81,17 +119,17 @@ priv fn network() -> Vec<str> {
 }
 
 /// The only process with both a network and something a program chose. It gets no data.
-priv fn egress_command(o: Options, own: str, socket: str) -> std.sys.Command {
+priv fn egress_jail(o: Options) -> Jailed {
     let args: Vec<str> = ["egress", "/link"]
     args.append_move(o.allowed.clone())
-    jail(own, socket, NETWORK_MEMORY_BYTES, network(), move args)
+    Jailed { role: .Egress, memory: NETWORK_MEMORY_BYTES, binds: network(), args }
 }
 
 /// Has the data and the network, but no program and nothing of the app.
-priv fn fleet_command(o: Options, own: str, socket: str) -> std.sys.Command {
+priv fn fleet_jail(o: Options) -> Jailed {
     let binds = network()
     binds.append_move(["--bind", o.data.clone(), "/data"])
-    jail(own, socket, NETWORK_MEMORY_BYTES, move binds, ["fleet", "/link", "/data", "${o.cells}"])
+    Jailed { role: .Fleet, memory: NETWORK_MEMORY_BYTES, binds, args: ["fleet", "/link", "/data", "${o.cells}"] }
 }
 
 /// Fails with what is missing on this machine.
@@ -103,26 +141,29 @@ priv fn check_tools() needs { std.sys.Fs } fails { StartError } {
 
 /// Starts the process for `port`: that shard's cell, or after the last one the egress or the fleet process.
 pub fn Process.start(o: Options, port: u64, now_ms: u64) -> Process needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Unix } fails { StartError } {
-    let own = try { std.sys.Process.self_path()? } catch { _ => fail StartError { message: "Cannot find the blade binary" } }
+    let binary = Binary.find()?
     let socket_dir = make_socket_dir()?
     let socket = "${socket_dir}/link"
     let fd = try { std.sys.Unix.listen(socket, 1)? } catch { _ => fail StartError { message: "Cannot listen on ${socket}" } }
-    let command = if port < o.cells { cell_command(o, own, socket, port) }
-        else if port == egress_port(o.cells) { egress_command(o, own, socket) }
-        else { fleet_command(o, own, socket) }
+    let jailed = if port < o.cells { cell_jail(o, port) } else if port == egress_port(o.cells) { egress_jail(o) } else { fleet_jail(o) }
     // `detached` gives the jail a session of its own, so it has no terminal to type into and one
     // kill of its process group reaches every process in it.
     let options = std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: true,
+        stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: true,
     }
-    match move (try std.sys.spawn_io(command, options)) {
-        .Ok(child) => Process {
-            port, child: move child, socket: Socket.new(move fd), connected: false, ready: false, socket_dir,
-            started_ms: now_ms, heard_ms: now_ms,
+    match move (try std.sys.spawn_io(jailed.command(binary, socket), options)) {
+        .Ok(child) => {
+            // It is smaller than a pipe holds. Without all of it bwrap starts nothing.
+            let _ = try child.write_all(seccomp_filter(jailed.role, binary.machine, !binary.libraries.is_empty()))
+            child.close_stdin()
+            Process {
+                port, child: move child, socket: Socket.new(move fd), connected: false, ready: false, socket_dir,
+                started_ms: now_ms, heard_ms: now_ms,
+            }
         },
         .Err(_) => {
             std.sys.Net.close_quiet(move fd)
-            fail StartError { message: "Cannot start ${command.program}" }
+            fail StartError { message: "Cannot start bwrap" }
         },
     }
 }

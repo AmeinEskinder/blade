@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Tries to get out of the jails that `blade serve` makes. Usage: escape.py [BLADE]
+
+blade runs with a `bwrap` that only writes down how it was called and the filter it got. Then the real
+one makes the same jails around tests/escape.c instead of blade."""
+import os, signal, socket, subprocess, sys, tempfile, time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BLADE = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else f"{ROOT}/bin/blade")
+BWRAP = "/usr/bin/bwrap"
+WORKED, FAILED, KILLED = 0, 1, 128 + signal.SIGSYS
+# What a role is meant to have.
+GRANTED = {"cell": {"own_socket"}, "egress": {"own_socket", "ip_socket"}, "fleet": {"own_socket", "ip_socket"}}
+# Only a binary with libraries may load code.
+IF_DYNAMIC = {"make_code"}
+
+work = tempfile.TemporaryDirectory()
+os.chdir(work.name)
+bad = 0
+
+
+def check(name, ok, why=""):
+    global bad
+    print(f"ok    escape: {name}" if ok else f"FAIL  escape: {name}\n      {why}")
+    bad += not ok
+
+
+def free_port():
+    with socket.create_server(("127.0.0.1", 0)) as s: return s.getsockname()[1]
+
+
+def jails():
+    """How blade calls bwrap for each role, and the filters."""
+    with open("bwrap", "w") as f:
+        f.write(f"""#!/bin/bash
+role=; for arg in "$@"; do [[ $last == /blade ]] && role=$arg; last=$arg; done
+[[ -e {work.name}/$role.args ]] && exit 1
+cat > {work.name}/$role.filter
+printf '%s\\0' "$@" > {work.name}/$role.new && mv {work.name}/$role.new {work.name}/$role.args
+""")
+    os.chmod("bwrap", 0o755)
+    os.mkdir("data")
+    record(["cell", "egress"], ["--allow-fetch", "example.com"])
+    # The others only start once the fleet process has reached the bucket.
+    record(["fleet"], ["--bucket", "s3://none", "--endpoint", "http://127.0.0.1:1", "--advertise", f"127.0.0.1:{free_port()}"])
+    return {role: open(f"{role}.args").read().split("\0")[:-1] for role in GRANTED}
+
+
+def record(roles, flags):
+    """Runs blade until it has started a process for each of `roles`."""
+    blade = subprocess.Popen(
+        [BWRAP, "--dev-bind", "/", "/", "--ro-bind", "bwrap", BWRAP, "--die-with-parent", BLADE, "serve", f"{ROOT}/examples/counter",
+         "--port", "0", "--data", "data", "--cells", "1", *flags],
+        stderr=subprocess.DEVNULL, env={**os.environ, "AWS_ACCESS_KEY_ID": "a", "AWS_SECRET_ACCESS_KEY": "b"})
+    for _ in range(200):
+        if all(os.path.exists(f"{role}.args") for role in roles): break
+        time.sleep(0.05)
+    else:
+        raise SystemExit(f"FAIL  escape: blade did not start {roles}")
+    blade.kill()
+    blade.wait()
+
+
+def attempt(args, name, filtered, role):
+    """Runs one attempt in the jail that `args` make."""
+    args = args[:args.index("--") + 1] + ["/blade", name]
+    for i, arg in enumerate(args):
+        if args[i - 2] in ("--ro-bind", "--bind"):
+            if arg == "/blade": args[i - 1] = f"{work.name}/escape"
+            # The socket was gone with its listener.
+            if arg == "/link": args[i - 1] = f"{work.name}/escape"
+    if not filtered:
+        at = args.index("--seccomp")
+        del args[at:at + 2]
+    with open(f"{role}.filter", "rb") as filter:
+        return subprocess.run([BWRAP, *args], stdin=filter, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+subprocess.run(["clang", "-static", "-O1", "-o", "escape", f"{ROOT}/tests/escape.c"], check=True)
+names = subprocess.run(["./escape"], check=True, capture_output=True, text=True).stdout.split()
+# Without a jail everything works, or the attempts would prove nothing.
+free = {name for name in names if subprocess.run(["./escape", name], stderr=subprocess.DEVNULL).returncode == WORKED}
+check("every attempt works without a jail", free == set(names), f"these do not: {sorted(set(names) - free)}")
+for role, args in jails().items():
+    dynamic = "LD_LIBRARY_PATH" in args
+    ended = {name: attempt(args, name, True, role) for name in names}
+    granted = GRANTED[role] | (IF_DYNAMIC if dynamic else set())
+    wrong = {n: (r.returncode, r.stderr[-200:]) for n, r in ended.items() if (r.returncode == WORKED) != (n in granted) or r.returncode not in (WORKED, FAILED, KILLED)}
+    check(f"{role}: nothing works that should not", not wrong, wrong)
+    # The filter, and not only what else the jail lacks, stops most.
+    killed = {n for n, r in ended.items() if r.returncode == KILLED}
+    unfiltered = {n for n in killed if attempt(args, n, False, role).returncode == WORKED}
+    check(f"{role}: the filter is what stops {len(killed)} of them", len(killed) >= 18 and killed == unfiltered, f"killed {sorted(killed)}, else worked {sorted(unfiltered)}")
+raise SystemExit(bad != 0)

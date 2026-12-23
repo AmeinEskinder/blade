@@ -1,475 +1,206 @@
-/// Seccomp filters for the jailed processes: one ALLOW list per role, built as data from
-/// readable tables of syscall names and numbers for both architectures, and compiled to a BPF
-/// program that `spawn.blood` hands to `bwrap --seccomp` on standard input. The default action
-/// kills the process (`SECCOMP_RET_KILL_PROCESS`); `clone3` answers `ENOSYS` instead, so libc
-/// falls back to `clone`, whose flags the filter can see.
+/// What the jailed processes may ask of the kernel: a list of system calls for each, as a seccomp
+/// filter for bwrap. Any other call kills the process.
 ///
-/// The lists below are the union of what the dynamic (glibc) and static (musl) binaries were
-/// traced to call, per role, under `counter`, `engine`, `storage`, `queues`, `cron`, `fetch`,
-/// external `fetch` (real DNS and TLS), and bucket mode with a takeover: `socket` only for the
-/// families the role needs, `clone` only for threads in `egress` and `fleet` (never in `cell`),
-/// no `ptrace`, `process_vm_*`, `io_uring`, `bpf`, `userfaultfd`, `perf_event_open`, `keyctl`,
-/// mount family, `unshare`, `setns`, `kexec`, modules or `personality`. See `docs/architecture.md`.
-/// Numbers come from the kernel headers (`asm/unistd_64.h` for x86-64, `asm-generic/unistd.h`
-/// for arm64); `tests/escape/` proves the kernel enforces them.
-///
-/// A call that is not in the role's list, or that fails its check, kills the process. That is
-/// also what a program that outgrows its list gets, so `tests/e2e.sh` and `tests/chaos.py` are
-/// the check that the lists are complete.
+/// The lists are what the programs in tests/ were seen to call, with either libc, and what these can
+/// call on rarer paths. A call that is missing shows as a process that ends with `SIGSYS`.
 namespace front
 
-/// The value to audit for, from `linux/audit.h`.
-priv const AUDIT_X86_64: u32 = 0xC000003E
-priv const AUDIT_AARCH64: u32 = 0xC00000B7
-/// The x32 range on x86-64, from `asm/unistd.h`. The filter refuses the whole range.
-priv const X32_BIT: u32 = 0x40000000
-
-/// BPF opcodes, from `linux/bpf_common.h`.
-priv const BPF_LD_W_ABS: u16 = 0x20
-priv const BPF_JMP_JEQ_K: u16 = 0x15
-priv const BPF_JMP_JGE_K: u16 = 0x35
-priv const BPF_ALU_AND_K: u16 = 0x54
-priv const BPF_RET_K: u16 = 0x06
-
-/// Seccomp actions, from `linux/seccomp.h`.
-priv const RET_KILL: u32 = 0x80000000
-priv const RET_ALLOW: u32 = 0x7fff0000
-priv const RET_ERRNO: u32 = 0x00050000
-
-/// Fields of `struct seccomp_data` the filter reads.
-priv const OFF_NR: u32 = 0
-priv const OFF_ARCH: u32 = 4
-priv const OFF_ARG0: u32 = 16
-priv const OFF_ARG1: u32 = 24
-priv const OFF_ARG2: u32 = 32
-
-/// A number for "this call does not exist on this architecture".
-priv const ABSENT: u32 = 0xFFFFFFFF
-
-/// Which jailed process the filter is for.
-@derive(Copy)
 pub enum Role { Cell, Egress, Fleet }
 
-/// Which architecture's numbers to compile for. `front` picks the running one.
-@derive(Copy)
-pub enum Arch { X86, Arm }
+/// The architectures `blade` is built for.
+pub enum Machine { X86, Arm }
 
-/// What else must hold for an allowed call, beyond its number.
+/// What has to be so for a call to be allowed.
 priv enum Check {
-    /// The number is enough.
-    Any
-    /// Answer with this errno instead of running the call (`clone3`, so libc uses `clone`).
-    Errno { code: u32 }
-    /// The word at `offset` (one of `OFF_ARG*`) is one of `values`.
-    Reg { offset: u32, values: Vec<u64> }
-    /// `OFF_ARG0` is a socket family in `values` (`socket` only; `connect` and `bind` take
-    /// whatever the socket already is, which this decided).
-    Family { families: Vec<u64> }
-    /// `clone` with `CLONE_THREAD` in its flags: making a thread, not a process.
-    CloneThread
-    /// `mmap` and `mprotect` without `PROT_WRITE|PROT_EXEC` together.
-    NoWriteExecute
-    /// A `(level, option)` pair for `getsockopt` and `setsockopt`.
-    SockOpt { pairs: Vec<LevelOpt> }
+    Any,
+    /// It is not made, and fails with this error.
+    Answer { errno: u32 },
+    /// The argument at `index` is one of `values`.
+    Argument { index: u32, values: Vec<u32> },
+    /// The second and third argument, a level and an option of a socket, are one of these.
+    Option { of: Vec<(u32, u32)> },
+    /// `clone` makes a thread.
+    Thread,
+    /// The memory will not be executable, or if `code` is set, not writable as well.
+    Memory { code: bool },
 }
 
-@derive(Copy)
-priv struct LevelOpt { level: u64, opt: u64 }
+/// A system call and its number on each machine.
+priv struct Call { name: str, x86: u32, arm: u32, check: Check }
 
-/// One allowed call: its number on each architecture (`ABSENT` where it does not exist) and
-/// what else must hold. On arm64, `newfstatat` is spelled `fstatat` and `lseek` is `llseek`;
-/// the numbers are what the filter uses.
-priv struct Allow { name: str, x86: u32, arm: u32, check: Check }
+/// The machine does not have the call.
+priv const NONE: u32 = 0xffff_ffff
 
-/// What every role may do: its link, its files, memory, clocks, signals, waiting and dying.
-/// `socket` is listed per role below, since its families differ.
-priv fn common() -> Vec<Allow> {
+priv fn on(name: str, x86: u32, arm: u32) -> Call { Call { name: name.clone(), x86, arm, check: .Any } }
+
+/// `dynamic`: the binary has libraries to load, which takes executable memory.
+priv fn common(dynamic: bool) -> Vec<Call> {
     [
-    Allow { name: "read", x86: 0, arm: 63, check: .Any },
-    Allow { name: "write", x86: 1, arm: 64, check: .Any },
-    Allow { name: "close", x86: 3, arm: 57, check: .Any },
-    Allow { name: "lseek", x86: 8, arm: 62, check: .Any },
-    Allow { name: "pread64", x86: 17, arm: 67, check: .Any },
-    Allow { name: "pwrite64", x86: 18, arm: 68, check: .Any },
-    Allow { name: "readv", x86: 19, arm: 65, check: .Any },
-    Allow { name: "writev", x86: 20, arm: 66, check: .Any },
-    Allow { name: "open", x86: 2, arm: 0xFFFFFFFF, check: .Any },
-    Allow { name: "openat", x86: 257, arm: 56, check: .Any },
-    Allow { name: "access", x86: 21, arm: 0xFFFFFFFF, check: .Any },
-    Allow { name: "faccessat", x86: 269, arm: 48, check: .Any },
-    Allow { name: "faccessat2", x86: 439, arm: 439, check: .Any },
-    Allow { name: "newfstatat", x86: 262, arm: 79, check: .Any },
-    Allow { name: "fstat", x86: 5, arm: 80, check: .Any },
-    Allow { name: "lstat", x86: 6, arm: 0xFFFFFFFF, check: .Any },
-    Allow { name: "stat", x86: 4, arm: 0xFFFFFFFF, check: .Any },
-    Allow { name: "statx", x86: 332, arm: 291, check: .Any },
-    Allow { name: "getdents64", x86: 217, arm: 61, check: .Any },
-    Allow { name: "brk", x86: 12, arm: 214, check: .Any },
-    Allow { name: "mmap", x86: 9, arm: 222, check: .NoWriteExecute },
-    Allow { name: "mprotect", x86: 10, arm: 226, check: .NoWriteExecute },
-    Allow { name: "munmap", x86: 11, arm: 215, check: .Any },
-    Allow { name: "mremap", x86: 25, arm: 216, check: .Any },
-    Allow { name: "madvise", x86: 28, arm: 233, check: .Any },
-    Allow { name: "ftruncate", x86: 77, arm: 46, check: .Any },
-    Allow { name: "truncate", x86: 76, arm: 45, check: .Any },
-    Allow { name: "fallocate", x86: 285, arm: 47, check: .Any },
-    Allow { name: "futex", x86: 202, arm: 98, check: .Any },
-    Allow { name: "getpid", x86: 39, arm: 172, check: .Any },
-    Allow { name: "getrandom", x86: 318, arm: 278, check: .Any },
-    Allow { name: "uname", x86: 63, arm: 160, check: .Any },
-    Allow { name: "clock_gettime", x86: 228, arm: 113, check: .Any },
-    Allow { name: "gettimeofday", x86: 96, arm: 169, check: .Any },
-    Allow { name: "restart_syscall", x86: 219, arm: 128, check: .Any },
-    Allow { name: "exit", x86: 60, arm: 93, check: .Any },
-    Allow { name: "exit_group", x86: 231, arm: 94, check: .Any },
-    Allow { name: "execve", x86: 59, arm: 221, check: .Any },
-    Allow { name: "rt_sigaction", x86: 13, arm: 134, check: .Any },
-    Allow { name: "rt_sigprocmask", x86: 14, arm: 135, check: .Any },
-    Allow { name: "rt_sigreturn", x86: 15, arm: 139, check: .Any },
-    Allow { name: "sigaltstack", x86: 131, arm: 132, check: .Any },
-    Allow { name: "epoll_create1", x86: 291, arm: 20, check: .Any },
-    Allow { name: "epoll_ctl", x86: 233, arm: 21, check: .Any },
-    Allow { name: "epoll_wait", x86: 232, arm: 0xFFFFFFFF, check: .Any },
-    Allow { name: "epoll_pwait", x86: 281, arm: 22, check: .Any },
-    Allow { name: "epoll_pwait2", x86: 441, arm: 441, check: .Any },
-    Allow { name: "poll", x86: 7, arm: 0xFFFFFFFF, check: .Any },
-    Allow { name: "ppoll", x86: 271, arm: 73, check: .Any },
-    Allow { name: "fcntl", x86: 72, arm: 25, check: .Reg { offset: 24, values: [0, 1, 2, 3, 4, 5, 6, 7, 36, 37, 38, 1030] } },
-    Allow { name: "prlimit64", x86: 302, arm: 261, check: .Reg { offset: 16, values: [0] } },
-    Allow { name: "arch_prctl", x86: 158, arm: 0xFFFFFFFF, check: .Reg { offset: 16, values: [4097, 4098] } },
-    Allow { name: "set_tid_address", x86: 218, arm: 96, check: .Any },
-    Allow { name: "set_robust_list", x86: 273, arm: 99, check: .Any },
-    Allow { name: "rseq", x86: 334, arm: 293, check: .Any },
-    Allow { name: "sched_yield", x86: 24, arm: 124, check: .Any },
-    Allow { name: "connect", x86: 42, arm: 203, check: .Any },
-    Allow { name: "sendto", x86: 44, arm: 206, check: .Any },
+        on("read", 0, 63), on("write", 1, 64), on("close", 3, 57), on("lseek", 8, 62), on("pread64", 17, 67),
+        on("pwrite64", 18, 68), on("readv", 19, 65), on("writev", 20, 66), on("open", 2, NONE), on("openat", 257, 56),
+        on("access", 21, NONE), on("faccessat", 269, 48), on("faccessat2", 439, 439), on("newfstatat", 262, 79),
+        on("fstat", 5, 80), on("lstat", 6, NONE), on("stat", 4, NONE), on("statx", 332, 291),
+        on("getdents64", 217, 61), on("readlink", 89, NONE), on("readlinkat", 267, 78), on("brk", 12, 214), on("munmap", 11, 215), on("mremap", 25, 216),
+        on("madvise", 28, 233), on("ftruncate", 77, 46), on("truncate", 76, 45), on("fallocate", 285, 47),
+        on("futex", 202, 98), on("getpid", 39, 172), on("getrandom", 318, 278), on("uname", 63, 160),
+        on("clock_gettime", 228, 113), on("gettimeofday", 96, 169), on("restart_syscall", 219, 128),
+        on("exit", 60, 93), on("exit_group", 231, 94), on("execve", 59, 221), on("rt_sigaction", 13, 134),
+        on("rt_sigprocmask", 14, 135), on("rt_sigreturn", 15, 139), on("sigaltstack", 131, 132),
+        on("epoll_create1", 291, 20), on("epoll_ctl", 233, 21), on("epoll_wait", 232, NONE),
+        on("epoll_pwait", 281, 22), on("epoll_pwait2", 441, 441), on("poll", 7, NONE), on("ppoll", 271, 73),
+        on("set_tid_address", 218, 96), on("set_robust_list", 273, 99), on("rseq", 334, 293),
+        on("sched_yield", 24, 124), on("connect", 42, 203), on("sendto", 44, 206),
+        on("nanosleep", 35, 101), on("clock_nanosleep", 230, 115),
+        Call { name: "mmap", x86: 9, arm: 222, check: .Memory { code: dynamic } },
+        Call { name: "mprotect", x86: 10, arm: 226, check: .Memory { code: dynamic } },
+        // Descriptor flags and locks. Not `F_ADD_SEALS`, `F_SETSIG` and the like.
+        Call { name: "fcntl", x86: 72, arm: 25,
+            check: .Argument { index: 1, values: [0, 1, 2, 3, 4, 5, 6, 7, 36, 37, 38, 1030] } },
+        // Its own limits.
+        Call { name: "prlimit64", x86: 302, arm: 261, check: .Argument { index: 0, values: [0] } },
+        // Thread-local storage.
+        Call { name: "arch_prctl", x86: 158, arm: NONE, check: .Argument { index: 0, values: [4097, 4098] } },
     ]
 }
 
-/// The data both roles with files may change: `cell` owns its objects' files, `fleet` takes
-/// over and sweeps them. `renameat` also covers `rmdir` through `unlinkat`.
-priv fn stored() -> Vec<Allow> {
+/// For files that it writes.
+priv fn files() -> Vec<Call> {
     [
-    Allow { name: "flock", x86: 73, arm: 32, check: .Any },
-    Allow { name: "fsync", x86: 74, arm: 82, check: .Any },
-    Allow { name: "fdatasync", x86: 75, arm: 83, check: .Any },
-    Allow { name: "mkdir", x86: 83, arm: 0xFFFFFFFF, check: .Any },
-    Allow { name: "mkdirat", x86: 258, arm: 34, check: .Any },
-    Allow { name: "unlink", x86: 87, arm: 0xFFFFFFFF, check: .Any },
-    Allow { name: "unlinkat", x86: 263, arm: 35, check: .Any },
+        on("flock", 73, 32), on("fsync", 74, 82), on("fdatasync", 75, 83), on("mkdir", 83, NONE),
+        on("mkdirat", 258, 34), on("unlink", 87, NONE), on("unlinkat", 263, 35),
     ]
 }
 
-/// What the two roles with a network share. `AF_NETLINK` is how libc asks the kernel about
-/// addresses (getting them right is what keeps private ones out of `fetch`); `FIONREAD`
-/// is what the TLS layer polls. `clone3` is answered, not allowed, so libc falls back to a
-/// `clone` the filter can check for `CLONE_THREAD`.
-priv fn net() -> Vec<Allow> {
+priv fn sockets() -> Vec<Call> {
     [
-    Allow { name: "bind", x86: 49, arm: 200, check: .Any },
-    Allow { name: "getsockname", x86: 51, arm: 204, check: .Any },
-    Allow { name: "getsockopt", x86: 55, arm: 209, check: .SockOpt { pairs: [LevelOpt { level: 1, opt: 4 }] } },
-    Allow { name: "setsockopt", x86: 54, arm: 208, check: .SockOpt { pairs: [LevelOpt { level: 0, opt: 11 }, LevelOpt { level: 6, opt: 1 }] } },
-    Allow { name: "ioctl", x86: 16, arm: 29, check: .Reg { offset: 24, values: [0x541b] } },
-    Allow { name: "shutdown", x86: 48, arm: 210, check: .Any },
-    Allow { name: "sendmsg", x86: 46, arm: 211, check: .Any },
-    Allow { name: "sendmmsg", x86: 307, arm: 269, check: .Any },
-    Allow { name: "recvmsg", x86: 47, arm: 212, check: .Any },
-    Allow { name: "recvmmsg", x86: 299, arm: 243, check: .Any },
-    Allow { name: "recvfrom", x86: 45, arm: 207, check: .Any },
-    Allow { name: "eventfd2", x86: 290, arm: 19, check: .Any },
-    Allow { name: "sched_getaffinity", x86: 204, arm: 123, check: .Any },
-    Allow { name: "clone", x86: 56, arm: 220, check: .CloneThread },
-    Allow { name: "clone3", x86: 435, arm: 435, check: .Errno { code: 38 } },
+        on("bind", 49, 200), on("getsockname", 51, 204), on("shutdown", 48, 210), on("sendmsg", 46, 211),
+        on("sendmmsg", 307, 269), on("recvmsg", 47, 212), on("recvmmsg", 299, 243), on("recvfrom", 45, 207),
+        on("eventfd2", 290, 19), on("sched_getaffinity", 204, 123),
+        // `SO_ERROR`; `IP_RECVERR` and `TCP_NODELAY`; `FIONREAD`.
+        Call { name: "getsockopt", x86: 55, arm: 209, check: .Option { of: [(1, 4)] } },
+        Call { name: "setsockopt", x86: 54, arm: 208, check: .Option { of: [(0, 11), (6, 1)] } },
+        Call { name: "ioctl", x86: 16, arm: 29, check: .Argument { index: 1, values: [0x541b] } },
+        // Threads but no processes. The flags of `clone3` cannot be seen, and libc does without it.
+        Call { name: "clone", x86: 56, arm: 220, check: .Thread },
+        Call { name: "clone3", x86: 435, arm: 435, check: .Answer { errno: 38 } },
     ]
 }
 
-/// What only `fleet` does: publish a download with a rename, and sleep between leases.
-priv fn fleet_only() -> Vec<Allow> {
-    [
-    Allow { name: "rename", x86: 82, arm: 0xFFFFFFFF, check: .Any },
-    Allow { name: "renameat", x86: 264, arm: 38, check: .Any },
-    Allow { name: "renameat2", x86: 316, arm: 276, check: .Any },
-    Allow { name: "nanosleep", x86: 35, arm: 101, check: .Any },
-    Allow { name: "clock_nanosleep", x86: 230, arm: 115, check: .Any },
-    ]
+/// The calls of a role. Of sockets, everyone needs `AF_UNIX` for its link. The network is `AF_INET`,
+/// `AF_INET6` and `AF_NETLINK`, which libc asks for the machine's addresses.
+priv fn calls_of(role: Role, dynamic: bool) -> Vec<Call> {
+    let calls = common(dynamic)
+    if !(role is .Egress) { calls.append_move(files()) }
+    if !(role is .Cell) { calls.append_move(sockets()) }
+    if role is .Fleet { calls.append_move([on("rename", 82, NONE), on("renameat", 264, 38), on("renameat2", 316, 276)]) }
+    let families: Vec<u32> = if role is .Cell { [1] } else { [1, 2, 10, 16] }
+    calls.push(Call { name: "socket", x86: 41, arm: 198, check: .Argument { index: 0, values: families } })
+    calls
 }
 
-/// The families a role may make sockets for: a cell only talks to its link, which is a Unix
-/// socket, and has no network namespace to reach further with.
-priv fn socket(role: Role) -> Allow {
-    if role is .Cell {
-        Allow { name: "socket", x86: 41, arm: 198, check: .Family { families: [1] } }
-    } else {
-        Allow { name: "socket", x86: 41, arm: 198, check: .Family { families: [1, 2, 10, 16] } }
-    }
+// ---------------------------------------------------------------------------
+// The program
+// ---------------------------------------------------------------------------
+
+/// Instructions, from `linux/bpf_common.h`.
+priv const LOAD: u16 = 0x20
+priv const JUMP_IF_EQUAL: u16 = 0x15
+priv const JUMP_IF_AT_LEAST: u16 = 0x35
+priv const AND: u16 = 0x54
+priv const RETURN: u16 = 0x06
+
+/// Verdicts, from `linux/seccomp.h`.
+priv const KILL: u32 = 0x8000_0000
+priv const ALLOW: u32 = 0x7fff_0000
+priv const FAIL_WITH: u32 = 0x0005_0000
+
+/// Where `struct seccomp_data` has the number, the machine and the arguments.
+priv const NUMBER: u32 = 0
+priv const MACHINE: u32 = 4
+priv const ARGUMENTS: u32 = 16
+
+priv const X86_64: u32 = 0xc000_003e
+priv const AARCH64: u32 = 0xc000_00b7
+/// Numbers from here on are those of x32, a second way to make the same calls.
+priv const X32: u32 = 0x4000_0000
+
+priv const CLONE_THREAD: u32 = 0x1_0000
+priv const PROT_WRITE: u32 = 2
+priv const PROT_EXEC: u32 = 4
+
+/// Skips `then` instructions if the condition holds, else `other`.
+priv fn jump(mut out: std.bytes.Bytes, condition: u16, value: u32, then: u64, other: u64) {
+    out.push_u16_le(condition)
+    out.push_byte(then.to_u8())
+    out.push_byte(other.to_u8())
+    out.push_u32_le(value)
 }
 
-/// Every call a role may make.
-pub fn allows(role: Role) -> Vec<Allow> {
-    let out = common()
-    if role is .Cell {
-        out.append_move(move stored())
-    } else {
-        out.append_move(move net())
-        if role is .Fleet { out.append_move(move fleet_only()); out.append_move(move stored()) }
-    }
-    out.push(socket(role))
-    out
-}
+priv fn step(mut out: std.bytes.Bytes, code: u16, value: u32) { jump(mut out, code, value, 0, 0) }
 
-/// One BPF instruction: `code` with `k`, jumping `jt` over `jf`.
-priv fn insn(mut out: std.bytes.Bytes, code: u16, jt: u8, jf: u8, k: u32) {
-    out.push_u16_le(code)
-    out.push_byte(jt)
-    out.push_byte(jf)
-    out.push_u32_le(k)
-}
+/// The low half of an argument. All of those that are checked are 32 bits wide, or flags in them.
+priv fn load_argument(mut out: std.bytes.Bytes, index: u32) { step(mut out, LOAD, ARGUMENTS + 8 * index) }
 
-priv fn stmt(mut out: std.bytes.Bytes, code: u16, k: u32) { insn(mut out, code, 0, 0, k) }
-
-priv fn allow(mut out: std.bytes.Bytes) { stmt(mut out, BPF_RET_K, RET_ALLOW) }
-
-priv fn kill(mut out: std.bytes.Bytes) { stmt(mut out, BPF_RET_K, RET_KILL) }
-
-/// `if args[offset] is one of values, allow; otherwise kill`. Skips past the block.
-priv fn check_reg(mut out: std.bytes.Bytes, nr: u32, offset: u32, values: Vec<u64>) {
-    insn(mut out, BPF_JMP_JEQ_K, 0, (2 * values.len() + 2).to_u8(), nr)
-    stmt(mut out, BPF_LD_W_ABS, offset)
-    for v in values {
-        insn(mut out, BPF_JMP_JEQ_K, 0, 1, v.to_u32())
-        allow(mut out)
-    }
-    kill(mut out)
-}
-
-priv fn check(mut out: std.bytes.Bytes, nr: u32, check: Check) {
+/// Settles the call `number`, and goes on with the loaded number if it is another.
+priv fn settle(mut out: std.bytes.Bytes, number: u32, check: Check) {
+    let verdict = std.bytes.Bytes.new()
     match check {
-        .Any => {
-            insn(mut out, BPF_JMP_JEQ_K, 0, 1, nr)
-            allow(mut out)
-        },
-        .Errno { code } => {
-            insn(mut out, BPF_JMP_JEQ_K, 0, 1, nr)
-            stmt(mut out, BPF_RET_K, RET_ERRNO + code)
-        },
-        .Reg { offset, values } => check_reg(mut out, nr, offset, values),
-        .Family { families } => check_reg(mut out, nr, OFF_ARG0, families),
-        .CloneThread => {
-            insn(mut out, BPF_JMP_JEQ_K, 0, 5, nr)
-            stmt(mut out, BPF_LD_W_ABS, OFF_ARG0)
-            stmt(mut out, BPF_ALU_AND_K, 0x10000)
-            insn(mut out, BPF_JMP_JEQ_K, 0, 1, 0)
-            kill(mut out)
-            allow(mut out)
-        },
-        .NoWriteExecute => {
-            insn(mut out, BPF_JMP_JEQ_K, 0, 5, nr)
-            stmt(mut out, BPF_LD_W_ABS, OFF_ARG2)
-            stmt(mut out, BPF_ALU_AND_K, 6)
-            insn(mut out, BPF_JMP_JEQ_K, 0, 1, 6)
-            kill(mut out)
-            allow(mut out)
-        },
-        .SockOpt { pairs } => {
-            insn(mut out, BPF_JMP_JEQ_K, 0, (4 * pairs.len() + 2).to_u8(), nr)
-            stmt(mut out, BPF_LD_W_ABS, OFF_ARG1)
-            for p in pairs {
-                insn(mut out, BPF_JMP_JEQ_K, 0, 3, p.level.to_u32())
-                stmt(mut out, BPF_LD_W_ABS, OFF_ARG2)
-                insn(mut out, BPF_JMP_JEQ_K, 0, 1, p.opt.to_u32())
-                allow(mut out)
+        .Any => step(mut verdict, RETURN, ALLOW),
+        .Answer { errno } => step(mut verdict, RETURN, FAIL_WITH | errno),
+        .Argument { index, values } => {
+            load_argument(mut verdict, index)
+            for value in values {
+                jump(mut verdict, JUMP_IF_EQUAL, value, 0, 1)
+                step(mut verdict, RETURN, ALLOW)
             }
-            kill(mut out)
+            step(mut verdict, RETURN, KILL)
+        },
+        .Option { of } => {
+            for (level, option) in of {
+                load_argument(mut verdict, 1)
+                jump(mut verdict, JUMP_IF_EQUAL, level, 0, 3)
+                load_argument(mut verdict, 2)
+                jump(mut verdict, JUMP_IF_EQUAL, option, 0, 1)
+                step(mut verdict, RETURN, ALLOW)
+            }
+            step(mut verdict, RETURN, KILL)
+        },
+        .Thread => {
+            load_argument(mut verdict, 0)
+            step(mut verdict, AND, CLONE_THREAD)
+            jump(mut verdict, JUMP_IF_EQUAL, 0, 0, 1)
+            step(mut verdict, RETURN, KILL)
+            step(mut verdict, RETURN, ALLOW)
+        },
+        .Memory { code } => {
+            let bad = if code { PROT_WRITE | PROT_EXEC } else { PROT_EXEC }
+            load_argument(mut verdict, 2)
+            step(mut verdict, AND, bad)
+            jump(mut verdict, JUMP_IF_EQUAL, bad, 0, 1)
+            step(mut verdict, RETURN, KILL)
+            step(mut verdict, RETURN, ALLOW)
         },
     }
+    jump(mut out, JUMP_IF_EQUAL, number, 0, verdict.len() / 8)
+    out.push_bytes(verdict)
 }
 
-/// The filter for `role` on `arch`, as `bwrap --seccomp` reads it.
-pub fn program(role: Role, arch: Arch) -> std.bytes.Bytes {
+/// The filter for a process, as `bwrap --seccomp` reads it.
+pub fn seccomp_filter(role: Role, machine: Machine, dynamic: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    // Only this architecture's own calls.
-    stmt(mut out, BPF_LD_W_ABS, OFF_ARCH)
-    if arch is .X86 {
-        insn(mut out, BPF_JMP_JEQ_K, 1, 0, AUDIT_X86_64)
-    } else {
-        insn(mut out, BPF_JMP_JEQ_K, 1, 0, AUDIT_AARCH64)
+    let x86 = machine is .X86
+    step(mut out, LOAD, MACHINE)
+    jump(mut out, JUMP_IF_EQUAL, if x86 { X86_64 } else { AARCH64 }, 1, 0)
+    step(mut out, RETURN, KILL)
+    step(mut out, LOAD, NUMBER)
+    if x86 {
+        jump(mut out, JUMP_IF_AT_LEAST, X32, 0, 1)
+        step(mut out, RETURN, KILL)
     }
-    kill(mut out)
-    // From here on, A holds the call number.
-    stmt(mut out, BPF_LD_W_ABS, OFF_NR)
-    if arch is .X86 {
-        // Refuse the x32 range, whose numbers overlap the allow list.
-        insn(mut out, BPF_JMP_JGE_K, 0, 1, X32_BIT)
-        kill(mut out)
+    for call in calls_of(role, dynamic) {
+        let number = if x86 { call.x86 } else { call.arm }
+        if number != NONE { settle(mut out, number, call.check) }
     }
-    for a in allows(role) {
-        let nr = if arch is .X86 { a.x86 } else { a.arm }
-        if nr == ABSENT { continue }
-        check(mut out, nr, a.check)
-    }
-    kill(mut out)
+    step(mut out, RETURN, KILL)
     out
-}
-
-/// A fake `struct seccomp_data` for the tests below.
-priv struct Data { arch: u32, nr: u32, arg0: u64, arg1: u64, arg2: u64 }
-
-priv fn word(d: Data, off: u32) -> u32 {
-    if off == OFF_NR { d.nr } else if off == OFF_ARCH { d.arch }
-    else if off == OFF_ARG0 { d.arg0.to_u32() } else if off == OFF_ARG1 { d.arg1.to_u32() }
-    else if off == OFF_ARG2 { d.arg2.to_u32() } else { 0 }
-}
-
-/// What `program(role, arch)` answers for `d`: a small BPF interpreter, independent of the
-/// builder above, so the tests check the bytes, not the code that wrote them.
-priv fn run(code: [u8], d: Data) -> u32 {
-    let r = std.bytes.Reader.new(code)
-    let a: u32 = 0
-    let at: u64 = 0
-    let steps: u64 = 0
-    while steps < 100000 {
-        steps += 1
-        let .Some(op) = r.u16_le() else { return 0xFFFFFFFF }
-        let .Some(jt) = r.u8() else { return 0xFFFFFFFF }
-        let .Some(jf) = r.u8() else { return 0xFFFFFFFF }
-        let .Some(k) = r.u32_le() else { return 0xFFFFFFFF }
-        if op == BPF_LD_W_ABS {
-            a = word(d, k)
-        } else if op == BPF_JMP_JEQ_K {
-            at += if a == k { jt.to_u64() } else { jf.to_u64() }
-            let _ = r.seek((at + 1) * 8)
-        } else if op == BPF_JMP_JGE_K {
-            at += if a >= k { jt.to_u64() } else { jf.to_u64() }
-            let _ = r.seek((at + 1) * 8)
-        } else if op == BPF_ALU_AND_K {
-            a = a & k
-        } else if op == BPF_RET_K {
-            return k
-        } else {
-            return 0xFFFFFFFF
-        }
-        at += 1
-    }
-    0xFFFFFFFF
-}
-
-priv fn verdict(role: Role, arch: Arch, d: Data) -> u32 {
-    let code = program(role, arch)
-    run(code.view_of(), d)
-}
-
-priv fn data(arch: u32, nr: u32, arg0: u64, arg1: u64, arg2: u64) -> Data {
-    Data { arch, nr, arg0, arg1, arg2 }
-}
-
-test "the cell filter allows its link and files, and nothing else" {
-    let cell = Role.Cell
-    let x86 = Arch.X86
-    let link = data(AUDIT_X86_64, 41, 1, 0, 0)
-    assert verdict(cell, x86, link) == RET_ALLOW
-    // No other socket family, and no way to make a process.
-    assert verdict(cell, x86, data(AUDIT_X86_64, 41, 2, 0, 0)) == RET_KILL
-    assert verdict(cell, x86, data(AUDIT_X86_64, 56, 0x7d0f00, 0, 0)) == RET_KILL
-    assert verdict(cell, x86, data(AUDIT_X86_64, 435, 0, 0, 0)) == RET_KILL
-    assert verdict(cell, x86, data(AUDIT_X86_64, 1, 0, 0, 0)) == RET_ALLOW
-    // No network beyond the link, no inspection or interference.
-    assert verdict(cell, x86, data(AUDIT_X86_64, 49, 0, 0, 0)) == RET_KILL
-    assert verdict(cell, x86, data(AUDIT_X86_64, 16, 0, 0, 0)) == RET_KILL
-    assert verdict(cell, x86, data(AUDIT_X86_64, 101, 0, 0, 0)) == RET_KILL
-    assert verdict(cell, x86, data(AUDIT_X86_64, 62, 0, 0, 0)) == RET_KILL
-    // Memory it can use, but never writable and executable together.
-    assert verdict(cell, x86, data(AUDIT_X86_64, 9, 0, 0, 3)) == RET_ALLOW
-    assert verdict(cell, x86, data(AUDIT_X86_64, 9, 0, 0, 7)) == RET_KILL
-    assert verdict(cell, x86, data(AUDIT_X86_64, 9, 0, 0, 6)) == RET_KILL
-    assert verdict(cell, x86, data(AUDIT_X86_64, 10, 0, 0, 5)) == RET_ALLOW
-    assert verdict(cell, x86, data(AUDIT_X86_64, 10, 0, 0, 3)) == RET_ALLOW
-    assert verdict(cell, x86, data(AUDIT_X86_64, 10, 0, 0, 6)) == RET_KILL
-    // The one exec is for bwrap's spawn; anything else to run is killed.
-    assert verdict(cell, x86, data(AUDIT_X86_64, 59, 0, 0, 0)) == RET_ALLOW
-    assert verdict(cell, x86, data(AUDIT_X86_64, 438, 0, 0, 0)) == RET_KILL
-    // Locks and limits for SQLite, but only on its own processes.
-    assert verdict(cell, x86, data(AUDIT_X86_64, 72, 0, 37, 0)) == RET_ALLOW
-    assert verdict(cell, x86, data(AUDIT_X86_64, 72, 0, 1031, 0)) == RET_KILL
-    assert verdict(cell, x86, data(AUDIT_X86_64, 302, 0, 0, 0)) == RET_ALLOW
-    assert verdict(cell, x86, data(AUDIT_X86_64, 302, 1, 0, 0)) == RET_KILL
-    // The x32 range is refused even where its numbers overlap the list.
-    assert verdict(cell, x86, data(AUDIT_X86_64, 0x40000000 + 1, 0, 0, 0)) == RET_KILL
-    // Another architecture's calls, and the leftover range, are refused.
-    assert verdict(cell, x86, data(AUDIT_AARCH64, 41, 1, 0, 0)) == RET_KILL
-    assert verdict(cell, x86, data(AUDIT_X86_64, 165, 0, 0, 0)) == RET_KILL
-    assert verdict(cell, x86, data(AUDIT_X86_64, 321, 0, 0, 0)) == RET_KILL
-    assert verdict(cell, x86, data(AUDIT_X86_64, 437, 0, 0, 0)) == RET_KILL
-}
-
-test "egress and fleet may use threads and the network, within bounds" {
-    let egress = Role.Egress
-    let x86 = Arch.X86
-    // Threads yes, processes no; clone3 tells libc to use clone instead.
-    assert verdict(egress, x86, data(AUDIT_X86_64, 56, 0x7d0f00, 0, 0)) == RET_ALLOW
-    assert verdict(egress, x86, data(AUDIT_X86_64, 56, 0x11, 0, 0)) == RET_KILL
-    assert verdict(egress, x86, data(AUDIT_X86_64, 435, 0, 0, 0)) == RET_ERRNO + 38
-    // The families it needs, and no packet or netlink raw beyond what libc uses.
-    assert verdict(egress, x86, data(AUDIT_X86_64, 41, 10, 0, 0)) == RET_ALLOW
-    assert verdict(egress, x86, data(AUDIT_X86_64, 41, 16, 0, 0)) == RET_ALLOW
-    assert verdict(egress, x86, data(AUDIT_X86_64, 41, 17, 0, 0)) == RET_KILL
-    // Exactly the socket options its connect path sets.
-    assert verdict(egress, x86, data(AUDIT_X86_64, 55, 0, 1, 4)) == RET_ALLOW
-    assert verdict(egress, x86, data(AUDIT_X86_64, 54, 0, 6, 1)) == RET_ALLOW
-    assert verdict(egress, x86, data(AUDIT_X86_64, 54, 0, 1, 2)) == RET_KILL
-    assert verdict(egress, x86, data(AUDIT_X86_64, 16, 0, 0x541b, 0)) == RET_ALLOW
-    assert verdict(egress, x86, data(AUDIT_X86_64, 16, 0, 0x5401, 0)) == RET_KILL
-}
-
-test "only fleet renames and sleeps" {
-    let x86 = Arch.X86
-    assert verdict(Role.Fleet, x86, data(AUDIT_X86_64, 264, 0, 0, 0)) == RET_ALLOW
-    assert verdict(Role.Fleet, x86, data(AUDIT_X86_64, 35, 0, 0, 0)) == RET_ALLOW
-    assert verdict(Role.Cell, x86, data(AUDIT_X86_64, 264, 0, 0, 0)) == RET_KILL
-    assert verdict(Role.Egress, x86, data(AUDIT_X86_64, 264, 0, 0, 0)) == RET_KILL
-    assert verdict(Role.Egress, x86, data(AUDIT_X86_64, 35, 0, 0, 0)) == RET_KILL
-}
-
-test "the arm64 filter answers the same policy with its own numbers" {
-    let arm = Arch.Arm
-    let link = data(AUDIT_AARCH64, 198, 1, 0, 0)
-    assert verdict(Role.Cell, arm, link) == RET_ALLOW
-    assert verdict(Role.Cell, arm, data(AUDIT_AARCH64, 198, 2, 0, 0)) == RET_KILL
-    assert verdict(Role.Cell, arm, data(AUDIT_AARCH64, 220, 0x7d0f00, 0, 0)) == RET_KILL
-    assert verdict(Role.Egress, arm, data(AUDIT_AARCH64, 220, 0x7d0f00, 0, 0)) == RET_ALLOW
-    assert verdict(Role.Egress, arm, data(AUDIT_AARCH64, 435, 0, 0, 0)) == RET_ERRNO + 38
-    assert verdict(Role.Cell, arm, data(AUDIT_AARCH64, 56, 0, 0, 0)) == RET_ALLOW
-    assert verdict(Role.Cell, arm, data(AUDIT_X86_64, 198, 1, 0, 0)) == RET_KILL
-    // A high bit is no x32 here, only an unknown call.
-    assert verdict(Role.Cell, arm, data(AUDIT_AARCH64, 0x40000000 + 1, 0, 0, 0)) == RET_KILL
-}
-
-test "every entry is reachable past the ones before it" {
-    // A non-matching entry must fall through to the next one, not die: socket is last.
-    assert allows(Role.Cell).len() == 66
-    assert allows(Role.Egress).len() == 74
-    assert allows(Role.Fleet).len() == 86
-    let cell = Role.Cell
-    let x86 = Arch.X86
-    assert verdict(cell, x86, data(AUDIT_X86_64, 0, 0, 0, 0)) == RET_ALLOW
-    assert verdict(cell, x86, data(AUDIT_X86_64, 41, 1, 0, 0)) == RET_ALLOW
-    assert verdict(cell, x86, data(AUDIT_X86_64, 72, 0, 37, 0)) == RET_ALLOW
-}
-
-test "a filter is small, deterministic and ends in a kill" {
-    for role in [Role.Cell, Role.Egress, Role.Fleet] {
-        for arch in [Arch.X86, Arch.Arm] {
-            let a = program(role, arch)
-            let b = program(role, arch)
-            assert a.view_of() == b.view_of()
-            assert a.len() % 8 == 0
-            assert a.len() / 8 < 4096
-            let r = std.bytes.Reader.new(a.view_of())
-            r.seek(a.len() - 8)
-            assert r.u16_le() == .Some(BPF_RET_K)
-            assert r.u8() == .Some(0)
-            assert r.u8() == .Some(0)
-            assert r.u32_le() == .Some(RET_KILL)
-        }
-    }
 }

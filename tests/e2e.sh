@@ -50,7 +50,7 @@ server=
 trap 'crash; kill $server 2>/dev/null; rm -rf "$work"' EXIT
 
 echo "# units"
-check "blood test" "$(blood test --engine vm pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/cell 2>&1 | grep -o 'passed=.*')" "passed=43 failed=0 skipped=0 refused=0"
+check "blood test" "$(blood test --engine vm pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/cell pkg/front 2>&1 | grep -o 'passed=.*')" "passed=47 failed=0 skipped=0 refused=0"
 
 echo "# config"
 tests/config.sh "$port" || failed=1
@@ -111,7 +111,7 @@ check_app fetch ""
 fresh tests/fetch --allow-fetch '*'
 check "* does not allow the operator's own network" "$(get alone)" "TypeError: fetch failed: no public address for localhost"
 egress=/proc/$(processes egress | tail -1)
-check "jail of egress: neither the app nor its data" "$(ls "$egress/root" | grep -vx lib64 | tr '\n' ' ')" "blade dev etc lib link proc tmp usr "
+check "jail of egress: neither the app nor its data" "$(ls "$egress/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "blade etc link "
 fresh tests/fetch
 check "nothing is allowed unless it is asked for" "$(get alone)" "TypeError: Outbound fetch is disabled; start blade with --allow-fetch HOST"
 kill "$server"
@@ -119,6 +119,9 @@ kill "$server"
 echo "# sockets"
 fresh tests/apps/sockets
 python3 tests/sockets.py "$port" --hibernate || failed=1
+
+echo "# escape"
+tests/escape.py || failed=1
 
 echo "# engine limits and jail"
 fresh tests/apps/engine --cells 2
@@ -140,8 +143,9 @@ check "an alarm that never returns is stopped" "$(get poisoned)" 0
 
 cell=$(processes cell | head -1); jail="/proc/$cell"
 check "jail: no network" "$(awk 'NR>2 && $1!="lo:"' "$jail/net/dev" | wc -l)" 0
-check "jail: no home, no /etc" "$(ls "$jail/root" | grep -vx lib64 | tr '\n' ' ')" "app blade data dev lib link proc tmp usr "
+check "jail: no files of the system" "$(ls "$jail/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "app blade data link "
 check "jail: no capabilities" "$(awk '/CapEff/{print $2}' "$jail/status")" 0000000000000000
+check "jail: a filter for system calls" "$(awk '/^Seccomp:/{print $2}' "$jail/status")" 2
 check "jail: no terminal" "$(ps -o tty= -p "$cell" | tr -d ' ')" "?"
 kill -9 "$front"; wait "$front" 2>/dev/null
 for _ in $(seq 40); do kill -0 "$cell" 2>/dev/null || break; sleep 0.05; done

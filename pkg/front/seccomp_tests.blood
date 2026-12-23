@@ -1,0 +1,72 @@
+namespace front
+
+/// What `filter` says to a call: an interpreter of the instructions it uses. 0 is no answer.
+priv fn verdict(filter: std.bytes.Bytes, machine: u32, number: u32, arguments: [u32]) -> u32 {
+    let code: [u8] = filter.view_of()
+    let loaded: u32 = 0
+    let at: u64 = 0
+    while at + 8 <= code.len() {
+        let op = code[at].to_u16()
+        let value = code[at + 4].to_u32() | code[at + 5].to_u32() << 8 | code[at + 6].to_u32() << 16 | code[at + 7].to_u32() << 24
+        if op == RETURN { return value }
+        let holds = (op == JUMP_IF_EQUAL && loaded == value) || (op == JUMP_IF_AT_LEAST && loaded >= value)
+        if op == AND { loaded &= value } else if op == LOAD {
+            let i = ((value - std.num.min(value, ARGUMENTS)) / 8).to_u64()
+            loaded = if value == NUMBER { number } else if value == MACHINE { machine } else if i < arguments.len() { arguments[i] } else { 0 }
+        }
+        at += 8 * (1 + if op == JUMP_IF_EQUAL || op == JUMP_IF_AT_LEAST { (if holds { code[at + 2] } else { code[at + 3] }).to_u64() } else { 0 })
+    }
+    0
+}
+
+priv fn on_x86(role: Role, number: u32, arguments: [u32]) -> u32 { verdict(seccomp_filter(role, .X86, false), X86_64, number, arguments) }
+
+test "a cell has its link and its files, and nothing else" {
+    let cell = Role.Cell
+    assert on_x86(cell, 41, [1]) == ALLOW
+    for family in [2u32, 10, 16, 17, 38] { assert on_x86(cell, 41, [family]) == KILL }
+    for allowed in [0u32, 1, 87, 231] { assert on_x86(cell, allowed, []) == ALLOW }
+    // bind, clone as a thread, clone3, kill, ptrace, mount, bpf, io_uring_setup, memfd_create.
+    for other in [49u32, 435, 62, 101, 165, 321, 425, 319] { assert on_x86(cell, other, []) == KILL }
+    assert on_x86(cell, 56, [CLONE_THREAD]) == KILL
+    assert on_x86(cell, 72, [3, 37]) == ALLOW
+    assert on_x86(cell, 72, [3, 1033]) == KILL
+}
+
+test "threads but no processes for those with a network" {
+    for role in [Role.Egress, Role.Fleet] {
+        assert on_x86(role, 56, [CLONE_THREAD | 0x100]) == ALLOW
+        assert on_x86(role, 56, [17]) == KILL
+        assert on_x86(role, 435, []) == FAIL_WITH | 38
+        assert on_x86(role, 41, [10]) == ALLOW
+        assert on_x86(role, 41, [17]) == KILL
+        assert on_x86(role, 54, [3, 6, 1]) == ALLOW
+        assert on_x86(role, 54, [3, 6, 2]) == KILL
+        assert on_x86(role, 54, [3, 1, 1]) == KILL
+        assert on_x86(role, 54, [3, 0, 11]) == ALLOW
+    }
+    assert on_x86(.Fleet, 82, []) == ALLOW
+    assert on_x86(.Egress, 82, []) == KILL
+    assert on_x86(.Egress, 87, []) == KILL
+}
+
+test "memory is not for code, except for that of libraries" {
+    let dynamic = seccomp_filter(.Cell, .X86, true)
+    for call in [9u32, 10] {
+        assert on_x86(.Cell, call, [0, 0, 3]) == ALLOW
+        assert on_x86(.Cell, call, [0, 0, 5]) == KILL
+        assert verdict(dynamic, X86_64, call, [0, 0, 5]) == ALLOW
+        assert verdict(dynamic, X86_64, call, [0, 0, 7]) == KILL
+    }
+}
+
+test "only the machine's own calls" {
+    let cell = seccomp_filter(.Cell, .Arm, false)
+    assert verdict(cell, AARCH64, 63, []) == ALLOW
+    assert verdict(cell, AARCH64, 0, []) == KILL
+    assert verdict(cell, X86_64, 63, []) == KILL
+    // What the machine does not have is no entry that happens to match.
+    assert verdict(cell, AARCH64, NONE, []) == KILL
+    assert on_x86(.Cell, X32, []) == KILL
+    assert on_x86(.Cell, X32 | 1, []) == KILL
+}
