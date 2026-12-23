@@ -187,6 +187,11 @@ starts. `npm ci && npm run check` checks them. `js/conform.ts` lists what does n
 To release, set `VERSION` in `pkg/blade/main.blood`, land it on `main` and push the tag `vVERSION`. CI builds, tests and
 publishes.
 
+## Contributors
+
+[@AmeinEskinder](https://github.com/AmeinEskinder) encrypted the links between nodes, keeps Blood up to date, and found that
+an app could read the data of every object when the data directory was inside the app.
+
 ## License
 
 [Apache-2.0](LICENSE). The build fetches PsychoScript (MIT) and Blood packages under their own licenses, and changes
