@@ -30,8 +30,7 @@ class WebSocket extends EventTarget {
       throw new DOMException("The WebSocket is closed", "InvalidStateError");
     }
     const text = typeof data === "string";
-    const bytes = text ? new TextEncoder().encode(data)
-      : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
+    const bytes = text ? _utf8(data) : _view(data);
     if (bytes.length > _INLINE) throw new RangeError("A WebSocket message is at most 1 MiB");
     if (this.readyState === WebSocket.CONNECTING) this._early.push([text, bytes.slice()]);
     else _send({ t: "ws-msg", ws: this._name(), text }, bytes);

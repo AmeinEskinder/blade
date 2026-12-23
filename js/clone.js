@@ -66,7 +66,7 @@ const _encode = (value) => {
     if (v instanceof Map) return { $: "Map", v: [...v].map(([k, x], i) => [child(k, i), child(x, i)]) };
     if (v instanceof Set) return { $: "Set", v: [...v].map(child) };
     if (v instanceof ArrayBuffer) return { $: "ArrayBuffer", v: new Uint8Array(v).toBase64() };
-    if (ArrayBuffer.isView(v)) return { $: _classOf(v), v: new Uint8Array(v.buffer, v.byteOffset, v.byteLength).toBase64() };
+    if (ArrayBuffer.isView(v)) return { $: _classOf(v), v: _view(v).toBase64() };
     if (v instanceof Error) return { $: "Error", v: [String(v.name), String(v.message), entries(v, _errorDetails(v))] };
     if (!_isPlain(v)) return refuse("a " + (v.constructor?.name || _classOf(v)));
     const out = entries(v, Object.keys(v));

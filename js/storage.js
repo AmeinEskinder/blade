@@ -8,8 +8,7 @@ const _sqlParam = (v) => {
     return v;
   }
   if (typeof v === "boolean") return v ? 1 : 0;
-  if (v instanceof ArrayBuffer) return { b: new Uint8Array(v).toBase64() };
-  if (ArrayBuffer.isView(v)) return { b: new Uint8Array(v.buffer, v.byteOffset, v.byteLength).toBase64() };
+  if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) return { b: _view(v).toBase64() };
   throw new TypeError("SQL parameters must be null, strings, numbers, booleans or bytes");
 };
 const _sqlCell = (v) => v !== null && typeof v === "object" ? Uint8Array.fromBase64(v.b).buffer : v;

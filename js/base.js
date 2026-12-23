@@ -10,10 +10,24 @@ const console = {
   log: _print("log"), info: _print("info"), debug: _print("debug"), warn: _print("warn"), error: _print("error"),
 };
 
+const _utf8 = (data) => typeof data === "string" ? new TextEncoder().encode(data) : data;
+// The bytes of an ArrayBuffer or of a view of one. They are shared, not copied.
+const _view = (data) => {
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  throw new TypeError("Expected an ArrayBuffer or a view of one");
+};
+const _join = (pieces) => {
+  const all = new Uint8Array(pieces.reduce((length, piece) => length + piece.length, 0));
+  let at = 0;
+  for (const piece of pieces) { all.set(piece, at); at += piece.length; }
+  return all;
+};
+
 // The VM's own generator is a clock-seeded xorshift; these bytes come from the OS.
 const crypto = {
   getRandomValues(view) {
-    const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    const bytes = _view(view);
     if (bytes.length > 65536) throw new DOMException("getRandomValues fills at most 65536 bytes", "QuotaExceededError");
     if (bytes.length > 0) bytes.set(Uint8Array.fromBase64(__blade_random(bytes.length)));
     return view;

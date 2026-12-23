@@ -47,7 +47,7 @@ const _pump = async (sid, stream) => {
       if (out.cancelled) return;
       if (done) return _send({ t: "end", sid });
       if (!ArrayBuffer.isView(value)) throw new TypeError("A body stream must produce bytes");
-      const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      const bytes = _view(value);
       for (let at = 0; at < bytes.length;) {
         const n = Math.min(_PIECE, bytes.length - at);
         // Sending less than that would make the credit come back in ever smaller amounts.
@@ -148,11 +148,7 @@ const _collect = async (body, limit) => {
     length += piece.length;
     if (length > limit) throw new RangeError("The body is too large");
   }
-  if (pieces.length === 1) return pieces[0];
-  const all = new Uint8Array(length);
-  let at = 0;
-  for (const piece of pieces) { all.set(piece, at); at += piece.length; }
-  return all;
+  return pieces.length === 1 ? pieces[0] : _join(pieces);
 };
 
 const _failure = (e) =>

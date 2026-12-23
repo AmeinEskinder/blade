@@ -13,8 +13,9 @@ class _Body {
       if (body.locked) throw new TypeError("The body stream is locked");
       this._data = body;
     }
-    else if (body instanceof ArrayBuffer) this._data = new Uint8Array(body.slice());
-    else if (ArrayBuffer.isView(body)) this._data = new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
+    else if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) this._data = _view(body).slice();
+    else if (body instanceof Blob) { this._data = body._bytes; type = body.type || null; }
+    else if (body instanceof FormData) [this._data, type] = _encodeForm(body);
     else if (body instanceof URLSearchParams) { this._data = body.toString(); type = "application/x-www-form-urlencoded;charset=UTF-8"; }
     else { this._data = String(body); type = "text/plain;charset=UTF-8"; }
     if (type !== null && !headers.has("content-type")) headers.set("content-type", type);
@@ -49,8 +50,9 @@ class _Body {
     return new TextDecoder().decode(await this.bytes());
   }
   async json() { return JSON.parse(await this.text()); }
+  async blob() { return new Blob([await this.bytes()], { type: this.headers.get("content-type") ?? "" }); }
+  async formData() { return _parseForm(this.headers.get("content-type") ?? "", await this.bytes()); }
 }
-const _utf8 = (data) => typeof data === "string" ? new TextEncoder().encode(data) : data;
 
 class Request extends _Body {
   constructor(input, init) {

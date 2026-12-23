@@ -17,7 +17,7 @@ const _packMessage = (value, type, delay) => {
   _delaySeconds(delay);
   if (type === "bytes") {
     if (!(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value)) throw new TypeError("A \"bytes\" message must be a buffer");
-    const bytes = value instanceof ArrayBuffer ? new Uint8Array(value) : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    const bytes = _view(value);
     return { type, body: bytes.toBase64(), size: bytes.length, delay };
   }
   if (type === "text" && typeof value !== "string") throw new TypeError("A \"text\" message must be a string");
