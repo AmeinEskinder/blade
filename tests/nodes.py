@@ -3,8 +3,9 @@ import json, os, shutil, signal, subprocess, sys, tempfile, threading, time, url
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 S3_PORT = 8790
-# Another S3 server, with the bucket `test` and the usual credentials in the environment.
+# Another S3 server and its bucket. The usual credentials are in the environment.
 ENDPOINT = os.environ.get("BLADE_TEST_S3")
+BUCKET = os.environ.get("BLADE_TEST_BUCKET", "test")
 work = tempfile.mkdtemp()
 log = open(f"{work}/log", "ab")
 nodes = []
@@ -23,7 +24,7 @@ class Node:
         self.data = data or tempfile.mkdtemp(dir=work)
         self.process = subprocess.Popen(
             [f"{ROOT}/bin/blade", "serve", f"{ROOT}/tests/fleet", "--port", str(self.port), "--data", self.data, "--cells", "2",
-             "--bucket", "s3://test/some/where", "--endpoint", ENDPOINT or f"http://127.0.0.1:{S3_PORT}", "--advertise", f"127.0.0.1:{8900 + number}"],
+             "--bucket", f"s3://{BUCKET}/some/where", "--endpoint", ENDPOINT or f"http://127.0.0.1:{S3_PORT}", "--advertise", f"127.0.0.1:{8900 + number}"],
             stdout=log, stderr=log, env={"AWS_ACCESS_KEY_ID": "key", "AWS_SECRET_ACCESS_KEY": "secret", **os.environ})
         nodes.append(self)
         self.wait_until_up()
