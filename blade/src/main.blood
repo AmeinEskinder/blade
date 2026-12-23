@@ -1,4 +1,4 @@
-/// `blade`: Durable Objects for untrusted code, in Blood.
+/// BLADE, Blood Lang Actor Durable Execution: Durable Objects for untrusted code.
 namespace blade
 
 priv const DEFAULT_CELLS: u64 = 4

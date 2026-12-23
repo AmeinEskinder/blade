@@ -1,5 +1,6 @@
 <p align="center"><img src="docs/logo.svg" alt="A winged sword with a drop of blood below its tip" height="280"></p>
-<h1 align="center">blade</h1>
+<h1 align="center">BLADE</h1>
+<p align="center"><b>B</b>lood <b>L</b>ang <b>A</b>ctor <b>D</b>urable <b>E</b>xecution</p>
 
 Durable Objects for code you don't trust, written in [Blood](https://blood-lang.org). Programs run in
 [PsychoScript](https://github.com/anomalyco/psychoscript), a JavaScript interpreter with no access to anything it isn't
@@ -71,7 +72,7 @@ row, 6 ms to create an object, 9 ms to wake one, 60 MB/s into R2. A cell takes 2
 - **KV:** metadata, expiry, listing by prefix. **R2:** ranges, conditions, multipart uploads. **D1:** `batch`, `exec`,
   sessions.
 - **Queues:** batches, delays, retries, dead letter queues. At least once.
-- **Cron triggers:** a run that was due while blade was down happens once, at the next start.
+- **Cron triggers:** a run that was due while BLADE was down happens once, at the next start.
 
 ## Doesn't
 
