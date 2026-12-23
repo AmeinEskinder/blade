@@ -21,3 +21,61 @@ test "only a rule that names an address allows a private one" {
     assert !address_allowed("0x7f.1", ["0x7f.1"])
     assert !address_allowed("internal.example.com", ["internal.example.com"])
 }
+
+priv fn decode_in_pieces(encoding: Encoding, compressed: [u8], step: u64) -> Option<Vec<u8>> {
+    let .Some(dec) = Decompressor.new(encoding) else { return .Some(compressed.to_vec()) }
+    let result: Vec<u8> = []
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < compressed.len() {
+        let end = std.num.min(pos + step, compressed.len())
+        let piece = compressed[pos..end]
+        let at: u64 = 0
+        loop {
+            out.clear()
+            let .Some((next, done)) = dec.step(piece, at, mut out) else { return .None }
+            for i in 0..out.len() { result.push(out[i]) }
+            at = next
+            if done { break }
+        }
+        pos = end
+    }
+    loop {
+        out.clear()
+        let .Some(done) = dec.finish_step(mut out) else { return .None }
+        for i in 0..out.len() { result.push(out[i]) }
+        if done { break }
+    }
+    .Some(result)
+}
+
+test "content encodings parse single known codings and pass unknown or stacked ones through" {
+    assert parse_encoding([]) == .Identity
+    assert parse_encoding(["identity"]) == .Identity
+    assert parse_encoding([" GZIP "]) == .Gzip
+    assert parse_encoding(["identity, gzip"]) == .Gzip
+    assert parse_encoding(["Deflate"]) == .Deflate
+    assert parse_encoding(["zstd"]) == .Zstd
+    assert parse_encoding(["x-gzip"]) == .Identity
+    assert parse_encoding(["br"]) == .Identity
+    assert parse_encoding(["gzip, gzip"]) == .Identity
+    assert parse_encoding(["gzip", "deflate"]) == .Identity
+}
+
+test "compressed response bodies decode across pieces and refuse truncated ones" {
+    let plain = std.bytes.of_str("hello from a compressed origin response — repeated to exercise sliding windows! ")
+    let gz = std.compress.gzip.compress(plain)
+    let zl = std.compress.deflate.deflate_zlib(plain)
+    let raw = std.compress.deflate.deflate(plain)
+    let zs = std.compress.zstd.compress(plain)
+
+    assert decode_in_pieces(.Gzip, gz, 3) == .Some(plain.clone())
+    assert decode_in_pieces(.Deflate, zl, 5) == .Some(plain.clone())
+    assert decode_in_pieces(.Deflate, raw, 5) == .Some(plain.clone())
+    assert decode_in_pieces(.Zstd, zs, 4) == .Some(plain.clone())
+
+    assert decode_in_pieces(.Gzip, [], 1) is .None
+    assert decode_in_pieces(.Gzip, gz[0..gz.len() - 4], 7) is .None
+    assert decode_in_pieces(.Zstd, [], 1) is .None
+    assert decode_in_pieces(.Zstd, zs[0..zs.len() - 2], 7) is .None
+}
