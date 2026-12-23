@@ -8,8 +8,13 @@ priv const IDLE_MS: u64 = 10_000
 priv const MAX_OBJECTS: u64 = 1000
 /// Objects are spread over this many partitions, whatever the number of cells.
 pub const PARTITIONS: u64 = 16
+/// Requests, streams or timers one VM may have under way. The runtime's own bookkeeping would hit
+/// the VM's memory limit first; this stops a program that calls the host functions directly.
+priv const MAX_UNDER_WAY: u64 = 10_000
 /// Bytes to read from the link at a time.
 priv const READ_BYTES: u64 = 1_048_576
+/// The longest timer: `setTimeout`'s own limit, a little over 24 days.
+priv const MAX_DELAY_MS: u64 = 2_147_483_647
 /// The class part of a worker's name, which no class can have.
 priv const WORKER_CLASS: str = "@"
 /// Where the worker's VM is in `Cell.vms`.
@@ -33,6 +38,7 @@ priv struct Vm {
     sending: Set<u64>
     /// WebSockets it owns, by name.
     sockets: Set<str>
+    timers: u64
     /// How many things it holds that a snapshot would lose.
     holds: u64
     /// Its alarm handler is running.
@@ -60,6 +66,8 @@ priv struct Cell {
     timers: Vec<Timer>
     /// When each object's alarm is due, by `class/id`: a copy of the index files.
     alarms: Map<str, i64>
+    /// The earliest of them, or later than any time.
+    next_alarm: i64
 }
 
 bundle VmServices = { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock }
@@ -83,7 +91,7 @@ priv fn Cell.add_vm(mut c: Cell, cls: str, obj: str) -> Vm needs { std.sys.Clock
     }
     Vm {
         serial: c.next_serial, cls: cls.clone(), obj: obj.clone(), rt: new_runtime(), dead: .None, calls: Set.new<u64>(),
-        sending: Set.new<u64>(), sockets: Set.new<str>(), holds: 0, alarm: false, used_ms: mono_ms(),
+        sending: Set.new<u64>(), sockets: Set.new<str>(), timers: 0, holds: 0, alarm: false, used_ms: mono_ms(),
     }
 }
 
@@ -149,23 +157,30 @@ priv fn Cell.finish_turn(mut c: Cell, at: u64, out: ps.OutcomeData) needs { Cell
         return
     }
     if at != WORKER {
-        if alarm_result(posted) is .Some(ok) { c.finish_alarm(at, ok) }
+        let alarm_ended = alarm_result(posted)
+        if alarm_ended is .Some(ok) { c.finish_alarm(at, ok) }
         if !c.commit(at) {
             // The VM now remembers writes the disk refused.
             c.stop_vm(at, "Storage could not be saved")
             return
         }
+        if alarm_ended is .Some(_) { c.refresh_alarm(at) }
     }
     for what in posted {
         if c.vms[at].dead is .Some(_) { break }
         match what {
             .Send { head, payload } => c.dispatch(at, head, payload),
-            .Timer { id, delay_ms } => c.set_timer(c.vms[at].serial, id, delay_ms),
+            .Timer { id, delay_ms } => c.set_timer(at, id, delay_ms),
             .Hold(on) => {
                 let holds = c.vms[at].holds
                 c.vms[at].holds = if on { holds + 1 } else { std.u64.saturating_sub(holds, 1) }
             },
         }
+    }
+    let vm = c.vms[at]
+    if vm.calls.len() > MAX_UNDER_WAY || vm.sending.len() > MAX_UNDER_WAY || vm.timers > MAX_UNDER_WAY {
+        c.stop_vm(at, "The program has too much under way")
+        return
     }
     c.vms[at].used_ms = mono_ms()
     c.fail_unsettled(at)
@@ -184,8 +199,7 @@ priv fn alarm_result(posted: [Posted]) -> Option<bool> {
 /// Whether something outside the VM will still run it again.
 priv fn Cell.waits(c: Cell, at: u64) -> bool {
     let vm = c.vms[at]
-    if !vm.calls.is_empty() || !vm.sending.is_empty() || vm.holds > 0 { return true }
-    for t in c.timers { if t.serial == vm.serial { return true } }
+    if !vm.calls.is_empty() || !vm.sending.is_empty() || vm.timers > 0 || vm.holds > 0 { return true }
     for serial in c.receiving.values_view() { if serial == vm.serial { return true } }
     false
 }
@@ -194,7 +208,10 @@ priv fn Cell.waits(c: Cell, at: u64) -> bool {
 priv fn Cell.fail_unsettled(mut c: Cell, at: u64) needs { std.sys.Fs, std.sys.Net } {
     // A WebSocket message may be what the handler waits for.
     if !c.vms[at].sockets.is_empty() || c.waits(at) { return }
-    if c.vms[at].alarm { c.finish_alarm(at, false) }
+    if c.vms[at].alarm {
+        c.finish_alarm(at, false)
+        c.refresh_alarm(at)
+    }
     c.fail_owed(c.vms[at].serial, "The event never settled: it waits for something that will not happen")
 }
 
@@ -292,17 +309,22 @@ priv fn Cell.send_with_body(mut c: Cell, at: u64, head: std.json.Value, id: u64,
     c.send(out.encode(), payload)
 }
 
-priv fn Cell.set_timer(mut c: Cell, serial: u64, id: u64, delay_ms: Option<u64>) needs { std.sys.Clock } {
+/// Sets the VM's timer `id`, or clears it when there is no delay.
+priv fn Cell.set_timer(mut c: Cell, at: u64, id: u64, delay_ms: Option<u64>) needs { std.sys.Clock } {
+    let serial = c.vms[at].serial
     let .Some(delay) = delay_ms else {
+        let before = c.timers.len()
         c.timers = [t for t in c.timers if t.serial != serial || t.id != id]
+        c.vms[at].timers -= before - c.timers.len()
         return
     }
-    let due_ms = mono_ms() + delay
+    let due_ms = mono_ms() + std.num.min(delay, MAX_DELAY_MS)
     let i = c.timers.len()
     // Behind those due at the same time, which were set first.
     while i > 0 && c.timers[i - 1].due_ms <= due_ms { i -= 1 }
     // `i` is never past the end.
     let _ = try c.timers.insert(i, Timer { due_ms, serial, id })
+    c.vms[at].timers += 1
 }
 
 // ---------------------------------------------------------------------------
@@ -536,15 +558,26 @@ priv fn Cell.commit(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
         if due.is_some() && !h.index_alarm(key, due) { return (false, .None) }
         ((try h.stores[at - 1].commit()).is_ok(), due)
     })
-    if due is .Some(ms) { c.alarms.insert(key, ms) }
+    if due is .Some(ms) { c.expect_alarm(key, ms) }
     ok
 }
 
-/// Delivers `key`'s alarm if its file agrees one is due.
-priv fn Cell.fire_alarm(mut c: Cell, key: str) needs { CellServices } {
+priv fn Cell.expect_alarm(mut c: Cell, key: str, due_ms: i64) {
+    c.alarms.insert(key.clone(), due_ms)
+    c.next_alarm = std.num.min(c.next_alarm, due_ms)
+}
+
+/// Delivers the earliest alarm if its object's file agrees that it is due.
+priv fn Cell.fire_alarm(mut c: Cell) needs { CellServices } {
     let now = wall_ms()
+    let key = ""
+    for k in c.alarms.keys_view() { if c.alarms.lookup(k) == .Some(c.next_alarm) { key = k.clone() } }
     // Until something below knows better, so no failure on the way can spin.
-    c.alarms.insert(key.clone(), now + 60_000)
+    if !key.is_empty() { c.alarms.insert(key.clone(), now + 60_000) }
+    c.next_alarm = std.i64.MAX
+    for due in c.alarms.values_view() { c.next_alarm = std.num.min(c.next_alarm, due) }
+    // It was cleared, or moved, since.
+    if key.is_empty() { return }
     let slash = key.find("/") ?? 0
     let cls: str = key[0..slash].clone()
     let id: str = key[slash + 1..key.len()].clone()
@@ -567,11 +600,14 @@ priv fn Cell.fire_alarm(mut c: Cell, key: str) needs { CellServices } {
     }
 }
 
-/// Ends the alarm handler's delivery, inside the turn's transaction.
+/// Ends the alarm handler's delivery, inside the turn's transaction. `refresh_alarm` follows once
+/// that has committed: a crash in between must leave an index entry too many, never one too few.
 priv fn Cell.finish_alarm(mut c: Cell, at: u64, ok: bool) needs { std.sys.Fs } {
     c.vms[at].alarm = false
-    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { let _ = try h.stores[at - 1].finish_alarm(ok) })
-    c.refresh_alarm(at)
+    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
+        // A failure leaves the retry in place.
+        let _ = try h.stores[at - 1].finish_alarm(ok)
+    })
 }
 
 /// Brings the index in line with the object's own file.
@@ -579,7 +615,7 @@ priv fn Cell.refresh_alarm(mut c: Cell, at: u64) needs { std.sys.Fs } {
     let key = c.vms[at].name()
     let next = std.sync.Shared.with_mutex<Host, Option<i64>>(c.host, |mut h: Host| -> Option<i64> { h.stores[at - 1].alarm() ?? .None })
     match next {
-        .Some(ms) => { c.alarms.insert(key, ms) },
+        .Some(ms) => c.expect_alarm(key, ms),
         .None => {
             let _ = c.alarms.remove(key)
             std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { let _ = h.index_alarm(key, .None) })
@@ -591,17 +627,13 @@ priv fn Cell.refresh_alarm(mut c: Cell, at: u64) needs { std.sys.Fs } {
 // The process
 // ---------------------------------------------------------------------------
 
-/// Runs the timers and alarms that are due.
+/// Runs one timer and one alarm if they are due: more would keep `front` waiting for its `pong`.
 priv fn Cell.run_due(mut c: Cell) needs { CellServices } {
-    let now = mono_ms()
-    while !c.timers.is_empty() && c.timers[c.timers.len() - 1].due_ms <= now {
-        let .Ok(t) = (try c.timers.pop()) else { break }
-        if c.by_serial(t.serial) is .Some(at) { c.deliver(at, "{\"t\":\"timer\",\"id\":${t.id}}", "") }
+    if !c.timers.is_empty() && c.timers[c.timers.len() - 1].due_ms <= mono_ms() && (try c.timers.pop()) is .Ok(t) && c.by_serial(t.serial) is .Some(at) {
+        c.vms[at].timers -= 1
+        c.deliver(at, "{\"t\":\"timer\",\"id\":${t.id}}", "")
     }
-    let wall = wall_ms()
-    for key in c.alarms.keys() {
-        if c.alarms.lookup(key) is .Some(due) && due <= wall { c.fire_alarm(key) }
-    }
+    if c.next_alarm <= wall_ms() { c.fire_alarm() }
 }
 
 /// Loads the object behind the app's cron triggers, whose constructor sets its alarm.
@@ -615,8 +647,7 @@ priv fn Cell.start_cron(mut c: Cell, cells: u64) needs { CellServices } {
 priv fn Cell.sleep_ns(c: Cell) -> u64 needs { std.sys.Clock } {
     let ms: u64 = 1000
     if !c.timers.is_empty() { ms = std.num.min(ms, std.u64.saturating_sub(c.timers[c.timers.len() - 1].due_ms, mono_ms())) }
-    let wall = wall_ms()
-    for due in c.alarms.values_view() { ms = std.num.min(ms, std.num.max(due - wall, 0).to_u64()) }
+    ms = std.num.min(ms, std.num.max(c.next_alarm - wall_ms(), 0).to_u64())
     ms * 1_000_000
 }
 
@@ -705,8 +736,9 @@ priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64) 
             provide { HostOs(host) } {
                 let c = Cell {
                     host, app, data: data.clone(), shard, link, vms: [], next_serial: 0, owed: Map.new<u64, u64>(),
-                    receiving: Map.new<u64, u64>(), timers: [], alarms,
+                    receiving: Map.new<u64, u64>(), timers: [], alarms: Map.new<str, i64>(), next_alarm: std.i64.MAX,
                 }
+                for key in alarms.keys_view() { c.expect_alarm(key, alarms.lookup(key) ?? 0) }
                 let worker = c.add_vm(WORKER_CLASS, "${shard}")
                 c.vms.push(move worker)
                 c.start_vm(WORKER, .None)
