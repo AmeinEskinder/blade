@@ -78,9 +78,12 @@ npm install -D esbuild
 ```
 
 Hono, Zod, Drizzle ORM and itty-router run as they come and are part of the tests. A package that needs `node:` modules
-does not. `BLADE_ESBUILD` names an esbuild that is somewhere else, and `"no_bundle": true` in the config leaves the app
-as it is. Without esbuild an app can only import its own files, and can't use `#private` members or static blocks, which
-esbuild rewrites.
+does not. `BLADE_ESBUILD` names an esbuild that is somewhere else. It runs outside the jails, with your rights.
+
+esbuild is not required. Any bundler will do that makes one ES module, for example
+[rolldown](https://rolldown.rs) with `transform: { target: "es2021" }` and `cloudflare:*` as external. Point `main` at
+what it makes and set `"no_bundle": true`. An app that was not bundled can only import its own files, and can't use
+`#private` members or static blocks, which bundlers rewrite.
 
 ## More than one machine
 
