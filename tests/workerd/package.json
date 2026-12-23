@@ -1,0 +1,15 @@
+{
+  "name": "blade-workerd-diff",
+  "private": true,
+  "description": "Differential conformance harness: the same fixture Worker runs on workerd and on BLADE, and the observable transcripts are diffed.",
+  "type": "module",
+  "scripts": {
+    "diff": "node run.mjs"
+  },
+  "dependencies": {
+    "workerd": "1.20261211.1"
+  },
+  "engines": {
+    "node": ">=22.19"
+  }
+}

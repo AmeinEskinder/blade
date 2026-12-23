@@ -142,7 +142,13 @@ With Blood 0.0.19, clang and git, and `musl-dev` for a binary that runs on any L
 ./scripts/build.sh [--static]            # makes bin/blade
 ./tests/e2e.sh                           # about three minutes; also needs curl, jq and python3
 ./tests/chaos.py SEED SECONDS            # three nodes that fail at random; no confirmed write may get lost
+npm --prefix tests/workerd ci --ignore-scripts   # one-time: the pinned workerd the comparison runs against
+node tests/workerd/run.mjs                       # same programs on workerd and blade; about a minute
 ```
+
+`tests/workerd/` compares with Cloudflare's workerd: every fixture and probe runs on both runtimes, and the run fails
+unless the transcripts match exactly where `passing.txt` says they do. That file is the ratchet of agreeing cases;
+`node tests/workerd/run.mjs --update` rewrites it after a fix, and a name filter runs only those cases.
 
 To release, set `VERSION` in `pkg/blade/main.blood`, land it on `main` and push the tag `vVERSION`. CI builds, tests and
 publishes.
