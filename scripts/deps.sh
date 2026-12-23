@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Stages the pinned sources that Blood cannot fetch as packages: PsychoScript lives below its
-# repository root, and its own `regex` dependency must be a member of the same workspace.
+# repository root, and its own `regex` dependency must be a member of the same workspace. `bsqlite` is
+# here to be patched.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -27,7 +28,9 @@ git -C "$stage/ps" archive "$ps_commit" blood/psychoscript | tar xf - -C "$stage
 rm -rf "$stage/blood/psychoscript/host" "$stage/blood/psychoscript/ffi"
 mv "$stage/blood/psychoscript" vendor/psychoscript
 git -C "$stage/ps" show "$ps_commit:LICENSE" > vendor/psychoscript/LICENSE
-git -C "$stage/lang" archive "$blood_commit" pkg/regex pkg/verify | tar xf - -C vendor --strip-components=1
+git -C "$stage/lang" archive "$blood_commit" pkg/regex pkg/verify pkg/bsqlite | tar xf - -C vendor --strip-components=1
+# Its C interface.
+rm -rf vendor/bsqlite/cabi
 # Their batches name files from the root of the workspace.
 sed -i 's|"pkg/|"vendor/|g' vendor/regex/package.blood vendor/verify/package.blood
 for patch in patches/*.patch; do patch -s --no-backup-if-mismatch -d vendor -p1 <"$patch"; done
