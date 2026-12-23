@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ps_commit=430022e57b26604c9ea329e3c05abd0f8b3e83ba
-blood_commit=2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19, the version PsychoScript pins
+blood_commit=aca318dd3399d2e5fd63f1c4ac201eb34419c615 # v0.0.20
 
 pin="$ps_commit $blood_commit $(cat patches/*.patch | sha256sum)"
 

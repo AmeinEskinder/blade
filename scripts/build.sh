@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds bin/blade. Needs Blood 0.0.19, clang and git. `--static` makes the binary of a release, which
+# Builds bin/blade. Needs Blood 0.0.20, clang and git. `--static` makes the binary of a release, which
 # runs on any Linux, and needs musl-dev too.
 set -euo pipefail
 cd "$(dirname "$0")/.."
