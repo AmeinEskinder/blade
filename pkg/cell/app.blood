@@ -69,6 +69,14 @@ priv fn link_modules(dir: str, main: str) -> str needs { std.sys.Fs } fails { Ap
     out
 }
 
+/// `text` without its types. PsychoScript has no function for only that, but modules that import and
+/// export nothing stay as they are otherwise.
+priv fn strip_runtime(text: str, what: str) -> str fails { AppError } {
+    let lowered = ps.ps_lower_esm_to_cjs(text, true, MAX_SOURCE_BYTES)
+    if !lowered.ok { fail AppError { message: "${what}: ${lowered.error}" } }
+    lowered.code
+}
+
 /// Reads the app in `dir`.
 priv fn load_app(dir: str) -> App needs { std.sys.Fs } fails { AppError } {
     let config = read_config_file(dir)?
@@ -76,8 +84,10 @@ priv fn load_app(dir: str) -> App needs { std.sys.Fs } fails { AppError } {
     if main.is_empty() { main = "worker.js" }
     main = std.path.normalize(main)
     let Config { json, classes } = read_config(config)?
-    let source = "${RUNTIME_JS}return __runtime.start(${link_modules(dir, main)?}, ${std.json.encode<str>(main)}, ${json});\n"
-    let system = "${SYSTEM_JS}return _startSystem(${json});\n"
+    let runtime = strip_runtime(RUNTIME_JS, "the runtime")?
+    let builtin = strip_runtime(SYSTEM_JS, "the built-in objects")?
+    let source = "${runtime}return __runtime.start(${link_modules(dir, main)?}, ${std.json.encode<str>(main)}, ${json});\n"
+    let system = "${builtin}return _startSystem(${json});\n"
     let build = std.enc.hex_32(std.crypto.sha256("${ENGINE_BUILD}\n${source}${system}"))
     App { source, system, classes, build }
 }

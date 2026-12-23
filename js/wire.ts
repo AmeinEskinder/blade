@@ -6,30 +6,50 @@ const _INLINE = 1048576;
 const _PIECE = 65536;
 const _CREDIT = 262144;
 
+/// A frame head from the cell process: `t` names it, the rest depends on `t`.
+interface FrameHead {
+  t: string;
+  [key: string]: unknown;
+}
+
 let _lastId = 0;
-const _send = (head, payload) => { __blade_send(payload ?? null, JSON.stringify(head)); };
+const _send = (head: FrameHead, payload?: Uint8Array | string | null): void => { __blade_send(payload ?? null, JSON.stringify(head)); };
 
 // Requests this VM is waiting for.
-const _calls = new Map();
+interface FrameAnswer {
+  head: FrameHead;
+  payload: string;
+}
+interface FrameCall {
+  resolve: (answer: FrameAnswer) => void;
+  reject: (reason: unknown) => void;
+}
+const _calls = new Map<number, FrameCall>();
 // `send` sends the request under the number it gets.
-const _call = (send) => {
+const _call = (send: (id: number) => void): Promise<FrameAnswer> => {
   const id = ++_lastId;
   send(id);
   return new Promise((resolve, reject) => { _calls.set(id, { resolve, reject }); });
 };
-const _answered = (head, payload) => {
-  const call = _calls.get(head.id);
+const _answered = (head: FrameHead, payload: string): void => {
+  const call = _calls.get(head.id as number);
   if (!call) return;
-  _calls.delete(head.id);
+  _calls.delete(head.id as number);
   if (!head.error) return call.resolve({ head, payload });
-  const error = _makeError(head.error.name, head.error.message);
-  error.remote = true;
+  const error = _makeError((head.error as { name: string }).name, (head.error as { message: string }).message);
+  (error as { remote?: unknown }).remote = true;
   call.reject(error);
 };
 
 // Bodies on their way out, by stream number.
-const _outgoing = new Map();
-const _sendBody = (head, body) => {
+interface OutgoingBody {
+  credit: number;
+  cancelled: boolean;
+  wake: ((value?: unknown) => void) | null;
+  reader: ReadableStreamDefaultReader;
+}
+const _outgoing = new Map<number, OutgoingBody>();
+const _sendBody = (head: FrameHead, body: Uint8Array | string | ReadableStream | null | undefined): void => {
   if (body === null || body === undefined) return _send(head);
   const bytes = typeof body === "string" ? new TextEncoder().encode(body) : body;
   if (bytes instanceof Uint8Array && bytes.length <= _INLINE) return _send({ ...head, body: true }, bytes);
@@ -37,9 +57,9 @@ const _sendBody = (head, body) => {
   _send({ ...head, body: sid });
   _pump(sid, bytes instanceof Uint8Array ? ReadableStream.from([bytes]) : bytes);
 };
-const _pump = async (sid, stream) => {
+const _pump = async (sid: number, stream: ReadableStream): Promise<void> => {
   const reader = stream.getReader();
-  const out = { credit: _CREDIT, cancelled: false, wake: null, reader };
+  const out: OutgoingBody = { credit: _CREDIT, cancelled: false, wake: null, reader };
   _outgoing.set(sid, out);
   try {
     for (;;) {
@@ -66,14 +86,14 @@ const _pump = async (sid, stream) => {
     _outgoing.delete(sid);
   }
 };
-const _credited = ({ sid, bytes }) => {
-  const out = _outgoing.get(sid);
+const _credited = ({ sid, bytes }: FrameHead): void => {
+  const out = _outgoing.get(sid as number);
   if (!out) return;
-  out.credit += bytes;
+  out.credit += bytes as number;
   out.wake?.();
 };
-const _cancelled = ({ sid }) => {
-  const out = _outgoing.get(sid);
+const _cancelled = ({ sid }: FrameHead): void => {
+  const out = _outgoing.get(sid as number);
   if (!out) return;
   out.cancelled = true;
   out.wake?.();
@@ -82,16 +102,22 @@ const _cancelled = ({ sid }) => {
 
 // Bodies on their way in. Credit is returned as the program reads, so an unread body stops its
 // sender instead of filling this VM.
-const _incoming = new Map();
-const _receive = (sid) => {
-  const body = { pieces: [], ended: false, error: null, wake: null };
+interface IncomingBody {
+  pieces: Uint8Array[];
+  ended: boolean;
+  error: string | null;
+  wake: ((value?: unknown) => void) | null;
+}
+const _incoming = new Map<number, IncomingBody>();
+const _receive = (sid: number): ReadableStream => {
+  const body: IncomingBody = { pieces: [], ended: false, error: null, wake: null };
   _incoming.set(sid, body);
   return new ReadableStream({
     async pull(controller) {
       if (body.pieces.length === 0 && !body.ended) await new Promise((resolve) => { body.wake = resolve; });
-      if (body.pieces.length > 0) {
-        const piece = body.pieces.shift();
-        controller.enqueue(piece);
+    if (body.pieces.length > 0) {
+      const piece = body.pieces.shift() as Uint8Array;
+      controller.enqueue(piece);
         if (!body.ended) _send({ t: "credit", sid, bytes: piece.length });
       } else if (body.error !== null) {
         controller.error(new TypeError(body.error));
@@ -104,43 +130,43 @@ const _receive = (sid) => {
     },
   }, { highWaterMark: 0 });
 };
-const _received = ({ sid }, payload) => {
-  const body = _incoming.get(sid);
+const _received = ({ sid }: FrameHead, payload: string): void => {
+  const body = _incoming.get(sid as number);
   if (!body) return;
   body.pieces.push(Uint8Array.fromBase64(payload));
   body.wake?.();
 };
-const _ended = ({ sid, error }) => {
-  const body = _incoming.get(sid);
+const _ended = ({ sid, error }: FrameHead): void => {
+  const body = _incoming.get(sid as number);
   if (!body) return;
-  _incoming.delete(sid);
+  _incoming.delete(sid as number);
   body.ended = true;
-  body.error = error ?? null;
+  body.error = error as string | null ?? null;
   body.wake?.();
 };
 
 // The body a head announces: null, bytes, or a stream.
-const _bodyOf = (head, payload) =>
+const _bodyOf = (head: FrameHead, payload: string): Uint8Array | ReadableStream | null =>
   head.body === true ? Uint8Array.fromBase64(payload) : typeof head.body === "number" ? _receive(head.body) : null;
 
 // Encoded values: text in the payload, or a stream when it is too long for one frame.
 const _MAX_TEXT = 33554432;
-const _sendText = (head, text) => {
+const _sendText = (head: FrameHead, text: string): void => {
   if (text.length <= _INLINE / 4) return _send(head, text);
   const bytes = new TextEncoder().encode(text);
   if (bytes.length > _MAX_TEXT) throw new RangeError("The value is too large: 32 MiB is the most");
   _sendBody(head, bytes);
 };
-const _textOf = async (head, payload) => {
+const _textOf = async (head: FrameHead, payload: string): Promise<string> => {
   if (head.body === undefined) return payload;
   return new TextDecoder().decode(await _collect(_bodyOf(head, payload), _MAX_TEXT));
 };
 
 // Reads a body to its end: null, bytes, or a stream of bytes.
-const _collect = async (body, limit) => {
+const _collect = async (body: Uint8Array | ReadableStream | Iterable<unknown> | null, limit: number): Promise<Uint8Array> => {
   if (body === null) return new Uint8Array(0);
   if (body instanceof Uint8Array) return body;
-  const pieces = [];
+  const pieces: Uint8Array[] = [];
   let length = 0;
   for await (const piece of body) {
     if (!(piece instanceof Uint8Array)) throw new TypeError("A body stream must produce bytes");
@@ -151,5 +177,5 @@ const _collect = async (body, limit) => {
   return pieces.length === 1 ? pieces[0] : _join(pieces);
 };
 
-const _failure = (e) =>
+const _failure = (e: unknown): { name: string; message: string } =>
   e instanceof Error ? { name: String(e.name), message: String(e.message) } : { name: "Error", message: String(e) };
