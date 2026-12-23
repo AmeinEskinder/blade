@@ -100,8 +100,8 @@ after a move); and deploying the app through the bucket.
 - **Front process:** serves HTTP and WebSockets, routes, and kills any other process that is silent for 3 seconds. Runs
   no program code.
 - **Cell processes:** each in a `bwrap` jail with no network, no capabilities, 2 GB of address space, no files but the
-  app and its share of the data, and a short list of system calls, any other of which ends it. A cell holds one VM for the worker and
-  one per object, and owns its share of the objects.
+  app and the data of its own objects, and a short list of system calls, any other of which ends it. A cell holds one VM
+  for the worker and one per object, and owns its share of the objects.
 - **Egress process:** outbound `fetch`, only if a host is allowed. It can't see the app or its data.
 - **Fleet process:** only with a bucket. It has the credentials, and sees neither the app nor any program.
 - **Storage:** one SQLite file per object. What an event writes until its next `await` is one transaction, committed

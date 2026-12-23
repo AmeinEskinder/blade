@@ -179,9 +179,12 @@ for d in "$work/data"/part-*; do
     rmdir "$d"
 done
 check "nothing of the new layout is left" "$(find "$work/data" -maxdepth 1 -name 'part-*' | wc -l | tr -d ' ')" 0
+# What a run with a bucket leaves is no class.
+mkdir "$work/data/replicas"; touch "$work/data/replicas/node"
 start examples/counter
 sleep 2
 check "storage and a due alarm survive the move" "$(get stats)" '{"stored":1,"inMemory":0,"alarms":1}'
+check "what is no object stays" "$(ls "$work/data/replicas")" node
 check "the move happened" "$(find "$work/data" -maxdepth 1 -name 'alarms-*.sqlite' | wc -l | tr -d ' ')" 0
 
 echo "# several nodes on one bucket"

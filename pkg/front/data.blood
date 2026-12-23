@@ -41,34 +41,34 @@ priv fn move_one(from: str, to: str) needs { std.sys.Fs } fails { StartError } {
     try { std.sys.Fs.rename(from, to)? } catch { _ => fail StartError { message: "Cannot move ${from} to ${to}" } }
 }
 
-/// Moves every class directory of 0.1.0-beta.1 into the partition directories, and removes the
-/// emptied ones. Anything else (`lock`, the new directories, the alarm files) is left alone.
+/// Moves the objects of 0.1.0-beta.1. What is not an object's file stays where it is: the copies of
+/// a run with a bucket and a bundled program are here too.
 priv fn move_classes(data: str) needs { std.sys.Fs } fails { StartError } {
-    let entries = try { std.sys.Fs.list(data)? } catch { _ => fail StartError { message: "Cannot list the data directory ${data}" } }
-    for entry in entries {
-        if entry.name == "lock" || entry.name.starts_with("part-") || entry.name.starts_with("alarms-") { continue }
-        move_class(data, entry.name)?
+    for cls in names_in(data)? {
+        if cls.starts_with("part-") || !is_dir("${data}/${cls}") { continue }
+        // The logs first, as in `move_trio`.
+        for pass in 0..2 {
+            for name in names_in("${data}/${cls}")? {
+                let is_log = name.ends_with("-wal") || name.ends_with("-shm")
+                let id = name.split(".")[0].clone()
+                if (pass == 0) == is_log && wire.valid_object_id(id) { move_object_file(data, cls, id, name)? }
+            }
+        }
+        if names_in("${data}/${cls}")?.is_empty() { let _ = try std.sys.Fs.remove_tree("${data}/${cls}") }
     }
 }
 
-/// Moves one class directory's files to where their ids' partitions say, and removes it once it
-/// is empty. A file is not an object file unless it starts with a valid object id.
-priv fn move_class(data: str, cls: str) needs { std.sys.Fs } fails { StartError } {
-    let dir = "${data}/${cls}"
-    let found = try { std.sys.Fs.stat(dir)? } catch { _ => fail StartError { message: "Cannot use ${dir}" } }
-    if found.kind != std.sys.FileKind.Dir { return }
-    // The logs first, as in `move_trio`.
-    for pass in 0..2 {
-        let entries = try { std.sys.Fs.list(dir)? } catch { _ => fail StartError { message: "Cannot list ${dir}" } }
-        for entry in entries {
-            let log = entry.name.ends_with("-wal") || entry.name.ends_with("-shm")
-            if (pass == 0) != log { continue }
-            let id = entry.name.split(".")[0]
-            if !wire.valid_object_id(id) { fail StartError { message: "Cannot move ${dir}/${entry.name}: not an object file" } }
-            let at = "${wire.part_dir(data, wire.partition_of(id))}/${cls}"
-            try { std.sys.Fs.make_dir_all(at)? } catch { _ => fail StartError { message: "Cannot make ${at}" } }
-            move_one("${dir}/${entry.name}", "${at}/${entry.name}")?
-        }
-    }
-    let _ = try std.sys.Fs.remove_tree(dir)
+priv fn move_object_file(data: str, cls: str, id: str, name: str) needs { std.sys.Fs } fails { StartError } {
+    let to = "${wire.part_dir(data, wire.partition_of(id))}/${cls}"
+    try { std.sys.Fs.make_dir_all(to)? } catch { _ => fail StartError { message: "Cannot make ${to}" } }
+    move_one("${data}/${cls}/${name}", "${to}/${name}")?
+}
+
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { StartError } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => fail StartError { message: "Cannot list ${dir}" } }
+    [entry.name.clone() for entry in entries]
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) { .Ok(found) => found.kind == std.sys.FileKind.Dir, .Err(_) => false }
 }
