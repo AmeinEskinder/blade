@@ -268,4 +268,4 @@ flowchart TD
 | `pkg/egress` | `egress.blood` the link and the threads, `fetch.blood` one request, `hosts.blood` which hosts and addresses are allowed |
 | `js/` | The runtime every VM starts with, and in `js/system/` the built-in objects. `scripts/js.sh` embeds both in `pkg/cell` |
 | `vendor/` | PsychoScript and what it needs. Not in the repository: `scripts/deps.sh` fetches the pinned sources and applies `patches/`, where each patch says why it is needed |
-| `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves, `fleet.py` runs several nodes on `fleet/s3.py`, an S3 server in memory |
+| `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves, `fleet.py` runs several nodes on `fleet/s3.py`, an S3 server in memory, and `workerd/` runs every fixture and probe on workerd and on BLADE and diffs the transcripts, with `passing.txt` as the ratchet of cases that agree |

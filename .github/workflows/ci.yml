@@ -50,6 +50,14 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$ARCHIVE" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >>"$GITHUB_PATH"
       - run: ./scripts/build.sh --static
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        if: matrix.arch == 'amd64'
+        with:
+          node-version: 24
+      - if: matrix.arch == 'amd64'
+        run: |
+          npm --prefix tests/workerd ci --ignore-scripts
+          node tests/workerd/run.mjs
       - run: ./tests/e2e.sh
       - run: ./scripts/package.sh
       - run: ./tests/install.sh

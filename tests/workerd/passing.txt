@@ -1,0 +1,90 @@
+AbortSignal.timeout, any
+Array new methods
+Date time zones
+ECDSA, Ed25519, HMAC, HKDF
+EventTarget, CustomEvent
+FormData multipart
+Function constructor refused
+Headers getSetCookie
+IdentityTransformStream, FixedLength
+Iterator helpers
+Object.groupBy, structuredClone
+Promise.withResolvers, try
+Reflect
+Request props
+Response.json, redirect, clone
+Set methods
+TransformStream
+Uint8Array.toBase64
+WeakMap/WeakSet
+async generators
+atob, btoa
+blob-from-parts
+blob-part-shadow
+body-buffers
+body-formdata-urlencoded
+chunk-shadow-response
+chunk-shadow-response-dataview
+chunk-shadow-response-tight
+clone-both
+do-offpeak-hint-allowed
+error-in-stream
+eval is refused
+extends Error cause
+fetch-cf-option
+fetch-echo
+fetch-not-found
+fetch-request-redirect-manual-override
+fetch-self
+fixed-length
+generators
+getters and setters
+headers-basics
+headers-forbidden-request-names
+headers-set-cookie
+identity-transform
+incoming-bodyless
+incoming-get-bodyless
+issue-blob-body-content-type
+kv-list
+kv-view-shadow
+label, comma, exponent, nullish
+pipe-backward-cancel-idle
+pipe-backward-dest-error
+pipe-backward-prevent-cancel
+pipe-close-error-no-cancel
+pipe-through-chain
+pipe-to-abort
+pipe-to-error
+queueMicrotask, scheduler.wait
+randomUUID
+raw-bytes-response
+raw-json-response
+raw-mixed-headers
+raw-string-response
+readable-basics
+regex named groups, lookbehind
+request-bodyless-post
+request-bytes-body
+request-formdata-body
+request-header-array-record
+request-signal-abort
+response-error-immutable
+sparse/holes, defineProperty
+sse
+tee, from
+tee-a-then-b
+tee-basic
+tee-cancel-branch
+tee-of-tee
+text-decoder-stream
+text-encoder-stream
+thenable await
+toLocaleString
+transform-close-after-cancel
+transform-error
+transform-order
+url-canparse
+url-relative
+writable-backpressure
+writable-order
