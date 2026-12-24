@@ -454,3 +454,21 @@ test "fuel charges bulk ops, grow, locals, and args atomically" {
         assert_msg(r.go(m, mut s, mut fuel) is .OutOfFuel, "func ${fi} second go should stop immediately")
     }
 }
+
+test "a jump back costs as much as the code that it repeats" {
+    let steps: u64 = 5_000
+    let body: Vec<u8> = [0, 0x03, 0x40]
+    for _ in 0..steps { body.append_move([0x23, 0, 0x41, 1, 0x6a, 0x24, 0]) } // global 0 += 1
+    body.append_move([0x0c, 0, 0x0b, 0x0b])
+    let code: Vec<u8> = [1]
+    push_leb_u32(mut code, body.len().to_u32())
+    code.append_move(body)
+    let m = parse(make_module([
+        (1u8, [1, 0x60, 0, 0]), (3u8, [1, 0]), (6u8, [1, 0x7f, 1, 0x41, 0, 0x0b]), (10u8, code),
+    ]).view_of()) catch { Invalid { why } => { assert_msg(false, why); return } }
+    let s = instantiate(m, 0, [], [], [], .None, DEFAULT_MAX_MEM_PAGES, DEFAULT_MAX_TABLE_ELEMS) catch { InitError { why } => { assert_msg(false, why); return } }
+    let run = Run.start(m, 0, []) catch { CallError { why } => { assert_msg(false, why); return } }
+    let fuel: u64 = 1_000
+    assert_msg(run.go(m, mut s, mut fuel) is .OutOfFuel, "out of fuel")
+    assert_msg(s.globals[0] > 0 && s.globals[0] < 200 * steps, "ran ${s.globals[0]} steps")
+}

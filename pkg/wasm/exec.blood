@@ -247,6 +247,11 @@ priv fn charge_fuel(mut fuel: u64, cost: u64) -> bool {
     true
 }
 
+/// What a jump back costs: the code between may all have run since the last one. Calls pay for that of their function.
+@inline
+@overflow(wrap)
+priv fn jump_cost(pc: u64, target: u64) -> u64 { 1 + (pc - target) / 256 }
+
 /// Runs instructions until completion, trap, external call, or fuel exhaustion.
 /// Fuel is charged on calls, backward branches, and size-proportional operations.
 pub fn Run.go(mut run: Run, m: Module, mut state: State, mut fuel: u64) -> Outcome {
@@ -310,13 +315,12 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
             OP_BR_KEEP0 => {
                 let target = ins.imm
                 if target <= pc {
-                    if fuel == 0 {
+                    if !charge_fuel(mut fuel, jump_cost(pc, target)) {
                         run.sp = sp
                         run.bp = bp
                         run.pc = pc
                         return .Done(.OutOfFuel)
                     }
-                    fuel -= 1
                 }
                 sp -= ins.aux.to_u64()
                 pc = target
@@ -324,13 +328,12 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
             OP_BR_KEEP1 => {
                 let target = ins.imm
                 if target <= pc {
-                    if fuel == 0 {
+                    if !charge_fuel(mut fuel, jump_cost(pc, target)) {
                         run.sp = sp
                         run.bp = bp
                         run.pc = pc
                         return .Done(.OutOfFuel)
                     }
-                    fuel -= 1
                 }
                 let v = st[sp - 1]
                 sp -= ins.aux.to_u64()
@@ -341,13 +344,12 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 let bt = br_targets[ins.imm]
                 let target = bt.pc.to_u64()
                 if target <= pc {
-                    if fuel == 0 {
+                    if !charge_fuel(mut fuel, jump_cost(pc, target)) {
                         run.sp = sp
                         run.bp = bp
                         run.pc = pc
                         return .Done(.OutOfFuel)
                     }
-                    fuel -= 1
                 }
                 let keep = bt.keep.to_u64()
                 let drop = bt.drop.to_u64()
@@ -369,13 +371,12 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 if cond.to_u32() != 0 {
                     let target = ins.imm
                     if target <= pc {
-                        if fuel == 0 {
+                        if !charge_fuel(mut fuel, jump_cost(pc, target)) {
                             run.sp = sp
                             run.bp = bp
                             run.pc = pc
                             return .Done(.OutOfFuel)
                         }
-                        fuel -= 1
                     }
                     sp = sp - 1 - ins.aux.to_u64()
                     pc = target
@@ -389,13 +390,12 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 if cond.to_u32() != 0 {
                     let target = ins.imm
                     if target <= pc {
-                        if fuel == 0 {
+                        if !charge_fuel(mut fuel, jump_cost(pc, target)) {
                             run.sp = sp
                             run.bp = bp
                             run.pc = pc
                             return .Done(.OutOfFuel)
                         }
-                        fuel -= 1
                     }
                     sp -= 1
                     let v = st[sp - 1]
@@ -413,13 +413,12 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     let bt = br_targets[ins.imm]
                     let target = bt.pc.to_u64()
                     if target <= pc {
-                        if fuel == 0 {
+                        if !charge_fuel(mut fuel, jump_cost(pc, target)) {
                             run.sp = sp
                             run.bp = bp
                             run.pc = pc
                             return .Done(.OutOfFuel)
                         }
-                        fuel -= 1
                     }
                     sp -= 1
                     let keep = bt.keep.to_u64()
@@ -445,13 +444,12 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 let bt = br_targets[ins.imm + sel]
                 let target = bt.pc.to_u64()
                 if target <= pc {
-                    if fuel == 0 {
+                    if !charge_fuel(mut fuel, jump_cost(pc, target)) {
                         run.sp = sp
                         run.bp = bp
                         run.pc = pc
                         return .Done(.OutOfFuel)
                     }
-                    fuel -= 1
                 }
                 sp -= 1
                 let keep = bt.keep.to_u64()
@@ -540,7 +538,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     run.sp = sp; run.bp = bp; run.pc = pc
                     return .Grow(needed)
                 }
-                if !charge_fuel(mut fuel, 1 + np / 8) {
+                if !charge_fuel(mut fuel, 1 + np / 8 + fc.code_len.to_u64() / 256) {
                     run.sp = sp
                     run.bp = bp
                     run.pc = pc
@@ -646,7 +644,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     run.sp = sp; run.bp = bp; run.pc = pc
                     return .Grow(needed)
                 }
-                if !charge_fuel(mut fuel, 1 + np / 8) {
+                if !charge_fuel(mut fuel, 1 + np / 8 + fc.code_len.to_u64() / 256) {
                     run.sp = sp
                     run.bp = bp
                     run.pc = pc
@@ -702,7 +700,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     run.sp = sp; run.bp = bp; run.pc = pc
                     return .Grow(needed)
                 }
-                if !charge_fuel(mut fuel, 1 + p / 8 + np / 8) {
+                if !charge_fuel(mut fuel, 1 + p / 8 + np / 8 + fc.code_len.to_u64() / 256) {
                     run.sp = sp
                     run.bp = bp
                     run.pc = pc
@@ -801,7 +799,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     run.sp = sp; run.bp = bp; run.pc = pc
                     return .Grow(needed)
                 }
-                if !charge_fuel(mut fuel, 1 + p / 8 + np / 8) {
+                if !charge_fuel(mut fuel, 1 + p / 8 + np / 8 + fc.code_len.to_u64() / 256) {
                     run.sp = sp
                     run.bp = bp
                     run.pc = pc
@@ -1518,77 +1516,77 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
             OP_I32_EQ_BR_IF_KEEP0 => {
                 if st[sp - 2].to_u32() == st[sp - 1].to_u32() {
                     let target = ins.imm
-                    if target <= pc { if fuel == 0 { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) }; fuel -= 1 }
+                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
                     sp = sp - 2 - ins.aux.to_u64(); pc = target
                 } else { sp -= 2; pc += 1 }
             },
             OP_I32_NE_BR_IF_KEEP0 => {
                 if st[sp - 2].to_u32() != st[sp - 1].to_u32() {
                     let target = ins.imm
-                    if target <= pc { if fuel == 0 { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) }; fuel -= 1 }
+                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
                     sp = sp - 2 - ins.aux.to_u64(); pc = target
                 } else { sp -= 2; pc += 1 }
             },
             OP_I32_LT_S_BR_IF_KEEP0 => {
                 if st[sp - 2].to_u32().to_i32() < st[sp - 1].to_u32().to_i32() {
                     let target = ins.imm
-                    if target <= pc { if fuel == 0 { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) }; fuel -= 1 }
+                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
                     sp = sp - 2 - ins.aux.to_u64(); pc = target
                 } else { sp -= 2; pc += 1 }
             },
             OP_I32_LE_S_BR_IF_KEEP0 => {
                 if st[sp - 2].to_u32().to_i32() <= st[sp - 1].to_u32().to_i32() {
                     let target = ins.imm
-                    if target <= pc { if fuel == 0 { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) }; fuel -= 1 }
+                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
                     sp = sp - 2 - ins.aux.to_u64(); pc = target
                 } else { sp -= 2; pc += 1 }
             },
             OP_I32_GT_S_BR_IF_KEEP0 => {
                 if st[sp - 2].to_u32().to_i32() > st[sp - 1].to_u32().to_i32() {
                     let target = ins.imm
-                    if target <= pc { if fuel == 0 { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) }; fuel -= 1 }
+                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
                     sp = sp - 2 - ins.aux.to_u64(); pc = target
                 } else { sp -= 2; pc += 1 }
             },
             OP_I32_GE_S_BR_IF_KEEP0 => {
                 if st[sp - 2].to_u32().to_i32() >= st[sp - 1].to_u32().to_i32() {
                     let target = ins.imm
-                    if target <= pc { if fuel == 0 { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) }; fuel -= 1 }
+                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
                     sp = sp - 2 - ins.aux.to_u64(); pc = target
                 } else { sp -= 2; pc += 1 }
             },
             OP_I32_LT_U_BR_IF_KEEP0 => {
                 if st[sp - 2].to_u32() < st[sp - 1].to_u32() {
                     let target = ins.imm
-                    if target <= pc { if fuel == 0 { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) }; fuel -= 1 }
+                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
                     sp = sp - 2 - ins.aux.to_u64(); pc = target
                 } else { sp -= 2; pc += 1 }
             },
             OP_I32_GT_U_BR_IF_KEEP0 => {
                 if st[sp - 2].to_u32() > st[sp - 1].to_u32() {
                     let target = ins.imm
-                    if target <= pc { if fuel == 0 { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) }; fuel -= 1 }
+                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
                     sp = sp - 2 - ins.aux.to_u64(); pc = target
                 } else { sp -= 2; pc += 1 }
             },
             OP_I32_LE_U_BR_IF_KEEP0 => {
                 if st[sp - 2].to_u32() <= st[sp - 1].to_u32() {
                     let target = ins.imm
-                    if target <= pc { if fuel == 0 { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) }; fuel -= 1 }
+                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
                     sp = sp - 2 - ins.aux.to_u64(); pc = target
                 } else { sp -= 2; pc += 1 }
             },
             OP_I32_GE_U_BR_IF_KEEP0 => {
                 if st[sp - 2].to_u32() >= st[sp - 1].to_u32() {
                     let target = ins.imm
-                    if target <= pc { if fuel == 0 { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) }; fuel -= 1 }
+                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
                     sp = sp - 2 - ins.aux.to_u64(); pc = target
                 } else { sp -= 2; pc += 1 }
             },
             OP_I32_EQZ_BR_IF_KEEP0 => {
                 if st[sp - 1].to_u32() == 0 {
                     let target = ins.imm
-                    if target <= pc { if fuel == 0 { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) }; fuel -= 1 }
+                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
                     sp = sp - 1 - ins.aux.to_u64(); pc = target
                 } else { sp -= 1; pc += 1 }
             },
