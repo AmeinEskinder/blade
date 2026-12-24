@@ -71,6 +71,11 @@ const hostile = {
     }
     return "ok";
   },
+  "an exported function keeps its instance": () => {
+    const { fill } = new WebAssembly.Instance(hostileMod, { env: { first: () => 1, second: () => null } }).exports;
+    const kept = churn();
+    return eq(fill(), 7) && ok(kept.length > 0);
+  },
   "a table that grows counts as memory": () => {
     const env = { first: () => 1, second: () => null };
     const kept = [];

@@ -163,7 +163,7 @@ fresh tests/apps/wasm
 check_app "wasm keeps" ""
 stop; start tests/apps/wasm
 check_app "wasm kept" after-hibernate
-for i in 0 1 2 3 4 5; do check_app wasm "hostile/$i"; done
+for i in 0 1 2 3 4 5 6; do check_app wasm "hostile/$i"; done
 for loop in spin spin-js spin-table; do
     check "wasm: an endless loop of calls ends: $loop" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "localhost:$port/$loop")" 500
 done

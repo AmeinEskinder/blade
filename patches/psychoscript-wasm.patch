@@ -9,6 +9,7 @@
 - Snapshots write long runs of zeros as a number, and loading a bad one leaves the program as it was.
 - What a view of a detached buffer says of its length is 0, which `wasm-bindgen` needs.
 
+diff -r a/psychoscript/package.blood b/psychoscript/package.blood
 --- a/psychoscript/package.blood
 +++ b/psychoscript/package.blood
 @@ -7,7 +7,7 @@
@@ -21,6 +22,7 @@
      test_caps: [.Clock]
  }
 \ No newline at end of file
+diff -r a/psychoscript/src/builtin/typed.blood b/psychoscript/src/builtin/typed.blood
 --- a/psychoscript/src/builtin/typed.blood
 +++ b/psychoscript/src/builtin/typed.blood
 @@ -1403,9 +1403,18 @@
@@ -64,6 +66,7 @@
              return val_num(view.byte_offset.to_f64())
          }
      }
+diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.blood
 --- a/psychoscript/src/builtin/wasm.blood
 +++ b/psychoscript/src/builtin/wasm.blood
 @@ -0,0 +1,1398 @@
@@ -1465,6 +1468,7 @@
 +    if native_id == BI_WASM_INSTANTIATE { return bi_wasm_instantiate(mut vm, args) }
 +    SLOT_UNDEF
 +}
+diff -r a/psychoscript/src/runtime.blood b/psychoscript/src/runtime.blood
 --- a/psychoscript/src/runtime.blood
 +++ b/psychoscript/src/runtime.blood
 @@ -38,6 +38,7 @@
@@ -1603,6 +1607,7 @@
      copy
  }
  
+diff -r a/psychoscript/src/snapshot/decode.blood b/psychoscript/src/snapshot/decode.blood
 --- a/psychoscript/src/snapshot/decode.blood
 +++ b/psychoscript/src/snapshot/decode.blood
 @@ -373,6 +373,9 @@
@@ -1909,9 +1914,9 @@
 +    if kind == KIND_WASM_TABLE { return p < vm.heap.wasm_tables.len() && vm.heap.wasm_tables[p].elem <= 1u8 }
 +    if kind == KIND_WASM_GLOBAL { return p < vm.heap.wasm_globals.len() && vm.heap.wasm_globals[p].val_type <= 5u8 }
 +    if kind == KIND_WASM_INSTANCE { return p < vm.heap.wasm_instances.len() }
-+    true
-+}
-+
+     true
+ }
+ 
 +priv fn snap_place_wasm_module(mut heap: Heap, idx: u64, cap: u64, val: WasmModuleObj) -> bool {
 +    if idx > cap { return false }
 +    while heap.wasm_modules.len() <= idx { heap.wasm_modules.push(WasmModuleObj { mod_idx: 0u32 }) }
@@ -1968,9 +1973,9 @@
 +        })
 +    }
 +    heap.wasm_instances[idx] = move val
-     true
- }
- 
++    true
++}
++
 +priv fn snap_wasm_valtype_code(vt: wasm.ValType) -> u8 {
 +    match vt {
 +        .I32 => 0u8,
@@ -2146,6 +2151,7 @@
      if !snap_slot_ok(vm, vm.program_result) {
          return .Some(snap_bad_slot())
      }
+diff -r a/psychoscript/src/snapshot/encode.blood b/psychoscript/src/snapshot/encode.blood
 --- a/psychoscript/src/snapshot/encode.blood
 +++ b/psychoscript/src/snapshot/encode.blood
 @@ -66,6 +66,89 @@
@@ -2368,6 +2374,7 @@
  }
  
  priv fn snap_w_omap(mut b: std.bytes.Bytes, vm: Vm, at: u64) {
+diff -r a/psychoscript/src/snapshot.blood b/psychoscript/src/snapshot.blood
 --- a/psychoscript/src/snapshot.blood
 +++ b/psychoscript/src/snapshot.blood
 @@ -102,6 +102,25 @@
@@ -2396,9 +2403,21 @@
  // -- checksums and little-endian header reads ---------------------------------------------
  
  /// One FNV-1a step over byte `x`.
+diff -r a/psychoscript/src/vm/gc.blood b/psychoscript/src/vm/gc.blood
 --- a/psychoscript/src/vm/gc.blood
 +++ b/psychoscript/src/vm/gc.blood
-@@ -823,6 +823,93 @@
+@@ -766,6 +766,10 @@
+             if heap.natives[p].native_id == PROM_NATIVE_RESOLVER {
+                 gc_mark_obj(mut gc, mut grey, ((heap.natives[p].data >> 1i64) & 0xffff_ffffi64).to_u32())
+             }
++            // A function that an instance exports is often all that a program keeps of it.
++            if heap.natives[p].native_id == BI_WASM_CALL_EXPORT {
++                gc_mark_obj(mut gc, mut grey, ((heap.natives[p].data >> 32i64) & 0x3fff_ffffi64).to_u32())
++            }
+         }
+         return
+     }
+@@ -823,6 +827,93 @@
      }
      // `KIND_WEAKREF` has no branch: its target must not be marked, or the reference would keep
      // it, and everything else about it (prototype, properties) is traced by `gc_trace_obj`.
@@ -2492,7 +2511,7 @@
  }
  
  /// Keeps the async generator a reaction resumes alive: nothing else may refer to it while it waits.
-@@ -1139,6 +1226,27 @@
+@@ -1139,6 +1230,27 @@
      }
      // `KIND_WEAKREF` has no branch: its payload is a raw object id, not a side-arena index, so
      // there is nothing to hand back.
@@ -2520,7 +2539,7 @@
  }
  
  /// Recycle unmarked strings. Base atoms and interned atoms stay alive forever: `str_intern` can hand
-@@ -1251,6 +1359,25 @@
+@@ -1251,6 +1363,25 @@
          return 0u64
      }
      if kind == KIND_HOST_ITEMS { return HEAP_ELEMENT_BYTES }
@@ -2546,6 +2565,7 @@
      0u64
  }
  
+diff -r a/psychoscript/src/vm/heap.blood b/psychoscript/src/vm/heap.blood
 --- a/psychoscript/src/vm/heap.blood
 +++ b/psychoscript/src/vm/heap.blood
 @@ -41,6 +41,11 @@
@@ -2679,6 +2699,7 @@
          _ => 0u64
      }
  }
+diff -r a/psychoscript/src/vm/ops.blood b/psychoscript/src/vm/ops.blood
 --- a/psychoscript/src/vm/ops.blood
 +++ b/psychoscript/src/vm/ops.blood
 @@ -530,10 +530,17 @@
@@ -2713,6 +2734,7 @@
              }
              return ops_get_prop(mut vm, target, key, is_sym)
          }
+diff -r a/psychoscript/src/vm.blood b/psychoscript/src/vm.blood
 --- a/psychoscript/src/vm.blood
 +++ b/psychoscript/src/vm.blood
 @@ -251,6 +251,13 @@
