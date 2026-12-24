@@ -1,0 +1,1523 @@
+Wire ECMAScript Unicode property escapes under `u` and `v` flags (including `v`-mode `--`/`&&`/nested
+classes and `i`-flag folding, rejecting unbraced `\pL`, unclosed `\p{...}`, and unknown names, and
+stripping surrogates from `VSet` ranges). In `v`-mode compilation, cache decoded/folded/negated
+property sets across one pattern, deduplicate repeated cached properties in unions, short-circuit
+empty and self-referential `--`/`&&` chains, normalize and merge sorted disjoint ranges in linear/
+O(n log n) time, and enforce a per-pattern work and range budget.
+
+Implement `String.prototype.normalize` (`NFC`, `NFD`, `NFKC`, `NFKD`) with compact Unicode 17.0.0
+tables and bounded length/heap charging, and add full SpecialCasing mappings (102 multi-scalar
+uppercase rules in a single compact table, `U+0130` lowercase, and `Final_Sigma` computed by
+scanning from `U+03A3` with no per-character state in the lowercase loop). All `BI_NORM_*` and
+`BI_CASE_UPPER_MULTI` tables and indexes are generated verbatim by `scripts/unicode/tables.mjs`
+from Node 24.23.0 (Unicode 17.0.0, ICU 78.3).
+--- a/psychoscript/src/builtin/regexp.blood
++++ b/psychoscript/src/builtin/regexp.blood
+@@ -344,7 +344,10 @@
+         out.push_byte(c)
+         if at + 2u64 < pat.len() && pat.byte(at + 2u64) == 123u8 {
+             let close: i64 = bi_web_find_byte(pat, 125u8, at + 3u64)
+-            if close < 0i64 { return pat.len() }
++            if close < 0i64 {
++                out.push_byte(123u8)
++                return pat.len()
++            }
+             out.push(pat[(at + 2u64)..(close.to_u64() + 1u64)].clone())
+             return close.to_u64() + 1u64
+         }
+@@ -799,6 +802,8 @@
+     let out: str = std.text.with_capacity(pat.len() + 32u64)
+     let in_class: bool = false
+     let i: u64 = 0u64
++    let v_cache: Vec<VPropEntry> = Vec.new<VPropEntry>()
++    let v_work: u64 = 0u64
+     while i < pat.len() {
+         let b: u8 = pat.byte(i)
+         if b == 92u8 {
+@@ -827,8 +832,13 @@
+                 depth: 0u64
+                 seen_sub: false
+                 seen_and: false
++                prop_cache: move v_cache
++                work: v_work
+             }
+-            if !bi_re_v_class(mut st, pat, flags, mut out) {
++            let ok: bool = bi_re_v_class(mut st, pat, flags, mut out)
++            v_work = st.work
++            v_cache = move st.prop_cache
++            if !ok {
+                 err = st.err
+                 return ""
+             }
+@@ -1024,6 +1034,8 @@
+         dot_all: (flags & BI_RE_FLAG_S) != 0u8,
+         crlf: false,
+         need_captures: need_captures,
++        ecma_unicode: (flags & (BI_RE_FLAG_U | BI_RE_FLAG_V)) != 0u8,
++        ecma_sets: (flags & BI_RE_FLAG_V) != 0u8,
+     }
+     let built_opt: Option<regex.PcreMatcher> = try {
+         .Some(regex.compile_pcre_with(translated, opts)?)
+@@ -1091,6 +1103,8 @@
+         dot_all: (flags & BI_RE_FLAG_S) != 0u8,
+         crlf: false,
+         need_captures: true,
++        ecma_unicode: (flags & (BI_RE_FLAG_U | BI_RE_FLAG_V)) != 0u8,
++        ecma_sets: (flags & BI_RE_FLAG_V) != 0u8,
+     }
+     try {
+         let _ = regex.compile_pcre_with(translated, opts)?
+@@ -1783,6 +1797,7 @@
+ priv const V_LONE: u8 = 11u8
+ priv const V_UNSUP: u8 = 12u8
+ priv const V_DEEP: u8 = 13u8
++priv const V_WORK: u8 = 14u8
+ 
+ /// The V8 wording of a v-mode class failure.
+ priv fn bi_re_v_reason(code: u8) -> str {
+@@ -1797,6 +1812,7 @@
+     if code == V_DEC { return "Invalid decimal escape" }
+     if code == V_LONE { return "Lone quantifier brackets" }
+     if code == V_DEEP { return "too much nesting in character class" }
++    if code == V_WORK { return "pattern exceeds the character class work budget" }
+     if code == V_UNSUP { return "character class set operations on this escape are not supported" }
+     "Invalid escape"
+ }
+@@ -1807,9 +1823,15 @@
+     hi: u64
+ }
+ 
++/// Cached resolved ECMAScript property escape for one pattern compilation.
++priv struct VPropEntry {
++    name: str
++    neg: bool
++    ranges: Vec<VRange>
++}
++
+ /// A compiled class operand: explicit ranges, multi-character strings, and raw PCRE snippets for
+-/// escapes the engine passes through (`\p{...}`, `\s`). Snippets union freely but no set
+-/// operation may touch them.
++/// escapes the engine passes through (`\s`). Snippets union freely but no set operation may touch them.
+ priv struct VSet {
+     ranges: Vec<VRange>
+     strings: Vec<str>
+@@ -1818,7 +1840,8 @@
+ }
+ 
+ /// The running parse: the failure, the byte index, the negation depth (for the strings rule), the
+-/// nesting depth (against hostile input), and the operator kinds seen at the current level.
++/// nesting depth (against hostile input), operator kinds at the current level, per-compilation
++/// property cache, and cumulative work counter.
+ priv struct VParse {
+     err: u8
+     pos: u64
+@@ -1826,6 +1849,98 @@
+     depth: u64
+     seen_sub: bool
+     seen_and: bool
++    prop_cache: Vec<VPropEntry>
++    work: u64
++}
++
++/// Maximum cached distinct `(name, neg)` property escapes per pattern compilation.
++priv const V_CACHE_CAP: u64 = 64u64
++
++/// Maximum cumulative merge/operand work units permitted while compiling `v`-mode classes.
++priv const V_MAX_WORK: u64 = 8_000_000u64
++
++/// Maximum disjoint ranges permitted in any intermediate `VSet`.
++priv const V_MAX_RANGES: u64 = 65_536u64
++
++/// Charge `cost` work units to `st`; returns `false` after setting `st.err = V_WORK` when exceeded.
++priv fn bi_re_v_charge(mut st: VParse, cost: u64) -> bool {
++    if st.work > V_MAX_WORK || V_MAX_WORK - st.work < cost {
++        st.err = V_WORK
++        return false
++    }
++    st.work = st.work + cost
++    true
++}
++
++/// Clones a `Vec<VRange>`.
++priv fn bi_re_v_clone_ranges(src: Vec<VRange>) -> Vec<VRange> {
++    let n: u64 = src.len()
++    let out: Vec<VRange> = Vec.with_capacity<VRange>(n)
++    let i: u64 = 0u64
++    while i < n {
++        let r: VRange = src[i]
++        out.push(VRange { lo: r.lo, hi: r.hi })
++        i += 1u64
++    }
++    out
++}
++
++/// Resolves `\p{name}` / `\P{name}` with per-compilation caching (up to `V_CACHE_CAP` entries).
++/// Returns `(cache_idx, VSet)` where `cache_idx >= 0` identifies the cached slot for deduplication.
++priv fn bi_re_v_prop_lookup(mut st: VParse, name: str, neg: bool, flags: u8) -> (i64, VSet) {
++    let i: u64 = 0u64
++    while i < st.prop_cache.len() {
++        let e: VPropEntry = st.prop_cache[i]
++        if e.neg == neg && e.name == name {
++            if !bi_re_v_charge(mut st, 1u64) { return (-1i64, bi_re_v_empty_set()) }
++            return (i.to_i64(), VSet {
++                ranges: bi_re_v_clone_ranges(e.ranges),
++                strings: Vec.new<str>(),
++                snippets: Vec.new<str>(),
++                refused: false,
++            })
++        }
++        i += 1u64
++    }
++    let found_opt: Option<buf<regex.Chars>> = regex.ucd.ecma_property_ranges(name)
++    let found: buf<regex.Chars> = match found_opt {
++        .Some(rs) => rs,
++        .None => {
++            st.err = V_PROP
++            return (-1i64, bi_re_v_empty_set())
++        },
++    }
++    let final_rs: buf<regex.Chars> = if (flags & BI_RE_FLAG_I) != 0u8 {
++        regex.ecma_fold_ranges(found.slice(0u64, found.len()))
++    } else {
++        found
++    }
++    if !bi_re_v_charge(mut st, final_rs.len() + 64u64) {
++        return (-1i64, bi_re_v_empty_set())
++    }
++    let set: VSet = bi_re_v_empty_set()
++    let ri: u64 = 0u64
++    while ri < final_rs.len() {
++        let r: regex.Chars = final_rs.get(ri)
++        if r.hi > r.lo {
++            bi_re_v_push_scalar_range(mut set.ranges, r.lo, r.hi - 1u64)
++        }
++        ri = ri + 1u64
++    }
++    set.ranges = bi_re_v_norm(move set.ranges)
++    if neg {
++        set = bi_re_v_complement(move set)
++    }
++    let cid: i64 = -1i64
++    if st.prop_cache.len() < V_CACHE_CAP {
++        cid = st.prop_cache.len().to_i64()
++        st.prop_cache.push(VPropEntry {
++            name: name.clone(),
++            neg: neg,
++            ranges: bi_re_v_clone_ranges(set.ranges),
++        })
++    }
++    (cid, set)
+ }
+ 
+ /// What the last union item was, for the `-` that may follow it.
+@@ -2136,45 +2251,46 @@
+ }
+ 
+ /// One `\` escape inside a class with st.pos naming the `\`. Single characters answer VE_CHAR,
+-/// expandable sets VE_SET, `\s`/`\S`/`\p`/`\P` VE_REFUSE (with the raw text kept for a plain
+-/// union), and `\q{...}` VE_STR.
+-priv fn bi_re_v_escape(mut st: VParse, pat: str) -> VEsc {
++/// expandable sets (including ECMAScript `\p{...}`/`\P{...}`) VE_SET, `\s`/`\S` VE_REFUSE (with
++/// the raw text kept for a plain union), and `\q{...}` VE_STR.
++/// Returns `(VEsc, cache_id)` where `cache_id >= 0` identifies a cached property escape.
++priv fn bi_re_v_escape(mut st: VParse, pat: str, flags: u8) -> (VEsc, i64) {
+     let bad: VEsc = VEsc { kind: VE_CHAR, val: 0u64, set: bi_re_v_empty_set() }
+     st.pos = st.pos + 1u64
+     if st.pos >= pat.len() {
+         st.err = V_UNTERM
+-        return bad
++        return (bad, -1i64)
+     }
+     let c: u8 = pat.byte(st.pos)
+     if c == 98u8 {
+         st.pos = st.pos + 1u64
+-        return VEsc { kind: VE_CHAR, val: 8u64, set: bi_re_v_empty_set() }
++        return (VEsc { kind: VE_CHAR, val: 8u64, set: bi_re_v_empty_set() }, -1i64)
+     }
+     if c == 102u8 {
+         st.pos = st.pos + 1u64
+-        return VEsc { kind: VE_CHAR, val: 12u64, set: bi_re_v_empty_set() }
++        return (VEsc { kind: VE_CHAR, val: 12u64, set: bi_re_v_empty_set() }, -1i64)
+     }
+     if c == 110u8 {
+         st.pos = st.pos + 1u64
+-        return VEsc { kind: VE_CHAR, val: 10u64, set: bi_re_v_empty_set() }
++        return (VEsc { kind: VE_CHAR, val: 10u64, set: bi_re_v_empty_set() }, -1i64)
+     }
+     if c == 114u8 {
+         st.pos = st.pos + 1u64
+-        return VEsc { kind: VE_CHAR, val: 13u64, set: bi_re_v_empty_set() }
++        return (VEsc { kind: VE_CHAR, val: 13u64, set: bi_re_v_empty_set() }, -1i64)
+     }
+     if c == 116u8 {
+         st.pos = st.pos + 1u64
+-        return VEsc { kind: VE_CHAR, val: 9u64, set: bi_re_v_empty_set() }
++        return (VEsc { kind: VE_CHAR, val: 9u64, set: bi_re_v_empty_set() }, -1i64)
+     }
+     if c == 118u8 {
+         st.pos = st.pos + 1u64
+-        return VEsc { kind: VE_CHAR, val: 11u64, set: bi_re_v_empty_set() }
++        return (VEsc { kind: VE_CHAR, val: 11u64, set: bi_re_v_empty_set() }, -1i64)
+     }
+     if c == 100u8 || c == 68u8 || c == 119u8 || c == 87u8 {
+         st.pos = st.pos + 1u64
+         let set: VSet = bi_re_v_empty_set()
+         bi_re_v_base_set(c, mut set)
+-        return VEsc { kind: VE_SET, val: 0u64, set: set }
++        return (VEsc { kind: VE_SET, val: 0u64, set: set }, -1i64)
+     }
+     if c == 115u8 || c == 83u8 {
+         // Whitespace differs between the engine's PCRE core and the specification, so a set
+@@ -2184,41 +2300,31 @@
+         let set: VSet = bi_re_v_empty_set()
+         set.refused = true
+         set.snippets.push(pat[start..st.pos].clone())
+-        return VEsc { kind: VE_REFUSE, val: 0u64, set: set }
++        return (VEsc { kind: VE_REFUSE, val: 0u64, set: set }, -1i64)
+     }
+     if c == 112u8 || c == 80u8 {
+         if st.pos + 1u64 < pat.len() && pat.byte(st.pos + 1u64) == 123u8 {
+-            let start: u64 = st.pos - 1u64
+-            st.pos = st.pos + 2u64
+-            let depth: u64 = 1u64
+-            while st.pos < pat.len() && depth > 0u64 {
+-                let b: u8 = pat.byte(st.pos)
+-                if b == 123u8 {
+-                    depth += 1u64
+-                } else if b == 125u8 {
+-                    depth -= 1u64
+-                } else if b == 92u8 {
+-                    st.pos = st.pos + 1u64
+-                }
+-                st.pos = st.pos + 1u64
+-            }
+-            if depth > 0u64 {
++            let nstart: u64 = st.pos + 2u64
++            let close: i64 = bi_web_find_byte(pat, 125u8, nstart)
++            if close < 0i64 {
+                 st.err = V_UNTERM
+-                return bad
++                return (bad, -1i64)
+             }
+-            let set: VSet = bi_re_v_empty_set()
+-            set.refused = true
+-            set.snippets.push(pat[start..st.pos].clone())
+-            return VEsc { kind: VE_REFUSE, val: 0u64, set: set }
++            let close_u: u64 = close.to_u64()
++            st.pos = close_u + 1u64
++            let name: str = pat[nstart..close_u].clone()
++            let (cid, set): (i64, VSet) = bi_re_v_prop_lookup(mut st, name, c == 80u8, flags)
++            if st.err != V_OK { return (bad, -1i64) }
++            return (VEsc { kind: VE_SET, val: 0u64, set: set }, cid)
+         }
+         st.err = V_PROP
+-        return bad
++        return (bad, -1i64)
+     }
+     if c == 113u8 {
+         let chars: Vec<u64> = Vec.new<u64>()
+         let strings: Vec<str> = Vec.new<str>()
+         if !bi_re_v_q(mut st, pat, mut chars, mut strings) {
+-            return bad
++            return (bad, -1i64)
+         }
+         let set: VSet = bi_re_v_empty_set()
+         let i: u64 = 0u64
+@@ -2226,32 +2332,33 @@
+             set.ranges.push(VRange { lo: chars[i], hi: chars[i] })
+             i += 1u64
+         }
++        set.ranges = bi_re_v_norm(move set.ranges)
+         i = 0u64
+         while i < strings.len() {
+             set.strings.push(strings[i].clone())
+             i += 1u64
+         }
+-        return VEsc { kind: VE_STR, val: 0u64, set: set }
++        return (VEsc { kind: VE_STR, val: 0u64, set: set }, -1i64)
+     }
+     if c == 48u8 {
+         if st.pos + 1u64 < pat.len() {
+             let d: u8 = pat.byte(st.pos + 1u64)
+             if d >= 48u8 && d <= 57u8 {
+                 st.err = V_DEC
+-                return bad
++                return (bad, -1i64)
+             }
+         }
+         st.pos = st.pos + 1u64
+-        return VEsc { kind: VE_CHAR, val: 0u64, set: bi_re_v_empty_set() }
++        return (VEsc { kind: VE_CHAR, val: 0u64, set: bi_re_v_empty_set() }, -1i64)
+     }
+     if c == 99u8 {
+         if st.pos + 1u64 < pat.len() && bi_re_v_alpha(pat.byte(st.pos + 1u64)) {
+             let v: u64 = (pat.byte(st.pos + 1u64) & 31u8).to_u64()
+             st.pos = st.pos + 2u64
+-            return VEsc { kind: VE_CHAR, val: v, set: bi_re_v_empty_set() }
++            return (VEsc { kind: VE_CHAR, val: v, set: bi_re_v_empty_set() }, -1i64)
+         }
+         st.err = V_UESC
+-        return bad
++        return (bad, -1i64)
+     }
+     if c == 120u8 {
+         if st.pos + 2u64 < pat.len() {
+@@ -2259,53 +2366,88 @@
+             let lo: i64 = bi_re_v_hex(pat.byte(st.pos + 2u64))
+             if hi >= 0i64 && lo >= 0i64 {
+                 st.pos = st.pos + 3u64
+-                return VEsc { kind: VE_CHAR, val: (hi.to_u64() << 4u64) | lo.to_u64(), set: bi_re_v_empty_set() }
++                return (VEsc { kind: VE_CHAR, val: (hi.to_u64() << 4u64) | lo.to_u64(), set: bi_re_v_empty_set() }, -1i64)
+             }
+         }
+         st.err = V_ESC
+-        return bad
++        return (bad, -1i64)
+     }
+     if c == 117u8 {
+         let v: u64 = bi_re_v_u_esc(mut st, pat)
+         if st.err != V_OK {
+-            return bad
++            return (bad, -1i64)
+         }
+-        return VEsc { kind: VE_CHAR, val: v, set: bi_re_v_empty_set() }
++        return (VEsc { kind: VE_CHAR, val: v, set: bi_re_v_empty_set() }, -1i64)
+     }
+     if c == 107u8 || c == 66u8 {
+         st.err = V_ESC
+-        return bad
++        return (bad, -1i64)
+     }
+     if c >= 49u8 && c <= 57u8 {
+         st.err = if c >= 56u8 { V_ESC } else { V_DEC }
+-        return bad
++        return (bad, -1i64)
+     }
+     if bi_re_v_word(c) {
+         st.err = V_ESC
+-        return bad
++        return (bad, -1i64)
+     }
+     let (v, w): (u64, u64) = bi_re_v_scalar(pat, st.pos)
+     st.pos = st.pos + w
+-    VEsc { kind: VE_CHAR, val: v, set: bi_re_v_empty_set() }
++    (VEsc { kind: VE_CHAR, val: v, set: bi_re_v_empty_set() }, -1i64)
+ }
+ 
+-/// Sorts `ranges` by their start and merges overlaps, so every set operation walks disjoint lists.
+-/// The vector is moved in and sorted in place; the merged list is a fresh owner.
++/// Sorts `ranges` by start (`O(n log n)` bottom-up merge sort when unsorted) and merges overlaps,
++/// so every set operation walks sorted, disjoint lists.
+ priv fn bi_re_v_norm(move ranges: Vec<VRange>) -> Vec<VRange> {
+     let n: u64 = ranges.len()
+-    let i: u64 = 1u64
+-    while i < n {
+-        let t: VRange = ranges[i]
+-        let j: u64 = i
+-        while j > 0u64 && ranges[j - 1u64].lo > t.lo {
+-            ranges[j] = ranges[j - 1u64]
+-            j -= 1u64
++    if n <= 1u64 { return ranges }
++    let sorted_disjoint: bool = true
++    let k: u64 = 1u64
++    while k < n {
++        if ranges[k].lo <= ranges[k - 1u64].hi + 1u64 {
++            sorted_disjoint = false
++            break
+         }
+-        ranges[j] = t
+-        i += 1u64
++        k += 1u64
++    }
++    if sorted_disjoint { return ranges }
++    let tmp: Vec<VRange> = Vec.with_capacity<VRange>(n)
++    k = 0u64
++    while k < n {
++        let r: VRange = ranges[k]
++        tmp.push(VRange { lo: r.lo, hi: r.hi })
++        k += 1u64
++    }
++    let width: u64 = 1u64
++    while width < n {
++        let left: u64 = 0u64
++        while left < n {
++            let mid: u64 = if left + width < n { left + width } else { n }
++            let right: u64 = if mid + width < n { mid + width } else { n }
++            let i: u64 = left
++            let j: u64 = mid
++            let dst: u64 = left
++            while i < mid && j < right {
++                if ranges[i].lo <= ranges[j].lo {
++                    tmp[dst] = ranges[i]
++                    i += 1u64
++                } else {
++                    tmp[dst] = ranges[j]
++                    j += 1u64
++                }
++                dst += 1u64
++            }
++            while i < mid { tmp[dst] = ranges[i]; i += 1u64; dst += 1u64 }
++            while j < right { tmp[dst] = ranges[j]; j += 1u64; dst += 1u64 }
++            left = right
++        }
++        let swap_buf: Vec<VRange> = move ranges
++        ranges = move tmp
++        tmp = move swap_buf
++        width = width * 2u64
+     }
+     let out: Vec<VRange> = Vec.new<VRange>()
+-    i = 0u64
++    let i: u64 = 0u64
+     while i < n {
+         let lo: u64 = ranges[i].lo
+         let hi: u64 = ranges[i].hi
+@@ -2321,14 +2463,62 @@
+     out
+ }
+ 
+-/// Unions `b` into `a`, consuming both.
+-priv fn bi_re_v_union(move a: VSet, move b: VSet) -> VSet {
++/// Linearly merges two sorted, disjoint range lists into one sorted, disjoint list.
++priv fn bi_re_v_merge_ranges(a: Vec<VRange>, b: Vec<VRange>) -> Vec<VRange> {
++    let na: u64 = a.len()
++    let nb: u64 = b.len()
++    if na == 0u64 { return bi_re_v_clone_ranges(b) }
++    if nb == 0u64 { return bi_re_v_clone_ranges(a) }
++    let out: Vec<VRange> = Vec.with_capacity<VRange>(if na > nb { na } else { nb })
+     let i: u64 = 0u64
+-    while i < b.ranges.len() {
+-        a.ranges.push(VRange { lo: b.ranges[i].lo, hi: b.ranges[i].hi })
+-        i += 1u64
++    let j: u64 = 0u64
++    while i < na || j < nb {
++        let cur: VRange = if j >= nb {
++            let r: VRange = a[i]; i += 1u64; r
++        } else if i >= na {
++            let r: VRange = b[j]; j += 1u64; r
++        } else if a[i].lo <= b[j].lo {
++            let r: VRange = a[i]; i += 1u64; r
++        } else {
++            let r: VRange = b[j]; j += 1u64; r
++        }
++        let m: u64 = out.len()
++        if m > 0u64 && cur.lo <= out[m - 1u64].hi + 1u64 {
++            if cur.hi > out[m - 1u64].hi {
++                out[m - 1u64] = VRange { lo: out[m - 1u64].lo, hi: cur.hi }
++            }
++        } else {
++            out.push(cur)
++        }
+     }
+-    i = 0u64
++    out
++}
++
++/// Unions `b` into `a`, keeping `ranges` sorted and disjoint in linear time.
++priv fn bi_re_v_union_st(mut st: VParse, move a: VSet, move b: VSet) -> VSet {
++    let na: u64 = a.ranges.len()
++    let nb: u64 = b.ranges.len()
++    // Long classes mostly have their characters in order.
++    let follows: bool = na > 0u64 && nb > 0u64 && a.ranges[na - 1u64].hi + 1u64 < b.ranges[0u64].lo
++    let cost: u64 = if na == 0u64 || nb == 0u64 { 1u64 } else if follows { nb + 1u64 } else { na + nb + 1u64 }
++    if !bi_re_v_charge(mut st, cost) { return bi_re_v_empty_set() }
++    let merged: Vec<VRange> = if na == 0u64 {
++        b.ranges
++    } else if nb == 0u64 {
++        a.ranges
++    } else if follows {
++        let both: Vec<VRange> = move a.ranges
++        let k: u64 = 0u64
++        while k < nb { both.push(VRange { lo: b.ranges[k].lo, hi: b.ranges[k].hi }); k += 1u64 }
++        both
++    } else {
++        bi_re_v_merge_ranges(a.ranges, b.ranges)
++    }
++    if merged.len() > V_MAX_RANGES {
++        st.err = V_WORK
++        return bi_re_v_empty_set()
++    }
++    let i: u64 = 0u64
+     while i < b.strings.len() {
+         a.strings.push(b.strings[i].clone())
+         i += 1u64
+@@ -2338,14 +2528,14 @@
+         a.snippets.push(b.snippets[i].clone())
+         i += 1u64
+     }
+-    a.refused = a.refused || b.refused
+-    a
++    VSet { ranges: merged, strings: a.strings, snippets: a.snippets, refused: a.refused || b.refused }
+ }
+ 
+-/// Intersects `a` with `b`. Either side holding snippets is refused by the caller.
+-priv fn bi_re_v_inter(move a: VSet, move b: VSet) -> VSet {
+-    let na: Vec<VRange> = bi_re_v_norm(move a.ranges)
+-    let nb: Vec<VRange> = bi_re_v_norm(move b.ranges)
++/// Intersects `a` with `b` (both already sorted and disjoint). Either side holding snippets is refused by the caller.
++priv fn bi_re_v_inter_st(mut st: VParse, move a: VSet, move b: VSet) -> VSet {
++    let na: Vec<VRange> = a.ranges
++    let nb: Vec<VRange> = b.ranges
++    if !bi_re_v_charge(mut st, na.len() + nb.len() + 1u64) { return bi_re_v_empty_set() }
+     let out: Vec<VRange> = Vec.new<VRange>()
+     let i: u64 = 0u64
+     let j: u64 = 0u64
+@@ -2377,10 +2567,11 @@
+     VSet { ranges: out, strings: strings, snippets: Vec.new<str>(), refused: false }
+ }
+ 
+-/// Subtracts `b` from `a`. Either side holding snippets is refused by the caller.
+-priv fn bi_re_v_sub(move a: VSet, move b: VSet) -> VSet {
+-    let ra: Vec<VRange> = bi_re_v_norm(move a.ranges)
+-    let rb: Vec<VRange> = bi_re_v_norm(move b.ranges)
++/// Subtracts `b` from `a` (both already sorted and disjoint). Either side holding snippets is refused by the caller.
++priv fn bi_re_v_sub_st(mut st: VParse, move a: VSet, move b: VSet) -> VSet {
++    let ra: Vec<VRange> = a.ranges
++    let rb: Vec<VRange> = b.ranges
++    if !bi_re_v_charge(mut st, ra.len() + rb.len() + 1u64) { return bi_re_v_empty_set() }
+     let out: Vec<VRange> = Vec.new<VRange>()
+     let i: u64 = 0u64
+     let j: u64 = 0u64
+@@ -2407,6 +2598,10 @@
+         }
+         i += 1u64
+     }
++    if out.len() > V_MAX_RANGES {
++        st.err = V_WORK
++        return bi_re_v_empty_set()
++    }
+     let strings: Vec<str> = Vec.new<str>()
+     i = 0u64
+     while i < a.strings.len() {
+@@ -2427,6 +2622,44 @@
+     VSet { ranges: out, strings: strings, snippets: Vec.new<str>(), refused: false }
+ }
+ 
++/// Appends `[lo, hi]` to `out`, omitting UTF-16 surrogates (`0xD800..=0xDFFF`) so emitted `\x{...}`
++/// escapes stay valid Unicode scalar values.
++priv fn bi_re_v_push_scalar_range(mut out: Vec<VRange>, lo: u64, hi: u64) {
++    if lo > hi { return }
++    if hi < 0xd800u64 || lo > 0xdfffu64 {
++        out.push(VRange { lo: lo, hi: hi })
++        return
++    }
++    if lo < 0xd800u64 {
++        out.push(VRange { lo: lo, hi: 0xd7ffu64 })
++    }
++    if hi > 0xdfffu64 {
++        out.push(VRange { lo: 0xe000u64, hi: hi })
++    }
++}
++
++/// Closes `set.ranges` transitively under simple Unicode case folding (`C`/`S`).
++priv fn bi_re_v_fold_set(move set: VSet) -> VSet {
++    let half: buf<regex.Chars> = std.buf.new<regex.Chars>()
++    let rs: Vec<VRange> = bi_re_v_norm(move set.ranges)
++    let i: u64 = 0u64
++    while i < rs.len() {
++        half.push(regex.Chars { lo: rs[i].lo, hi: rs[i].hi + 1u64 })
++        i = i + 1u64
++    }
++    let folded: buf<regex.Chars> = regex.ecma_fold_ranges(half.slice(0u64, half.len()))
++    let out: Vec<VRange> = Vec.with_capacity<VRange>(folded.len())
++    let j: u64 = 0u64
++    while j < folded.len() {
++        let r: regex.Chars = folded.get(j)
++        if r.hi > r.lo {
++            bi_re_v_push_scalar_range(mut out, r.lo, r.hi - 1u64)
++        }
++        j = j + 1u64
++    }
++    VSet { ranges: out, strings: set.strings, snippets: set.snippets, refused: set.refused }
++}
++
+ /// Complements `set` within the whole code-point space. Strings never reach here: a negated class
+ /// holding any is refused while parsing.
+ priv fn bi_re_v_complement(move set: VSet) -> VSet {
+@@ -2436,36 +2669,37 @@
+     let i: u64 = 0u64
+     while i < rs.len() {
+         if rs[i].lo > next {
+-            out.push(VRange { lo: next, hi: rs[i].lo - 1u64 })
++            bi_re_v_push_scalar_range(mut out, next, rs[i].lo - 1u64)
+         }
+         next = rs[i].hi + 1u64
+         i += 1u64
+     }
+     if next <= V_MAX_CP {
+-        out.push(VRange { lo: next, hi: V_MAX_CP })
++        bi_re_v_push_scalar_range(mut out, next, V_MAX_CP)
+     }
+     VSet { ranges: out, strings: Vec.new<str>(), snippets: set.snippets, refused: set.refused }
+ }
+ 
+-/// One parsed operand: its set, whether it may stand beside `--`/`&&`, and its previous-item kind
+-/// for the `-` that may follow (with the character value when it is one).
++/// One parsed operand: its set, whether it may stand beside `--`/`&&`, its previous-item kind
++/// for the `-` that may follow (with the character value when it is one), and its cache slot (`-1` if none).
+ priv struct VOperand {
+     set: VSet
+     singular: bool
+     prev: u8
+     val: u64
++    cache_id: i64
+ }
+ 
+ /// One parsed class level: its set, whether it was negated, whether any item appeared, whether
+-/// `\q{...}` appeared, and whether the source passes through untouched (no operator, nesting or
+-/// string to expand). An empty class never passes through: the engine rejects `[]`, so it is
+-/// emitted as `(?!`); a normalized `\q` still spells `\q`, which the engine cannot read.
++/// `\q{...}` appeared, whether the source passes through untouched, and the single cached property id if any.
+ priv struct VLevel {
+     set: VSet
+     negated: bool
+     have: bool
+     saw_q: bool
+     simple: bool
++    has_dup: bool
++    single_cache_id: i64
+ }
+ 
+ /// Whether `v` is a reserved double punctuator half: two of these in a row are a set operation
+@@ -2477,13 +2711,15 @@
+ /// Parses one operand with st.pos at its first byte: a nested class, an escape, or one literal.
+ /// A `-`, `]`, `|`, bracket or parenthesis in operand position is refused in V8's words; `&` is a
+ /// lone literal (the caller kept `&&` for itself).
+-priv fn bi_re_v_operand(mut st: VParse, pat: str) -> VOperand {
++priv fn bi_re_v_operand(mut st: VParse, pat: str, flags: u8) -> VOperand {
+     let fail: VOperand = VOperand {
+         set: bi_re_v_empty_set()
+         singular: false
+         prev: PV_NONE
+         val: 0u64
++        cache_id: -1i64
+     }
++    if !bi_re_v_charge(mut st, 1u64) { return fail }
+     if st.pos >= pat.len() {
+         st.err = V_UNTERM
+         return fail
+@@ -2491,32 +2727,33 @@
+     let b: u8 = pat.byte(st.pos)
+     if b == 91u8 {
+         st.pos = st.pos + 1u64
+-        let inner: VLevel = bi_re_v_body(mut st, pat, true)
++        let inner: VLevel = bi_re_v_body(mut st, pat, flags, true)
+         if st.err != V_OK {
+             return fail
+         }
+-        return VOperand { set: inner.set, singular: true, prev: PV_NEST, val: 0u64 }
++        return VOperand { set: inner.set, singular: true, prev: PV_NEST, val: 0u64, cache_id: inner.single_cache_id }
+     }
+     if b == 92u8 {
+-        let e: VEsc = bi_re_v_escape(mut st, pat)
++        let (e, cid): (VEsc, i64) = bi_re_v_escape(mut st, pat, flags)
+         if st.err != V_OK {
+             return fail
+         }
+         if e.kind == VE_CHAR {
+             let s: VSet = bi_re_v_empty_set()
+             s.ranges.push(VRange { lo: e.val, hi: e.val })
+-            return VOperand { set: s, singular: true, prev: PV_CHAR, val: e.val }
++            let fs: VSet = if (flags & BI_RE_FLAG_I) != 0u8 { bi_re_v_fold_set(move s) } else { s }
++            return VOperand { set: fs, singular: true, prev: PV_CHAR, val: e.val, cache_id: -1i64 }
+         }
+         if e.kind == VE_SET {
+-            return VOperand { set: e.set, singular: true, prev: PV_SET, val: 0u64 }
++            return VOperand { set: e.set, singular: true, prev: PV_SET, val: 0u64, cache_id: cid }
+         }
+         if e.kind == VE_REFUSE {
+-            return VOperand { set: e.set, singular: true, prev: PV_REFUSE, val: 0u64 }
++            return VOperand { set: e.set, singular: true, prev: PV_REFUSE, val: 0u64, cache_id: -1i64 }
+         }
+         // A string disjunction is singular beside `--`/`&&` but never a range character, even
+         // when every alternative normalized to one scalar: the grammar slot it fills is not a
+         // ClassSetCharacter.
+-        return VOperand { set: move e.set, singular: true, prev: PV_STR, val: 0u64 }
++        return VOperand { set: move e.set, singular: true, prev: PV_STR, val: 0u64, cache_id: -1i64 }
+     }
+     if b == 93u8 || b == 40u8 || b == 41u8 || b == 123u8 || b == 125u8 || b == 124u8 || b == 47u8 {
+         st.err = V_CHAR
+@@ -2526,14 +2763,15 @@
+     st.pos = st.pos + w
+     let s: VSet = bi_re_v_empty_set()
+     s.ranges.push(VRange { lo: v, hi: v })
+-    VOperand { set: s, singular: true, prev: PV_CHAR, val: v }
++    let fs: VSet = if (flags & BI_RE_FLAG_I) != 0u8 { bi_re_v_fold_set(move s) } else { s }
++    VOperand { set: fs, singular: true, prev: PV_CHAR, val: v, cache_id: -1i64 }
+ }
+ 
+ /// Parses one class body with st.pos after `[` (and an optional `^`); leaves st.pos after `]`.
+ /// `nested` marks a `[...]` operand: an empty body is then an empty operand, and every operator
+ /// rule applies exactly as at the top.
+-priv fn bi_re_v_body(mut st: VParse, pat: str, nested: bool) -> VLevel {
+-    let fail: VLevel = VLevel { set: bi_re_v_empty_set(), negated: false, have: false, saw_q: false, simple: true }
++priv fn bi_re_v_body(mut st: VParse, pat: str, flags: u8, nested: bool) -> VLevel {
++    let fail: VLevel = VLevel { set: bi_re_v_empty_set(), negated: false, have: false, saw_q: false, simple: true, has_dup: false, single_cache_id: -1i64 }
+     st.depth = st.depth + 1u64
+     if st.depth > V_MAX_DEPTH {
+         st.err = V_DEEP
+@@ -2557,6 +2795,10 @@
+     let prev_val: u64 = 0u64
+     let has_op: bool = false
+     let has_nested: bool = false
++    let has_dup: bool = false
++    let seen_cache_mask: u64 = 0u64
++    let item_count: u64 = 0u64
++    let single_cid: i64 = -1i64
+     let done: bool = false
+     while !done {
+         if st.err != V_OK {
+@@ -2582,12 +2824,13 @@
+             }
+             st.seen_and = true
+             has_op = true
+-            if !bi_re_v_chain(mut st, pat, true, mut acc) {
++            if !bi_re_v_chain(mut st, pat, flags, true, single_cid, mut acc) {
+                 break
+             }
+             singular = true
+             prev = PV_NONE
+             have = true
++            single_cid = -1i64
+             done = true
+         } else if b == 45u8 && st.pos + 1u64 < pat.len() && pat.byte(st.pos + 1u64) == 45u8 {
+             if !have || !singular || st.seen_and {
+@@ -2602,12 +2845,13 @@
+             }
+             st.seen_sub = true
+             has_op = true
+-            if !bi_re_v_chain(mut st, pat, false, mut acc) {
++            if !bi_re_v_chain(mut st, pat, flags, false, single_cid, mut acc) {
+                 break
+             }
+             singular = true
+             prev = PV_NONE
+             have = true
++            single_cid = -1i64
+             done = true
+         } else if b == 45u8 {
+             if prev == PV_CHAR {
+@@ -2620,7 +2864,7 @@
+                     st.err = V_CHAR
+                     break
+                 }
+-                let ep: VOperand = bi_re_v_operand(mut st, pat)
++                let ep: VOperand = bi_re_v_operand(mut st, pat, flags)
+                 if st.err != V_OK {
+                     break
+                 }
+@@ -2634,10 +2878,12 @@
+                 }
+                 let r: VSet = bi_re_v_empty_set()
+                 r.ranges.push(VRange { lo: prev_val, hi: ep.val })
+-                acc = bi_re_v_union(move acc, move r)
++                let fr: VSet = if (flags & BI_RE_FLAG_I) != 0u8 { bi_re_v_fold_set(move r) } else { r }
++                acc = bi_re_v_union_st(mut st, move acc, move fr)
+                 singular = false
+                 prev = PV_RANGE
+                 have = true
++                single_cid = -1i64
+             } else if prev == PV_STR || prev == PV_NONE {
+                 // A `-` with no character before it, or after a multi-character string, is the
+                 // invalid character it starts with.
+@@ -2648,7 +2894,7 @@
+                 break
+             }
+         } else {
+-            let item: VOperand = bi_re_v_operand(mut st, pat)
++            let item: VOperand = bi_re_v_operand(mut st, pat, flags)
+             if st.err != V_OK {
+                 break
+             }
+@@ -2664,7 +2910,25 @@
+             }
+             prev = item.prev
+             prev_val = item.val
+-            acc = bi_re_v_union(move acc, move item.set)
++            let skip_dup: bool = false
++            if item.cache_id >= 0i64 && item.cache_id < 64i64 {
++                let bit: u64 = 1u64 << item.cache_id.to_u64()
++                if (seen_cache_mask & bit) != 0u64 {
++                    skip_dup = true
++                    has_dup = true
++                } else {
++                    seen_cache_mask = seen_cache_mask | bit
++                }
++            }
++            if !skip_dup {
++                acc = bi_re_v_union_st(mut st, move acc, move item.set)
++                if item_count == 0u64 && item.cache_id >= 0i64 && !negated {
++                    single_cid = item.cache_id
++                } else {
++                    single_cid = -1i64
++                }
++                item_count += 1u64
++            }
+             if have {
+                 singular = false
+             }
+@@ -2685,9 +2949,10 @@
+             acc = bi_re_v_complement(move acc)
+             negated = false
+         }
++        single_cid = -1i64
+     }
+     let simple: bool = !has_op && !has_nested && acc.strings.len() == 0u64
+-    VLevel { set: acc, negated: negated, have: have, saw_q: saw_q, simple: simple }
++    VLevel { set: acc, negated: negated, have: have, saw_q: saw_q, simple: simple, has_dup: has_dup, single_cache_id: single_cid }
+ }
+ 
+ /// Emits one code point inside a PCRE class: syntax bytes escaped, the rest literal or `\x{}`.
+@@ -2830,11 +3095,11 @@
+     let start: u64 = st.pos
+     // The caller saw the `[`; the body starts after it.
+     st.pos = st.pos + 1u64
+-    let lvl: VLevel = bi_re_v_body(mut st, pat, false)
++    let lvl: VLevel = bi_re_v_body(mut st, pat, flags, false)
+     if st.err != V_OK {
+         return false
+     }
+-    if lvl.simple && lvl.have && !lvl.saw_q {
++    if lvl.simple && lvl.have && !lvl.saw_q && !lvl.has_dup {
+         out.push(pat[start..st.pos].clone())
+         return true
+     }
+@@ -2849,7 +3114,8 @@
+ 
+ /// Parses one `--` (`and_op` false) or `&&` (true) chain: st.pos names the operator, and the
+ /// accumulator holds the singular left side. `false` with st.err set on any refusal.
+-priv fn bi_re_v_chain(mut st: VParse, pat: str, and_op: bool, mut acc: VSet) -> bool {
++priv fn bi_re_v_chain(mut st: VParse, pat: str, flags: u8, and_op: bool, acc_cid: i64, mut acc: VSet) -> bool {
++    let cur_cid: i64 = acc_cid
+     while st.err == V_OK {
+         st.pos = st.pos + 2u64
+         if st.pos < pat.len() && pat.byte(st.pos) == (if and_op { 38u8 } else { 45u8 }) {
+@@ -2870,7 +3136,7 @@
+             st.err = V_SETOP
+             return false
+         }
+-        let right: VOperand = bi_re_v_operand(mut st, pat)
++        let right: VOperand = bi_re_v_operand(mut st, pat, flags)
+         if st.err != V_OK {
+             return false
+         }
+@@ -2879,11 +3145,21 @@
+             st.err = if right.set.refused { V_UNSUP } else { V_SETOP }
+             return false
+         }
+-        if and_op {
+-            acc = bi_re_v_inter(move acc, move right.set)
++        if acc.ranges.len() == 0u64 && acc.strings.len() == 0u64 {
++            // Already empty: still validate remaining operands, skip redundant work.
++        } else if cur_cid >= 0i64 && cur_cid == right.cache_id && acc.strings.len() == 0u64 && right.set.strings.len() == 0u64 {
++            if !and_op {
++                acc = bi_re_v_empty_set()
++                cur_cid = -1i64
++            }
++        } else if and_op {
++            acc = bi_re_v_inter_st(mut st, move acc, move right.set)
++            cur_cid = -1i64
+         } else {
+-            acc = bi_re_v_sub(move acc, move right.set)
++            acc = bi_re_v_sub_st(mut st, move acc, move right.set)
++            cur_cid = -1i64
+         }
++        if st.err != V_OK { return false }
+         if st.pos >= pat.len() {
+             st.err = V_UNTERM
+             return false
+--- a/psychoscript/src/builtin/string.blood
++++ b/psychoscript/src/builtin/string.blood
+@@ -774,65 +774,519 @@
+     }
+ }
+ 
+-/// The simple case mapping of id (ASCII fast, UnicodeData.txt per scalar above it).
+-priv fn bi_str_case_id(mut vm: Vm, id: u32, upper: bool) -> u32 {
++// -- Unicode 17.0.0 normalization (UAX #15) and SpecialCasing tables -----------------------
++// Generated by scripts/unicode/tables.mjs (Node 24.23.0, Unicode 17.0.0, ICU 78.3).
++
++priv const BI_NORM_CCC: str = "1i1g70i716Y60i70y616Y60Y612k616Y612k61KY618116Y614g70g74q70g714Y614g712Y634g716Y60g70i712Y60g713j70k713j70k70j712g71Kg7hH8g7sGY616g70Y614g70+60Y618g70g71AY612g70Y612g70+60e70g71JA17J2N33O0g70Y62Ir4Eg715Ub3FR12g712Y618g70Y612g70Y6a1d1l6Cg756g70Y60g752g72Y612g70Y6g2e1Y1g70Y612g70Y612g70Y612Y60g712Y60g70Y614g70Y60g70Y60g70Y60g70Y612g7bACg70Y60g7IY6r14g70g73Gg734g738g7x24Y6x32g714Y616g7v22g714g718Y61Qg72Y612g70Y612g70Y614g714Y615R14g70Y612g712Y618g7y37a196g70Y612g7o67a19a3g7W37a19Y67a1907a19+79Y67a19Eu20X2k67a19X629a19y79X62h309R6l3z62w309R6W3z42Y6w1Y62Y62y613b42e4B6c44c432g70932g7Y3Y6a77329e5Y6/m14g7jX129Y19W99Kg7wCe7+8+60g70Y6wDg70Y609j1Eg74Y6b38g71AY612g70Y632Y612g712Y612g714g70Y61c1g70Y65Ag70Y612g712g70k7q47U9m2g70Y61Cg7n329u37N29g47r94g72118Y612g70Y614Y60g73C18Y6Cg772g7nC2g70Y61Cg70Y612g70k70w60Y60k61+1g718g70i712e70Y60W60g70j70Y60g70Y6bn12g712116g714112g78g77210g70Y60g712116Y60g7Z/54g7W89b6e1g71Og7uc1W60e70i70+612a7t628iZW1g79Ig712g7b52g7iH9k29o99x1c1g7t34Y6k29+57O9+Eg712g70Y652g7B2g72g7i39mF9ath1Qdq1Cg71CY612g7WY1Y6eEY6l94g712g7ej3Y62g7q2g7010Y689kAg70Y6Xd16g7d48g7XJ2g7X42Y634Y6n42Y614g70Y60g716Y6c3g70Y60g70Y6aC9s29S9s3907l44g7b329Y37y49I7u6907eB709b527a19r14g716g778g7t549c7967o1g7g6907wF907Y79m7907g79WG907fG2987y99g59e19c5909eG7329c59tQ29y+a19bY481x3Cg7tl226ykg11nmA2y61416c714y612y6HEY658g712Y6Z16g7j94g7xX6Cg72g71Ug75Cg732g738g7i6g7aAg71Ag7oNg7X36g7zV2i70Y60g7YFg70Y6gFg74g7F2g7Ag7vTCY6X64g714g707"
++priv const BI_NORM_CCC_INDEX: [u64; 31] = [50331648u64, 52428822u64, 54657076u64, 56950899u64, 94437525u64, 96731323u64, 106758366u64, 121110815u64, 135856480u64, 147587462u64, 149750183u64, 188482023u64, 259064368u64, 442499711u64, 449249961u64, 451478211u64, 484246265u64, 500237100u64, 502334257u64, 552076142u64, 770900877u64, 2795373489u64, 2863793114u64, 4353229843u64, 4551607382u64, 4620616862u64, 4768859359u64, 7808812311u64, 8053654842u64, 8073053522u64, 8208713097u64]
++
++priv const BI_NORM_NFD: str = "02b2aO02b2bO02b2cO02b2dO02b2iO02b2kO22d2hP02f2aO02f2bO02f2cO02f2iO02j2aO02j2bO02j2cO02j2iO22o2dO02p2aO02p2bO02p2cO02p2dO02p2iO42v2aO02v2bO02v2cO02v2iO02z2bO42b3aO02b3bO02b3cO02b3dO02b3iO02b3kO02d3hP02f3aO02f3bO02f3cO02f3iO02j3aO02j3bO02j3cO02j3iO22o3dO02p3aO02p3bO02p3cO02p3dO02p3iO42v3aO02v3bO02v3cO02v3iO02z3bO22z3iO02b2eO02b3eO02b2gO02b3gO02b2iP02b3iP02d2bO02d3bO02d2cO02d3cO02d2hO02d3hO02d2mO02d3mO02e2mO02e3mO42f2eO02f3eO02f2gO02f3gO02f2hO02f3hO02f2iP02f3iP02f2mO02f3mO02h2cO02h3cO02h2gO02h3gO02h2hO02h3hO02h2hP02h3hP02i2cO02i3cO42j2dO02j3dO02j2eO02j3eO02j2gO02j3gO02j2iP02j3iP02j2hO62k2cO02k3cO02l2hP02l3hP22m2bO02m3bO02m2hP02m3hP02m2mO02m3mO82o2bO02o3bO02o2hP02o3hP02o2mO02o3mO62p2eO02p3eO02p2gO02p3gO02p2lO02p3lO42s2bO02s3bO02s2hP02s3hP02s2mO02s3mO02t2bO02t3bO02t2cO02t3cO02t2hP02t3hP02t2mO02t3mO02u2hP02u3hP02u2mO02u3mO42v2dO02v3dO02v2eO02v3eO02v2gO02v3gO02v2kO02v3kO02v2lO02v3lO02v2iP02v3iP02x2cO02x3cO02z2cO02z3cO02z2iO02W2bO02W3bO02W2hO02W3hO02W2mO02W3mOc22p2XO02p3XOQ2v2XO02v3XOy12b2mO02b3mO02j2mO02j3mO02p2mO02p3mO02v2mO02v3mO02Y6eO02Y7eO02Y6bO02Y7bO02Y6mO02Y7mO02Y6aO02Y7aO22e6eO02e7eO02gHeO02hHeO02g6eO02g7eO42h2mO02h3mO02l2mO02l3mO02p2iP02p3iP02kFeO02lFeO02xDmO02sKmO02k3mO62h2bO02h3bO42o2aO02o3aO02f6bO02f7bO02g6bO02g7bO02y6bO02y7bO02b2pO02b3pO02b2rO02b3rO02f2pO02f3pO02f2rO02f3rO02j2pO02j3pO02j2rO02j3rO02p2pO02p3pO02p2rO02p3rO02s2pO02s3pO02s2rO02s3rO02v2pO02v3pO02v2rO02v3rO02t2gP02t3gP02u2gP02u3gP42i2mO02i3mOC2b2hO02b3hO02f2hP02f3hP02w6eO02w7eO02v6eO02v7eO02p2hO02p3hO02oHeO02pHeO02z2eO02z3eOyGaO0bO2tO02iObO0zLIX1C2i5bO02rSbO0x502vSbO02xSbO02zSbO22/SbO22fTbO02jTbO02kUbOs12zSiO02fTiO02rTbO02vTbO02xTbO02zTbO02lUbOs12zTiO02fUiO02/TbO02fUbO02jUbO82sUbO02sUiOw22va1aO02va1iO22ta1bO62ga1iO82Wa1bO02ya1aO02db1gOK2ya1gO+12yb1gOm12vb1aO02vb1iO22tb1bO62wc1iO82Wb1bO02yb1aO02dc1gOo12ud1pO02vd1pOs42wa1gO02wb1gOQ2qa1gO02qb1gO02qa1iO02qb1iO42va1gO02vb1gO42yg1iO02zg1iO02wa1iO02wb1iO02xa1iO02xb1iO42ya1eO02yb1eO02ya1iO02yb1iO02+a1iO02+b1iO02ih1iO02jh1iO02nb1iO02nc1iO02db1eO02dc1eO02db1iO02dc1iO02db1lO02dc1lO02hb1iO02hc1iO42lb1iO02lc1iOqI2hr1ts102hr1us102is1us102hr1vs102ks1us1s92vw1us122bw1us1a12sw1us1kf12ij2Yj2E2qj2Yj242tj2Yj2g22vi2Yj202wi2Yj202xi2Yj202Yi2Yj202bj2Yj202cj2Yj202lj2Yj202pj2Yj2w62ho2+n202ho2xo2U2bn2Yn202cn2Yn222pn2Yn2g52sr2Yr242yr2Yr2e22wq2Yr202xq2Yr202Yq2Yr242lr2Yr2sE2hW2wW242hW2+z202hW2xW2U2bz2Yz202cz2Yz2m32sY2x+2k32g+2+Z202h+2+Z202g+2x+2w72gc3wc3o72/f3vg3C2gg3vg302gg3wg322gg3cg302kg3vg3Y72gk3+j302hk3+j302gk3xk3W82zo3ko322zo3po302Yo3ko302zo3/o3iM2cW3xZ3I2mW3xZ382rW3xZ382wW3xZ382XW3xZ3O2aW3vZ3I2rX3sX322rX3uX302sZ3aY322tZ3aY3G2rX3aY3c12sY3xZ3I2YY3xZ382bZ3xZ382gZ3xZ382lZ3xZ3O2qY3vZ3y62fb4ob4+n52fy6vz622hy6vz622jy6vz622ly6vz622ny6vz662ry6vz6q22Wz6vz622Yz6vz642+z6vz602/z6vz622cW6vz6yl12b2fP02b3fP02c2hO02c3hO02c2dP02c3dP02c2rP02c3rP02h6bO02h7bO02e2hO02e3hO02e2dP02e3dP02e2rP02e3rP02e2hP02e3hP02e2nP02e3nP02s8aO02t8aO02s8bO02t8bO02f2nP02f3nP02f2qP02f3qP02iHgO02jHgO02g2hO02g3hO02h2eO02h3eO02i2hO02i3hO02i2dP02i3dP02i2iO02i3iO02i2hP02i3hP02i2oP02i3oP02j2qP02j3qP02p6bO02p7bO02l2bO02l3bO02l2dP02l3dP02l2rP02l3rP02m2dP02m3dP02wr7eO02xr7eO02m2rP02m3rP02m2nP02m3nP02n2bO02n3bO02n2hO02n3hO02n2dP02n3dP02o2hO02o3hO02o2dP02o3dP02o2rP02o3rP02o2nP02o3nP02v6bO02v7bO02v6iO02v7iO02mAaO02nAaO02mAbO02nAbO02q2bO02q3bO02q2hO02q3hO02s2hO02s3hO02s2dP02s3dP02Ws7eO02Xs7eO02s2rP02s3rP02t2hO02t3hO02t2dP02t3dP02WAhO02XAhO02aBhO02bBhO02ct7hO02dt7hO02u2hO02u3hO02u2dP02u3dP02u2rP02u3rP02u2nP02u3nP02v2eP02v3eP02v2qP02v3qP02v2nP02v3nP02iBbO02jBbO02kBiO02lBiO02w2dO02w3dO02w2dP02w3dP02x2aO02x3aO02x2bO02x3bO02x2iO02x3iO02x2hO02x3hO02x2dP02x3dP02y2hO02y3hO02y2iO02y3iO02z2hO02z3hO02W2cO02W3cO02W2dP02W3dP02W2rP02W3rP02i3rP02u3iO02x3kO02z3kO22/BhO82b2dP02b3dP02b2jO02b3jO02c6bO02c7bO02c6aO02c7aO02c6jO02c7jO02c6dO02c7dO02av7cO02bv7cO02c8bO02d8bO02c8aO02d8aO02c8jO02d8jO02c8dO02d8dO02av7gO02bv7gO02f2dP02f3dP02f2jO02f3jO02f2dO02f3dO02k6bO02k7bO02k6aO02k7aO02k6jO02k7jO02k6dO02k7dO02yv7cO02zv7cO02j2jO02j3jO02j2dP02j3dP02p2dP02p3dP02p2jO02p3jO02u6bO02u7bO02u6aO02u7aO02u6jO02u7jO02u6dO02u7dO02mw7cO02nw7cO02aDbO02bDbO02aDaO02bDaO02aDjO02bDjO02aDdO02bDdO02aDdP02bDdP02v2dP02v3dP02v2jO02v3jO02pDbO02qDbO02pDaO02qDaO02pDjO02qDjO02pDdO02qDdO02pDdP02qDdP02z2aO02z3aO02z2dP02z3dP02z2jO02z3jO02z2dO02z3dOC2rTtO02rTuO02ay7aO02by7aO02ay7bO02by7bO02ay7cQ02by7cQ02rStO02rSuO02iy7aO02jy7aO02iy7bO02jy7bO02iy7cQ02jy7cQ02vTtO02vTuO02qy7aO02ry7aO02qy7bO02ry7bO42vStO02vSuO02yy7aO02zy7aO02yy7bO02zy7bO42xTtO02xTuO02az7aO02bz7aO02az7bO02bz7bO02az7cQ02bz7cQ02xStO02xSuO02iz7aO02jz7aO02iz7bO02jz7bO02iz7cQ02jz7cQ02zTtO02zTuO02qz7aO02rz7aO02qz7bO02rz7bO02qz7cQ02rz7cQ02zStO02zSuO02yz7aO02zz7aO02yz7bO02zz7bO02yz7cQ02zz7cQ02/TtO02/TuO02aW7aO02bW7aO02aW7bO02bW7bO42/StO02/SuO02iW7aO02jW7aO02iW7bO02jW7bO42fUtO02fUuO02qW7aO02rW7aO02qW7bO02rW7bO02qW7cQ02rW7cQ22fTuO22zW7aO22zW7bO22zW7cQ02jUtO02jUuO02aX7aO02bX7aO02aX7bO02bX7bO02aX7cQ02bX7cQ02jTtO02jTuO02iX7aO02jX7aO02iX7bO02jX7bO02iX7cQ02jX7cQ02rTaO02rTbO02vTaO02vTbO02xTaO02xTbO02zTaO02zTbO02/TaO02/TbO02fUaO02fUbO02jUaO02jUbO42ay7fQ02by7fQ02cy7fQ02dy7fQ02ey7fQ02fy7fQ02gy7fQ02hy7fQ02iy7fQ02jy7fQ02ky7fQ02ly7fQ02my7fQ02ny7fQ02oy7fQ02py7fQ02az7fQ02bz7fQ02cz7fQ02dz7fQ02ez7fQ02fz7fQ02gz7fQ02hz7fQ02iz7fQ02jz7fQ02kz7fQ02lz7fQ02mz7fQ02nz7fQ02oz7fQ02pz7fQ02aX7fQ02bX7fQ02cX7fQ02dX7fQ02eX7fQ02fX7fQ02gX7fQ02hX7fQ02iX7fQ02jX7fQ02kX7fQ02lX7fQ02mX7fQ02nX7fQ02oX7fQ02pX7fQ02rTgO02rTeO02qX7fQ02rTfQ02mTfQ22rTcQ02wZ7fQ02rSgO02rSeO02rSaO02rSbO02rSfQ2zT42i5cQ02uX7fQ02xTfQ02oTfQ22xTcQ02g+7fQ02vSaO02vSbO02xSaO02xSbO02xSfQ02/Z7aO02/Z7bO02/Z7cQ02zTgO02zTeO02kUaO02kUbO42zTcQ02kUcQ02zSgO02zSeO02zSaO02zSbO22+/7aO02+/7bO02+/7cQ02fUgO02fUeO02lUaO02lUbO02bUtO02bUuO02fUcQ02lUcQ02fTgO02fTeO02fTaO02fTbO02bTuO02i5aO02i5bO0a342YX7fQ02jUfQ02oUfQ22jUcQ02w/7fQ02/SaO02/SbO02jTaO02jTbO02jTfQ0u54ca80da8iIjT6l202b2kOY62qm8yP02sm8yP02um8yPY12qo8yP02uo8yP02so8yPi32dq8yP82iq8yP42lq8yPo12dr8yP22fr8yPu12Yr8yP42ds8yP42fs8yP22is8yPm12Z1yP22bt8yPK2ns8yP02Y1yP02+1yP02et8yP02ft8yP42st8yP02tt8yP42wt8yP02xt8yPC2Wt8yP02Xt8yP42cu8yP02du8yP42gu8yP02hu8yPe22cv8yP02iv8yP02jv8yP02lv8yPa32Yt8yP02Zt8yP02ru8yP02su8yPC2sv8yP02tv8yP02uv8yP02vv8yPw3iaC0jaCcX32ZwAyP+w22lcCzeC22ncCzeC22pcCzeC22rcCzeC22tcCzeC22vcCzeC22xcCzeC22zcCzeC22XcCzeC22ZcCzeC22/cCzeC22bdCzeC42edCzeC22gdCzeC22idCzeCC2pdCzeC02pdCWeC22sdCzeC02sdCWeC02vdCzeC02vdCWeC22ydCzeC02ydCWeC22XdCzeC02XdCWeCm12gcCzeCI2ZeCzeCQ2lfCzeC22nfCzeC22pfCzeC22rfCzeC22tfCzeC22vfCzeC22xfCzeC22zfCzeC22XfCzeC22ZfCzeC22/fCzeC22bgCzeC42egCzeC22ggCzeC22igCzeCC2pgCzeC02pgCWeC22sgCzeC02sgCWeC22vgCzeC02vgCWeC22ygCzeC02ygCWeC22XgCzeC02XgCWeCm12gfCzeC42phCzeC02qhCzeC02rhCzeC02shCzeC62ZhCzeCcae3icd10uxP0kwd10igd10rwR0srJ0f/K0YYh10YYh10rkM0roe10hmL0ikM0wpO0jtT0fYV0/rb10WZb10yhc10pee10cqQ0XiR0zgS0++S0Zbb10kle10rpg10cuJ0vXK0eyQ0XqS0nrb10+qh10qkN0l/R0nob10elc10jwO0yoa10/ac10kwN0xyP0klR0YxS0oge10gYJ0xnK0+wK0egP0twQ0qqS0hxT0baa10gqb10Ysb10ppd10szf10pXg10Wph10meU0/lU0anV0j+a10eye10/th10wwc10/gM0eyN0adV0+da10ctS0kgU0cgd10xxf10ygM0cdN0tqQ0WoR0pyR0pjV0xrV0lsf10swK0lea10YoK0moK0YqU0+nV0r/a10vtf10aYc10pwO0cqQ0+xc10zrJ0h/M0saO0hYS0qlT0xyK0XhU0/ZJ0jZN0nqJ0mgR0ylP0cjV0d+K0+cM0byT0jcb10kvc10WZQ0qZd10ieR0+xO0fxa10aZO0flT0ovJ0jlK0joK0beQ0hhV0pta10swc10poe10vxK0ccL0tlM0mxN0foP0+/R0kjU0nnf10ktg10xuh10owh10XuK0gwP0xXQ0cXd10utN0qmO0aqO0WeP0dzR0jkS0jeT0koU0upV0pda10gzd10ohb10dbe10kWe10xqK0dvK0ZfL0igS0cgc10kvc10jwN0v/N0XXO0oZQ0+bV0vXS0exJ0zxL0h/M0WnN0YaO0sZS0jdT0WYV0gca10ure10wxf10iWf10yag10lYJ0onU0une10yvf10bhO0guJ0WgK0o/M0/bN0zmP0cqQ0ooS0csT0Yhb10Yde10nYh10iuP0orf10juK0XXP0t/P0bkR0YuR0jaT0zkT0ldU0qiV0+cg10nlK0orO0ytf10lbK0ziN0kpR0kzd10lYN0ekO0xaQ0hYS0guf10jrK0paL0fdN0tqP0oWP0ifQ0fhR0gaT0cpT0zXV0pgc10bhc10moe10cxf10/zK0WvR0ZaL0qoS0yeT0Wpb10dvf10xch10/uh10xYP0loR0ipa10lwU0azU0seV0awS0zeS0yWc10awJ0wza10WrK0hqK0gvN0twO0wgV0fYM0+iR0uvP0Xzd10mcc10nsf10lmc10twN0akK0aoL4WcM2utP4+oK0kzS0kwT0YjU0+kU0flU0pmU0wWf10+fV0ZZV2sqb12yxc14ybe10Zhe16phg10Yhg10ijg10unh10+ge10xvf10oZJ0hhK0nkK0jwK0exK0rWK0ZmL0gqL0itL0acM0ifM0edN0odN0ueO0ilO0omO0spO0pkP0cpP0ruP0feQ0xlR0WqR0czR0olS0lrS0cbT0reU0+jU0jkU0ikU0qkU0wkU0ZkU0nmU0omU0asU0buU0a+U0upV0jqV0bsV0sXV0faa10npa10zta10zta10xcb10qic10wmc10byc10zzc10tgd10iid10wZd10ybe10dxf10//f10Xbg10vdO0oxq40yqa14grJ0vnK0ilK0aYJ0fkK0amK0hwK0WxK0ZmL0vkL0zmL0cpL0WcM0tfM0ekM0ukM0ctM0izM0swN0zwN0jXN0nZN0ygO0okO0iiO0omO0alO0spO0urO0e+O0YaP0scP0wkP0utP0xyP0XyP0wWP0zXQ0WZQ0bkR0XwR0lwR0czR0+aS0olS0hZT0vrS0pvS0kzS0rdT0giT0XjT0ZqT0/qT0kwT0XwT0uxT0kWT0aWT0mgU0rvU0a+U0XdV0XkV0upV0+zV0faa10sWa10p/a10zXb10bkc10gmc10wmc10/vc10yxc10lwc10byc10+xc10nxc10zzc10kYc10iid10yzd10sde10zme10wte10Ytf10dxf10wWf10X+f10//f10lag10Xbg10syg10YYh10kck40eck40v+m40ZYE0yaG0zbG0jsu40qgx40tw/40dWh10oYh1g42zo1un122sp1xn1K2jp1bo102jp1co103jp1Yn1bo103jp1Yn1co102qo1xn102qo1yn102qo1Yn102ro1Yn102so1Yn102to1Yn102uo1Yn102vo1Yn102wo1Yn122yo1Yn102zo1Yn102Wo1Yn102Xo1Yn102Yo1Yn122+o1Yn122ap1Yn102bp1Yn122dp1Yn102ep1Yn122gp1Yn102hp1Yn102ip1Yn102jp1Yn102kp1Yn102vo1zn102ro1/n102Xo1/n102ep1/n1uh52sob2hOu12Wob2hOkl52zee2Wfe222Xee2Wfe2S2ffe2Wfe2e82rje2hje202sje2hje2wb12hWe2+ze202hWe2xWe2m32cYe2j+e222eYe2XZe202lYe2c+e242qYe2j+e2g32c+e2c+e222c+e2yZe202c+e2j+e2eF2zff2Wff202zff2qff222zff2Zff2wF2ynf2pnf202znf2pnf2yx12vjg2qjg2q+d12+iy2+iy202+iy2jjy202+iy2/iy202jjy2/iy202+iy2ajy202bjy2/iy202cjy2/iy202bjy2ajy2+d62hlX2hlX202dlX2hlX202jlX2hlX2g/r12xku3flu302yku3flu303yku3flu3olu303yku3flu3plu303yku3flu3qlu303yku3flu3rlu303yku3flu3slu3m52znu3flu302Wnu3flu303znu3flu3olu303Wnu3flu3olu303znu3flu3plu303Wnu3flu3plu3+dt4ZrJ0yrJ0bsJ0cja40aXJ0oZJ0XZJ0caK0WdK0zeK0hhK0pgK0+eD0Wrb40nkK0ukK0elK0xlK0Yib40zfD0hlK0nmK0lkb40xmK0enK0mwJ0mnK0vnK0/oe50vpK0dqK0/gD0XrK0gsK0stK0xtK0viD0hwK0jwK0exK0WxK0fyK0gyK0xyK0jWK0rWK0WWK0tXK0ZXK0/XK0/XK0/XK0mrc40qdS0k+K0/+K0dXc40l/K0r/K0gaL0+eL0ybL0icL0idL0cfL0whL0qiL0tkL0dlL0emL0emL0zmL0lnL0tnL0coL0wyL0gqL0xyL0rsL0utL0hqK0ohM0o+L0u/L0naM0lYL0sbM0rbM0mfM0ehf40shM0xhM0giM0WiM0cjM0clM0ivf40kxf40mpM0XqM0hrM0yoM0gtM0oxD0YxD0iyM0+zM0+zM0iog40d+M0y+M0h/M0t/M0yyg40//M0gaN0tWN0cbN0bYD0adN0odN0agN0neN0eph40dkN0gph40olN0llN0YlN0bpN0cpN0pbE0ZpN0irN0ZrN0jtN0cdE0dmi40YdE0qvN0tvN0wvN0kwN0sYi50+xN0rzi40rzi40bqa10czN0czN0hgE0yvm40Woy40cXN0lXN0dhE0WYN0n+N0x+N0z/N0beO0WjE0YiE0ueO0uwj40hgO0ikO0mkO0okO0mkO0WlO0omO0snO0enO0pnO0+oO0spO0wpO0qqO0XqO0ZsO0rvO0uwO0qWO0myk40ZzO0YxO0iXO0dYO0e/O0r/k40cbP0f+O0jZO0orE0jdP0+dP0ZeP0xdP0mtE0pkP0mlP0kam40dpP0yxP0jsP0zyE0ruP0iyE0exE0smK0vmK0ayP0YuP0nfa10z+G0xyP0XyP0bzP0+WP0tWP0d+m40jWE0W/P0fYP0scQ0feQ0ndn40oeQ0/aQ0uiQ0ZYE0ckQ0dnQ0kpQ0ivQ0dvn40XwQ0yaF0bzQ0hfo40uWQ0ocF0sXQ0/YQ0WZQ0XZQ0nuo40lih40Wxo40ocR0Yfp40/fR0ngR0hdR0wiR0+jR0xlR0bkR0jlR0ylR0fmR0+ip40ujR0prR0otR0tjF0lwR0hwR0rwp40zpR0oXR0+Wp40oYp40g+R0zbS0+aS0XaS0wmF0kcS0ZdS0xdS0nfS0fjb40fkS0dtq40YmS0lZq40irS0vrS0qsS0iqr40auS0vuS0vzr40uas40WXS0lYS0mvF0fZS0yvF0yvF0hcT0YcT0rdT0feT0kgT0XyF0ejT0wbt40+jT0set40qlT0/mi40qqT0bZt40yZt40ecu40Y/F0iaG0uxT0thu40shu40ziu40tju40+yT0/yT0/yT0kWT0zbG0lYT0gcG0weG0Zav40ocU0meU0mgU0dhG0grv40wkU0Wuv40fwv40pmU0lpU0pjG0asU0ksU0psU0Ylw40hvw40hvw40oxU0cqG0lZw40g+U0j+U0hrG0aex40sgV0avG0ihV0dhV0aiV0gYx40dlV0byG0hoV0cqV0fsV0uzG0iry40hsy40zWG0zwy40WXV0+zy40vYV0W/V0faa10Wgz40djz40ada10inz40qda10/Wm40v+G0sfa10dia10laH0+ja10vvM0hZz40vZz40tYm40YYm40bqa10eqa10+Yd10ldH0rua10lua10Zua10tvK0rva10tva10Zva10gxa10YzW40fxa10Zya10dXa10nZa10dza10ZZa10h/a10xcb10tWa10k+a10m+a10Y+a10wbX40llX40vgX40ljH0rhb10thb10wib10k+Y40elb10mzX40ZkH0blH0rZX40sgY40llH0qsb10Ysb10htb10jtb10jvb10iub10oyb10cxb10zXb10izb10lXb10gYb10xoH0b/b10bac10zpH0adc10ddc10htZ40xgc10+gc10vrH0Whc10XfD0of+40gl+40+vH0hwH0avc10nxc10kYc10vcd10if/40lfd10bgd10Xid10xld10pz/40eac40lod10Ynd10qpd10+gc40uwd10yzd10sob50npb50uee10rhe10rie10ozb50Xie10yre10xwe10ywe10Yte10z/e10vaf10W/c50lmf10vmI0xnf10xld50gpI0dwf10snN0dzf10fke50Wqe50otI0wtI0a/f10kaf50svI0wef50lag10lag10jbg10wnf50chg10tzI0jjg10hng10cog10+pg10o+I0qzg50syg10ach10Zhh10ogJ0nhJ0hlh10ogi50yhJ0fii50oqi50rui50Xvh10wkJ0zxh10+xh10fyh10pyh10wyh10Xzh10aqj5"
++priv const BI_NORM_NFD_INDEX: [u64; 66] = [12582912u64, 15139008u64, 17498496u64, 19857984u64, 22807296u64, 25035712u64, 32179330u64, 34604354u64, 57935354u64, 68028090u64, 82446238u64, 157223062u64, 232589728u64, 503384742u64, 505482086u64, 507579432u64, 509676778u64, 511774124u64, 514199148u64, 516296496u64, 518393844u64, 520884412u64, 523243924u64, 525603434u64, 527962941u64, 530191383u64, 532354287u64, 534910388u64, 565057130u64, 581834573u64, 813045824u64, 819796289u64, 4179171820u64, 4181269114u64, 4183366406u64, 4185463693u64, 4187560983u64, 4189658275u64, 4191755562u64, 4193852852u64, 4196277819u64, 4198833861u64, 4200931151u64, 4203159511u64, 4205256791u64, 4207354092u64, 4214563255u64, 4623049426u64, 7813866552u64, 12752594142u64, 12754691424u64, 12756788705u64, 12758885990u64, 12760983278u64, 12763080560u64, 12765177843u64, 12767275131u64, 12769372416u64, 12771469706u64, 12773566996u64, 12775664288u64, 12777761595u64, 12779858903u64, 12781956209u64, 12784053515u64, 12786150821u64]
++
++priv const BI_NORM_NFKD: str = "0a1E2a1iO2b382a1eO4s10t102a1bO0YT42a1hP0r10p323r1ec8u103r1ec8s103t1ec8u1g72j2k202j3k3M2m2x502m3x5G2YLo3k3t3i43e2W2mO03e2W3mO03e3W3mO02m2k202m2k302m3k302o2k202o2k302o3k3i22e2W202e2W302e3W30i30gJ0k30s30zJ0XJ0bK0x30z3+12a1gO02a1hO02a1kO02a1iP02a1dO02a1lO4dJ0m30t30y30vKk92a1fQI2a1bOw4sT0yT0fT4gU0aUs1WT0bU0cU2yS0vT0dTWO2fl1cm1WE2hr1ut102is1ut102hw1ut102ks1ut1uX32ns3sr3+72nw3sv3q22lv3zu302lv3bv3Y2ly3u63sZ3rX3aY323tZ3rX3aY3eOYg4+c6b20g60c22e20f20oC0h20i20j20k20l20m20n20o22p20cH0q20s20u20v20x20b30qI0rI0ci70c30e30f30zI0XI0YI0h32l30n30lA0p30uI0wi70xi70q30u30v30Zi70pJ0w30fj70sT0tT0uT0gU0hU0j30s30v30w30sT0tT0bU0gU0hUQZb1e2sI0d30vI0q70YI0g30/I0bJ0fJ0iJ0jJ0kJ0Xl70ZK0nJ0fm70/K0rJ0qJ0sJ0tJ0uJ0vJ0yJ0cK0dK0lD0jK0kK0Yi70lK0mK0W30qK0rK0sK0yTuD2b3+LeI2a1tO22a1tO02a1cQW32a1uO6a10a10a10a10a10a10a10a10a1Cqa8A2a1tP0o102o1o103o1o1o1Ga162sb8sb803sb8sb8sb822vb8vb803vb8vb8vb882b1b122a1fOG2/1/102/1b102b1/1Q4sb8sb8sb8sb8Ea1a1q10j34u10v10w10x10y10z10l10sq80Z10i10j10o30q10r10s10t10u10v10w10x10y10z10l10sq80Z10i10j12b30f30p30y30zI0i30l30m30n30o30q30t30u3M2s2t3o53b3p1d303b3p1t30d202q5d223d3p1p303d3p1v30qC22q5g20h30i20i20i20i30h90j20j20m20m32o202o2p34q20r20s20s20s242t2n203u2f2m202u2n22W26W26c20d22f30f20g22n20p30qo10ro10so10to10j323g2b2y20aU0tT0tS0aT0rq88e20e30f30j30k3C3r1ec8x103r1ec8z104r1ec8r1q103r1ec8t103s1ec8t103r1ec8v103s1ec8v103t1ec8v103u1ec8v103r1ec8w103v1ec8w103r1ec8y103t1ec8y103v1ec8y103x1ec8y102r1ec80j202j2j203j2j2j202j2w20w202w2j203w2j2j204w2j2j2j202j2y20y202y2j203y2j2j20m20d20e20n20j302j3j303j3j3j302j3w30w302w3j303w3j3j304w3j3j3j302j3y30y302y3j303y3j3j30m30d30e30n3I3q1ec8t102lr8lr803lr8lr8lr822or8or803or8or8or8+c1r10s10t10u10v10w10x10y10z102r1q102r1r102r1s102r1t102r1u102r1v102r1w102r1x102r1y102r1z102s1q103i1r1j103i1s1j103i1t1j103i1u1j103i1v1j103i1w1j103i1x1j103i1y1j103i1z1j104i1r1q1j104i1r1r1j104i1r1s1j104i1r1t1j104i1r1u1j104i1r1v1j104i1r1w1j104i1r1x1j104i1r1y1j104i1r1z1j104i1s1q1j102r1o102s1o102t1o102u1o102v1o102w1o102x1o102y1o102z1o103r1q1o103r1r1o103r1s1o103r1t1o103r1u1o103r1v1o103r1w1o103r1x1o103r1y1o103r1z1o103s1q1o103i1b3j103i1c3j103i1d3j103i1e3j103i1f3j103i1g3j103i1h3j103i1i3j103i1j3j103i1k3j103i1l3j103i1m3j103i1n3j103i1o3j103i1p3j103i1q3j103i1r3j103i1s3j103i1t3j103i1u3j103i1v3j103i1w3j103i1x3j103i1y3j103i1z3j103i1W3j10b20c20d20e20f20g20h20i20j20k20l20m20n20o20p20q20r20s20t20u20v20w20x20y20z20W20b30c30d30e30f30g30h30i30j30k30l30m30n30o30p30q30r30s30t30u30v30w30x30y30z30W30q1cs24lr8lr8lr8lr8o63W1W1Z102Z1Z103Z1Z1Z1ka1k30w2cFblB+In+Qg5/Yh1OaqJ0irJ0wrJ0/rJ0zsJ0fuJ0muJ0avJ0WvJ0/jK0flK0llK0cmK0wmK0lnK0apK0vpK0aqK0XuK0zxK0vyK0WyK0yzK0bWK0YWK0jXK0cYK0wZK0i+K0d/K0xwL0/yL0lhM0ciM0kiM0viM0hjM0tlM0qWM0aYM0y/M0paN0cbN0ybN0odN0rdN0XoN0fpN0rpN0+pN0stN0WtN0/tN0uxN0+xN0lyN0tyN0qWN0bXN0tXN0d+N0iqO0wrO0lsO0pjP0ujP0hmP0xmP0enP0znP0apP0fpP0qxP0iyP0izP0azQ0cXQ0zXQ0tZQ0l+Q0u+Q0X+Q0paR0uaR0ubR0ldS0krS0wrS0XrS0/rS0hsS0zsS0XsS0mvS0eYS0jYS0YgT0ghT0yiT0/iT0ijT0qjT0lmT0smT0wtT0ZtT0ovT0/vT0oxT0X+T0c/T0t/T0WjU0ynU0+nU0utU0lwU0zxU0tdV0yhV0wzV0rWV0kYV0ZZV0baa10maa10saa10tba10/da10jea10dpa10kpa10tpa10Ypa10mqa10Xqa10/qa10ota10sta10yta10nsb10ltb10acc10mcc10ddc10+lc10lmc10soc10aqc10xbd10gcd10vcd10ydd10Zed10eld10qld10tnd10lvd10kwd10XYd10qZd10vZd10ree10jke10goe10moe10roe10xlf10amf10Yqf10wvf10zvf10ixf10rWf10+Wf10cXf10jXf10l+f10n/f10t/f10bag10ifg10Xgg10/gg10wmg10zmg10mng10ivg10ywg10/wg10fzg10pzg10szg10Yzg10WWg10fhh10vth10/th10fvh10Xvh10dwh10nwh10rwh10zxh10Zxh10oyh10tyh10azh10Xzh10kWh10sWh10nYh10YYh10aZh1u2a1k3saC2bWK0eWK0fWKa62a1zeC02a1WeC42ieCkeC+52tfCigCc3ai40bi40kn40ci40mn40nn40di40ei40fi40qn40rn40sn40tn40un40vn40Wi40gi40hi40ii40bj40ji40ki40li40mi40ni40oi40pi40qi40ri40si40bl40cl40dl40el40fl40gl40hl40il40jl40kl40ll40ml40nl40ol40pl40ql40rl40sl40tl40ul40vl40al40ui40vi40ho40io40mo40oo40to40xo40zo40Yi40Zo40/o40Zi40+i40aj40cj40dj40hj40jj40lj40mj40nj40oj40pj40sj40wj40ak40hk40mk40rp40sp40xk40yk40zk40em40fm40im40rm40sm40um40+m40bn46aqJ0muJ0jqJ0XwL0kqJ0nrJ0lqJ0sjT0zsJ0zqJ0bqJ0jjM0qzL0WvJa63i1ai4j103i1ci4j103i1di4j103i1fi4j103i1gi4j103i1hi4j103i1ji4j103i1li4j103i1mi4j103i1oi4j103i1pi4j103i1qi4j103i1ri4j103i1si4j104i1ai4bl4j104i1ci4bl4j104i1di4bl4j104i1fi4bl4j104i1gi4bl4j104i1hi4bl4j104i1ji4bl4j104i1li4bl4j104i1mi4bl4j104i1oi4bl4j104i1pi4bl4j104i1qi4bl4j104i1ri4bl4j104i1si4bl4j104i1mi4ol4j107i1li4jl4mi4fl4ln4j106i1li4jl4si4ol4j123i1aqJj103i1muJj103i1jqJj103i1XwLj103i1uuJj103i1nlKj103i1dqJj103i1llKj103i1ZsJj103i1bWKj103i1iyPj103i1ldSj103i1ubRj103i1izPj103i1roe1j103i1/yLj103i1fpPj103i1kbQj103i1jyPj103i1+jUj103i1naLj103i1ztSj103i1bfd1j103i1ZkUj103i1uvKj103i1dxJj103i1YdLj103i1gXMj103i1dxTj103i1byJj103i1hgd1j103i1uWKj103i1nlUj103i1ryJj103i1kpa1j103i1tpa1j10pkL0YtN0hmP0pYUG3q2u2f202s1r102s1s102s1t102s1u102s1v102s1w102s1x102s1y102s1z102t1q102t1r102t1s102t1t102t1u102t1v10ai40ci40di40fi40gi40hi40ji40li40mi40oi40pi40qi40ri40si402ai4bl402ci4bl402di4bl402fi4bl402gi4bl402hi4bl402ji4bl402li4bl402mi4bl402oi4bl402pi4bl402qi4bl402ri4bl402si4bl405oi4bl4xn4ai4jl404mi4ol4li4ul402li4ol42aqJ0muJ0jqJ0XwL0uuJ0nlK0dqJ0llK0ZsJ0bWK0iyP0ldS0ubR0izP0roe10/yL0fpP0kbQ0jyP0+jU0naL0ztS0bfd10ZkU0uvK0yoU0xjT0tlM0jde10kjK0qXK0ihR0fag10ryJ0zmK0dXQ0kqJ0nrJ0lqJ0gpN0t/K0XzK0xYM0gXM0dxT0byJ0hgd10uWK0YiM02t1w102t1x102t1y102t1z102u1q102u1r102u1s102u1t102u1u102u1v102u1w102u1x102u1y102u1z102v1q102r1iyP02s1iyP02t1iyP02u1iyP02v1iyP02w1iyP02x1iyP02y1iyP02z1iyP03r1q1iyP03r1r1iyP03r1s1iyP02i2h303f3s3h302f3w203m2u2e20cfC0efC0gfC0ifC0kfC0lfC0nfC0pfC0rfC0tfC0vfC0xfC0zfC0XfC0ZfC0/fC0bgC0egC0ggC0igC0kgC0lgC0mgC0ngC0ogC0pgC0sgC0vgC0ygC0XgC0+gC0/gC0ahC0bhC0chC0ehC0ghC0ihC0jhC0khC0lhC0mhC0nhC0phC0qhC0rhC0shC02exJmeL05cfCpgCWeCYhCigC04cfClhCvgCbfC05cfCthCygCWeCcfC03cfCYhClhC05efClgCthCpfCzeC03efCthCbgC03gfCjfCthC06ifCzfCpfCYhCigCzeC04ifCYhClfCYhC03kfCthCzfC03kfCYhCahC03lfCefCkhC04lfCjhCdgCigC04lfCnhCkhCYhC04lfCzeCnhCthC04lfCzeCthC+gC04nfCzeClfCzeC04nfCzeClgCYhC04nfCfhCkhCYhC06nfCzeClhC/fCzeCYhC02nfCnhC06nfCnhCpfCzeCjhCahC06nfCnhCbhCYhCigClhC05nfCnhCphCdgCigC04pfCzeCjhCahC06pfCzeCjhCahCigCthC06pfClhCXfCzeCefCnhC04pfCnhCYhCngC03rfCYhCzfC03tfClhCkgC04tfCYhCXgCWeC04vfCefCpfClhC05vfCthCbgCYhCahC05xfCkhCthCpfCzeC03XfCthCbgC03XfCthCigC04/fCzeCYhCzfC03ggCzeCxfC03igCzeClhC02igCthC02kgCogC03ogCdgCigC03pgCefCegC06pgCWeCYhCXfCthCigC04pgCWeCYhCegC05pgCzeCYhCmhClhC06sgCWeCcfCzfCigClhC04sgCWeCpfClhC03sgCWeCtfC03sgCzeClhC06vgCbfCjhCdgCigCzeC04vgCdfCYhCigC06vgCzeCdgCxfChfClhC03vgCjhCthC05ygCpfC/fCYhClhC03ygCWeCZfC04ygCWeClgCsgC03ygClhCegC04ygCWeCthCzfC05ygCWeCYhCxfCzeC04ygCzeCYhC/fC05XgCWeCefCthCigC04XgCzeClhCigC02XgCthC05XgCWeCthCigCzeC03XgCYhClhC03XgCYhCthC04+gCefCpfCnhC03+gCefClhC03+gCdgCpgC03+gClhCpfC05+gCthCxfChhCthC04/gCpfCnhCthC02/gCkhC06/gCkhCpgCzeCYhClhC03bhClfCzeC05bhClfCzeCigCthC04bhCYhCigClhC04ehCYhCigCzeC03ehCYhClhC03ghCcfCthC04khCdgCigClhC02khCjhC04lhCsgCWeCYhC05lhCYhCvgCzeClhC02mhCahC06mhCthCigCrfCzeCthC03phCdgCigC02q1zfS02r1zfS02s1zfS02t1zfS02u1zfS02v1zfS02w1zfS02x1zfS02y1zfS02z1zfS03r1q1zfS03r1r1zfS03r1s1zfS03r1t1zfS03r1u1zfS03r1v1zfS03r1w1zfS03r1x1zfS03r1y1zfS03r1z1zfS03s1q1zfS03s1r1zfS03s1s1zfS03s1t1zfS03s1u1zfS03i3q2b302e3b302b2v203c3b3s302p3w202q3d302e3n303e3n3s103e3n3t102j2v202ttNqqO02nrPmeL02hjMdXQ02oqPXfR04kbQpyNWyJ+jU02q3b202o3b202YTb202n3b202l3b202l2c202n2c202h2c203d3b3m304l3d3b3m302q3g202o3g202YTg202YTh302n3h302l3h302i2W303l3i2W303n2i2W303h2i2W303u2i2W302YTm302n3m302e3m302l3m302g3n302o3n302YTn302n3n302d3n302l3n303n3n3s103d3n3s102n3s103l3n3s103n3n3t103d3n3t102n3t103l3n3t103n3vq8t304n3vq8t3s102q2b303l3q2b303n2q2b303h2q2b303s3b3e305s3b3e3vq8t306s3b3e3vq8t3s102q3t302o3t302YTt302n3t302q3w202o3w202YTw202n3w202l3w202n2w202q3x202o3x202YTx202n3x202l3x202n2x202l3jT02n2jT04b3o1n3o102c2r302d3d302d3e304d2vq8l3h303d2p3o102e3c202h2z302i3b302i2q202j3o302l2l202l2n202l3u302m3n302m3o303m3p3h302m3y302n3c303n3j3m303n3p3m302q2i204q3o1n3o103q2q2n202q2s202t3s302t2w302x2c303w2vq8n303b2vq8n302r1fpP02s1fpP02t1fpP02u1fpP02v1fpP02w1fpP02x1fpP02y1fpP02z1fpP03r1q1fpP03r1r1fpP03r1s1fpP03r1t1fpP03r1u1fpP03r1v1fpP03r1w1fpP03r1x1fpP03r1y1fpP03r1z1fpP03s1q1fpP03s1r1fpP03s1s1fpP03s1t1fpP03s1u1fpP03s1v1fpP03s1w1fpP03s1x1fpP03s1y1fpP03s1z1fpP03t1q1fpP03t1r1fpP03h3b3m3yjz1kc10mc1eDpXj1a8t20d20g20r20g90tAew1hzj10xzk10lJ0sWk1InKmzh12g3g302g3j302g3m303g3g3j303g3g3m302t3u302t3u3O2ul1wl102ul1fl102ul1ll102+l1wl102ul1nl1Gcp10qo10to10uo10Xo10Yo10Zo10ip10kp10l1k22qo1Yo10rt10rt10Xt10Xt10Xt10Xt10+t10+t10+t10+t10au10au10au10au10Wt10Wt10Wt10Wt10/t10/t10/t10/t10zt10zt10zt10zt10ev10ev10ev10ev10gv10gv10gv10gv10eu10eu10eu10eu10du10du10du10du10gu10gu10gu10gu10hu10hu10hu10hu10nu10nu10mu10mu10ou10ou10iu10iu10yu10yu10ru10ru10jv10jv10jv10jv10pv10pv10pv10pv10tv10tv10tv10tv10rv10rv10rv10rv10Wv10Wv10Xv10Xv10Xv10Xv102vw1us102vw1us10bw10bw10bw10bw10+v10+v10+v10+v10sw10sw102sw1us102sw1us10nv10nv10nv10nv10hw10hw10gw10gw10iw10iw102hw1ut10lw10lw10fw10fw10jw10jw10qw10qw10qw10qw10js10js103ks1us1hr103ks1us1hr103ks1us1vw103ks1us1vw103ks1us1is103ks1us1is103ks1us1hw103ks1us1hw103ks1us1gw103ks1us1gw103ks1us1iw103ks1us1iw103ks1us1qw103ks1us1qw103ks1us1qw103ks1us1js103ks1us1js103ks1us1js10mw10mw10mw10mw103ks1us1mr103ks1us1nr103ks1us1fs103ks1us1js103ks1us1ks102ir1mr102ir1nr102ir1or102ir1fs102ir1js102ir1ks102kr1mr102kr1nr102kr1or102kr1fs102kr1js102kr1ks102lr1mr102lr1fs102lr1js102lr1ks102mr1nr102mr1fs102nr1mr102nr1fs102or1mr102or1nr102or1fs102tr1mr102tr1nr102tr1or102tr1fs102vr1nr102vr1fs102wr1mr102wr1nr102wr1or102wr1fs102xr1nr102xr1fs102yr1fs102zr1mr102zr1fs102Wr1mr102Wr1fs102bs1mr102bs1nr102bs1or102bs1fs102bs1js102bs1ks102cs1nr102cs1fs102cs1js102cs1ks102ds1hr102ds1mr102ds1nr102ds1or102ds1es102ds1fs102ds1js102ds1ks102es1mr102es1nr102es1or102es1fs102es1js102es1ks102fs1mr102fs1nr102fs1or102fs1fs102fs1js102fs1ks102gs1mr102gs1nr102gs1or102gs1fs102gs1js102gs1ks102hs1mr102hs1fs102hs1js102hs1ks102ks1mr102ks1nr102ks1or102ks1fs102ks1js102ks1ks102qr1qt102rr1qt102js1qt103a1ms1rs103a1ns1rs103a1os1rs103a1ps1rs103a1qs1rs103a1rs1qt103ks1us1rr103ks1us1sr103ks1us1fs103ks1us1gs103ks1us1js103ks1us1ks102ir1rr102ir1sr102ir1fs102ir1gs102ir1js102ir1ks102kr1rr102kr1sr102kr1fs102kr1gs102kr1js102kr1ks102lr1rr102lr1sr102lr1fs102lr1gs102lr1js102lr1ks102bs1js102bs1ks102cs1js102cs1ks102ds1hr102ds1es102ds1fs102ds1js102ds1ks102es1fs102es1js102es1ks102fs1hr102fs1fs102gs1rr102gs1sr102gs1fs102gs1gs102gs1js102gs1ks102js1qt102ks1rr102ks1sr102ks1fs102ks1gs102ks1js102ks1ks103ks1us1mr103ks1us1nr103ks1us1or103ks1us1fs103ks1us1hs102ir1mr102ir1nr102ir1or102ir1fs102ir1hs102kr1mr102kr1nr102kr1or102kr1fs102kr1hs102lr1fs102mr1nr102mr1fs102nr1mr102nr1fs102or1mr102or1fs102tr1mr102tr1nr102tr1or102tr1fs102vr1nr102vr1or102vr1fs102wr1mr102wr1nr102wr1or102wr1fs102xr1nr102yr1fs102zr1mr102zr1fs102Wr1mr102Wr1fs102bs1mr102bs1nr102bs1or102bs1fs102cs1nr102cs1fs102ds1mr102ds1nr102ds1or102ds1es102ds1fs102es1mr102es1nr102es1or102es1fs102es1hs102fs1mr102fs1nr102fs1or102fs1fs102gs1mr102gs1nr102gs1or102gs1fs102gs1hs102hs1mr102hs1fs102hs1qt102ks1mr102ks1nr102ks1or102ks1fs102ks1hs103ks1us1fs103ks1us1hs102ir1fs102ir1hs102kr1fs102kr1hs102lr1fs102lr1hs102tr1fs102tr1hs102ur1fs102ur1hs102ds1es102ds1fs102es1fs102gs1fs102gs1hs102ks1fs102ks1hs103as1os1rs103as1ps1rs103as1qs1rs102xr1js102xr1ks102zr1js102zr1ks102Wr1js102Wr1ks102tr1js102tr1ks102ur1js102ur1ks102nr1js102nr1ks102mr1js102mr1ks102or1js102or1ks102vr1js102vr1ks102wr1js102wr1ks102ur1mr102ur1nr102ur1or102ur1fs102ur1rr102tr1rr102vr1rr102wr1rr102xr1js102xr1ks102zr1js102zr1ks102Wr1js102Wr1ks102tr1js102tr1ks102ur1js102ur1ks102nr1js102nr1ks102mr1js102mr1ks102or1js102or1ks102vr1js102vr1ks102wr1js102wr1ks102ur1mr102ur1nr102ur1or102ur1fs102ur1rr102tr1rr102vr1rr102wr1rr102ur1mr102ur1nr102ur1or102ur1fs102tr1hs102ur1hs102xr1fs102tr1mr102tr1nr102tr1or102ur1mr102ur1nr102ur1or102xr1fs102yr1fs102hr1ls102hr1ls1e13kr1mr1fs103kr1nr1mr103kr1nr1mr103kr1nr1fs103kr1or1fs103kr1fs1mr103kr1fs1nr103kr1fs1or103mr1fs1nr103mr1fs1nr103nr1fs1ks103nr1fs1js103tr1nr1mr103tr1mr1nr103tr1mr1js103tr1fs1nr103tr1fs1nr103tr1fs1mr103tr1fs1fs103tr1fs1fs103vr1nr1nr103vr1nr1nr103vr1fs1fs103ur1nr1fs103ur1nr1fs103ur1mr1ks103ur1fs1or103ur1fs1or103ur1fs1fs103ur1fs1fs103wr1nr1js103wr1or1fs103wr1or1fs103xr1fs1nr103xr1fs1nr103xr1fs1fs103xr1fs1ks103zr1mr1fs103zr1fs1fs103zr1fs1fs103zr1fs1js103Wr1fs1fs103Wr1fs1ks103Wr1fs1js103bs1or1fs103bs1or1fs103cs1fs1nr103cs1fs1fs103es1nr1fs103es1nr1ks103es1nr1js103es1mr1mr103es1mr1mr103es1or1fs103es1or1fs103es1fs1nr103es1fs1nr103fs1nr1mr103fs1nr1fs103fs1nr1ks103fs1mr1nr103fs1mr1fs103fs1or1mr103fs1or1fs143fs1mr1or103hs1fs1mr103hs1fs1fs103gs1nr1fs103gs1nr1js103gs1mr1fs103gs1mr1fs103gs1mr1js103gs1fs1ks103gs1fs1js103ks1fs1fs103ks1fs1fs103ir1or1ks103kr1mr1ks103kr1mr1js103kr1or1ks103kr1or1js103kr1fs1ks103kr1fs1js103mr1fs1ks103mr1nr1js103mr1fs1js103tr1or1js103vr1nr1ks103ur1nr1ks103wr1nr1ks103es1mr1ks103es1fs1ks103ks1nr1ks103ks1mr1ks103ks1fs1ks103fs1fs1ks103cs1fs1ks103gs1nr1ks103cs1fs1nr103es1nr1fs103zr1fs1ks103ds1fs1ks103gs1mr1nr103fs1or1ks103es1mr1fs103ds1fs1fs103es1mr1fs103gs1mr1nr103mr1nr1ks103nr1mr1ks103fs1mr1ks103bs1fs1ks103ir1nr1ks103ds1fs1fs103zr1mr1fs103vr1fs1fs103tr1or1ks103gs1mr1ks1q23vr1es1sw103cs1es1sw104hr1es1es1hs104hr1ds1ir1rr104fs1nr1fs1pr104vr1es1zr1fs104rr1tr1is1es104zr1es1ks1hs104is1tr1es1fs103vr1es1js10Ivr1es1js1a1hr1es1es1hs1a1zr1es1ks1hs1a1is1tr1es1fs108mr1es1a1mr1es1hr1es1hs104rr1mw1hr1es1g1m10baC0caC0W10X10b10/10waC0xaC03o1o1o1m12o1o10ua80ta80/20/20i10j10X30Z30uaC0vaC0qaC0raC0kaC0laC0iaC0jaC0maC0naC0oaC0paC4X20Z202a1fO02a1fO02a1fO02a1fO0/20/20/20m10baC0o12X10W10/10b10ua80i10j10X30Z30uaC0vaC0d10g10k10l10n10Y10+10Z12Y20e10f10a282a1ls102as1ls102a1ms122a1ns122a1os102as1os102a1ps102as1ps102a1qs102as1qs102a1rs102as1rs102a1ss102as1ss10br102hr1ts102hr1ts102hr1us102hr1us102is1us102is1us102hr1vs102hr1vs102ks1us102ks1us102ks1us102ks1us10hr10hr10ir10ir10ir10ir10jr10jr10kr10kr10kr10kr10lr10lr10lr10lr10mr10mr10mr10mr10nr10nr10nr10nr10or10or10or10or10pr10pr10qr10qr10rr10rr10sr10sr10tr10tr10tr10tr10ur10ur10ur10ur10vr10vr10vr10vr10wr10wr10wr10wr10xr10xr10xr10xr10yr10yr10yr10yr10zr10zr10zr10zr10Wr10Wr10Wr10Wr10bs10bs10bs10bs10cs10cs10cs10cs10ds10ds10ds10ds10es10es10es10es10fs10fs10fs10fs10gs10gs10gs10gs10hs10hs10hs10hs10is10is10js10js10ks10ks10ks10ks103es1hr1ts103es1hr1ts103es1hr1us103es1hr1us103es1hr1vs103es1hr1vs102es1hr102es1hr18b10c10d10e10f10g10h10i10j10k10l10m10n10o10p10q10r10s10t10u10v10w10x10y10z10W10X10Y10Z10+10/10a20b20c20d20e20f20g20h20i20j20k20l20m20n20o20p20q20r20s20t20u20v20w20x20y20z20W20X20Y20Z20+20/20a30b30c30d30e30f30g30h30i30j30k30l30m30n30o30p30q30r30s30t30u30v30w30x30y30z30W30X30Y30Z30+30fmA0gmA0caC0maC0naC0baC0XhC0shC0bfC0dfC0ffC0hfC0jfC0dhC0fhC0hhC0dgC0YhC0cfC0efC0gfC0ifC0kfC0lfC0nfC0pfC0rfC0tfC0vfC0xfC0zfC0XfC0ZfC0/fC0bgC0egC0ggC0igC0kgC0lgC0mgC0ngC0ogC0pgC0sgC0vgC0ygC0XgC0+gC0/gC0ahC0bhC0chC0ehC0ghC0ihC0jhC0khC0lhC0mhC0nhC0phC0thC0zeC0WeC0al40ai40bi40kn40ci40mn40nn40di40ei40fi40qn40rn40sn40tn40un40vn40Wi40gi40hi40ii40bj40ji40ki40li40mi40ni40oi40pi40qi40ri40si46bl40cl40dl40el40fl40gl44hl40il40jl40kl40ll40ml44nl40ol40pl40ql40rl40sl44tl40ul40vl46c50d50m502a1eO0g50f50jf82ci90qm80rm80sm80tm80an90lo9ez3qM0rM0g70zK0tI2dL0gXk10fL0eL0wI0xI0rm70yI0+I0jL0eJ0cJ0aJ0XK0h90YK0hJ0eK0kL0lL0mJ0eyx30oYj10oJ0fyx30oK0gyx30y70wJ0xJ0r30WJ0iyx30ZJ0+J0aK0iL0gL0hXk10hL0iK0rdB2pK0bL0cL0yK0aE0bE0cE0kyx30+yx3wrc3b20c20d20e20f20g20h20i20j20k20l20m20n20o20p20q20r20s20t20u20v20w20x20y20z20W20q10r10s10t10u10v10w10x10y10z1mq3b20c20d20e20f20g20h20i20j20k20l20m20n20o20p20q20r20s20t20u20v20w20x20y20z20W20b30c30d30e30f30g30h30i30j30k30l30m30n30o30p30q30r30s30t30u30v30w30x30y30z30W30b20c20d20e20f20g20h20i20j20k20l20m20n20o20p20q20r20s20t20u20v20w20x20y20z20W20b30c30d30e30f30g30h32j30k30l30m30n30o30p30q30r30s30t30u30v30w30x30y30z30W30b20c20d20e20f20g20h20i20j20k20l20m20n20o20p20q20r20s20t20u20v20w20x20y20z20W20b30c30d30e30f30g30h30i30j30k30l30m30n30o30p30q30r30s30t30u30v30w30x30y30z30W30b22d20e24h24k20l24o20p20q20r22t20u20v20w20x20y20z20W20b30c30d30e32g32i30j30k30l30m30n30o32q30r30s30t30u30v30w30x30y30z30W30b20c20d20e20f20g20h20i20j20k20l20m20n20o20p20q20r20s20t20u20v20w20x20y20z20W20b30c30d30e30f30g30h30i30j30k30l30m30n30o30p30q30r30s30t30u30v30w30x30y30z30W30b20c22e20f20g20h24k20l20m20n20o20p20q20r22t20u20v20w20x20y20z22b30c30d30e30f30g30h30i30j30k30l30m30n30o30p30q30r30s30t30u30v30w30x30y30z30W30b20c22e20f20g20h22j20k20l20m20n22p26t20u20v20w20x20y20z22b30c30d30e30f30g30h30i30j30k30l30m30n30o30p30q30r30s30t30u30v30w30x30y30z30W30b20c20d20e20f20g20h20i20j20k20l20m20n20o20p20q20r20s20t20u20v20w20x20y20z20W20b30c30d30e30f30g30h30i30j30k30l30m30n30o30p30q30r30s30t30u30v30w30x30y30z30W30b20c20d20e20f20g20h20i20j20k20l20m20n20o20p20q20r20s20t20u20v20w20x20y20z20W20b30c30d30e30f30g30h30i30j30k30l30m30n30o30p30q30r30s30t30u30v30w30x30y30z30W30b20c20d20e20f20g20h20i20j20k20l20m20n20o20p20q20r20s20t20u20v20w20x20y20z20W20b30c30d30e30f30g30h30i30j30k30l30m30n30o30p30q30r30s30t30u30v30w30x30y30z30W30b20c20d20e20f20g20h20i20j20k20l20m20n20o20p20q20r20s20t20u20v20w20x20y20z20W20b30c30d30e30f30g30h30i30j30k30l30m30n30o30p30q30r30s30t30u30v30w30x30y30z30W30b20c20d20e20f20g20h20i20j20k20l20m20n20o20p20q20r20s20t20u20v20w20x20y20z20W20b30c30d30e30f30g30h30i30j30k30l30m30n30o30p30q30r30s30t30u30v30w30x30y30z30W30b20c20d20e20f20g20h20i20j20k20l20m20n20o20p20q20r20s20t20u20v20w20x20y20z20W20b30c30d30e30f30g30h30i30j30k30l30m30n30o30p30q30r30s30t30u30v30w30x30y30z30W30r90xH4rS0sS0tS0uS0vS0wS0xS0yS0zS0WS0XS0YS0ZS0+S0/S0aT0bT0yS0dT0eT0fT0gT0hT0iT0jT0hq80rT0sT0tT0uT0vT0wT0xT0yT0zT0WT0XT0YT0ZT0+T0/T0aU0bU0cU0dU0eU0fU0gU0hU0iU0jU0cq80vT0yT0WT0gU0bU0aU0rS0sS0tS0uS0vS0wS0xS0yS0zS0WS0XS0YS0ZS0+S0/S0aT0bT0yS0dT0eT0fT0gT0hT0iT0jT0hq80rT0sT0tT0uT0vT0wT0xT0yT0zT0WT0XT0YT0ZT0+T0/T0aU0bU0cU0dU0eU0fU0gU0hU0iU0jU0cq80vT0yT0WT0gU0bU0aU0rS0sS0tS0uS0vS0wS0xS0yS0zS0WS0XS0YS0ZS0+S0/S0aT0bT0yS0dT0eT0fT0gT0hT0iT0jT0hq80rT0sT0tT0uT0vT0wT0xT0yT0zT0WT0XT0YT0ZT0+T0/T0aU0bU0cU0dU0eU0fU0gU0hU0iU0jU0cq80vT0yT0WT0gU0bU0aU0rS0sS0tS0uS0vS0wS0xS0yS0zS0WS0XS0YS0ZS0+S0/S0aT0bT0yS0dT0eT0fT0gT0hT0iT0jT0hq80rT0sT0tT0uT0vT0wT0xT0yT0zT0WT0XT0YT0ZT0+T0/T0aU0bU0cU0dU0eU0fU0gU0hU0iU0jU0cq80vT0yT0WT0gU0bU0aU0rS0sS0tS0uS0vS0wS0xS0yS0zS0WS0XS0YS0ZS0+S0/S0aT0bT0yS0dT0eT0fT0gT0hT0iT0jT0hq80rT0sT0tT0uT0vT0wT0xT0yT0zT0WT0XT0YT0ZT0+T0/T0aU0bU0cU0dU0eU0fU0gU0hU0iU0jU0cq80vT0yT0WT0gU0bU0aU0YU0ZU4q10r10s10t10u10v10w10x10y10z10q10r10s10t10u10v10w10x10y10z10q10r10s10t10u10v10w10x10y10z10q10r10s10t10u10v10w10x10y10z10q10r10s10t10u10v10w10x10y10z1ad4qb10rb10sb10tb10ub10vb10wb10xb10yb10Wb10Xb10Yb10+b10/b10ac10bc10cc10dc10ec10fc10gc10hc10ic10lc10nc10oc10juj10zg10wc10yc10jh10pf10pg10qb10rb10sb10tb10ub10vb10wb10xb10yb10Wb10Xb10+b10/b10bc10dc10ec10fc10gc10hc10ic10kc10lc10re10wc10vc10/c10lf10rsj10rf1ez6hr10ir10mr10pr12is10sr10nr10xr10ks10ds10es10fs10gs10tr10zr10bs10vr10cs10rr10ur10kr10lr10or10qr10wr10yr10Wr10ot10Wv10bv10pt12ir10mr12hs14nr12ks10ds10es10fs10gs10tr10zr10bs10vr10cs12ur10kr10lr10or12wr12Wr1Cmr18nr12ks12es12gs10tr10zr12vr10cs12ur14or12wr12Wr12Wv12pt12ir10mr12hs14nr10xr10ks10ds12fs10gs10tr10zr10bs10vr10cs12ur10kr10lr10or12wr10yr10Wr10ot12bv12hr10ir10mr10pr10hs10is10sr10nr10xr10ks12es10fs10gs10tr10zr10bs10vr10cs10rr10ur10kr10lr10or10qr10wr10yr10Wr1Air10mr10pr12is10sr10nr10xr10ks12es10fs10gs10tr10zr10bs10vr10cs10rr10ur10kr10lr10or10qr10wr10yr10Wr1ie12q1o102q1m102r1m102s1m102t1m102u1m102v1m102w1m102x1m102y1m102z1m1A3i1b2j103i1c2j103i1d2j103i1e2j103i1f2j103i1g2j103i1h2j103i1i2j103i1j2j103i1k2j103i1l2j103i1m2j103i1n2j103i1o2j103i1p2j103i1q2j103i1r2j103i1s2j103i1t2j103i1u2j103i1v2j103i1w2j103i1x2j103i1y2j103i1z2j103i1W2j103uaCt2vaC0d20s202d2e202x2W22b20c20d20e20f20g20h20i20j20k20l20m20n20o20p20q20r20s20t20u20v20w20x20y20z20W202i2w202n2w202t2e202t2t203q2q2w202x2d2u12n2d202n2e202n2s2g22e2k2+62XdClcC02tfCtfC0vfCQlsO0xWM0m+K02ggCzeC0muJ0WiM0dpc10jjM0evJ0arP0bjS0zmP0nsK0mYN0nmK0qnP0ZqK0ckV0/iT0jfd10qhM0zbL0uyR0vuO0vWO0aqJ0jqJ0kce10gpN0nrJ0t/K0hyO0qld10tsO0bmU0WtU0iaL0auR0jyP0iyP0tjT0stK0wnL0nke183uaCmzPvaC03uaCjqJvaC03uaCmuJvaC03uaCjYMvaC03uaCzfSvaC03uaCtsOvaC03uaCxwTvaC03uaCZwKvaC03uaCxkPvaCExYN0p/KYz4q10r10s10t10u10v10w10x10y10z1"
++priv const BI_NORM_NFKD_INDEX: [u64; 120] = [10485760u64, 45088955u64, 66650423u64, 490734049u64, 492896838u64, 498074282u64, 539231009u64, 545457087u64, 554107963u64, 557188269u64, 560006518u64, 573310502u64, 612108011u64, 614205423u64, 616302801u64, 618400049u64, 789055933u64, 791153213u64, 793250493u64, 795347773u64, 797445065u64, 799542377u64, 801639689u64, 825888169u64, 827985449u64, 830082729u64, 832376617u64, 840765544u64, 842928543u64, 845550178u64, 847713077u64, 849810361u64, 851907693u64, 854005006u64, 856102360u64, 858199972u64, 860297557u64, 862395053u64, 864492451u64, 866589821u64, 868687206u64, 870784577u64, 2818055995u64, 4216463337u64, 4218560617u64, 4220657897u64, 4224917881u64, 4227015228u64, 4229112662u64, 4231210070u64, 4233307478u64, 4235404916u64, 4237502324u64, 4239599747u64, 4241697155u64, 4243794572u64, 4245891986u64, 4247989394u64, 4251266514u64, 4253364018u64, 4255592594u64, 4257690098u64, 4265095971u64, 4267389853u64, 4269945923u64, 4272043247u64, 4274140527u64, 4276237807u64, 4278597276u64, 4280694524u64, 4282791772u64, 4284889027u64, 4286986307u64, 4289083587u64, 4291508547u64, 4421138878u64, 4423301673u64, 7732345493u64, 7852276471u64, 7854373719u64, 7856470967u64, 7858633751u64, 7860730999u64, 7863352535u64, 7865646391u64, 7867743639u64, 7870103031u64, 7872265815u64, 7874821815u64, 7876919063u64, 7879016311u64, 7881113559u64, 7883210807u64, 7885308055u64, 7887405303u64, 7889502551u64, 7891599799u64, 7893697047u64, 7895794295u64, 7898022616u64, 7900119865u64, 7902217114u64, 7904314363u64, 7906411612u64, 7908508861u64, 7910606110u64, 7912703359u64, 7914800608u64, 7917028929u64, 8056489639u64, 8058586920u64, 8288421803u64, 8290846763u64, 8294779051u64, 8297269547u64, 8299825579u64, 8340261499u64, 8342424356u64, 8356645823u64, 8358743106u64]
++
++priv const BI_NORM_COMP: str = "0a66i66m68yF0s6Az62au72sx7Ea76i76m78zF0s7Az72bu72tx7Y2n/7s1gv7Eaw7Isw7EXEAhv7Ebw7Itw7EYEB3qv7T3uq7r33qs7e5Yw70Zw7R3kx7aUWZ76i+72k+72W+7Ay/7Ak/76W/7EqX76sX72uX72wX7AyX7AWX76YX70s+70c/7s4aa14na1y1qc14Zc1pmD3cy7D3ky7D3sy7D3Wy7Ccz70dz7D3kz7D3sz7D3Wz7D3cW7D3kW7D3sW7EXW7D3cX7D3kX7k5n+7Y3Z+7eeq/3b62g82j62uF2n62qr70z90+r70dA0t60us72uA0WA2W62cu72Z60zBCb72h82j72vF2n72rr70W90/r70eA0t70vs72vA0XA2W72du72Z70WBW2fSs1ev74WF0YF0iq74+v78or78qw70ms74+F0xEAfv74XF0ZF0jq74/v78pr78rw70ns74/F6yEB3ov7T3wq7r33ss7v13yt7n33Ww7R3ix7aUgS6iS2jS2kSAmSAoS6pSEmT6nT0oT2pTAmUAnU6oU0qS0qTCtUa4da1Cma1q1tc1CYc1lmD3ey7D3my7D3uy7D3Yy7D3ez7D3mz7D3uz7D3Yz7D3eW7D3mW713uW7EZW7D3eX7D3mX7k5o+7Y3++7eeq/3c62i82k62Y80e90o60u98u66YA2X62uB2wB0qu7Cc72j82k72Z80f90o70v98u76ZA2X70vB2xB0ru7lcF3mv7n13gw7f13yw7gxq/3d66Yv76i98r60v6AiB0Yt74yx7Ed76Zv76j98r70v7AjB0Zt74zx7q4kv7Eew7Iww7Qlv7Efw7Ixw7Quv70vv7z93ax7R3ox7aj//3a86s82ar72k9AmAAkB6sHEb86t82br72l9AnAAlB6tHu4+E2cFSmH0kHAvEE/E2dFSnH0lHAwEXE3mFu3aF0bFD3qHcMzZ7Ez+7Mj/7MrZ7Er+7Mb/7e5ch1Koh1i1dh1Kph1f/C3yr7f23Ys7k+q/7c86u82+82m9AoAAmBMd86v82/82n9ApAAnBfR3Yq7oMyZ70y+7Mi/7MqZ7Eq+7Ma/7u4qg18wg10bg12za1Koa1Org18xg10cg12zb1K+c1zfD3wv7+zq/3gH0cq70k80kq70w80+q70a90cr70q96as70es70oH0ws72ys70at70kt74gu70ku70ou70XBChH0dq70l80lq70x80/q70b90dr78bs70fs70pH0xs72zs70bt70lt74hu70lu70pu70YB/D3et793gt7W1Xu7foE3it7Ywt3job20epb2mgZX3e66l64gr70p6Aw6AY62eu70mu70yBEe76l74hr70p7Aw78xu70Y72fu70nu70/7w5os7+1ps7j73Wt7Wc1kTMlTg1kUMlUOuUg3ha1Isg18ba10Yg10+g10eh1Agh18qh16uh16yh12mh14tg18rc10Zg10/g10fh1Ahh18rh16vh16zh12nh1Gxc1d83Wg1T3kh1ovZ/3cv76Wv76iw7Aow7Agx76wx7Edv76Xv76jw70pw7Ahx76xx7q4iv7Ecw7Iuw7Qjv7Edw7Ivw7R3sv7z93+w7R3mx7aj//3f6g1oBMf7g1pB2yu72zu7kZ//3qAAqBs1rAArBWW1sh1+1th1W/Z/3nE2m80o80W82gF0+G0pE2iF0Z92hA0rE4yA0aB0eB0tE8ZBCoE2n80p80X82hF0/G0qE0qF0jF0+92iA0sE4zA0bB0fB0uE8+Bc6zE+1WEuBoFuDpF0aG6eG6iGAmG4qG4uGMbG6fG6jGAnG4rG4vGZ/13wd1wYZ/7cG6gG6kGAoG4sG4wGMdG6hG6lGApG4tG4xGwrba8iy76yy72iz72yz7AiW7IiX70ay76qy72az72qz7AaW72e/76qW76aX7oY//3jy76zy72jz72zz7AjW72m/76zW76jX7Eby76ry72bz72rz7AbW72f/76rW76bX7ki+/RaDApDs1bDAqDwY//Vav70eq72mq70yv70er70kw72sr70wr70cs70gs70mw74Ws70ct70mt70ex70+t70iu72ux70su7Cbv70fq72nq70zv74fr70lw72tr70xr70ds70hs70nw74Xs70dt70nt70fx70/t70ju70vx70tu7lI3cx7R3qx7ik//3st7+1tt7wY//3aq7+1bq7c///3yG0WGY1zG0XGYY//3h60qq70iH2c90ir74w90X92fA6wA0+A0cBSh70rq70jH2d90jr74x90Y90gA6xA0/A0dByY//3e86y86o9AkFAsBMf86z86p9AlFAtBYY//Jsq70yq7CYr72ks7Aqt70wt7Stq70zq7CZr72ls7Art70xt7eZ//3kr7+1lr7yZ//7Wq76mr7Mut7UXq70nr7Mvt7yY//3gq72oq7Cur70Wr72is76+s72ot7Auu7Ehq72pq76wu74vr70Xr72js76/s72pt7Avu7cY//Rot80at80pt8cvGWm82Xm82on8w3no82po82oo8Y2eq88jq84mq8o1er80gr8m1bs8Ces82hs84js88nt8g1ct853qt8P3ut853yt853au813ax893eu853iu8J3cx8Umv8B3nv82pv8D7kx8e/o/h1b+70wZ7Ag+72w+7Mg/76w/70x+70h/7jtD3gy7D3oy7n13gz7D3oz7D3wz7D3+z7n13wW7E/W7D3gX7D3oX7k5p+7Y3/+7ezr/BYZ7Am+7c1Y/74uZ70e+74tZ7Ad+7c1t/78u/7dtDVaY7b1LqY719XY7b3VaZ70sZ76c+7Es/7s3xZ7Uh+7+2x/7adt/xb3cr1+///3dr1a2er12gr1m7cw10tw14aw1cv//3fr1aqbaYY2jj2Erj24uj2gjaaiGlo2+///d3mo2+xaaYm1lW2+////2iW2+///3mW2ZhaaYC3k+2uY//d3uY2g3m+2+haaYFic3+haaqDkg3q///l2ag3Chg36lg3w///3ig3/haaaD3kk3Y///d3mk3ejaamEWo34Zo3y///JYo3+////1+o3webaYj2gb4+nfaYaBgy62iy62ky60my62oy66sy6q2Xz62Zz633aW64dW6gqkaqmLueC8mcC2ocC2qcC2scC2ucC2wcC2ycC2WcC2YcC2+cC2adC2cdC4fdC2hdC2jdCCqdC4tdC4wdC4zdC4YdCc2+eCGuhC8mfC0ofC2qfC2sfC2ufC2wfC2yfC2WfC2YfC2+fC2agC2cgC4fgC2hgC2jgCCqgC4tgC4wgC4zgC4YgCh17xhCK+hCcx//3rdC4udC4xdC4WdC4ZdCg5rgC4ugC4xgC0WgC4ZgCWXpdaea7Wee22Yee2Ilfe2xiaauD3oje2ibbaYc2lWe2+///d3mWe2uhaaeCh+e2cY//BfYe2maaaSoYe2m3f+e2+X//RdYe2QrYe2c3i+e2mpaaYSYff2+///h1Xff2+///B+ff2ZpaaiU3Wnf2wxbaeq3yjg2q+dbyZh2bjy2+///3djy253gjy2Cejy2i///3fjy24ijy2y///d1cjy2iegayhCjlX26ilX20klX2"
++priv const BI_NORM_COMP_INDEX: [u64; 31] = [105553120526336u64, 105553143595117u64, 105553638523107u64, 105690560659784u64, 105690569638325u64, 105690617545241u64, 105691080557175u64, 105828001972958u64, 105965450101586u64, 106102908191673u64, 106377810347051u64, 106515194447017u64, 106519582082337u64, 106652696446361u64, 106790074123800u64, 107202388428438u64, 107614704830202u64, 108164518315881u64, 110363484358642u64, 110363487570034u64, 110913242663150u64, 112150192916849u64, 113250270513662u64, 114624149129823u64, 115036465793743u64, 115036926970609u64, 222651219053366u64, 957262764641301u64, 1709878836792474u64, 1710016278564117u64, 12856458155200004u64]
++
++priv const BI_CASE_UPPER_MULTI: str = "02t2t2s62YLo2mA2k2mO+P3zSiObO03fTiObOmT2vj1sk1YqC2i2rP02u2iO02x2kO02z2kO02b2+LkB2fTtO03fTtOaO23fTtObO23fTtOcQs22iy7zS02jy7zS02ky7zS02ly7zS02my7zS02ny7zS02oy7zS02py7zS02iy7zS02jy7zS02ky7zS02ly7zS02my7zS02ny7zS02oy7zS02py7zS02iz7zS02jz7zS02kz7zS02lz7zS02mz7zS02nz7zS02oz7zS02pz7zS02iz7zS02jz7zS02kz7zS02lz7zS02mz7zS02nz7zS02oz7zS02pz7zS02iX7zS02jX7zS02kX7zS02lX7zS02mX7zS02nX7zS02oX7zS02pX7zS02iX7zS02jX7zS02kX7zS02lX7zS02mX7zS02nX7zS02oX7zS02pX7zS42WZ7zS02rSzS02gSzS22rScQ03rScQzS02rSzSA2k+7zS02xSzS02jSzS02xScQ03xScQzS82xSzSA3zSiOaO03zSiObO42zScQ03zSiOcQK3fTiOaO03fTiObO02bTtO22fTcQ03fTiOcQ02W/7zS02jTzS02pSzS22jTcQ03jTcQzS82jTzSgqn32g2g202g2j202g2m203g2g2j203g2g2m202t2u202t2u2O2ek1gk102ek1vj102ek1Xj102ok1gk102ek1Zj1"
++priv const BI_CASE_UPPER_MULTI_INDEX: [u64; 26] = [14614528u64, 61866013u64, 513278012u64, 525467733u64, 528547957u64, 528810129u64, 529072301u64, 529334473u64, 529596645u64, 529858817u64, 530120989u64, 530383161u64, 530645333u64, 530907505u64, 531169677u64, 531431849u64, 531825093u64, 532414943u64, 533070328u64, 533922324u64, 534970930u64, 535953998u64, 536281703u64, 4211212932u64, 4211475104u64, 4212523710u64]
++
++@inline
++@overflow(wrap)
++priv fn bi_norm_vdigit(b: u8) -> u64 {
++    if b >= 48u8 && b <= 57u8 {
++        (b.to_u64() - 48u64) << 1u64
++    } else if b >= 65u8 && b <= 86u8 {
++        (b.to_u64() - 55u64) << 1u64
++    } else if b >= 97u8 && b <= 122u8 {
++        ((b.to_u64() - 97u64) << 1u64) | 1u64
++    } else if b >= 87u8 && b <= 90u8 {
++        ((b.to_u64() - 61u64) << 1u64) | 1u64
++    } else if b == 43u8 {
++        (30u64 << 1u64) | 1u64
++    } else {
++        (31u64 << 1u64) | 1u64
++    }
++}
++
++@inline
++@overflow(wrap)
++priv fn bi_norm_var(data: [u8], mut at: u64) -> u64 {
++    let val: u64 = 0u64
++    let shift: u64 = 0u64
++    loop {
++        let raw: u64 = bi_norm_vdigit(data[at])
++        at = at + 1u64
++        val = val | ((raw >> 1u64) << shift)
++        if (raw & 1u64) == 0u64 { break val }
++        shift = shift + 5u64
++    }
++}
++
++priv fn bi_norm_lookup_val(data: [u8], index: [u64], key: u64) -> u64 {
++    let lo: u64 = 0u64
++    let hi: u64 = index.len
++    while lo + 1u64 < hi {
++        let mid: u64 = (lo + hi) >> 1u64
++        if (index[mid] >> 16u64) <= key { lo = mid } else { hi = mid }
++    }
++    let base: u64 = index[lo] >> 16u64
++    let at: u64 = index[lo] & 65535u64
++    let end_at: u64 = if lo + 1u64 < index.len { index[lo + 1u64] & 65535u64 } else { data.len }
++    while at < end_at {
++        let gap: u64 = bi_norm_var(data, mut at)
++        let first: u64 = base + (gap >> 1u64)
++        if first > key { break }
++        let span: u64 = if (gap & 1u64) != 0u64 { bi_norm_var(data, mut at) } else { 0u64 }
++        base = first + (span >> 1u64) + 1u64
++        let value: u64 = bi_norm_var(data, mut at)
++        if key < base { return value + (span & 1u64) * (key - first) }
++    }
++    std.u64.MAX
++}
++
++priv fn bi_norm_lookup_seq(data: [u8], index: [u64], key: u64) -> (u64, u64) {
++    let lo: u64 = 0u64
++    let hi: u64 = index.len
++    while lo + 1u64 < hi {
++        let mid: u64 = (lo + hi) >> 1u64
++        if (index[mid] >> 16u64) <= key { lo = mid } else { hi = mid }
++    }
++    let base: u64 = index[lo] >> 16u64
++    let at: u64 = index[lo] & 65535u64
++    let end_at: u64 = if lo + 1u64 < index.len { index[lo + 1u64] & 65535u64 } else { data.len }
++    while at < end_at {
++        let gap: u64 = bi_norm_var(data, mut at)
++        let first: u64 = base + (gap >> 1u64)
++        if first > key { break }
++        base = first + 1u64
++        let value: u64 = bi_norm_var(data, mut at)
++        if key == first { return (value, at) }
++        if value < 32u64 {
++            for _ in 0..value { let _ = bi_norm_var(data, mut at) }
++        }
++    }
++    (std.u64.MAX, 0u64)
++}
++
++priv fn bi_norm_ccc(cp: u32) -> u32 {
++    if cp < 0x300u32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) { return 0u32 }
++    let v: u64 = bi_norm_lookup_val(BI_NORM_CCC, BI_NORM_CCC_INDEX, cp.to_u64())
++    if v == std.u64.MAX { 0u32 } else { v.to_u32() }
++}
++
++priv fn bi_norm_compose(a: u32, b: u32) -> u32 {
++    if b >= 0x1161u32 && b < 0x1176u32 && a >= 0x1100u32 && a < 0x1113u32 {
++        return 0xac00u32 + ((a - 0x1100u32) * 21u32 + (b - 0x1161u32)) * 28u32
++    }
++    if b > 0x11a7u32 && b < 0x11c3u32 && a >= 0xac00u32 && a < 0xd7a4u32 && (a - 0xac00u32) % 28u32 == 0u32 {
++        return a + b - 0x11a7u32
++    }
++    if b < 0x300u32 || (a >= 0xd800u32 && a <= 0xdfffu32) || (b >= 0xd800u32 && b <= 0xdfffu32) { return 0u32 }
++    let v: u64 = bi_norm_lookup_val(BI_NORM_COMP, BI_NORM_COMP_INDEX, (b.to_u64() << 21u64) | a.to_u64())
++    if v == std.u64.MAX { 0u32 } else { v.to_u32() }
++}
++
++priv fn bi_norm_decomp_push(cp: u32, compat: bool, depth: u64, mut out: Vec<u32>, max_len: u64) -> bool {
++    if cp >= 0xac00u32 && cp <= 0xd7a3u32 {
++        let s: u32 = cp - 0xac00u32
++        let t: u32 = s % 28u32
++        let need: u64 = if t == 0u32 { 2u64 } else { 3u64 }
++        if out.len() > max_len || max_len - out.len() < need { return false }
++        out.push(0x1100u32 + s / 588u32)
++        out.push(0x1161u32 + (s % 588u32) / 28u32)
++        if t != 0u32 { out.push(0x11a7u32 + t) }
++        return true
++    }
++    if cp < 0x80u32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) || depth >= 16u64 {
++        if out.len() >= max_len { return false }
++        out.push(cp)
++        return true
++    }
++    let (v0, at0): (u64, u64) = bi_norm_lookup_seq(BI_NORM_NFD, BI_NORM_NFD_INDEX, cp.to_u64())
++    let use_compat: bool = false
++    if v0 == std.u64.MAX && compat {
++        let (v1, at1): (u64, u64) = bi_norm_lookup_seq(BI_NORM_NFKD, BI_NORM_NFKD_INDEX, cp.to_u64())
++        v0 = v1
++        at0 = at1
++        use_compat = true
++    }
++    if v0 == std.u64.MAX {
++        if out.len() >= max_len { return false }
++        out.push(cp)
++        return true
++    }
++    if v0 >= 32u64 {
++        return bi_norm_decomp_push(v0.to_u32(), compat, depth + 1u64, mut out, max_len)
++    }
++    let seq: [u32; 18] = [0u32; 18]
++    let cnt: u64 = if v0 > 18u64 { 18u64 } else { v0 }
++    let cur_at: u64 = at0
++    let data: [u8] = if use_compat { BI_NORM_NFKD } else { BI_NORM_NFD }
++    let k: u64 = 0u64
++    while k < cnt {
++        seq[k] = bi_norm_var(data, mut cur_at).to_u32()
++        k = k + 1u64
++    }
++    k = 0u64
++    while k < cnt {
++        if !bi_norm_decomp_push(seq[k], compat, depth + 1u64, mut out, max_len) { return false }
++        k = k + 1u64
++    }
++    true
++}
++
++priv fn bi_norm_order(mut scalars: Vec<u32>, start: u64, end: u64) {
++    let offsets: [u64; 256] = [0u64; 256]
++    let i: u64 = start
++    while i < end {
++        let cls: u64 = (scalars[i] >> 24u32).to_u64()
++        offsets[cls] = offsets[cls] + 1u64
++        i = i + 1u64
++    }
++    let total: u64 = 0u64
++    let c: u64 = 0u64
++    while c < 256u64 {
++        let cnt: u64 = offsets[c]
++        offsets[c] = total
++        total = total + cnt
++        c = c + 1u64
++    }
++    let sorted: Vec<u32> = Vec.filled<u32>(total, 0u32)
++    i = start
++    while i < end {
++        let item: u32 = scalars[i]
++        let cls: u64 = (item >> 24u32).to_u64()
++        let dst: u64 = offsets[cls]
++        sorted[dst] = item
++        offsets[cls] = dst + 1u64
++        i = i + 1u64
++    }
++    i = 0u64
++    while i < total {
++        scalars[start + i] = sorted[i]
++        i = i + 1u64
++    }
++}
++
++/// Normalizes string `id` to `form` (`0=NFC, 1=NFD, 2=NFKC, 3=NFKD`).
++/// Bounds output length at `MAX_STRING_LEN` and charges the VM heap meter during expansion.
++priv fn bi_str_normalize_id(mut vm: Vm, id: u32, form: u8) -> Option<u32> needs { std.sys.Clock } {
+     let n: u64 = str_len_utf16(vm.strs, id)
+-    if n == 0u64 { return ATOM_EMPTY }
++    if n == 0u64 { return .Some(id) }
++    if str_ascii_bytes(vm.strs, id) is .Some(_) { return .Some(id) }
++    let compat: bool = form == 2u8 || form == 3u8
++    let compose: bool = form == 0u8 || form == 2u8
+     let units: Vec<u16> = str_to_utf16(vm.strs, id)
+-    let out: Vec<u16> = Vec.with_capacity<u16>(n)
+-    let i: u64 = 0
++    let scalars: Vec<u32> = Vec.with_capacity<u32>(n)
++    let charged: u64 = 0u64
++    let i: u64 = 0u64
++    let iter: u64 = 0u64
+     while i < n {
++        if (iter & 4095u64) == 0u64 && !vm_check_limits(mut vm, 1u64) { return .None }
++        iter = iter + 1u64
+         let u: u16 = units[i]
+-        if u < 0x80u16 {
+-            if upper {
+-                if u >= 0x61u16 && u <= 0x7au16 { out.push(u - 0x20u16) } else { out.push(u) }
++        let cp: u32 = u.to_u32()
++        if u >= 0xd800u16 && u <= 0xdbffu16 && i + 1u64 < n {
++            let lo: u16 = units[i + 1u64]
++            if lo >= 0xdc00u16 && lo <= 0xdfffu16 {
++                cp = 0x10000u32 + ((u.to_u32() & 0x3ffu32) << 10u32) + (lo.to_u32() & 0x3ffu32)
++                i = i + 2u64
+             } else {
+-                if u >= 0x41u16 && u <= 0x5au16 { out.push(u + 0x20u16) } else { out.push(u) }
++                i = i + 1u64
+             }
++        } else {
+             i = i + 1u64
+-            continue
+         }
+-        if u >= 0xd800u16 && u <= 0xdbffu16 && i + 1u64 < n {
+-            let lo: u16 = units[i + 1u64]
+-            if lo >= 0xdc00u16 && lo <= 0xdfffu16 {
+-                let cp: u32 = 0x10000u32 + ((u.to_u32() & 0x3ffu32) << 10u32) + (lo.to_u32() & 0x3ffu32)
+-                let mapped: u32 = if upper {
+-                    std.text.upper_char(std.text.Char(cp))
+-                } else {
+-                    std.text.lower_char(std.text.Char(cp))
++        if !bi_norm_decomp_push(cp, compat, 0u64, mut scalars, MAX_STRING_LEN) {
++            vm_throw_range(mut vm, "Invalid string length")
++            return .None
++        }
++        let cur: u64 = scalars.len()
++        if cur > charged && cur - charged >= 4096u64 {
++            if !bi_str_charge(mut vm, (cur - charged) * 4u64) { return .None }
++            charged = cur
++        }
++    }
++    let sn: u64 = scalars.len()
++    if sn > charged {
++        if !bi_str_charge(mut vm, (sn - charged) * 4u64) { return .None }
++    }
++    let run: u64 = 0u64
++    let unordered: bool = false
++    i = 0u64
++    while i < sn {
++        if (i & 4095u64) == 0u64 && !vm_check_limits(mut vm, 1u64) { return .None }
++        let cp: u32 = scalars[i]
++        let cls: u32 = bi_norm_ccc(cp)
++        if cls == 0u32 {
++            if unordered { bi_norm_order(mut scalars, run, i) }
++            run = i + 1u64
++            unordered = false
++        } else {
++            if i > run && cls < (scalars[i - 1u64] >> 24u32) { unordered = true }
++            scalars[i] = cp | (cls << 24u32)
++        }
++        i = i + 1u64
++    }
++    if unordered { bi_norm_order(mut scalars, run, sn) }
++    let written: u64 = sn
++    if compose {
++        let starter: u64 = 0u64
++        written = 0u64
++        let prev_cls: u32 = 0u32
++        i = 0u64
++        while i < sn {
++            if (i & 4095u64) == 0u64 && !vm_check_limits(mut vm, 1u64) { return .None }
++            let cls: u32 = scalars[i] >> 24u32
++            let cp: u32 = scalars[i] & 0x1fffffu32
++            if written != 0u64 && (prev_cls == 0u32 || prev_cls < cls) {
++                let comp: u32 = bi_norm_compose(scalars[starter], cp)
++                if comp != 0u32 {
++                    scalars[starter] = comp
++                    i = i + 1u64
++                    continue
+                 }
+-                bi_str_push_cp(mut out, mapped)
+-                i = i + 2u64
++            }
++            if cls == 0u32 { starter = written }
++            scalars[written] = cp
++            written = written + 1u64
++            prev_cls = cls
++            i = i + 1u64
++        }
++    }
++    let out: Vec<u16> = Vec.with_capacity<u16>(written)
++    i = 0u64
++    while i < written {
++        let cp: u32 = scalars[i] & 0x1fffffu32
++        let need: u64 = if cp > 0xffffu32 { 2u64 } else { 1u64 }
++        if out.len() > MAX_STRING_LEN || MAX_STRING_LEN - out.len() < need {
++            vm_throw_range(mut vm, "Invalid string length")
++            return .None
++        }
++        bi_str_push_cp(mut out, cp)
++        i = i + 1u64
++    }
++    .Some(bi_str_from_units(mut vm, out))
++}
++
++/// Decodes the next code point at `pos` in UTF-16 `units`, returning `(cp, next_pos)`.
++priv fn bi_str_decode_unit_at(units: Vec<u16>, pos: u64, n: u64) -> (u32, u64) {
++    let u: u16 = units[pos]
++    if u >= 0xd800u16 && u <= 0xdbffu16 && pos + 1u64 < n {
++        let lo: u16 = units[pos + 1u64]
++        if lo >= 0xdc00u16 && lo <= 0xdfffu16 {
++            let cp: u32 = 0x10000u32 + ((u.to_u32() & 0x3ffu32) << 10u32) + (lo.to_u32() & 0x3ffu32)
++            return (cp, pos + 2u64)
++        }
++    }
++    (u.to_u32(), pos + 1u64)
++}
++
++/// Decodes the code point ending at `pos` in UTF-16 `units`, returning `(cp, prev_pos)`.
++priv fn bi_str_decode_prev_at(units: Vec<u16>, pos: u64) -> (u32, u64) {
++    let u: u16 = units[pos - 1u64]
++    if u >= 0xdc00u16 && u <= 0xdfffu16 && pos >= 2u64 {
++        let hi: u16 = units[pos - 2u64]
++        if hi >= 0xd800u16 && hi <= 0xdbffu16 {
++            let cp: u32 = 0x10000u32 + ((hi.to_u32() & 0x3ffu32) << 10u32) + (u.to_u32() & 0x3ffu32)
++            return (cp, pos - 2u64)
++        }
++    }
++    (u.to_u32(), pos - 1u64)
++}
++
++/// Whether `Final_Sigma` applies to `U+03A3` at `pos..after_pos`: preceded by `Cased Case_Ignorable*`
++/// and not followed by `Case_Ignorable* Cased`. Only called when `U+03A3` is seen, keeping the
++/// main lowercase loop free of property lookups.
++priv fn bi_str_is_final_sigma(units: Vec<u16>, pos: u64, after_pos: u64, n: u64) -> bool {
++    let p: u64 = pos
++    let before_cased: bool = false
++    while p > 0u64 {
++        let pu: u16 = units[p - 1u64]
++        if pu < 0x80u16 {
++            if pu == 39u16 || pu == 46u16 || pu == 58u16 || pu == 94u16 || pu == 96u16 {
++                p = p - 1u64
+                 continue
+             }
++            before_cased = (pu >= 65u16 && pu <= 90u16) || (pu >= 97u16 && pu <= 122u16)
++            break
+         }
+-        if u >= 0xd800u16 && u <= 0xdfffu16 {
+-            out.push(u)
++        let (pcp, prev_p): (u32, u64) = bi_str_decode_prev_at(units, p)
++        if !regex.ucd.is_case_ignorable(pcp) {
++            before_cased = regex.ucd.is_cased(pcp)
++            break
++        }
++        p = prev_p
++    }
++    if !before_cased { return false }
++    let j: u64 = after_pos
++    while j < n {
++        let ju: u16 = units[j]
++        if ju < 0x80u16 {
++            if ju == 39u16 || ju == 46u16 || ju == 58u16 || ju == 94u16 || ju == 96u16 {
++                j = j + 1u64
++                continue
++            }
++            return !((ju >= 65u16 && ju <= 90u16) || (ju >= 97u16 && ju <= 122u16))
++        }
++        let (ncp, next_j): (u32, u64) = bi_str_decode_unit_at(units, j, n)
++        if !regex.ucd.is_case_ignorable(ncp) {
++            return !regex.ucd.is_cased(ncp)
++        }
++        j = next_j
++    }
++    true
++}
++
++/// Appends the multi-scalar unconditional uppercase mapping of `cp` from `BI_CASE_UPPER_MULTI`.
++priv fn bi_str_upper_multi(cp: u32, mut out: Vec<u16>) -> bool {
++    if cp < 0x00dfu32 || cp > 0xfb17u32 || (cp > 0x0587u32 && cp < 0x1e96u32) || (cp > 0x1ffcu32 && cp < 0xfb00u32) {
++        return false
++    }
++    let (v, at): (u64, u64) = bi_norm_lookup_seq(BI_CASE_UPPER_MULTI, BI_CASE_UPPER_MULTI_INDEX, cp.to_u64())
++    if v == std.u64.MAX { return false }
++    let cur_at: u64 = at
++    let k: u64 = 0u64
++    while k < v {
++        bi_str_push_cp(mut out, bi_norm_var(BI_CASE_UPPER_MULTI, mut cur_at).to_u32())
++        k = k + 1u64
++    }
++    true
++}
++
++/// Slow path for multi-scalar uppercase in `bi_str_case_id`. Returns `false` if it threw a limit error.
++priv fn bi_str_case_upper_multi_step(mut vm: Vm, cp: u32, n: u64, mut charged: u64, mut out: Vec<u16>) -> (bool, bool) {
++    if out.len() > MAX_STRING_LEN || MAX_STRING_LEN - out.len() < 4u64 {
++        vm_throw_range(mut vm, "Invalid string length")
++        return (false, true)
++    }
++    if !bi_str_upper_multi(cp, mut out) {
++        return (false, false)
++    }
++    let cur: u64 = out.len()
++    if cur > n && cur - charged >= 4096u64 {
++        if !bi_str_charge(mut vm, (cur - charged) * 2u64) { return (false, true) }
++        charged = cur
++    }
++    (true, false)
++}
++
++/// Full locale-independent Unicode case mapping of `id` (SpecialCasing.txt multi-scalar uppercase,
++/// `U+0130` lowercase, and `Final_Sigma` context). Returns `None` after throwing on size/memory limits.
++priv fn bi_str_case_id(mut vm: Vm, id: u32, upper: bool) -> Option<u32> {
++    let n: u64 = str_len_utf16(vm.strs, id)
++    if n == 0u64 { return .Some(ATOM_EMPTY) }
++    let units: Vec<u16> = str_to_utf16(vm.strs, id)
++    let out: Vec<u16> = Vec.with_capacity<u16>(n)
++    let charged: u64 = 0u64
++    let i: u64 = 0u64
++    if upper {
++        while i < n {
++            let u: u16 = units[i]
++            if u < 0x80u16 {
++                if u >= 0x61u16 && u <= 0x7au16 { out.push(u - 0x20u16) } else { out.push(u) }
++                i = i + 1u64
++                continue
++            }
++            if u >= 0xd800u16 && u <= 0xdfffu16 {
++                if u <= 0xdbffu16 && i + 1u64 < n {
++                    let lo: u16 = units[i + 1u64]
++                    if lo >= 0xdc00u16 && lo <= 0xdfffu16 {
++                        let cp: u32 = 0x10000u32 + ((u.to_u32() & 0x3ffu32) << 10u32) + (lo.to_u32() & 0x3ffu32)
++                        bi_str_push_cp(mut out, std.text.upper_char(std.text.Char(cp)))
++                        i = i + 2u64
++                        continue
++                    }
++                }
++                out.push(u)
++                i = i + 1u64
++                continue
++            }
++            let cp: u32 = u.to_u32()
++            if cp >= 0x00dfu32 && cp <= 0xfb17u32 {
++                let maybe_multi: bool = if cp <= 0x0587u32 {
++                    cp == 0x00dfu32 || cp == 0x0149u32 || cp == 0x01f0u32
++                        || cp == 0x0390u32 || cp == 0x03b0u32 || cp == 0x0587u32
++                } else if cp <= 0x1ffcu32 {
++                    cp >= 0x1f80u32 || (cp >= 0x1e96u32 && cp <= 0x1e9au32) || (cp >= 0x1f50u32 && cp <= 0x1f56u32)
++                } else {
++                    cp >= 0xfb00u32
++                }
++                if maybe_multi {
++                    let (matched, threw): (bool, bool) = bi_str_case_upper_multi_step(mut vm, cp, n, mut charged, mut out)
++                    if threw { return .None }
++                    if matched {
++                        i = i + 1u64
++                        continue
++                    }
++                }
++            }
++            bi_str_push_cp(mut out, std.text.upper_char(std.text.Char(cp)))
+             i = i + 1u64
+-            continue
+         }
+-        let c: u32 = u.to_u32()
+-        let mapped: u32 = if upper {
+-            std.text.upper_char(std.text.Char(c))
+-        } else {
+-            std.text.lower_char(std.text.Char(c))
++    } else {
++        while i < n {
++            let u: u16 = units[i]
++            if u < 0x80u16 {
++                if u >= 0x41u16 && u <= 0x5au16 { out.push(u + 0x20u16) } else { out.push(u) }
++                i = i + 1u64
++                continue
++            }
++            if u >= 0xd800u16 && u <= 0xdfffu16 {
++                if u <= 0xdbffu16 && i + 1u64 < n {
++                    let lo: u16 = units[i + 1u64]
++                    if lo >= 0xdc00u16 && lo <= 0xdfffu16 {
++                        let cp: u32 = 0x10000u32 + ((u.to_u32() & 0x3ffu32) << 10u32) + (lo.to_u32() & 0x3ffu32)
++                        bi_str_push_cp(mut out, std.text.lower_char(std.text.Char(cp)))
++                        i = i + 2u64
++                        continue
++                    }
++                }
++                out.push(u)
++                i = i + 1u64
++                continue
++            }
++            let cp: u32 = u.to_u32()
++            if cp == 0x03a3u32 {
++                if bi_str_is_final_sigma(units, i, i + 1u64, n) {
++                    out.push(0x03c2u16)
++                } else {
++                    out.push(0x03c3u16)
++                }
++            } else if cp == 0x0130u32 {
++                if out.len() > MAX_STRING_LEN || MAX_STRING_LEN - out.len() < 2u64 {
++                    vm_throw_range(mut vm, "Invalid string length")
++                    return .None
++                }
++                out.push(0x0069u16)
++                out.push(0x0307u16)
++                let cur: u64 = out.len()
++                if cur > n && cur - charged >= 4096u64 {
++                    if !bi_str_charge(mut vm, (cur - charged) * 2u64) { return .None }
++                    charged = cur
++                }
++            } else {
++                bi_str_push_cp(mut out, std.text.lower_char(std.text.Char(cp)))
++            }
++            i = i + 1u64
+         }
+-        bi_str_push_cp(mut out, mapped)
+-        i = i + 1u64
+     }
+-    bi_str_from_units(mut vm, out)
++    .Some(bi_str_from_units(mut vm, out))
+ }
+ 
+-/// Whether id is one of the four normalization forms.
+-priv fn bi_str_is_normal_form(mut vm: Vm, id: u32) -> bool {
++/// Returns `0=NFC`, `1=NFD`, `2=NFKC`, `3=NFKD`, or `-1` if `id` is not a valid form name.
++priv fn bi_str_normal_form(mut vm: Vm, id: u32) -> i32 {
+     let nfc: u32 = str_intern(mut vm.strs, "NFC")
+-    if str_eq(vm.strs, id, nfc) { return true }
++    if str_eq(vm.strs, id, nfc) { return 0i32 }
+     let nfd: u32 = str_intern(mut vm.strs, "NFD")
+-    if str_eq(vm.strs, id, nfd) { return true }
++    if str_eq(vm.strs, id, nfd) { return 1i32 }
+     let nfkc: u32 = str_intern(mut vm.strs, "NFKC")
+-    if str_eq(vm.strs, id, nfkc) { return true }
++    if str_eq(vm.strs, id, nfkc) { return 2i32 }
+     let nfkd: u32 = str_intern(mut vm.strs, "NFKD")
+-    str_eq(vm.strs, id, nfkd)
++    if str_eq(vm.strs, id, nfkd) { return 3i32 }
++    -1i32
+ }
+ 
+ /// A string of count copies of units, built by doubling; `.None` past `MAX_STRING_LEN`.
+@@ -1898,23 +2352,32 @@
+ /// String.prototype.toLowerCase / toUpperCase and their locale spellings.
+ priv fn bi_str_m_case(mut vm: Vm, this_val: Slot, _args: Vec<Slot>, name: str, upper: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+     let this_id: u32 = match bi_str_this_id(mut vm, this_val, name) { .Some(v) => v, .None => return SLOT_UNDEF }
+-    val_str(bi_str_case_id(mut vm, this_id, upper))
++    match bi_str_case_id(mut vm, this_id, upper) {
++        .Some(v) => val_str(v),
++        .None => SLOT_UNDEF,
++    }
+ }
+ 
+-/// String.prototype.normalize: the form is validated, the text is returned unchanged.
++/// String.prototype.normalize (NFC, NFD, NFKC, NFKD).
+ priv fn bi_str_m_normalize(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "normalize") { .Some(v) => v, .None => return SLOT_UNDEF }
++    let form_id: u8 = 0u8
+     if args.len() > 0u64 && !val_is_undef(args[0]) {
+         if !bi_str_check_data(mut vm, args[0], "normalize", 1u64) { return SLOT_UNDEF }
+         let form_opt: Option<u32> = ops_to_string(mut vm, args[0])
+         let form: u32 = match form_opt { .Some(v) => v, .None => return SLOT_UNDEF }
+-        if !bi_str_is_normal_form(mut vm, form) {
++        let parsed: i32 = bi_str_normal_form(mut vm, form)
++        if parsed < 0i32 {
+             let text: str = str_get_utf8(vm.strs, form)
+             vm_throw_range(mut vm, "String.normalize expects the form \"NFC\", \"NFD\", \"NFKC\", or \"NFKD\" (got \"$text\").")
+             return SLOT_UNDEF
+         }
++        form_id = parsed.to_u8()
++    }
++    match bi_str_normalize_id(mut vm, this_id, form_id) {
++        .Some(v) => val_str(v),
++        .None => SLOT_UNDEF,
+     }
+-    val_str(this_id)
+ }
+ 
+ /// String.prototype.repeat.

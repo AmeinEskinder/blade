@@ -6,9 +6,10 @@ import * as arrays from "./arrays.js";
 import * as classes from "./classes.js";
 import * as proxies from "./proxies.js";
 import * as symbols from "./symbols.js";
+import * as unicode from "./unicode.js";
 import * as values from "./values.js";
 
-const FILES = { arrays, classes, proxies, symbols, values };
+const FILES = { arrays, classes, proxies, symbols, unicode, values };
 
 const run = async (test) => {
   try {

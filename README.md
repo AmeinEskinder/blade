@@ -143,9 +143,9 @@ after a move); and deploying the app through the bucket.
 [docs/architecture.md](docs/architecture.md) has the rest, down to the protocol between the processes.
 
 A VM gets 1 second without an `await`, and 64 MB of memory. An SQL statement that takes 0.9 seconds and a regular
-expression that searches too long fail with an error that the program can catch. On a laptop: 0.2 ms for a call to an object that writes a
-row, 2 ms to create an object, 4 ms to wake one, 60 MB/s into R2. A cell takes 30 MB, and 0.7 MB more
-per object in memory.
+expression that searches too long fail with an error that the program can catch. On a laptop: 0.2 ms for a call to an
+object that writes a row, 2 ms to create an object, 4 ms to wake one, 60 MB/s into R2. A cell takes 30 MB, and 0.7 MB
+more per object in memory.
 
 ## Works
 
@@ -177,8 +177,9 @@ per object in memory.
   `net.createServer` and `tls.createServer`. `node:zlib` has no Brotli, no Zstandard and no dictionaries, and every
   `level` gives the same.
 - TLS older than 1.3 for sockets.
-- `Intl`, top-level `await`, and classes that extend `Function`. A `FinalizationRegistry` never calls back. `eval` and `new Function` throw, as they do on Cloudflare, so template
-  engines that make code from text need their precompiled form.
+- `Intl`, top-level `await`, and classes that extend `Function`. A `FinalizationRegistry` never calls back. `eval` and
+  `new Function` throw, as they do on Cloudflare, so template engines that make code from text need their precompiled form.
+- In regular expressions, properties of strings (`\p{RGI_Emoji}`), and `\p{Cs}` never matches. `\p{…}` knows Unicode 16.
 - WebAssembly: threads, exceptions, `promising` and `Suspending`. Of `rules` only `CompiledWasm`. Compiling from
   bytes throws, as on Cloudflare.
 - SQL: `RIGHT`, `FULL` and `NATURAL JOIN`, and `ORDER BY` inside a `WITH RECURSIVE`.
