@@ -7,6 +7,14 @@ pub struct Error { pub message: str }
 
 /// Bytes of JSON one SQL result may take before the call fails.
 priv const MAX_RESULT_BYTES: u64 = 8_388_608
+/// What Cloudflare says when an object is full.
+pub const FULL: str = "database or disk is full: SQLITE_FULL"
+/// How far beyond its limit one statement may take a file. A larger one fails half way, and with it
+/// all that the event wrote.
+priv const SLACK_BYTES: u64 = 8_388_608
+/// `Store.shrink` gives back at least this much, and copies at most that much, which takes a fraction of a second.
+priv const MIN_SHRINK_BYTES: u64 = 1_048_576
+priv const MAX_SHRINK_COPY_BYTES: u64 = 16_777_216
 
 /// The one table programs may not name. Its row holds the object's name, alarm and snapshot, and
 /// a forged snapshot would be restored as trusted VM state.
@@ -16,6 +24,12 @@ pub linear struct Store {
     path: str
     db: bsqlite.Database
     in_tx: bool
+    replicated: bool
+    /// What it had on the disk when that was last counted.
+    pub disk_bytes: u64
+    /// See `Store.limit`.
+    max_used: u64
+    max_size: u64
     /// The file holds a snapshot. The first write deletes it in the same
     /// transaction, so a crash never pairs old memory with newer storage.
     snapshot_stale: bool
@@ -30,7 +44,7 @@ pub linear struct Store {
 }
 
 priv fn store_fail(what: str, e: bsqlite.Error) -> Error {
-    Error { message: "${what}: ${bsqlite.error_text(e)}" }
+    Error { message: "${what}: ${if e is .Full { FULL } else { bsqlite.error_text(e) }}" }
 }
 
 /// Opens (or creates) the object's file. `replicated` ones are captured with `Store.capture`.
@@ -53,7 +67,37 @@ pub fn Store.open(path: str, name: Option<str>, replicated: bool) -> Store needs
             fail e
         },
     }
-    Store { path: path.clone(), db, in_tx: false, snapshot_stale, firing: false, alarm_changed: false, hint: .None, captured: 0 }
+    Store { path: path.clone(), db, in_tx: false, replicated, disk_bytes: 0, max_used: std.u64.MAX, max_size: std.u64.MAX, snapshot_stale, firing: false, alarm_changed: false, hint: .None, captured: 0 }
+}
+
+/// Refuses writes once the object has `max_used` bytes, or its file has grown by `left` and is full.
+/// What is deleted makes room again.
+pub fn Store.limit(mut s: Store, max_used: u64, left: u64) {
+    s.max_used = max_used
+    s.max_size = std.u64.saturating_add(s.db.size_bytes(), left)
+    s.db.set_max_bytes(std.u64.saturating_add(std.num.max(max_used, s.db.size_bytes()), SLACK_BYTES))
+}
+
+priv fn Store.is_full(s: Store) -> bool {
+    let size = s.db.size_bytes()
+    let free = s.db.free_bytes()
+    size - free >= s.max_used || (free == 0 && size >= s.max_size)
+}
+
+/// Counts anew what is on the disk, and answers what it was before and is now.
+pub fn Store.measure(mut s: Store) -> (u64, u64) needs { std.sys.Fs } {
+    let before = s.disk_bytes
+    s.disk_bytes = s.db.size_bytes() + log_size(s.path)
+    (before, s.disk_bytes)
+}
+
+/// Makes the file smaller if most of it is free, so that other objects can have the space. In a fleet
+/// it cannot: every page of the file would have to go to the bucket again.
+pub fn Store.shrink(mut s: Store) needs { std.sys.Fs } {
+    let free = s.db.free_bytes()
+    if s.in_tx || s.replicated || free < MIN_SHRINK_BYTES { return }
+    let used = s.db.size_bytes() - free
+    if used < free && used <= MAX_SHRINK_COPY_BYTES { let _ = try s.db.exec("VACUUM") }
 }
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
@@ -137,6 +181,8 @@ pub fn Store.finish_alarm(mut s: Store, ok: bool) needs { std.sys.Fs } fails { b
 
 /// Saves the VM beside the storage it matches.
 pub fn Store.save_snapshot(mut s: Store, build: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // A full object may sleep too: what the snapshot takes is free again with the next write.
+    s.db.set_max_bytes(std.u64.MAX)
     let _ = s.db.exec_params("UPDATE _blade_meta SET build = ?, snapshot = ?", [bsqlite.OwnedVal.text(build), .Blob(move bytes)])?
 }
 
@@ -157,10 +203,12 @@ pub fn Store.load_snapshot(mut s: Store, build: str) -> Option<Vec<u8>> needs { 
 /// name files, and the engine owns the transaction.
 priv const READS: [str; 2] = ["SELECT", "VALUES"]
 priv const WRITES: [str; 9] = ["INSERT", "UPDATE", "DELETE", "REPLACE", "WITH", "CREATE", "DROP", "ALTER", "REINDEX"]
+/// The writes that a full object still takes. After `WITH` usually comes `SELECT`.
+priv const SHRINKING: [str; 3] = ["DELETE", "DROP", "WITH"]
 /// Pragmas that only describe the schema.
 priv const PRAGMAS: [str; 5] = ["TABLE_INFO", "TABLE_XINFO", "INDEX_LIST", "INDEX_INFO", "FOREIGN_KEY_LIST"]
 
-priv struct SqlStatement { text: str, writes: bool }
+priv struct SqlStatement { text: str, writes: bool, grows: bool }
 
 priv fn holds(words: [str], word: str) -> bool {
     for i in 0..words.len() { if words[i] == word { return true } }
@@ -196,7 +244,7 @@ priv fn split_sql(sql: str) -> Vec<SqlStatement> fails { Error } {
             fail Error { message: "SQL statements must start with SELECT, VALUES, WITH, INSERT, UPDATE, DELETE, REPLACE, CREATE, DROP, ALTER or REINDEX, or be a PRAGMA that describes the schema" }
         }
         let to = if at_end { sql.len() } else { tokens[i].off }
-        out.push(SqlStatement { text: sql[from..to].clone(), writes })
+        out.push(SqlStatement { text: sql[from..to].clone(), writes, grows: writes && !holds(SHRINKING, words[0]) })
         words = []
     }
     if out.is_empty() { fail Error { message: "SQL code did not contain a statement." } }
@@ -309,6 +357,7 @@ priv fn Store.database_size(mut s: Store) -> i64 needs { std.sys.Fs } fails { Er
 
 priv fn Store.run_statement(mut s: Store, statement: SqlStatement, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     if statement.writes { try { s.begin()? } catch { e => fail store_fail("SQL error", e) } }
+    if statement.grows && s.is_full() { fail store_fail("SQL error", .Full) }
     let before_changes = s.db.total_changes()
     let before_schema = if statement.writes { s.schema_version() } else { 0 }
     let st = try { s.db.prepare(statement.text)? } catch { e => fail store_fail("SQL error", e) }
@@ -360,6 +409,7 @@ priv fn Store.kv(mut s: Store, args: [std.json.Value]) -> str needs { std.sys.Fs
     }
     if op == "put" {
         s.begin()?
+        if s.is_full() { fail bsqlite.Error.Full }
         let _ = s.db.exec_params("INSERT INTO _blade_kv(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", [key, bsqlite.OwnedVal.text(arg_text(args, 2) ?? "null")])?
         return "null"
     }

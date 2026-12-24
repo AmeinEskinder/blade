@@ -5,9 +5,15 @@ namespace blade
 priv const VERSION: str = "0.1.0-beta.1"
 priv const DEFAULT_CELLS: u64 = 4
 priv const DEFAULT_NODE_PORT: u16 = 8788
+/// As on Cloudflare.
+priv const DEFAULT_MAX_OBJECT_BYTES: u64 = 10_737_418_240
+/// What all objects may keep. The user's disk may be small, and a full one stops more than BLADE.
+priv const DEFAULT_MAX_DATA_BYTES: u64 = 53_687_091_200
+priv const MIN_STORAGE_LIMIT_BYTES: u64 = 65_536
+priv const MAX_STORAGE_LIMIT_BYTES: u64 = 1_099_511_627_776
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: blade serve APP_DIR [--port N] [--host ADDR] [--data DIR] [--cells N] [--service DIR]... [--allow-fetch HOST]...")
+    std.sys.Stdio.eprintln("usage: blade serve APP_DIR [--port N] [--host ADDR] [--data DIR] [--cells N] [--max-object-bytes N] [--max-data-bytes N] [--service DIR]... [--allow-fetch HOST]...")
     std.sys.Stdio.eprintln("                   [--bucket s3://NAME --endpoint URL [--region NAME] [--advertise ADDR:PORT]]")
     std.sys.Stdio.eprintln("       blade --version")
     2
@@ -26,7 +32,8 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
     if args.len() < 2 || args.len() % 2 != 0 { return .None }
     let o = keeper.Options {
         app: args[1].clone(), data: default_data(args[1]), address: std.sys.Ipv4Addr.LOCALHOST, port: 8787,
-        hidden: [], services: [], cells: DEFAULT_CELLS, allowed: [], bucket: .None,
+        hidden: [], services: [], cells: DEFAULT_CELLS, max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
+        max_data_bytes: DEFAULT_MAX_DATA_BYTES, allowed: [], bucket: .None,
     }
     let b = keeper.BucketOptions {
         url: "", endpoint: "", zone: std.sys.Env.var("AWS_REGION") ?? "auto", access_key: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "",
@@ -39,6 +46,8 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
         else if args[i] == "--host" { o.address = std.sys.Ipv4Addr.parse(value) ?? return .None }
         else if args[i] == "--data" { o.data = value.clone() }
         else if args[i] == "--cells" { o.cells = number(value, 1, wire.PARTITIONS) ?? return .None }
+        else if args[i] == "--max-object-bytes" { o.max_object_bytes = number(value, MIN_STORAGE_LIMIT_BYTES, MAX_STORAGE_LIMIT_BYTES) ?? return .None }
+        else if args[i] == "--max-data-bytes" { o.max_data_bytes = number(value, MIN_STORAGE_LIMIT_BYTES, MAX_STORAGE_LIMIT_BYTES) ?? return .None }
         else if args[i] == "--service" { o.services.push(keeper.ServiceApp { dir: value.clone(), hidden: [] }) }
         else if args[i] == "--allow-fetch" { o.allowed.push(value.clone()) }
         else if args[i] == "--bucket" { b.url = value.clone() }
@@ -54,13 +63,19 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
 }
 
 /// Runs the process `role`, over `link`.
-priv fn run_jailed(role: str, link: i32, args: Vec<str>) -> u8 needs { front.FrontServices, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks } fails { front.StartError, std.sys.IoError } {
+priv fn run_jailed(role: str, link: i32, args: Vec<str>) -> u8 needs { handover.Descriptors, front.FrontServices, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks } fails { front.StartError, std.sys.IoError } {
     if role == "front" && args.len() == 3 { return front.run(link, std.num.parse_u64(args[0]) ?? 1, args[1] == "fetch", args[2] == "replicated")? }
-    if role == "cell" && args.len() >= 5 {
-        return cell.run(link, args[0], args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 1, args[4] == "replicated", args[5..args.len()].to_vec())
+    if role == "cell" && args.len() >= 7 {
+        let max_object_bytes = std.num.parse_u64(args[5]) ?? DEFAULT_MAX_OBJECT_BYTES
+        let max_data_bytes = std.num.parse_u64(args[6]) ?? DEFAULT_MAX_DATA_BYTES
+        return cell.run(link, args[0], args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 1, args[4] == "replicated", max_object_bytes, max_data_bytes, args[7..args.len()].to_vec())
     }
-    if role == "egress" { return egress.run(link, args) }
+    if role == "egress" {
+        if (try handover.limit_threads(egress.MAX_THREADS)) is .Err(_) { fail front.StartError { message: "Cannot limit threads" } }
+        return egress.run(link, args)
+    }
     if role == "fleet" && args.len() == 6 {
+        if (try handover.limit_threads(fleet.MAX_THREADS)) is .Err(_) { fail front.StartError { message: "Cannot limit threads" } }
         let settings = fleet.Settings {
             url: args[2].clone(), endpoint: args[3].clone(), zone: args[4].clone(), address: args[5].clone(), access_key: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "",
             secret: std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? "", token: std.sys.Env.var("AWS_SESSION_TOKEN"),
@@ -111,7 +126,7 @@ priv fn run(args: Vec<str>) -> u8 needs { front.FrontServices, keeper.KeeperServ
 }
 
 pub fn main() -> u8 {
-    provide { handover.Descriptors, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.Random.Live, std.sys.SystemStdio, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks } {
+    provide { handover.Descriptors, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Signals.Live, std.sys.SystemStdio, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks } {
         try { run(std.os.args())? } catch {
             config.AppError { message } => { std.sys.Stdio.eprintln("blade: ${message}"); 1 },
             front.StartError { message } => { std.sys.Stdio.eprintln("blade: ${message}"); 1 },

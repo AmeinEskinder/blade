@@ -11,9 +11,16 @@ priv const HEALTHY_MS: u64 = 60_000
 /// How long `front` may take to end once its link has, and how long that of the last run may keep the
 /// port.
 priv const MAX_ENDING_MS: u64 = 1000
+/// How long cells, egress and fleet may take to finish hibernating or uploading on shutdown.
+priv const MAX_FINISHING_MS: u64 = 12_000
 priv const LISTEN_RETRY_MS: u64 = 20
 /// Bytes to read at a time from `front`, each of which is a message.
 priv const MAX_SAID: u64 = 64
+priv const FRONT_TOKEN: u64 = 0
+priv const SIGNAL_TOKEN: u64 = 1
+
+@derive(Copy, Eq)
+priv enum StopReason { FrontEnded, Signal }
 
 /// Why nothing can be served.
 pub struct StartError { pub message: str }
@@ -38,7 +45,7 @@ priv linear struct Keeper {
 }
 
 bundle KeeperServices = {
-    handover.Descriptors, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Unix
+    handover.Descriptors, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Unix
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
@@ -111,9 +118,12 @@ priv fn Keeper.start_due(mut k: Keeper) -> Option<u64> needs { KeeperServices } 
     next
 }
 
-/// Does what `front` says until it ends. `url` is where it serves, for the user.
-priv fn Keeper.run(mut k: Keeper, mut poller: std.sys.Poller, url: str) needs { KeeperServices } fails { StartError, std.sys.IoError } {
-    std.sys.Poll.register_fd(mut poller, k.link.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+/// Does what `front` says until it ends or a signal asks to stop. `url` is where it serves, for the user.
+priv fn Keeper.run(mut k: Keeper, mut poller: std.sys.Poller, signals: view std.sys.SignalWatcher, url: str) -> StopReason needs { KeeperServices } fails { StartError, std.sys.IoError } {
+    std.sys.Poll.register_fd(mut poller, k.link.borrow(), std.sys.Token { raw: FRONT_TOKEN }, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(signals) is .Some(sfd) {
+        std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: SIGNAL_TOKEN }, std.sys.Interest.of(.Readable))?
+    }
     for port in 0..k.backoff_ms.len() { if k.options.wants(port) { k.start_process(port)? } }
     let events: Vec<std.sys.PollEvent> = []
     let said = std.bytes.Bytes.new()
@@ -122,7 +132,13 @@ priv fn Keeper.run(mut k: Keeper, mut poller: std.sys.Poller, url: str) needs { 
         let sleep_ms = k.start_due()?
         let _ = std.sys.Poll.wait(mut poller, mut events, match sleep_ms { .Some(ms) => .Some(ms * 1_000_000), .None => .None })?
         if events.is_empty() { continue }
-        if (std.sys.Net.recv_upto(k.link, mut said, MAX_SAID) ?? 0) == 0 { return }
+        let saw_front = false
+        for event in events {
+            if event.token.raw == SIGNAL_TOKEN { return .Signal }
+            if event.token.raw == FRONT_TOKEN { saw_front = true }
+        }
+        if !saw_front { continue }
+        if (std.sys.Net.recv_upto(k.link, mut said, MAX_SAID) ?? 0) == 0 { return .FrontEnded }
         for word in said.view_of().to_vec() {
             if word == handover.SERVING {
                 if !is_serving { std.sys.Stdio.eprintln("[blade] listening on ${url}") }
@@ -133,22 +149,65 @@ priv fn Keeper.run(mut k: Keeper, mut poller: std.sys.Poller, url: str) needs { 
     }
 }
 
+/// Waits up to `MAX_FINISHING_MS` for `running` to exit on their own (hibernating or uploading),
+/// then kills any that remain. A second signal cuts the wait short.
+priv fn wait_or_abort(move running: Vec<Running>, signals: std.sys.SignalWatcher) needs { std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    let left = move running
+    let end = now_ms() + MAX_FINISHING_MS
+    while !left.is_empty() && now_ms() < end {
+        if (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) { break }
+        let i: u64 = 0
+        while i < left.len() {
+            let exited = (try left[i].child.try_wait()) is .Ok(.Some(_))
+            if exited {
+                if move (try left.swap_remove(i)) is .Ok(r) {
+                    let Running { child, .. } = move r
+                    std.sys.IoChild.abort(move child)
+                }
+            } else { i += 1 }
+        }
+        if !left.is_empty() {
+            std.sys.Clock.sleep(std.time.Duration { ns: LISTEN_RETRY_MS.to_i64() * 1_000_000 })
+        }
+    }
+    std.Vec.drain_with<Running>(move left) { move r =>
+        let Running { child, .. } = move r
+        std.sys.IoChild.abort(move child)
+    }
+}
+
 /// Serves `o.app`. It only returns when that has ended.
 pub fn serve(move o: Options) -> u8 needs { KeeperServices } fails { StartError, std.sys.IoError } requires o.cells > 0 && o.cells <= wire.PARTITIONS {
     prepare_data(o.data, o.bucket is .Some(_))?
     // Of another user's terminal they can read what is typed, which is that user's choice.
     let _ = try handover.unread_terminal()
     let binary = Binary.find()?
-    let poller = std.sys.Poll.open()?
-    let (link, front) = start(front_jail(o), binary)?
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    let opened_poller = try std.sys.Poll.open()
+    let poller = match move opened_poller {
+        .Ok(p) => p,
+        .Err(e) => {
+            let _ = try std.sys.Signals.close(move signals)
+            fail e
+        },
+    }
+    let (link, front) = match move (try start(front_jail(o), binary)) {
+        .Ok((l, f)) => (move l, move f),
+        .Err(e) => {
+            let _ = try std.sys.Poll.close(mut poller)
+            let _ = try std.sys.Signals.close(move signals)
+            fail e
+        },
+    }
     let k = Keeper {
         options: o, binary, link: move link, front: move front, running: Vec.new_linear<Running>(), restarts: [],
         backoff_ms: [MIN_BACKOFF_MS for _ in 0..=wire.fleet_port(o.cells)],
     }
+    let stopped = StopReason.FrontEnded
     let failure: Option<StartError> = try {
         let port = give_listener(k.link, handover.CLIENTS, std.sys.SocketAddr.v4(k.options.address, k.options.port))?
         if k.options.bucket is .Some(b) { let _ = give_listener(k.link, handover.NODES, b.advertise)? }
-        k.run(mut poller, "http://${k.options.address.text()}:${port}")?
+        stopped = k.run(mut poller, signals, "http://${k.options.address.text()}:${port}")?
         Option<StartError>.None
     } catch {
         StartError { message } => .Some(StartError { message }),
@@ -156,15 +215,23 @@ pub fn serve(move o: Options) -> u8 needs { KeeperServices } fails { StartError,
     }
     let _ = try std.sys.Poll.close(mut poller)
     let Keeper { link, front, running, .. } = move k
-    // It says itself what was wrong with the app, and ends with 1.
+    // Closing the link first lets `front` close its children's links so they can finish cleanly.
+    std.sys.Net.close_quiet(move link)
     let ended: Option<std.sys.Exit> = if failure is .None { front.wait_within(MAX_ENDING_MS * 1_000_000) ?? Option<std.sys.Exit>.None } else { .None }
     std.sys.IoChild.abort(move front)
-    std.Vec.drain_with<Running>(move running) { move r =>
-        let Running { child, .. } = move r
-        std.sys.IoChild.abort(move child)
+    if stopped is .Signal || failure is .None {
+        // Consume the signal that triggered shutdown so wait_or_abort only cuts short on a second one.
+        let _ = try std.sys.Signals.try_recv(signals)
+        wait_or_abort(move running, signals)
+    } else {
+        std.Vec.drain_with<Running>(move running) { move r =>
+            let Running { child, .. } = move r
+            std.sys.IoChild.abort(move child)
+        }
     }
-    std.sys.Net.close_quiet(move link)
+    let _ = try std.sys.Signals.close(move signals)
     if failure is .Some(e) { fail e }
+    if stopped is .Signal { return 0 }
     if ended != .Some(.Code { code: 1 }) { fail StartError { message: "The front process ended" } }
     1
 }

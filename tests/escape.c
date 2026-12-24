@@ -6,9 +6,11 @@
 #include <fcntl.h>
 #include <linux/bpf.h>
 #include <linux/filter.h>
+#include <linux/futex.h>
 #include <linux/io_uring.h>
 #include <linux/perf_event.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -18,9 +20,11 @@
 #include <sys/mount.h>
 #include <sys/personality.h>
 #include <sys/ptrace.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -116,7 +120,75 @@ static const struct { const char *name; int (*attempt)(void); } attempts[] = {
 #endif
 };
 
+static int stop_threads = 0;
+static void *hold_thread(void *arg) {
+    while (!__atomic_load_n(&stop_threads, __ATOMIC_ACQUIRE)) {
+        syscall(SYS_futex, &stop_threads, FUTEX_WAIT, 0, NULL, NULL, 0);
+    }
+    return arg;
+}
+
+/* Attempts to spawn `limit + 32` concurrent threads after lowering RLIMIT_NPROC to `limit`.
+ * Exits 0 only if creation stopped with EAGAIN (or if kernel < 5.14, exits 3 to skip). */
+static int thread_limit(int limit) {
+    struct utsname u;
+    int major = 0, minor = 0;
+    if (uname(&u) != 0 || sscanf(u.release, "%d.%d", &major, &minor) != 2) return 1;
+    if (major < 5 || (major == 5 && minor < 14)) return 3;
+    struct rlimit rl = {(rlim_t)limit, (rlim_t)limit};
+    if (setrlimit(RLIMIT_NPROC, &rl) != 0) return 1;
+    int want = limit + 32;
+    pthread_t *threads = calloc((size_t)want, sizeof *threads);
+    if (!threads) return 1;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 65536);
+    int made = 0, hit_eagain = 0;
+    for (int i = 0; i < want; i++) {
+        int err = pthread_create(&threads[i], &attr, hold_thread, NULL);
+        if (err == 0) {
+            made++;
+        } else {
+            if (err == EAGAIN) hit_eagain = 1;
+            break;
+        }
+    }
+    pthread_attr_destroy(&attr);
+    __atomic_store_n(&stop_threads, 1, __ATOMIC_RELEASE);
+    syscall(SYS_futex, &stop_threads, FUTEX_WAKE, made, NULL, NULL, 0);
+    for (int i = 0; i < made; i++) pthread_join(threads[i], NULL);
+    free(threads);
+    fprintf(stderr, "made=%d limit=%d eagain=%d\n", made, limit, hit_eagain);
+    return (made > 0 && made < want && hit_eagain) ? 0 : 1;
+}
+
+/* Tries to write a file past `limit` bytes into the writable partition. Exits 0 only if the
+ * kernel stops it (EFBIG), or dies with SIGXFSZ. */
+static int fsize_test(long long limit) {
+    signal(SIGXFSZ, SIG_IGN);
+    int fd = open("/data/part-0/escape-fsize", O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    if (fd < 0) return 1;
+    char buf[65536];
+    memset(buf, 'x', sizeof buf);
+    long long written = 0;
+    int hit_efbig = 0;
+    while (written < limit + (long long)sizeof buf) {
+        ssize_t n = write(fd, buf, sizeof buf);
+        if (n < 0) {
+            if (errno == EFBIG) hit_efbig = 1;
+            break;
+        }
+        written += n;
+    }
+    close(fd);
+    unlink("/data/part-0/escape-fsize");
+    fprintf(stderr, "written=%lld limit=%lld efbig=%d\n", written, limit, hit_efbig);
+    return (hit_efbig && written <= limit) ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--thread-limit") == 0) return thread_limit(atoi(argv[2]));
+    if (argc == 3 && strcmp(argv[1], "--fsize-test") == 0) return fsize_test(atoll(argv[2]));
     for (size_t i = 0; i < sizeof attempts / sizeof *attempts; i++) {
         if (argc < 2) puts(attempts[i].name);
         else if (strcmp(argv[1], attempts[i].name) == 0) return attempts[i].attempt() ? 0 : 1;

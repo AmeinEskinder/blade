@@ -51,7 +51,7 @@ server=
 trap 'crash; kill $server 2>/dev/null; rm -rf "$work"' EXIT
 
 echo "# units"
-check "blood test" "$(BLOOD_NO_VERDICT_CACHE=1 blood test --engine native pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/config pkg/storage pkg/compress pkg/cell pkg/front pkg/keeper pkg/handover 2>&1 | grep -o 'passed=.*')" "passed=72 failed=0 skipped=0 refused=0"
+check "blood test" "$(BLOOD_NO_VERDICT_CACHE=1 blood test --engine native pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/config pkg/storage pkg/compress pkg/cell pkg/front pkg/keeper pkg/handover 2>&1 | grep -o 'passed=.*')" "passed=74 failed=0 skipped=0 refused=0"
 
 echo "# config"
 tests/config.sh "$port" || failed=1
@@ -80,10 +80,12 @@ check "infinite loop is stopped" "$(get loop)" "Internal error"
 check "regex bomb ends" "$(get regex | grep -cE 'Internal error|was stopped|false')" 1
 check "an unfinished turn leaves nothing" "$(get half; get stats)" $'Internal error\n{"stored":5,"inMemory":0,"alarms":1}'
 
-# A cell that the crash did not end yet has its files for a while.
+# Not even a process that hangs outlives blade, or it would keep the data.
 slow=$(processes cell | head -1); kill -STOP "$slow"; kill -9 "$front"; wait "$front" 2>/dev/null
-(sleep 1; kill -9 "$slow") & start examples/counter --cells 2
-check "a start waits for the cells of the last run" "$(get stats)" '{"stored":5,"inMemory":0,"alarms":1}'
+for _ in $(seq 40); do kill -0 "$slow" 2>/dev/null || break; sleep 0.05; done
+check "a cell that hangs ends with blade" "$(kill -0 "$slow" 2>&1 | grep -c 'No such process')" 1
+start examples/counter --cells 2
+check "and leaves the data to the next one" "$(get stats)" '{"stored":5,"inMemory":0,"alarms":1}'
 check "one blade per data directory" "$(timeout 20 ./bin/blade serve examples/counter --port 0 --data "$work/data" 2>&1 | sort -u)" "blade: Another blade uses this data directory"
 
 get alarm >/dev/null; crash; sleep 1.2; start examples/counter --cells 2; sleep 0.5
@@ -202,8 +204,7 @@ check "errors hide their text" "$(get throw)" "Internal error"
 check "an event that never settles ends" "$(get never)" "Internal error"
 check "an object's event may wait for another" "$(get waiting)" '["request","alarm"]'
 check "memory hog is stopped" "$(get hog)" "Internal error"
-# By the limit of the turn or, on a slow machine, by the watchdog: nothing interrupts a statement.
-check "slow SQL is stopped" "$(get slowSql | sed 's/^The app was stopped and will restart$/Internal error/')" "Internal error"
+check "slow SQL is stopped" "$(get slowSql)" "Internal error"
 for stuck in $(processes cell); do kill -STOP "$stuck"; done
 check "stuck processes are replaced" "$(get ping; sleep 1; get ping)" $'The app was stopped and will restart\n"pong"'
 head -c 5000000 /dev/urandom >"$work/bytes"
@@ -261,6 +262,10 @@ sleep 2
 check "storage and a due alarm survive the move" "$(get stats)" '{"stored":1,"inMemory":0,"alarms":1}'
 check "what is no object stays" "$(ls "$work/data/replicas")" node
 check "the move happened" "$(find "$work/data" -maxdepth 1 -name 'alarms-*.sqlite' | wc -l | tr -d ' ')" 0
+
+echo "# limits"
+crash
+python3 tests/limits.py ./bin/blade "$port" || failed=1
 
 echo "# several nodes on one bucket"
 python3 tests/fleet.py || failed=1

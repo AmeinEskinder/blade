@@ -7,6 +7,8 @@ namespace fleet
 
 priv const WORKERS: u64 = 32
 priv const SWEEPERS: u64 = 4
+/// `std.tasks` starts no more threads than a quarter of what a process may have.
+pub const MAX_THREADS: u64 = 256
 /// How long the address of the bucket is used before it is looked up again.
 priv const ADDRESS_NS: u64 = 30_000_000_000
 priv const LINK_READ_BYTES: u64 = 1_048_576

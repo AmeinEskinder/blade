@@ -29,12 +29,21 @@ says, no `/proc`, no capabilities, and no network of the machine unless it needs
 calls that each role may make. Any other ends the process: nothing in the jail can start a process, open a kind of socket
 that the role has no use for, or reach the parts of the kernel where most of its holes were. A released binary is static,
 so its jail holds no library, and nothing in it may make memory executable, though a cell and `fleet` could still write a
-program into the data directory and become it, under the same list. `tests/escape.py` tries to get out.
+program into the data directory and become it, under the same list. `egress` and `fleet` start threads, and set the most
+that they may have (`RLIMIT_NPROC`) before they read anything. That works from Linux 5.14 on, which counts them per jail;
+an older one would count all processes of the user. No file may grow far beyond the largest object (`RLIMIT_FSIZE`), but
+nothing stops a cell that was taken over from writing many files. `tests/escape.py` tries to get out.
 
 A process gets its link as an open descriptor when it starts, and can neither find nor open another one. The first
 process (`pkg/keeper`) opens the sockets that `front` listens on, makes the links, and sends `front` its ends of them. All
 that `front` can say in return is a byte: that it serves, or which process to replace. The bucket's credentials go from
-the first process to `fleet`, past `front`. When `front` ends everything ends, and it ends with the first process.
+the first process to `fleet`, past `front`.
+
+When `front` ends everything ends. The cells see their links close and hibernate their objects, `fleet` uploads what
+is left, and whatever still runs after 12 seconds is killed. `SIGINT` and `SIGTERM` do the same; a second one kills at
+once. When the first process is killed, the kernel kills the others, even one that hangs (`--die-with-parent`). That
+costs the memory of the objects that were awake, but nothing that was confirmed, and the data directory is free for the
+next start.
 
 A cell's jail holds only the partitions it owns, bound to `/data/part-0` through `/data/part-f`.
 Nothing else of the data directory is in it, not even the names of what it does not own. A link where one of blade's own
@@ -65,11 +74,19 @@ A cell is single-threaded and runs one **turn** at a time: it delivers one messa
 settle. A turn has a second of time and the VM has 64 MB of memory. An `await` on anything outside the VM ends the
 turn, and other events run meanwhile, in the same object too.
 
+Nothing interrupts a call from the VM into Blood, so the long ones limit themselves: an SQL statement ends 0.9 seconds
+after its turn began, and a regular expression after a number of steps. Both throw. For what is left there is the watchdog.
+
 What a turn did leaves the cell only when it succeeded:
 
 1. The turn runs. Its storage writes are in one open transaction, its frames wait in an outbox.
 2. The transaction commits.
 3. The outbox is sent.
+
+Before a write that may need space, `storage.blood` compares the size of the object with `--max-object-bytes`, and what
+all objects of the cell have on the disk, as of their last commits, with the cell's part of `--max-data-bytes`. The one
+statement that passes the limit is still taken, up to 8 MB beyond it. There the database itself stops growing, which
+costs the event all it wrote.
 
 A turn that hits a limit is rolled back and its outbox dropped. Its VM is destroyed, and every request the VM still
 owed an answer gets an error.

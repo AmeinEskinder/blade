@@ -5,8 +5,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 union control { char bytes[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; };
@@ -56,4 +59,20 @@ int64_t blade_take(int link) {
     }
     memcpy(&fd, CMSG_DATA(head), sizeof fd);
     return (int64_t)fd << 8 | what;
+}
+
+/* Lowers both soft and hard RLIMIT_NPROC to at most `max`. Linux only counts RLIMIT_NPROC per user
+ * namespace since 5.14; on older kernels it counts every process of the user outside the jail, so
+ * lowering it there would break startup on a busy machine. */
+int blade_limit_threads(uint64_t max) {
+    struct utsname u;
+    int major = 0, minor = 0;
+    if (uname(&u) != 0 || sscanf(u.release, "%d.%d", &major, &minor) != 2) return -1;
+    if (major < 5 || (major == 5 && minor < 14)) return 0;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NPROC, &rl) != 0) return -1;
+    rlim_t cap = (rl.rlim_max == RLIM_INFINITY || max < (uint64_t)rl.rlim_max) ? (rlim_t)max : rl.rlim_max;
+    rl.rlim_cur = cap;
+    rl.rlim_max = cap;
+    return setrlimit(RLIMIT_NPROC, &rl);
 }

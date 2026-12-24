@@ -44,6 +44,8 @@ curl localhost:8787/increment
 | `--host ADDR` | 127.0.0.1 | The IPv4 address to serve on |
 | `--data DIR` | `APP/.blade` | |
 | `--cells N` | 4 | Processes that run the app, 1 to 16. May change between runs |
+| `--max-object-bytes N` | 10 GiB | What one object may keep. Then its writes fail with `SQLITE_FULL` |
+| `--max-data-bytes N` | 50 GiB | What all objects may keep, each cell an equal part of it |
 | `--allow-fetch HOST` | none | A host that programs may `fetch`, or `*.example.com`, or `*` for all public ones. Repeatable |
 | `--service DIR` | none | Another Worker that the app binds in `services`, by the `name` in its config. Repeatable |
 | `--bucket s3://NAME[/PREFIX]` | none | Keep all data in this bucket, and share it with every other node that uses it |
@@ -121,10 +123,11 @@ after a move); and deploying the app through the bucket.
 
 - **`blade serve`** only starts and ends the others. Each gets a `bwrap` jail of its own: no capabilities, no files but
   those named here, no network unless it needs one, and a short list of system calls, any other of which ends it.
+  With Ctrl-C or `SIGTERM` the objects in memory are saved first, for up to 12 seconds. When it is killed, all end at once.
 - **Front process:** serves HTTP and WebSockets, routes, and has any other process replaced that is silent for 3 seconds.
   Runs no program code. It has no files, and can open no connection but to other nodes.
 - **Cell processes:** no network, 2 GB of address space, and only the app and the data of its own objects. A cell holds
-  one VM for the worker and one per object, and owns its share of the objects.
+  one VM for the worker and one per object, and owns its share of the objects. A full object still reads and deletes.
 - **Egress process:** outbound `fetch`, only if a host is allowed. It can't see the app or its data.
 - **Fleet process:** only with a bucket. It has the credentials, and sees neither the app nor any program.
 - **Storage:** one SQLite file per object. What an event writes until its next `await` is one transaction, committed
@@ -138,7 +141,8 @@ after a move); and deploying the app through the bucket.
 
 [docs/architecture.md](docs/architecture.md) has the rest, down to the protocol between the processes.
 
-A VM gets 1 second without an `await`, and 64 MB of memory. On a laptop: 0.2 ms for a call to an object that writes a
+A VM gets 1 second without an `await`, and 64 MB of memory. An SQL statement that takes 0.9 seconds and a regular
+expression that searches too long fail with an error that the program can catch. On a laptop: 0.2 ms for a call to an object that writes a
 row, 2 ms to create an object, 4 ms to wake one, 60 MB/s into R2. A cell takes 20 MB, and 1 MB more
 per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 MB.
 

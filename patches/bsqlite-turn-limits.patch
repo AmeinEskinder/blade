@@ -1,0 +1,150 @@
+A per-connection monotonic deadline (`Database.set_deadline_ns`) so a single long SQL
+statement (a recursive query or a cross join) stops with `Error.ResourceLimit` inside its own
+turn instead of holding the process until the watchdog ends it.
+
+`Database.size_bytes`, `free_bytes` and `set_max_bytes`: a cap for the file like
+`PRAGMA max_page_count`, and what a caller needs to refuse a write before it reaches the cap,
+without a statement for each check.
+
+diff -ruN a/bsqlite/database.blood b/bsqlite/database.blood
+--- a/bsqlite/database.blood	2026-12-24 06:02:53.000000000 +0100
++++ b/bsqlite/database.blood	2026-12-24 11:18:47.728139419 +0100
+@@ -244,6 +244,24 @@
+     db.session.pager.busy_timeout_ms = clamp_busy_timeout(timeout.ns / 1_000_000)
+ }
+ 
++/// Set a monotonic deadline (`std.sys.Clock.now()` nanoseconds) past which running statements
++/// fail with `Error.ResourceLimit`. Zero clears the deadline.
++pub fn Database.set_deadline_ns(mut db: Database, deadline_ns: u64) {
++    db.session.pager.deadline_ns = deadline_ns
++}
++
++/// Bytes of the database's pages, with those that this connection has not committed yet.
++pub fn Database.size_bytes(db: Database) -> u64 { page_count(db.session.pager) * db.session.pager.pool.geometry.size }
++
++/// Bytes of the pages that hold nothing.
++pub fn Database.free_bytes(db: Database) -> u64 { header(db.session.pager).freelist_pages.to_u64() * db.session.pager.pool.geometry.size }
++
++/// Makes statements that need the file to grow beyond `bytes` fail with `Error.Full`. Like
++/// `PRAGMA max_page_count`, but one that is larger already only stops growing.
++pub fn Database.set_max_bytes(mut db: Database, bytes: u64) {
++    db.session.pager.max_pages = std.num.min(bytes / db.session.pager.pool.geometry.size, MAX_DB_PAGES)
++}
++
+ /// A named DELETE writer checks names at entry, except for private edits
+ /// under the transaction's exclusive main lock (step_idle).
+ /// A descriptor-pinned read looks up none (check_read_lease): a shared
+diff -ruN a/bsqlite/query/join/plan.blood b/bsqlite/query/join/plan.blood
+--- a/bsqlite/query/join/plan.blood	2026-12-24 06:02:53.000000000 +0100
++++ b/bsqlite/query/join/plan.blood	2026-12-24 11:18:47.723673518 +0100
+@@ -513,7 +513,7 @@
+         base_bad_limit_zero,
+         base_skip_proj,
+         cached: .None,
+-        tuple: Tuple { values: Vec.filled(total_cols, Val.Null), bytes: std.bytes.Bytes.new(), key: std.bytes.Bytes.new(), sql: sql_state, direct_cols: move direct_cols },
++        tuple: Tuple { values: Vec.filled(total_cols, Val.Null), bytes: std.bytes.Bytes.new(), key: std.bytes.Bytes.new(), deadline_ns: p.deadline_ns, sql: sql_state, direct_cols: move direct_cols },
+         probes: move probes,
+         outer_walk: idle_walk(),
+     }
+@@ -1101,7 +1101,7 @@
+             if q.facts[e.raw].need > total_cols { fail Error.Unsupported }
+         }
+     }
+-    let tuple: Tuple = Tuple { values: Vec.filled(total_cols, Val.Null), bytes: std.bytes.Bytes.new(), key: std.bytes.Bytes.new(), sql: q.sql }
++    let tuple: Tuple = Tuple { values: Vec.filled(total_cols, Val.Null), bytes: std.bytes.Bytes.new(), key: std.bytes.Bytes.new(), deadline_ns: p.deadline_ns, sql: q.sql }
+     let probes: Vec<ProbeState> = []
+     let outer_walk: TableCursor = idle_walk()
+     let (plan, _) = plan_and_run_relations(
+diff -ruN a/bsqlite/query/join/probe.blood b/bsqlite/query/join/probe.blood
+--- a/bsqlite/query/join/probe.blood	2026-12-24 06:02:53.000000000 +0100
++++ b/bsqlite/query/join/probe.blood	2026-12-24 11:18:47.723702482 +0100
+@@ -115,6 +115,7 @@
+     priv key: std.bytes.Bytes,
+     priv key_peak: u64 = 0,
+     priv steps: u64 = 0,
++    priv deadline_ns: u64 = 0,
+     priv sql: SqlState = SqlState {},
+     priv fast: bool = false,
+     priv skip_filter: bool = false,
+@@ -980,6 +981,9 @@
+ priv fn join_step(mut tuple: Tuple) fails { Error } {
+     tuple.steps += 1
+     if tuple.steps > 25_000_000 { fail Error.ResourceLimit }
++    if tuple.deadline_ns != 0 && (tuple.steps & 0x0fff) == 0 && clock_mono_ns() >= tuple.deadline_ns {
++        fail Error.ResourceLimit
++    }
+ }
+ 
+ @inline
+diff -ruN a/bsqlite/query/recursion.blood b/bsqlite/query/recursion.blood
+--- a/bsqlite/query/recursion.blood	2026-12-24 11:18:47.690079818 +0100
++++ b/bsqlite/query/recursion.blood	2026-12-24 11:18:47.724209574 +0100
+@@ -79,8 +79,9 @@
+ }
+ 
+ /// Moves the rows of `from` to the end of `to`; with `once` only those that are not in `seen` yet.
+-priv fn take_rows(mut to: Relation, move from: Relation, once: bool, mut seen: std.SecureMap<Vec<u8>, ()>) fails { Error } {
++priv fn take_rows(mut to: Relation, move from: Relation, once: bool, mut seen: std.SecureMap<Vec<u8>, ()>, deadline_ns: u64) fails { Error } {
+     for i in 0..from.rows.len() {
++        if deadline_ns != 0 && (i & 0x03ff) == 0 && clock_mono_ns() >= deadline_ns { fail Error.ResourceLimit }
+         let row: OutRow = std.mem.replace(mut from.rows[i], OutRow { vals: [], keys: [], ord: 0, bytes: 0 })
+         if once {
+             let key: Vec<u8> = row_key(row, to.set_coll.view_of())
+@@ -164,9 +165,10 @@
+     let start: Relation = relation()
+     start.rows = std.mem.replace(mut rows.rows, [])
+     rows.retained = 0
+-    take_rows(mut rows, move start, once, mut seen)?
++    take_rows(mut rows, move start, once, mut seen, p.deadline_ns)?
+     let done: u64 = 0
+     while done < rows.rows.len() && !(q.limit is .Some(limit) && rows.rows.len() >= limit) {
++        if p.deadline_ns != 0 && clock_mono_ns() >= p.deadline_ns { fail Error.ResourceLimit }
+         if rows.rows.len() > MAX_RECURSIVE_ROWS { fail Error.ResourceLimit }
+         env.retained -= placed
+         placed = 0
+@@ -182,7 +184,7 @@
+         done = rows.rows.len()
+         for i in first..q.arms.len() {
+             let made: Relation = run_arm(mut p, s, mut env, q.arms[i], depth)?
+-            take_rows(mut rows, move made, once, mut seen)?
++            take_rows(mut rows, move made, once, mut seen, p.deadline_ns)?
+         }
+     }
+     if q.limit is .Some(limit) { rows.rows.truncate(limit) }
+diff -ruN a/bsqlite/session/statement/exec.blood b/bsqlite/session/statement/exec.blood
+--- a/bsqlite/session/statement/exec.blood	2026-12-24 06:02:53.000000000 +0100
++++ b/bsqlite/session/statement/exec.blood	2026-12-24 11:18:47.725025575 +0100
+@@ -789,6 +789,7 @@
+ priv fn step_owned_in(mut st: Statement, mut db: Database, skip_fast_dml: bool) -> StepResult needs { std.sys.Fs } fails { Error } {
+     errdefer signal_poison(mut db)
+     clear_pager_err(mut db.session.pager)
++    if db.session.pager.deadline_ns != 0 && clock_mono_ns() >= db.session.pager.deadline_ns { fail Error.ResourceLimit }
+     flush_range_buf(mut db.session, mut st)
+     if st.state is .Failed(e) {
+         if e is .Constraint { db.session.pager.err_ext = st.failed_ext }
+diff -ruN a/bsqlite/storage/pager.blood b/bsqlite/storage/pager.blood
+--- a/bsqlite/storage/pager.blood	2026-12-24 06:02:53.000000000 +0100
++++ b/bsqlite/storage/pager.blood	2026-12-24 11:18:47.726123956 +0100
+@@ -273,6 +273,11 @@
+     pub attempt: DmlAttempt = DmlAttempt {},
+     pub clock_wall_ns: Option<i64> = .None,
+     pub zone_offset_s: Option<i64> = .None,
++    /// Monotonic deadline (`clock_mono_ns()`) past which running statements fail with
++    /// `Error.ResourceLimit`. Zero disables the deadline.
++    pub deadline_ns: u64 = 0,
++    /// Pages the file may grow to; a page that is free inside it can always be used.
++    pub max_pages: u64 = MAX_DB_PAGES,
+     /// When true and `clock_wall_ns` is unset, statements flagged `uses_clock` read the host wall clock.
+     pub real_clock: bool = false,
+     /// When false, bypasses Fast* execution and prepare shortcuts in favor of canonical paths.
+diff -ruN a/bsqlite/storage/space.blood b/bsqlite/storage/space.blood
+--- a/bsqlite/storage/space.blood	2026-12-24 06:02:53.000000000 +0100
++++ b/bsqlite/storage/space.blood	2026-12-24 11:18:47.725779300 +0100
+@@ -74,6 +74,7 @@
+ /// drops once per grant. The page is initialized before it is returned.
+ priv fn allocate_page(mut p: Pager, use_as: PageUse) -> Detached needs { std.sys.Fs } fails { Error } {
+     require_edit(p)?
++    if header(p).freelist_trunk == 0 && page_count(p) >= p.max_pages { fail Error.Full }
+     errdefer { p.phase = .Poisoned }
+     materialize_first(mut p)?
+     let h = header(p)

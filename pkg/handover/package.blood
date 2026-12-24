@@ -2,7 +2,7 @@
 Package {
     name: "handover"
     ffi: Ffi {
-        symbols: ["blade_inherit", "blade_give", "blade_take", "blade_unread_terminal"]
+        symbols: ["blade_inherit", "blade_give", "blade_take", "blade_unread_terminal", "blade_limit_threads"]
         linux: Link { c_sources: ["handover.c"] }
     }
 }

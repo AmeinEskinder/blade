@@ -4,6 +4,9 @@ namespace cell
 /// What one turn may spend inside the VM. The watchdog in `front` covers what the VM cannot
 /// interrupt (one regex match, one SQL statement).
 priv const TURN_TIMEOUT_MS: u64 = 1000
+/// SQLite statement deadline within a turn: stops slightly before `TURN_TIMEOUT_MS` so the query
+/// throws a catchable error in its own turn instead of killing the VM.
+priv const SQL_TIMEOUT_NS: u64 = 900_000_000
 priv const HEAP_BYTES: u64 = 67_108_864
 /// Log lines one turn may print.
 priv const MAX_LOG_LINES: u64 = 1000
@@ -70,7 +73,12 @@ pub linear struct Host {
     vm_serial: u64
     /// How many cells share the partitions.
     cells: u64
+    disk: Disk
 }
+
+/// What the objects of this cell may keep, and how much of it is taken.
+@derive(Copy)
+pub struct Disk { pub max_object_bytes: u64, pub max_bytes: u64, pub used: u64 }
 
 /// One VM's streaming codec states, found by its serial.
 priv struct CodecTable {
@@ -78,11 +86,17 @@ priv struct CodecTable {
     table: compress.Table,
 }
 
-pub fn Host.new(move alarms: Vec<bsqlite.Database>, cells: u64) -> Host {
+pub fn Host.new(move alarms: Vec<bsqlite.Database>, cells: u64, disk: Disk) -> Host {
     Host {
         stores: Vec.new_linear<storage.Store>(), active: .None, global: false, outbox: [], outbox_bytes: 0, log_lines: 0,
-        reply: std.bytes.Bytes.new(), alarms: move alarms, codecs: Vec.new_linear<CodecTable>(), vm_serial: 0, cells,
+        reply: std.bytes.Bytes.new(), alarms: move alarms, codecs: Vec.new_linear<CodecTable>(), vm_serial: 0, cells, disk,
     }
+}
+
+/// Counts what the store `at` has on the disk after a change to its file.
+pub fn Host.count_disk(mut h: Host, at: u64) needs { std.sys.Fs } {
+    let (before, now) = h.stores[at].measure()
+    h.disk.used = std.u64.saturating_sub(h.disk.used + now, before)
 }
 
 /// The codec table of the VM whose turn runs, making one for its first compression stream.

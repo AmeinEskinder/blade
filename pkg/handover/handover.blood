@@ -14,6 +14,7 @@ pub extern service Descriptors {
     fn blade_give(link: i32, what: u8, fd: i32) -> i32 fails { std.os.Errno } = "blade_give";
     fn blade_take(link: i32) -> i64 fails { std.os.Errno } = "blade_take";
     fn blade_unread_terminal() -> i32 fails { std.os.Errno } = "blade_unread_terminal";
+    fn blade_limit_threads(max: u64) -> i32 fails { std.os.Errno } = "blade_limit_threads";
 }
 
 /// Lets processes that start from now on have `fd`, under the number that it answers.
@@ -38,3 +39,7 @@ pub fn take(link: std.os.Fd) -> (u8, std.os.Fd) needs { Descriptors } fails { st
 /// What is typed into the terminal of this process is no business of those that write their errors to it.
 /// Fails if the terminal belongs to another user, as after `su`.
 pub fn unread_terminal() needs { Descriptors } fails { std.os.Errno } { let _ = Descriptors.blade_unread_terminal()? }
+
+/// Lowers soft and hard `RLIMIT_NPROC` to at most `max` on Linux 5.14 and later, where the kernel
+/// counts processes and threads per user namespace. No-op on older kernels.
+pub fn limit_threads(max: u64) needs { Descriptors } fails { std.os.Errno } { let _ = Descriptors.blade_limit_threads(max)? }

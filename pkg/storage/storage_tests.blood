@@ -62,3 +62,69 @@ test "correlated SELECT projections, json_each, json_tree and GLOB work and DDL 
         let _ = try std.sys.Fs.remove_tree(dir)
     }
 }
+
+/// The answer to `query` as text, or why there is none.
+priv fn said(mut s: Store, query: str) -> str needs { std.sys.Fs } {
+    match try s.call(.Sql, [.Str { value: query.clone() }, std.json.Value.parse("[]") ?? .Null]) {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes),
+        .Err(Error { message }) => message,
+    }
+}
+
+priv fn put_key(mut s: Store) needs { std.sys.Fs } fails { Error } { let _ = s.call(.Kv, [.Str { value: "put" }, .Str { value: "k" }, .Str { value: "1" }])? }
+
+test "a full object reads, deletes and sleeps, and what is deleted makes room" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let dir = "/tmp/blade-full-${std.sys.Clock.now()}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        if move (try Store.open("${dir}/a.sqlite", .None, false)) is .Ok(store) {
+            let more = "INSERT INTO t(body) VALUES (zeroblob(50000))"
+            let _ = said(mut store, "CREATE TABLE t(id INTEGER PRIMARY KEY, body BLOB)")
+            store.limit(120_000, std.u64.MAX)
+            // The one that reaches the limit is still taken.
+            for _ in 0..3 { assert said(mut store, more).contains("\"w\":1") }
+            assert said(mut store, more).contains(FULL)
+            assert (try put_key(mut store)).is_err()
+            assert (try store.commit()).is_ok()
+            assert (try store.save_snapshot("build", Vec.filled<u8>(100_000, 7))).is_ok()
+            Store.close(move store)
+        } else { assert false }
+        if move (try Store.open("${dir}/a.sqlite", .None, false)) is .Ok(store) {
+            let more = "INSERT INTO t(body) VALUES (zeroblob(50000))"
+            assert (try store.load_snapshot("build")) is .Ok(.Some(_))
+            store.limit(120_000, 0)
+            assert said(mut store, "SELECT count(*) FROM t").contains("[[3]]")
+            assert said(mut store, "DELETE FROM t WHERE id < 3").contains("\"w\":2")
+            assert said(mut store, more).contains("\"w\":1")
+            assert (try store.commit()).is_ok()
+            // One statement cannot go far beyond it, and costs what the event wrote.
+            assert said(mut store, "INSERT INTO t(body) SELECT zeroblob(1000000) FROM json_each('[1,2,3,4,5,6,7,8,9,0]')").contains(FULL)
+            assert (try store.commit()).is_err()
+            Store.close(move store)
+        } else { assert false }
+        if move (try Store.open("${dir}/a.sqlite", .None, false)) is .Ok(store) {
+            assert said(mut store, "SELECT count(*) FROM t").contains("[[2]]")
+            Store.close(move store)
+        } else { assert false }
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "a file that is mostly free gets smaller" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let dir = "/tmp/blade-shrink-${std.sys.Clock.now()}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        if move (try Store.open("${dir}/a.sqlite", .None, false)) is .Ok(store) {
+            let _ = said(mut store, "CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO t VALUES (1, 'kept'); INSERT INTO t VALUES (2, zeroblob(3000000))")
+            assert (try store.commit()).is_ok()
+            let (_, large) = store.measure()
+            let _ = said(mut store, "DELETE FROM t WHERE id = 2")
+            assert (try store.commit()).is_ok()
+            store.shrink()
+            assert store.db.size_bytes() < 100_000 && large > 3_000_000
+            assert said(mut store, "SELECT body FROM t").contains("kept")
+            Store.close(move store)
+        } else { assert false }
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}

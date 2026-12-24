@@ -192,8 +192,98 @@ def terminal():
         blade.wait()
 
 
+def attempt_args(args, extra, role):
+    """Runs `escape` with `extra` argv inside the jail that `args` make."""
+    cmd = args[:args.index("--") + 1] + ["/blade", *extra]
+    for i, arg in enumerate(cmd):
+        if cmd[i - 2] == "--ro-bind" and arg == "/blade": cmd[i - 1] = f"{work.name}/escape"
+    with open(f"{role}.filter", "rb") as filter:
+        return subprocess.run([BWRAP, *cmd], stdin=filter, env={}, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+def proc_limits(root_pid, role):
+    """Reads `Max processes` and `Max file size` from /proc/<pid>/limits of `root_pid`'s `blade ROLE`."""
+    children = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                ppid = int(f.read().split(") ", 1)[1].split()[1])
+            children.setdefault(ppid, []).append(int(pid))
+        except OSError: pass
+    stack, seen = [root_pid], set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen: continue
+        seen.add(cur)
+        try:
+            with open(f"/proc/{cur}/cmdline", "rb") as f: cmd = f.read().split(b"\0")
+            if len(cmd) >= 2 and cmd[0].endswith(b"blade") and cmd[1] == role.encode():
+                out = {}
+                with open(f"/proc/{cur}/limits") as f:
+                    for line in f:
+                        if line.startswith("Max processes"): out["nproc"] = line.split()[2:4]
+                        elif line.startswith("Max file size"): out["fsize"] = line.split()[3:5]
+                return out
+        except OSError: pass
+        stack.extend(children.get(cur, []))
+    return {}
+
+
+def real_limits():
+    """Checks RLIMIT_NPROC on egress/fleet and RLIMIT_FSIZE on cell inside live blade processes."""
+    port = free_port()
+    blade = subprocess.Popen(
+        [BLADE, "serve", "app", "--port", str(port), "--data", "limits-data", "--cells", "1",
+         "--max-object-bytes", "262144", "--allow-fetch", "example.com"],
+        stderr=subprocess.DEVNULL, env={**os.environ, "AWS_ACCESS_KEY_ID": "a", "AWS_SECRET_ACCESS_KEY": "b"})
+    try:
+        for _ in range(200):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/")
+                break
+            except OSError: time.sleep(0.05)
+        cell_lim = proc_limits(blade.pid, "cell")
+        egress_lim = proc_limits(blade.pid, "egress")
+    finally:
+        blade.terminate()
+        blade.wait(timeout=15)
+    # Also check fleet's RLIMIT_NPROC on a live fleet process.
+    fport = free_port()
+    fblade = subprocess.Popen(
+        [BLADE, "serve", "app", "--port", str(fport), "--data", "limits-fleet", "--cells", "1",
+         "--bucket", "s3://none", "--endpoint", "http://127.0.0.1:1", "--advertise", f"127.0.0.1:{free_port()}"],
+        stderr=subprocess.DEVNULL, env={**os.environ, "AWS_ACCESS_KEY_ID": "a", "AWS_SECRET_ACCESS_KEY": "b"})
+    fleet_lim = {}
+    try:
+        for _ in range(100):
+            fleet_lim = proc_limits(fblade.pid, "fleet")
+            if fleet_lim.get("nproc") == ["256", "256"]: break
+            if fblade.poll() is not None: break
+            time.sleep(0.05)
+    finally:
+        fblade.terminate()
+        fblade.wait(timeout=15)
+    return cell_lim, egress_lim, fleet_lim
+
+
 wrong = links()
 check("links that came with the app lead nowhere", not wrong, wrong)
 modes = terminal()
 check("nobody can read the terminal", len(modes) >= 3 and set(modes.values()) == {os.O_WRONLY}, modes)
+cell_args = open("cell-0.args").read().split("\0")[:-1]
+for role in ("egress", "fleet"):
+    r = attempt_args(open(f"{role}.args").read().split("\0")[:-1], ["--thread-limit", "16"], role)
+    check(f"{role}: RLIMIT_NPROC stops threads inside user namespace", r.returncode in (0, 3), f"rc={r.returncode} stderr={r.stderr}")
+# Run `prlimit --fsize=262144` around escape --fsize-test in the cell jail.
+fsize_bytes = 262144
+cmd = ["/usr/bin/prlimit", f"--fsize={fsize_bytes}", "--", BWRAP] + cell_args[:cell_args.index("--") + 1] + ["/blade", "--fsize-test", str(fsize_bytes)]
+for i, arg in enumerate(cmd):
+    if cmd[i - 2] == "--ro-bind" and arg == "/blade": cmd[i - 1] = f"{work.name}/escape"
+with open("cell.filter", "rb") as flt:
+    r = subprocess.run(cmd, stdin=flt, env={}, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+check("cell: RLIMIT_FSIZE stops oversized file writes", r.returncode == 0, f"rc={r.returncode} stderr={r.stderr}")
+cell_lim, egress_lim, fleet_lim = real_limits()
+check("cell: live process has finite RLIMIT_FSIZE", cell_lim.get("fsize") == ["268697600", "268697600"], cell_lim)
+check("egress: live process lowered soft and hard RLIMIT_NPROC", egress_lim.get("nproc") == ["320", "320"], egress_lim)
+check("fleet: live process lowered soft and hard RLIMIT_NPROC", fleet_lim.get("nproc") == ["256", "256"], fleet_lim)
 raise SystemExit(bad != 0)

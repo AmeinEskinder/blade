@@ -162,7 +162,11 @@ priv fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Cl
         // They belong to no VM: the worker that runs the module keeps using them.
         h.vm_serial = if at < c.vms.len() { c.vms[at].serial } else { 0 }
         // bsqlite's own clock is a constant unless it is set.
-        if at >= workers { h.stores[at - workers].db.set_clock_wall_ns(now.ns) }
+        if at >= workers {
+            h.stores[at - workers].db.set_clock_wall_ns(now.ns)
+            h.stores[at - workers].limit(h.disk.max_object_bytes, std.u64.saturating_sub(h.disk.max_bytes, h.disk.used))
+            h.stores[at - workers].db.set_deadline_ns(std.sys.Clock.now() + SQL_TIMEOUT_NS)
+        }
     })
     now
 }
@@ -174,6 +178,10 @@ priv fn Cell.turn(mut c: Cell, at: u64, export: str, args: str) needs { CellServ
     c.lend_program(at)
     let out = provide { TurnClock(now) } { ps.rt_session_call(mut c.vms[at].rt, export, args) }
     c.take_program_back(at)
+    let workers = c.workers()
+    if at >= workers {
+        std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.stores[at - workers].db.set_deadline_ns(0) })
+    }
     c.finish_turn(at, out)
 }
 
@@ -609,13 +617,20 @@ priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u6
     if c.vms.len() >= workers + MAX_OBJECTS && !c.make_room() { return .Err("Too many Durable Objects are busy") }
     // A failure here shows up as one to open the file.
     let _ = try std.sys.Fs.make_dir_all("${wire.part_dir(c.data, wire.partition_of(id))}/${cls}")
+    let exists = std.sys.Fs.exists(path) ?? false
+    let is_full = std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool { h.disk.used >= h.disk.max_bytes })
+    if !exists && is_full { return .Err("Storage could not be opened: ${storage.FULL}") }
     let store = match move (try storage.Store.open(path, if name.is_empty() { .None } else { .Some(name.clone()) }, c.replicated)) {
         .Ok(s) => s,
         .Err(e) => return .Err("Storage could not be opened: ${bsqlite.error_text(e)}"),
     }
     let saved = store.load_snapshot(build_of_class(c.app, cls)) ?? .None
     let known = store.name() ?? .None
-    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.stores.push_linear(move store) })
+    let (_, bytes) = store.measure()
+    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
+        if !exists { h.disk.used += bytes }
+        h.stores.push_linear(move store)
+    })
     let at = c.vms.len()
     let vm = c.add_vm(cls, id, move fresh)
     c.vms.push(move vm)
@@ -684,7 +699,11 @@ priv fn Cell.save_vm(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
     let .Some(program) = c.program_of(c.vms[at].cls) else { return false }
     bytes = delta.encode(program.base, bytes)
     let build = build_of_class(c.app, c.vms[at].cls)
-    std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool { (try h.stores[at - workers].save_snapshot(build, move bytes)).is_ok() })
+    std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool {
+        let ok = (try h.stores[at - workers].save_snapshot(build, move bytes)).is_ok()
+        h.count_disk(at - workers)
+        ok
+    })
 }
 
 /// Puts back what `save_vm` saved. `Some` says why it cannot.
@@ -736,7 +755,10 @@ priv fn Cell.commit(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
         let due = std.mem.replace(mut h.stores[at - workers].hint, .None)
         // First, so a crash between the two leaves an index entry too many, never one too few.
         if due.is_some() && !h.index_alarm(key, due) { return (false, .None) }
-        ((try h.stores[at - workers].commit()).is_ok(), due)
+        let committed = (try h.stores[at - workers].commit()).is_ok()
+        if committed { h.stores[at - workers].shrink() }
+        h.count_disk(at - workers)
+        (committed, due)
     })
     if due.is_some() { c.expect_alarm(key, due) }
     ok
@@ -900,32 +922,47 @@ priv fn open_alarms(data: str, partition: u64, mut alarms: Map<str, i64>) -> bsq
     db
 }
 
+/// The bytes in the files below `dir`, which may not exist yet.
+priv fn bytes_below(dir: str) -> u64 needs { std.sys.Fs } {
+    let sum: u64 = 0
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        let path = "${dir}/${entry.name}"
+        if entry.kind == .Dir { sum += bytes_below(path) } else if (try std.sys.Fs.stat(path)) is .Ok(found) { sum += found.len }
+    }
+    sum
+}
+
 /// The `blade cell` process: shard `shard` of `cells`, over its link to `front`.
 /// `replicated` ones own only the objects that `front` gives them.
-pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated: bool, service_dirs: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, service_dirs: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
     let link = std.os.from_raw(link_fd)
-    let done = try run_shard(link, dir, data, shard, cells, replicated, service_dirs)
+    let done = try run_shard(link, dir, data, shard, cells, replicated, max_object_bytes, max_data_bytes, service_dirs)
     if done is .Err(config.AppError { message }) { send_frame(link, "{\"t\":\"failed\",\"message\":${std.json.encode<str>(message)}}", []) }
     std.sys.Net.close_quiet(move link)
     if done.is_ok() { 0 } else { 1 }
 }
 
-priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64, replicated: bool, service_dirs: [str]) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
+priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, service_dirs: [str]) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
     let app = load_app(dir, service_dirs)?
     let num_workers = app.programs.len()
     let index: Vec<bsqlite.Database> = Vec.new_linear<bsqlite.Database>()
     let alarms: Map<str, i64> = Map.new<str, i64>()
     let locks: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    let disk = Disk { max_object_bytes, max_bytes: 0, used: 0 }
     let opened = try {
         for partition in 0..wire.PARTITIONS {
+            if partition % cells != shard { continue }
+            // Objects are spread evenly over the partitions, so each gets the same share.
+            disk.max_bytes += max_data_bytes / wire.PARTITIONS
+            disk.used += bytes_below(wire.part_dir(data, partition))
             // With a bucket, what is here is a copy, and the fleet process has the lock.
-            if replicated || partition % cells != shard { continue }
+            if replicated { continue }
             locks.push_linear(own_partition(data, partition)?)
             let db = open_alarms(data, partition, mut alarms)?
             index.push_linear(move db)
         }
     }
-    let host = std.sync.Shared.new_mutex<Host>(Host.new(move index, cells))
+    let host = std.sync.Shared.new_mutex<Host>(Host.new(move index, cells, disk))
     let ran = try {
         opened?
         provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {

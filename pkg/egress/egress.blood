@@ -6,6 +6,8 @@
 namespace egress
 
 priv const WORKERS: u64 = 64
+/// `std.tasks` starts no more threads than a quarter of what a process may have.
+pub const MAX_THREADS: u64 = 320
 priv const MAX_WAITING: u64 = 256
 /// A request's body is kept whole, because a redirect may ask for it again.
 priv const MAX_UPLOAD: u64 = 8_388_608

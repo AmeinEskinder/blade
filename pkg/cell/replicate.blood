@@ -113,7 +113,12 @@ pub fn Cell.lose(mut c: Cell, key: str, why: str) needs { std.sys.Fs, std.sys.Ne
     let slash = key.find("/") ?? 0
     let path = wire.local_file(c.data, key[0..slash], key[slash + 1..key.len()], r.epoch)
     // An open file goes once it is closed. What stays behind is never read again.
-    for file in [path.clone(), "${path}-wal", "${path}-shm"] { let _ = try std.sys.Fs.remove_tree(file) }
+    let freed: u64 = 0
+    for file in [path.clone(), "${path}-wal", "${path}-shm"] {
+        if (try std.sys.Fs.stat(file)) is .Ok(st) { freed += st.len }
+        let _ = try std.sys.Fs.remove_tree(file)
+    }
+    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.disk.used = std.u64.saturating_sub(h.disk.used, freed) })
 }
 
 priv fn Cell.place_of(c: Cell, key: str) -> Option<u64> {
