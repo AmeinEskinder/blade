@@ -165,6 +165,51 @@ pub fn text_of(v: std.json.Value, key: str) -> str {
     match v.get_view(key) { .Some(field) => field.as_str() ?? "", .None => "" }
 }
 
+/// Whether the app may import `node:` modules: `nodejs_compat` or `nodejs_compat_v2` is set.
+pub fn node_enabled(options: std.json.Value) -> bool {
+    match options.get_view("compatibility_flags") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let name = items[i].as_str() ?? ""
+                if name == "nodejs_compat" || name == "nodejs_compat_v2" { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// A var's value as `process.env` holds it: strings as they are, other scalars flat, the rest
+/// missing. `encode` writes numbers and booleans the way workerd stringifies them.
+priv fn scalar_text(v: std.json.Value) -> Option<str> {
+    if v.as_str() is .Some(text) { return .Some(text.clone()) }
+    let flat = v.encode()
+    if flat == "null" || flat.starts_with("{") || flat.starts_with("[") { .None } else { .Some(flat) }
+}
+
+/// What the worker sees of `node:process`: the date that gates `process.env`, and the string
+/// bindings and vars it holds from. Like workerd, every scalar is a string there.
+priv fn node_json_of(options: std.json.Value) -> str {
+    let env = std.json.object()
+    match options.get_view("vars") {
+        .Some(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                if scalar_text(values[i]) is .Some(text) {
+                    env.keys.push(keys[i].clone())
+                    env.values.push(.Str { value: text.clone() })
+                }
+            }
+        },
+        _ => (),
+    }
+    "{\"date\":${std.json.encode<str>(text_of(options, "compatibility_date"))},\"env\":${env.finish().encode()}}"
+}
+
+/// The config's `node:` section for the program, or nothing without `nodejs_compat`.
+pub fn node_json(options: std.json.Value) -> str {
+    if node_enabled(options) { ",\"node\":${node_json_of(options)}" } else { "" }
+}
+
 /// The list at `section.list`, or at `list` when `section` is empty. Missing is empty.
 priv fn list_of(config: std.json.Value, section: str, list: str) -> Vec<std.json.Value> fails { AppError } {
     let holder = if section.is_empty() { config.clone() } else {
@@ -276,7 +321,7 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
     if !consumers.is_empty() && !classes.contains(QUEUE_CLASS) { classes.push(QUEUE_CLASS.clone()) }
     let crons = list_of(config, "triggers", "crons")?
     if !crons.is_empty() { classes.push(CRON_CLASS.clone()) }
-    let json = "{\"bindings\":[${std.text.join(bindings, ",")}],\"consumers\":${json_list(consumers)},\"crons\":${json_list(crons)}}"
+    let json = "{\"bindings\":[${std.text.join(bindings, ",")}],\"consumers\":${json_list(consumers)},\"crons\":${json_list(crons)}${node_json(config)}}"
     Config { json, classes }
 }
 

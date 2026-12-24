@@ -6,6 +6,18 @@ cd "$(dirname "$0")/.."
 # In dependency order: a class must come after the one it extends.
 runtime=(web clone streams base form subtle wire websocket http storage object workers bindings stores kv r2 d1 queue scheduled context main)
 system=(system/classes system/queue system/schedule system/cron system/blobs system/kv system/r2 system/d1 system/start)
+# The node: modules, as app.blood's node_source names them: one constant per module, so that a
+# program holds only the modules it imports. Files under internal/ are shared pieces that no app
+# may import; their constants carry the INTERNAL_ mark.
+node=(buffer events util path posix assert strict url querystring string_decoder process timers promises os diagnostics_channel punycode constants crypto)
+nodeinternal=(errors path assert equal)
+nodeconst() {
+    case $1 in
+        strict) printf STRICT ;; posix) printf POSIX ;; promises) printf PROMISES ;;
+        string_decoder) printf STRING_DECODER ;; diagnostics_channel) printf DIAGNOSTICS_CHANNEL ;;
+        *) printf '%s' "$1" | tr 'a-z' 'A-Z' ;;
+    esac
+}
 
 out=pkg/cell/js.blood
 new=$(mktemp)
@@ -27,6 +39,10 @@ constant() {
     echo
     echo '/// The program of the built-in objects, up to the call that starts it.'
     constant SYSTEM_JS "${runtime[@]}" "${system[@]}"
+    echo
+    echo '/// The node: modules, one per constant; a program holds only the ones it imports.'
+    for name in "${node[@]}"; do constant "NODE_$(nodeconst "$name")_JS" "node/$name"; done
+    for name in "${nodeinternal[@]}"; do constant "NODE_INTERNAL_$(nodeconst "$name")_JS" "node/internal/$name"; done
 } >"$new"
 # An unchanged file keeps its time stamp and its place in the compiler's cache.
 cmp -s "$new" "$out" || cp "$new" "$out"

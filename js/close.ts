@@ -10,7 +10,7 @@ const _globals = {
   navigator: _navigator, globalThis: _globalThis, self: _globalThis,
 };
 _defineGlobals(_globals);
-return { start: _start, globals: _globals };
+return { start: _start, globals: _globals, startNode: _startNode, runMain: _runMain };
 })();
 const {
   console, crypto, performance, fetch, Request, Response, Blob, File, FormData, CryptoKey,

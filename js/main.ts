@@ -26,6 +26,11 @@ interface AppConfig {
   bindings: ConfigBinding[];
   consumers: ConsumerConfig[];
   crons: string[];
+  node?: { date: string; env: Record<string, string> };
+}
+
+interface NodeProcessModule {
+  default: { env: Record<string, string> };
 }
 
 type ModuleFactory = (module: { exports: unknown }, exports: unknown, require: (name: string) => unknown) => void;
@@ -36,6 +41,8 @@ const _require = (modules: Record<string, ModuleFactory>): ModuleRequire => {
     "node:async_hooks": { exports: _ASYNC_HOOKS_MODULE },
   };
   const require = (name: string): unknown => {
+    // A bare name reaches its `node:` module: `require("buffer")` loads "node:buffer".
+    if (!Object.hasOwn(loaded, name) && !Object.hasOwn(modules, name) && (Object.hasOwn(loaded, "node:" + name) || Object.hasOwn(modules, "node:" + name))) name = "node:" + name;
     if (!Object.hasOwn(loaded, name)) {
       if (!Object.hasOwn(modules, name)) throw new Error("Module not found: " + name);
       const module = (loaded[name] = { exports: {} });
@@ -48,7 +55,40 @@ const _require = (modules: Record<string, ModuleFactory>): ModuleRequire => {
 
 const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig): typeof _exports => {
   for (const { type, name, value } of config.bindings) _env[name] = _BINDINGS[type](value as never);
-  _app = _require(modules)(main) as Record<string, unknown>;
+  const require = _require(modules);
+  _app = require(main) as Record<string, unknown>;
+  for (const { type, value } of config.bindings) if (type === "object") _exportedClass((value as { class_name: string }).class_name);
+  return _exports;
+};
+
+// The `require` of the running `node:` program, while its globals are declared: `startNode`
+// requires the core modules and answers their globals, the program declares them, and only then
+// `runMain` requires the app itself, so even its top level sees them.
+let _nodeRequire: ModuleRequire | null = null;
+
+const _startNode = (modules: Record<string, ModuleFactory>, config: AppConfig): Record<string, unknown> => {
+  for (const { type, name, value } of config.bindings) _env[name] = _BINDINGS[type](value as never);
+  const require = _require(modules);
+  _nodeRequire = require;
+  const buffer = require("node:buffer") as { Buffer: unknown };
+  const timers = require("node:timers") as { setImmediate: unknown; clearImmediate: unknown };
+  const process = require("node:process") as NodeProcessModule;
+  const globals = {
+    Buffer: buffer.Buffer,
+    process: process.default,
+    global: _globalThis,
+    setImmediate: timers.setImmediate,
+    clearImmediate: timers.clearImmediate,
+  };
+  _defineGlobals(globals);
+  // The `process.env` workerd populates for compatibility dates from 2025-04-01 on. Assign into
+  // the object, never a new one: the named `env` import is the same reference.
+  if (config.node !== undefined && config.node.date >= "2025-04-01") Object.assign(process.default.env, config.node.env);
+  return globals;
+};
+
+const _runMain = (main: string, config: AppConfig): typeof _exports => {
+  _app = (_nodeRequire as ModuleRequire)(main) as Record<string, unknown>;
   for (const { type, value } of config.bindings) if (type === "object") _exportedClass((value as { class_name: string }).class_name);
   return _exports;
 };

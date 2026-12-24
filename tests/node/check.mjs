@@ -1,0 +1,191 @@
+#!/usr/bin/env node
+// Runs the node test files on three runtimes and compares them: the same checks on real Node,
+// on the pinned workerd, and on the repo's blade binary. Expectations are workerd's where Node
+// and workerd differ. Usage: node tests/node/check.mjs [--update] [blade|workerd|node]
+//
+// Exit 0 when every check answers "ok" on all three and every meta value agrees (blade against
+// workerd exactly; Node against workerd except the allowlisted identity values).
+
+import { spawn } from "node:child_process";
+import { cp, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createConnection } from "node:net";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const repo = resolve(here, "..", "..");
+const apps = join(repo, "tests", "apps", "node");
+const workerdBin = join(repo, "tests", "workerd", "node_modules", ".bin", "workerd");
+const bladeBin = join(repo, "bin", "blade");
+const bootDeadlineMs = 15_000;
+
+const children = new Set();
+const dirs = new Set();
+
+function waitListening(addr) {
+  const [host, port] = addr.split(":");
+  const deadline = Date.now() + bootDeadlineMs;
+  return new Promise((resolvePromise, reject) => {
+    const attempt = () => {
+      const socket = createConnection(Number(port), host);
+      socket.once("connect", () => {
+        socket.destroy();
+        resolvePromise();
+      });
+      socket.once("error", () => {
+        socket.destroy();
+        if (Date.now() > deadline) reject(new Error(`no listener on ${addr}`));
+        else setTimeout(attempt, 50);
+      });
+    };
+    attempt();
+  });
+}
+
+async function bootWorkerd(dir) {
+  const child = spawn(workerdBin, ["serve", "wrangler.json", "-s", "http=127.0.0.1:0", "--experimental"], {
+    cwd: dir, stdio: ["ignore", "ignore", "pipe"],
+  });
+  children.add(child);
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
+  const port = await new Promise((resolvePromise, reject) => {
+    const timer = setTimeout(() => reject(new Error(`workerd boot timed out:\n${stderr}`)), bootDeadlineMs);
+    const onData = () => {
+      const match = /Listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(stderr);
+      if (match) {
+        clearTimeout(timer);
+        resolvePromise(Number(match[1]));
+      }
+    };
+    child.stderr.on("data", onData);
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`workerd exited ${code}:\n${stderr}`)));
+  });
+  await waitListening(`127.0.0.1:${port}`);
+  return { addr: `127.0.0.1:${port}`, stop: () => { child.kill("SIGKILL"); children.delete(child); } };
+}
+
+async function bootBlade(dir, port) {
+  const child = spawn(bladeBin, ["serve", ".", "--port", String(port), "--data", join(dir, "data")], {
+    cwd: dir, stdio: ["ignore", "ignore", "pipe"],
+  });
+  children.add(child);
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
+  child.once("exit", (code) => {
+    if (code !== 0 && code !== null) console.error(`blade exited ${code}:\n${stderr}`);
+  });
+  await waitListening(`127.0.0.1:${port}`);
+  return { addr: `127.0.0.1:${port}`, stop: () => { child.kill("SIGKILL"); children.delete(child); } };
+}
+
+async function cleanUp() {
+  await Promise.all([...children].map((child) => {
+    child.kill("SIGKILL");
+    return new Promise((done) => (child.exitCode === null ? child.once("exit", done) : done()));
+  }));
+  children.clear();
+  await Promise.all([...dirs].map((dir) => rm(dir, { recursive: true, force: true })));
+  dirs.clear();
+}
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, () => cleanUp().then(() => process.exit(130)));
+}
+
+const only = process.argv[2] && !process.argv[2].startsWith("--") ? process.argv[2] : null;
+
+// The blade and workerd fixtures always answer {"group: name": "ok" or the failure}, and /meta
+// answers the values compared directly.
+async function fetchJson(addr, path) {
+  const response = await fetch(`http://${addr}/${path}`);
+  if (!response.ok) throw new Error(`GET /${path} -> ${response.status}`);
+  return response.json();
+}
+
+async function main() {
+  // Node runs the check files directly; seed the vars the wrangler files set.
+  process.env.FOO = "bar";
+  process.env.NUM = "3";
+  process.env.EMPTY = "";
+  const files = ["assert", "buffer", "constants", "crypto", "diagnostics_channel", "events", "os", "path", "process", "punycode", "querystring", "string_decoder", "timers", "url", "util"];
+  const nodeResults = {};
+  const nodeMeta = {};
+  for (const name of files) {
+    const mod = await import(`../apps/node/${name}.test.js`);
+    for (const [check, fn] of mod.checks) {
+      try {
+        await fn();
+        nodeResults[`${name}: ${check}`] = "ok";
+      } catch (e) {
+        nodeResults[`${name}: ${check}`] = String((e && e.stack) || e);
+      }
+    }
+    nodeMeta[name] = mod.meta();
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), "blade-node-"));
+  dirs.add(dir);
+  await cp(apps, dir, { recursive: true });
+
+  const workerd = await bootWorkerd(dir);
+  const workerdResults = await fetchJson(workerd.addr, "");
+  const workerdMeta = await fetchJson(workerd.addr, "meta");
+  workerd.stop();
+
+  const blade = await bootBlade(dir, 8971);
+  const bladeResults = await fetchJson(blade.addr, "");
+  const bladeMeta = await fetchJson(blade.addr, "meta");
+  blade.stop();
+
+  let failed = 0;
+  const names = [...new Set([...Object.keys(nodeResults), ...Object.keys(workerdResults), ...Object.keys(bladeResults)])].sort();
+  for (const name of names) {
+    if (only && !name.startsWith(only)) continue;
+    const n = nodeResults[name];
+    const w = workerdResults[name];
+    const b = bladeResults[name];
+    const bad = [];
+    if (n !== "ok") bad.push(`node: ${String(n).split("\n")[0]}`);
+    if (w !== "ok") bad.push(`workerd: ${String(w).split("\n")[0]}`);
+    if (b !== "ok") bad.push(`blade: ${String(b).split("\n")[0]}`);
+    if (bad.length > 0) {
+      failed++;
+      console.log(`FAIL ${name}\n  ${bad.join("\n  ")}`);
+    }
+  }
+  // Meta: blade must equal workerd exactly. Node may differ only in identity values.
+  const loose = new Set(["process.version", "process.node", "process.versions", "process.cwd", "buffer.kMaxLength", "buffer.poolSize", "buffer.inspectMax", "assert.loose", "assert.strictIs", "assert.message", "crypto.heap", "crypto.constantsKeys", "crypto.fillView", "crypto.hashes", "crypto.ciphers", "crypto.curves", "util.promisifyCustom", "util.predicates", "events.asyncId", "os.release", "os.version", "os.hostname", "os.tmpdir", "os.user", "os.ifaces", "os.cpuCount", "process.title", "process.argv"]);
+  for (const group of Object.keys(workerdMeta).sort()) {
+    if (only && group !== only) continue;
+    const w = JSON.stringify(workerdMeta[group]);
+    const b = JSON.stringify(bladeMeta[group]);
+    const n = JSON.stringify(nodeMeta[group]);
+    if (b !== w) {
+      failed++;
+      console.log(`META-DIFF ${group}: blade=${b} workerd=${w}`);
+    }
+    const strip = (json, keys) => {
+      const o = JSON.parse(json);
+      for (const k of keys) delete o[k];
+      return JSON.stringify(o);
+    };
+    if (strip(n, [...loose].filter((k) => k.startsWith(group + ".")).map((k) => k.slice(group.length + 1))) !== strip(w, [...loose].filter((k) => k.startsWith(group + ".")).map((k) => k.slice(group.length + 1)))) {
+      failed++;
+      console.log(`META-DIFF ${group}: node=${n} workerd=${w}`);
+    }
+  }
+  await cleanUp();
+  if (failed > 0) {
+    console.log(`${failed} differences`);
+    process.exit(1);
+  }
+  console.log(`all ${names.length} checks agree on node, workerd and blade`);
+}
+
+main().catch((e) => {
+  console.error(e);
+  cleanUp().then(() => process.exit(2));
+});

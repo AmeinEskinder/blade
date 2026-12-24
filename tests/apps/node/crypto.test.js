@@ -1,0 +1,186 @@
+// Checks for `node:crypto`: hashes, HMACs, derivation, randomness and refusals.
+import cryptoDefault from "node:crypto";
+const { createHash, createHmac, hash, randomBytes, pseudoRandomBytes, randomUUID, getRandomValues, randomInt, randomFill, randomFillSync, timingSafeEqual, pbkdf2, pbkdf2Sync, hkdf, hkdfSync, webcrypto, subtle, Hash, Hmac, getHashes, getCiphers, getCurves, getCipherInfo, fips, getFips, secureHeapUsed, constants: cryptoConstants, createCipher, createCipheriv, createSign, scrypt, scryptSync, sign, verify, Certificate, KeyObject, X509Certificate } = cryptoDefault;
+const crypto = cryptoDefault;
+import { Buffer } from "node:buffer";
+const { CryptoKey } = globalThis;
+import { assert, check, eq, same, throws, throwsCode } from "./helpers.js";
+
+export const checks = [
+  ["sha2 vectors", () => {
+    eq(createHash("sha256").update("a").update("b").digest("hex"), "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603");
+    eq(createHash("sha256").update("ab").digest("hex"), "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603");
+    eq(createHash("sha1").update("abc").digest("hex"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    eq(createHash("sha384").update("abc").digest("base64").slice(0, 8), "ywB1P0Wj");
+    eq(createHash("sha512").update("").digest("hex").slice(0, 16), "cf83e1357eefb8bd");
+    eq(createHash("md5").update("a").digest("hex"), "0cc175b9c0f1b6a831c399e269772661");
+    assert(createHash("sha256").digest() instanceof Buffer);
+    assert(createHash("sha256") instanceof Hash);
+  }],
+  ["hmac vectors", () => {
+    eq(createHmac("sha256", "k").update("v").digest("hex"), "c5d4be1992d50d3b41f9a21292fc67a28a1486fc64a0517d37f9af847e0732de");
+    eq(createHmac("sha256", "key").update("The quick brown fox jumps over the lazy dog").digest("base64"), "97yD9DBThCSxMpjmqm+xQ+9NWaFJRhdZl0edvC0aPNg=");
+    assert(createHmac("sha1", Buffer.from("k")) instanceof Hmac);
+  }],
+  ["hash lifecycle", () => {
+    const h = createHash("sha256");
+    h.update("x");
+    const copy = h.copy();
+    h.update("y");
+    eq(copy.digest("hex"), createHash("sha256").update("x").digest("hex"));
+    assert(typeof h.digest === "function");
+    const done = createHash("sha256").update("a");
+    done.digest();
+    throwsCode(() => done.update("b"), "ERR_CRYPTO_HASH_FINALIZED");
+    throwsCode(() => done.digest(), "ERR_CRYPTO_HASH_FINALIZED");
+    throwsCode(() => done.copy(), "ERR_CRYPTO_HASH_FINALIZED");
+    assert(createHash("sha256").update("a").digest("hex").length === 64);
+  }],
+  ["hash refuses", async () => {
+    await throws(() => createHash("sha999"), Error, "Digest method not supported");
+    await throwsCode(() => createHash(), "ERR_INVALID_ARG_TYPE");
+    await throwsCode(() => createHmac("sha256"), "ERR_INVALID_ARG_TYPE");
+  }],
+  ["pbkdf2 vectors", () => {
+    eq(pbkdf2Sync("password", "salt", 1, 32, "sha256").toString("hex").slice(0, 16), "120fb6cffcf8b32c");
+    eq(pbkdf2Sync("p", "s", 1, 16, "sha1").length, 16);
+    return new Promise((resolve, reject) => {
+      pbkdf2("password", "salt", 1, 16, "sha256", (e, key) => {
+        if (e) reject(e);
+        else {
+          eq(key.length, 16);
+          eq(key.toString("hex"), pbkdf2Sync("password", "salt", 1, 16, "sha256").toString("hex"));
+          resolve();
+        }
+      });
+    });
+  }],
+  ["hkdf vectors", () => {
+    eq(Buffer.from(hkdfSync("sha256", "s", "a", "i", 16)).toString("hex"), "c1501c18eb8cca5ce406739ee2e611cd");
+    eq(hkdfSync("sha256", "s", "", "", 16).byteLength, 16);
+    return new Promise((resolve, reject) => {
+      hkdf("sha256", "s", "a", "i", 16, (e, key) => {
+        if (e) reject(e);
+        else {
+          eq(Buffer.from(key).toString("hex"), "c1501c18eb8cca5ce406739ee2e611cd");
+          resolve();
+        }
+      });
+    });
+  }],
+  ["randomness", () => {
+    eq(randomBytes(0).length, 0);
+    eq(randomBytes(16).length, 16);
+    assert(pseudoRandomBytes(4).length === 4);
+    const u = randomUUID();
+    eq(u.length, 36);
+    assert(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(u));
+    const view = new Uint8Array(4);
+    assert(getRandomValues(view) === view);
+    const n = randomInt(10);
+    assert(n >= 0 && n < 10);
+    const m = randomInt(5, 8);
+    assert(m >= 5 && m < 8);
+    return new Promise((resolve, reject) => {
+      randomInt(3, (e, v) => {
+        if (e) reject(e);
+        else {
+          assert(v >= 0 && v < 3);
+          randomBytes(4, (e2, b) => {
+            if (e2) reject(e2);
+            else {
+              eq(b.length, 4);
+              resolve();
+            }
+          });
+        }
+      });
+    });
+  }],
+  ["randomFill", () => {
+    const b = Buffer.alloc(8);
+    eq(randomFillSync(b).length, 8);
+    const half = randomFillSync(b, 2, 4);
+    assert(half.length === 4 || half === b);
+    const ab = new ArrayBuffer(8);
+    eq(randomFillSync(ab).byteLength, 8);
+    return new Promise((resolve, reject) => {
+      randomFill(Buffer.alloc(4), (e, out) => {
+        if (e) reject(e);
+        else {
+          eq(out.length, 4);
+          resolve();
+        }
+      });
+    });
+  }],
+  ["timingSafeEqual", () => {
+    assert(timingSafeEqual(Buffer.from([1, 2]), Buffer.from([1, 2])) === true);
+    assert(timingSafeEqual(Buffer.from([1, 2]), Buffer.from([1, 3])) === false);
+    throws(() => timingSafeEqual(Buffer.from([1]), Buffer.from([1, 2])), Error, "same byte length");
+  }],
+  ["webcrypto and subtle", () => {
+    assert(webcrypto === globalThis.crypto);
+    assert(subtle === webcrypto.subtle);
+    assert(typeof subtle.digest === "function");
+    assert(typeof CryptoKey === "function");
+    eq(typeof crypto.subtle, "object");
+  }],
+  ["lists", () => {
+    assert(getHashes().includes("sha256"));
+    assert(getCiphers().includes("aes-128-cbc"));
+    assert(getCurves().includes("secp256r1") || getCurves().includes("prime256v1"));
+    assert(fips === 0 || fips === 1 || fips === true || fips === false);
+    eq(getFips(), fips);
+    eq(secureHeapUsed().total, 0);
+    eq(secureHeapUsed().used, 0);
+  }],
+  ["refusals name themselves", async () => {
+    // Present means right or refused with its own name; missing (Node's
+    // createCipher) is fine too. Workerd implements some of these.
+    const namedOrWorking = async (name, run) => {
+      try {
+        await run();
+      } catch (e) {
+        check(String(e && e.message).includes(name));
+      }
+    };
+    const maybe = async (name, fn, run) => {
+      if (typeof fn !== "function") return;
+      try {
+        await run();
+      } catch (e) {
+        // A real implementation validates its own way; a refusal names itself.
+        if (e && e.code === "ERR_METHOD_NOT_IMPLEMENTED") check(String(e && e.message).includes(name));
+      }
+    };
+    await maybe("createCipher", createCipher, () => createCipher("aes-256-cbc", "k"));
+    await maybe("createCipheriv", createCipheriv, () => createCipheriv("aes-256-cbc", Buffer.alloc(16), Buffer.alloc(16)));
+    await maybe("createSign", createSign, () => createSign("rsa"));
+    await maybe("scrypt", scrypt, () => scrypt("p", "s", 1, () => {}));
+    await maybe("scryptSync", scryptSync, () => scryptSync("p", "s", 1));
+    await maybe("sign", sign, () => sign(Buffer.alloc(1)));
+    await maybe("verify", verify, () => verify(Buffer.alloc(1)));
+    await maybe("getCipherInfo", getCipherInfo, () => getCipherInfo("aes-128-cbc"));
+    await maybe("Certificate", Certificate, () => new Certificate());
+    await maybe("KeyObject", KeyObject, () => new KeyObject());
+    await throws(() => new X509Certificate("x"), Error);
+    if (typeof crypto.Cipher === "function") {
+      try {
+        new crypto.Cipher();
+      } catch (e) {
+        if (e && e.code === "ERR_METHOD_NOT_IMPLEMENTED") check(String(e && e.message).includes("Cipher"));
+      }
+    }
+  }],
+];
+
+export const meta = () => ({
+  hashes: getHashes().length, ciphers: getCiphers().length, curves: getCurves(),
+  heap: secureHeapUsed(), constantsKeys: Object.keys(cryptoConstants).length,
+  fillView: (() => {
+    const b = Buffer.alloc(8);
+    const h = randomFillSync(b, 2, 4);
+    return [h.length, h.byteOffset, h === b];
+  })(),
+});

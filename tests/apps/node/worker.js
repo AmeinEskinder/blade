@@ -1,0 +1,67 @@
+// Runs every node check and answers {"group: name": "ok" or what went wrong}.
+// "/meta" answers the values the runner compares across runtimes instead.
+import { checks as assertChecks, meta as assertMeta } from "./assert.test.js";
+import { checks as bufferChecks, meta as bufferMeta } from "./buffer.test.js";
+import { checks as constantsChecks, meta as constantsMeta } from "./constants.test.js";
+import { checks as cryptoChecks, meta as cryptoMeta } from "./crypto.test.js";
+import { checks as diagnosticsChecks, meta as diagnosticsMeta } from "./diagnostics_channel.test.js";
+import { checks as eventsChecks, meta as eventsMeta } from "./events.test.js";
+import { checks as osChecks, meta as osMeta } from "./os.test.js";
+import { checks as pathChecks, meta as pathMeta } from "./path.test.js";
+import { checks as processChecks, meta as processMeta } from "./process.test.js";
+import { checks as punycodeChecks, meta as punycodeMeta } from "./punycode.test.js";
+import { checks as querystringChecks, meta as querystringMeta } from "./querystring.test.js";
+import { checks as decoderChecks, meta as decoderMeta } from "./string_decoder.test.js";
+import { checks as timersChecks, meta as timersMeta } from "./timers.test.js";
+import { checks as urlChecks, meta as urlMeta } from "./url.test.js";
+import { checks as utilChecks, meta as utilMeta } from "./util.test.js";
+
+const groups = [
+  ["assert", assertChecks, assertMeta],
+  ["buffer", bufferChecks, bufferMeta],
+  ["constants", constantsChecks, constantsMeta],
+  ["crypto", cryptoChecks, cryptoMeta],
+  ["diagnostics_channel", diagnosticsChecks, diagnosticsMeta],
+  ["events", eventsChecks, eventsMeta],
+  ["os", osChecks, osMeta],
+  ["path", pathChecks, pathMeta],
+  ["process", processChecks, processMeta],
+  ["punycode", punycodeChecks, punycodeMeta],
+  ["querystring", querystringChecks, querystringMeta],
+  ["string_decoder", decoderChecks, decoderMeta],
+  ["timers", timersChecks, timersMeta],
+  ["url", urlChecks, urlMeta],
+  ["util", utilChecks, utilMeta],
+];
+
+export default {
+  async fetch(request) {
+    const path = new URL(request.url).pathname.slice(1);
+    if (path === "meta") {
+      const meta = {};
+      for (const [group, , report] of groups) {
+        try {
+          meta[group] = report();
+        } catch (e) {
+          meta[group] = "THREW " + String((e && e.message) || e);
+        }
+      }
+      return Response.json(meta);
+    }
+    if (path !== "") return new Response("not found", { status: 404 });
+    const results = {};
+    for (const [group, checks] of groups) {
+      for (const [name, fn] of checks) {
+        try {
+          await fn();
+          results[group + ": " + name] = "ok";
+        } catch (e) {
+          results[group + ": " + name] = String((e && e.stack) || e);
+        }
+      }
+      // A fresh turn for the next group, so no turn spends its whole second here.
+      await scheduler.wait(0);
+    }
+    return Response.json(results);
+  },
+};
