@@ -77,8 +77,8 @@ npm install hono
 npm install -D esbuild
 ```
 
-Hono, Zod, Drizzle ORM and itty-router run as they come and are part of the tests. A package that needs `node:` modules
-does not. `BLADE_ESBUILD` names an esbuild that is somewhere else. It runs in a jail of its own: it can only read the
+Hono, Zod, Drizzle ORM and itty-router run as they come and are part of the tests. A package that
+needs `node:` modules wants `"compatibility_flags": ["nodejs_compat"]`. `BLADE_ESBUILD` names an esbuild that is somewhere else. It runs in a jail of its own: it can only read the
 project, which is the directory with the lock file, and has no network.
 
 esbuild is not required. Any bundler will do that makes one ES module, for example
@@ -141,7 +141,10 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
 
 ## Works
 
-- **Packages from npm** that don't need Node, with esbuild. TypeScript without it too.
+- **Packages from npm**, with esbuild. TypeScript without it too.
+- **`node:` modules** with `nodejs_compat`: `assert`, `buffer`, `crypto` (hashes, HMAC, PBKDF2, HKDF, random), `events`,
+  `os`, `path`, `process`, `querystring`, `string_decoder`, `timers`, `url`, `util` and a few smaller ones, with
+  workerd's answers. `AsyncLocalStorage` with `nodejs_als` too.
 - **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; `waitUntil`, also after
   the answer; streamed bodies both ways; `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`,
   `deflate-raw`); WebSockets; timers; `fetch` with an allowlist; `crypto.subtle` (digests, HMAC, AES-GCM, HKDF, PBKDF2,
@@ -155,10 +158,11 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
 
 ## Doesn't
 
-- `node:` modules, `Intl`, WebAssembly, top-level `await`, `eval`, and classes that extend `Function`. A
+- `node:stream`, `fs`, `net`, `http`, `zlib` and the other `node:` modules, so packages that need them, as
+  `jsonwebtoken` does. `Intl`, WebAssembly, top-level `await`, `eval`, and classes that extend `Function`. A
   `FinalizationRegistry` never calls back.
-- SQL: `json_group_array`, `RIGHT JOIN`, `WITH RECURSIVE`, and correlated subqueries outside `SELECT` lists. So
-  Drizzle's `with:` works for `one` relations, not `many`; its joins work.
+- SQL: `RIGHT` and `FULL JOIN`, `WITH RECURSIVE`. Drizzle's `with:` works one relation deep, not for relations of
+  relations.
 - Outbound `fetch`: IPv6, Brotli (it arrives compressed), request bodies over 8 MiB, a `User-Agent` of your own.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - RPC with functions, stubs or streams as arguments.
@@ -180,7 +184,8 @@ npm --prefix tests/workerd ci --ignore-scripts && node tests/workerd/run.mjs    
 ```
 
 `tests/workerd/` runs the same programs on BLADE and on Cloudflare's workerd. The cases in `passing.txt` must give the
-same answers, and after a fix `run.mjs --update` adds those that now do.
+same answers, and after a fix `run.mjs --update` adds those that now do. `node tests/node/check.mjs` does it for the
+`node:` modules, with Node as the third.
 
 `js/` is the part of the runtime that is not Blood: TypeScript that PsychoScript strips the types from when a cell
 starts. `npm ci && npm run check` checks them. `js/conform.ts` lists what does not have Cloudflare's types yet.
@@ -190,10 +195,11 @@ publishes.
 
 ## Contributors
 
-[@AmeinEskinder](https://github.com/AmeinEskinder) encrypted the links between nodes, keeps Blood up to date, and found that
-an app could read the data of every object when the data directory was inside the app.
+[@AmeinEskinder](https://github.com/AmeinEskinder) encrypted the links between nodes, wrote `CompressionStream` and the decoding
+of `fetch` answers, keeps Blood up to date, and found that an app could read the data of every object when the data
+directory was inside the app.
 
 ## License
 
 [Apache-2.0](LICENSE). The build fetches PsychoScript (MIT) and Blood packages under their own licenses, and changes
-PsychoScript with [these patches](patches).
+PsychoScript and `bsqlite` with [these patches](patches).

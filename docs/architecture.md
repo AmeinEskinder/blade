@@ -78,6 +78,15 @@ If the app has esbuild, `blade serve` bundles it into `DATA/.bundle` first and t
 that came with the app, so it has a jail too: the project read-only and without the data, no network, and an empty
 environment. It writes the bundle to a pipe, and `blade` to the file, so it cannot leave a link for `blade` to follow.
 
+With `nodejs_compat` the program also holds `node:buffer`, `node:process` and `node:timers`, which are behind that flag's
+globals, and every other `node:` module the app imports. They are JavaScript on top of the web APIs and get nothing
+from outside the VM that a program does not have. `AsyncLocalStorage` needs the engine: every promise reaction carries
+the context of the code that made it. An event starts without one.
+
+A `CompressionStream` has its state outside the VM, in a table that belongs to it. A call decodes at most 64 KiB and the
+reader sets the pace, so what expands to gigabytes costs no more than what is read. The state does not hibernate: a
+stream that was open then fails.
+
 ## Hibernation
 
 An object with nothing outstanding (no request, call, timer or stream, and no WebSocket taken with `accept()`) is
@@ -281,14 +290,15 @@ flowchart TD
 | `pkg/config` | Reads and checks `wrangler.json` |
 | `pkg/wire` | Frames, and the names of objects in them. No capabilities |
 | `pkg/front` | `front.blood` main loop, `data.blood` the data directory, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `spawn.blood` and `seccomp.blood` jails; for several nodes `routes.blood` where objects are, `nodes.blood` and `fleet.blood` the links to other nodes |
-| `pkg/cell` | `cell.blood` main loop and turns, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `replicate.blood` waiting for the bucket |
+| `pkg/cell` | `cell.blood` main loop and turns, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `modules.blood` its files and the `node:` modules it imports, `replicate.blood` waiting for the bucket |
 | `pkg/fleet` | `fleet.blood` the link and the threads, `objects.blood` one job after another per object, `replica.blood` taking over, committing and merging, `lease.blood`, `wake.blood` alarms, `sweep.blood` deleting, `records.blood` what the bucket holds |
 | `pkg/bucket` | An S3 client, on connections that it keeps |
 | `pkg/delta` | Bytes as their differences from others |
 | `pkg/ltx` | Reading and writing LTX files. No capabilities |
 | `pkg/storage` | An object's SQLite file, with its alarm and snapshot. `capture.blood` takes changes out of SQLite's log |
+| `pkg/compress` | gzip and deflate in pieces, for `CompressionStream`. No capabilities |
 | `pkg/crypto` | The arithmetic of `crypto.subtle` |
 | `pkg/egress` | `egress.blood` the link and the threads, `fetch.blood` one request, `hosts.blood` which hosts and addresses are allowed |
-| `js/` | The runtime every VM starts with, and in `js/system/` the built-in objects. `scripts/js.sh` embeds both in `pkg/cell` |
-| `vendor/` | PsychoScript and what it needs. Not in the repository: `scripts/deps.sh` fetches the pinned sources and applies `patches/`, where each patch says why it is needed |
-| `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves, `fleet.py` runs several nodes on `fleet/s3.py`, an S3 server in memory, `escape.py` tries to leave the jails, `npm/` uses packages from npm, and `workerd/` runs the same programs on workerd and compares the answers |
+| `js/` | The runtime every VM starts with, in `js/node/` the `node:` modules, and in `js/system/` the built-in objects. `scripts/js.sh` embeds them in `pkg/cell` |
+| `vendor/` | PsychoScript with what it needs, and `bsqlite`. Not in the repository: `scripts/deps.sh` fetches the pinned sources and applies `patches/`, where each patch says why it is needed |
+| `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves, `fleet.py` runs several nodes on `fleet/s3.py`, an S3 server in memory, `escape.py` tries to leave the jails, `npm/` uses packages from npm, `workerd/` runs the same programs on workerd and compares the answers, and `node/` does so for the `node:` modules, on Node too |

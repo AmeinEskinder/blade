@@ -45,7 +45,13 @@ EOF
 check "bindings without ids" '["kv","d1","r2"]'
 
 echo 'import fs from "node:fs"; export default {};' >"$app/worker.js"
-check "node modules" "blade: worker.js imports node:fs: node modules are not supported"
+check "a node module that is not there" "blade: worker.js imports node:fs, which is not supported"
+echo 'import { inspect } from "util"; export default { fetch: () => Response.json([inspect([1])]) };' >"$app/worker.js"
+check "node modules without the flag" 'blade: worker.js imports util, which needs "nodejs_compat" in compatibility_flags'
+echo '{"main": "worker.js", "compatibility_flags": ["nodejs_als"]}' >"$app/wrangler.json"
+check "nodejs_als is not for all of them" 'blade: worker.js imports util, which needs "nodejs_compat" in compatibility_flags'
+echo '{"main": "worker.js", "compatibility_flags": ["nodejs_compat"]}' >"$app/wrangler.json"
+check "and with it" '["[ 1 ]"]'
 echo 'import { z } from "zod"; export default {};' >"$app/worker.js"
 check "a package without esbuild" "blade: worker.js imports zod: for packages, install esbuild in the app (npm i -D esbuild)"
 exit $failed

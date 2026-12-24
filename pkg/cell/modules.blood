@@ -1,0 +1,124 @@
+/// Finds the modules of an app: its files, and the `node:` modules that it imports.
+namespace cell
+
+/// The `node:` modules BLADE has, by the name after the prefix.
+priv const NODE_SUPPORTED: [str; 19] = [
+    "assert", "assert/strict", "async_hooks", "buffer", "constants", "crypto", "diagnostics_channel", "events", "os",
+    "path", "path/posix", "process", "punycode", "querystring", "string_decoder", "timers", "timers/promises",
+    "url", "util",
+]
+
+/// Every other module Node has, by the name `import ... from "..."` uses without `node:`.
+priv const NODE_BUILTINS: [str; 40] = [
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram", "diagnostics_channel",
+    "dns", "domain", "events", "fs", "http", "http2", "https", "inspector", "module", "net",
+    "os", "path", "perf_hooks", "process", "punycode", "querystring", "readline", "repl", "stream", "string_decoder",
+    "sys", "timers", "tls", "tty", "url", "util", "v8", "vm", "worker_threads", "zlib",
+]
+
+priv fn holds(names: [str], name: str) -> bool {
+    for i in 0..names.len() { if names[i] == name { return true } }
+    false
+}
+
+/// The name after `node:`, or the specifier itself for a bare builtin.
+priv fn node_short(spec: str) -> str {
+    if spec.starts_with("node:") { spec[5..spec.len()].clone() } else { spec.clone() }
+}
+
+/// The module `spec` names when `from` imports it: a file of the app, or a `node:` module when the
+/// config turns them on.
+priv fn resolve_module(from_file: str, spec: str, node: config.Node) -> str fails { config.AppError } {
+    if from_file.starts_with("node:") && (spec.starts_with("./") || spec.starts_with("../")) {
+        let base = from_file[5..from_file.len()].clone()
+        return "node:${std.path.normalize(std.path.join(std.path.parent(base) ?? ".", spec))}"
+    }
+    if from_file.starts_with("node:") && spec.starts_with("node:internal/") {
+        return spec.clone()
+    }
+    if spec.starts_with("node:") || holds(NODE_BUILTINS, node_short(spec).split("/")[0]) {
+        let name = node_short(spec)
+        if !holds(NODE_SUPPORTED, name) { fail config.AppError { message: "${from_file} imports ${spec}, which is not supported" } }
+        if node == .None || (node == .AsyncContext && name != "async_hooks") {
+            fail config.AppError { message: "${from_file} imports ${spec}, which needs \"nodejs_compat\" in compatibility_flags" }
+        }
+        return "node:${name}"
+    }
+    if !(spec.starts_with("./") || spec.starts_with("../")) {
+        fail config.AppError { message: "${from_file} imports ${spec}: for packages, install esbuild in the app (npm i -D esbuild)" }
+    }
+    let path = std.path.normalize(std.path.join(std.path.parent(from_file) ?? ".", spec))
+    if path.starts_with("..") || path.starts_with("/") {
+        fail config.AppError { message: "${from_file} imports ${spec}, which is outside the app" }
+    }
+    path
+}
+
+/// With `nodejs_compat`, the program always holds the three modules behind the globals the flag
+/// adds; every other `node:` module joins it only when the app imports it.
+priv const NODE_CORE: [str; 3] = ["node:buffer", "node:process", "node:timers"]
+
+/// The embedded source of the `node:` module `name`.
+priv fn node_source(name: str) -> Option<str> {
+    if name == "node:assert" { return .Some(NODE_ASSERT_JS.clone()) }
+    if name == "node:assert/strict" { return .Some(NODE_STRICT_JS.clone()) }
+    if name == "node:buffer" { return .Some(NODE_BUFFER_JS.clone()) }
+    if name == "node:constants" { return .Some(NODE_CONSTANTS_JS.clone()) }
+    if name == "node:crypto" { return .Some(NODE_CRYPTO_JS.clone()) }
+    if name == "node:diagnostics_channel" { return .Some(NODE_DIAGNOSTICS_CHANNEL_JS.clone()) }
+    if name == "node:events" { return .Some(NODE_EVENTS_JS.clone()) }
+    if name == "node:internal/assert" { return .Some(NODE_INTERNAL_ASSERT_JS.clone()) }
+    if name == "node:internal/equal" { return .Some(NODE_INTERNAL_EQUAL_JS.clone()) }
+    if name == "node:internal/errors" { return .Some(NODE_INTERNAL_ERRORS_JS.clone()) }
+    if name == "node:internal/path" { return .Some(NODE_INTERNAL_PATH_JS.clone()) }
+    if name == "node:os" { return .Some(NODE_OS_JS.clone()) }
+    if name == "node:path" { return .Some(NODE_PATH_JS.clone()) }
+    if name == "node:path/posix" { return .Some(NODE_POSIX_JS.clone()) }
+    if name == "node:process" { return .Some(NODE_PROCESS_JS.clone()) }
+    if name == "node:punycode" { return .Some(NODE_PUNYCODE_JS.clone()) }
+    if name == "node:querystring" { return .Some(NODE_QUERYSTRING_JS.clone()) }
+    if name == "node:string_decoder" { return .Some(NODE_STRING_DECODER_JS.clone()) }
+    if name == "node:timers" { return .Some(NODE_TIMERS_JS.clone()) }
+    if name == "node:timers/promises" { return .Some(NODE_PROMISES_JS.clone()) }
+    if name == "node:url" { return .Some(NODE_URL_JS.clone()) }
+    if name == "node:util" { return .Some(NODE_UTIL_JS.clone()) }
+    .None
+}
+
+/// Every module `main` reaches, as the JavaScript object `js/main.ts` loads them from.
+priv fn link_modules(dir: str, main: str, node: config.Node) -> str needs { std.sys.Fs } fails { config.AppError } {
+    let out = "{"
+    let queue: Vec<str> = []
+    if node == .All {
+        for core in NODE_CORE { queue.push(core.clone()) }
+    }
+    queue.push(main.clone())
+    let seen: Set<str> = Set.new<str>()
+    while !queue.is_empty() {
+        let file = queue.pop() ?? ""
+        if !seen.insert(file.clone()) { continue }
+        let text = if file.starts_with("node:") {
+            match node_source(file) {
+                .Some(source) => source,
+                .None => fail config.AppError { message: "${file} is not supported" },
+            }
+        } else {
+            read_text(std.path.join(dir, file))?
+        }
+        let lowered = ps.ps_lower_esm_to_cjs(text, file.ends_with(".ts") || file.starts_with("node:"), MAX_SOURCE_BYTES)
+        if !lowered.ok { fail config.AppError { message: "${file}: ${lowered.error}" } }
+        out.push("${std.json.encode<str>(file)}: (module, exports, __outer) => {\nconst __names = {")
+        for dep in lowered.deps {
+            if dep.specifier == "cloudflare:workers" { continue }
+            let target = resolve_module(file, dep.specifier, node)?
+            out.push("${std.json.encode<str>(dep.specifier)}: ${std.json.encode<str>(target)}, ")
+            // The runtime itself has that one: it needs the engine.
+            if target != "node:async_hooks" { queue.push(target) }
+        }
+        out.push("};\nconst require = (n) => __outer(Object.hasOwn(__names, n) ? __names[n] : n);\n")
+        out.push(lowered.code)
+        out.push("\n},\n")
+    }
+    out.push("}")
+    out
+}

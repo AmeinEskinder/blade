@@ -7,7 +7,8 @@ import { checks as webChecks } from "./web.test.js";
 
 // Made once, before there is any VM. Each copy of the program has streams of its own.
 const early = { zip: new CompressionStream("gzip"), unzip: new DecompressionStream("gzip"), empty: new CompressionStream("gzip") };
-const useEarly = async (text) => {
+let used;
+const useEarly = (text) => used ??= (async () => {
   const out = new Response(early.zip.readable.pipeThrough(early.unzip)).text();
   const writer = early.zip.writable.getWriter();
   await writer.write(new TextEncoder().encode(text));
@@ -15,7 +16,7 @@ const useEarly = async (text) => {
   const empty = new Response(early.empty.readable).bytes();
   await early.empty.writable.close();
   return [await out, (await empty).length];
-};
+})();
 const earlyChecks = [["of a VM's own", async (web) => {
   same(await Promise.all([useEarly("worker"), web.early("object")]), [["worker", 20], ["object", 20]]);
 }]];

@@ -84,7 +84,7 @@ async function bootBlade(dir, port) {
 async function cleanUp() {
   await Promise.all([...children].map((child) => {
     child.kill("SIGKILL");
-    return new Promise((done) => (child.exitCode === null ? child.once("exit", done) : done()));
+    return new Promise((done) => (child.exitCode === null && child.signalCode === null ? child.once("exit", done) : done()));
   }));
   children.clear();
   await Promise.all([...dirs].map((dir) => rm(dir, { recursive: true, force: true })));
@@ -183,6 +183,7 @@ async function main() {
     process.exit(1);
   }
   console.log(`all ${names.length} checks agree on node, workerd and blade`);
+  process.exit(0);
 }
 
 main().catch((e) => {

@@ -44,7 +44,7 @@ test "what blade does not do is refused by name" {
 }
 
 test "what only concerns deploying has no effect" {
-    assert reading("{\"$$schema\": \"x\", \"name\": \"n\", \"routes\": [], \"observability\": {\"enabled\": true}, \"compatibility_flags\": [\"nodejs_compat\"]}") == EMPTY
+    assert reading("{\"$$schema\": \"x\", \"name\": \"n\", \"routes\": [], \"observability\": {\"enabled\": true}}") == EMPTY
     assert reading("{\"migrations\": [{\"tag\": \"v1\", \"new_sqlite_classes\": [\"A\"], \"deleted_classes\": []}]}") == EMPTY
 }
 
@@ -52,4 +52,9 @@ test "without an id, a name says what is bound" {
     assert reading("{\"kv_namespaces\": [{\"binding\": \"B\"}]}") == binding("kv", "{\"binding\":\"B\",\"id\":\"B\"}")
     assert reading("{\"d1_databases\": [{\"binding\": \"B\", \"database_id\": \"\", \"database_name\": \"app\"}]}") == binding("d1", "{\"binding\":\"B\",\"database_name\":\"app\",\"database_id\":\"app\"}")
     assert reading("{\"r2_buckets\": [{\"binding\": \"B\", \"bucket_name\": \"files\"}]}") == binding("r2", "{\"binding\":\"B\",\"bucket_name\":\"files\"}")
+}
+
+test "the flags say which node modules there are, and process.env holds the vars as text" {
+    assert reading("{\"compatibility_flags\": [\"nodejs_als\"]}") == EMPTY
+    assert reading("{\"compatibility_date\": \"2026-01-01\", \"compatibility_flags\": [\"nodejs_compat\"], \"vars\": {\"A\": 1, \"B\": \"x\", \"C\": {}}}").ends_with(",\"node\":{\"date\":\"2026-01-01\",\"env\":{\"A\":\"1\",\"B\":\"x\"}}}")
 }

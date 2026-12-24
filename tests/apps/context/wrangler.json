@@ -1,5 +1,6 @@
 {
   "main": "worker.js",
+  "compatibility_flags": ["nodejs_als"],
   "durable_objects": {
     "bindings": [{ "name": "KEEPER", "class_name": "Keeper" }]
   }

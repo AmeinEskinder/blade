@@ -165,18 +165,17 @@ pub fn text_of(v: std.json.Value, key: str) -> str {
     match v.get_view(key) { .Some(field) => field.as_str() ?? "", .None => "" }
 }
 
-/// Whether the app may import `node:` modules: `nodejs_compat` or `nodejs_compat_v2` is set.
-pub fn node_enabled(options: std.json.Value) -> bool {
-    match options.get_view("compatibility_flags") {
-        .Some(.List { items }) => {
-            for i in 0..items.len() {
-                let name = items[i].as_str() ?? ""
-                if name == "nodejs_compat" || name == "nodejs_compat_v2" { return true }
-            }
-            false
-        },
-        _ => false,
+/// Which `node:` modules the compatibility flags let an app import.
+@derive(Copy, Eq)
+pub enum Node { None, AsyncContext, All }
+
+pub fn node_of(options: std.json.Value) -> Node {
+    let flags: Vec<str> = match options.get_view("compatibility_flags") {
+        .Some(.List { items }) => [(items[i].as_str() ?? "").clone() for i in 0..items.len()],
+        _ => [],
     }
+    if holds(flags, "nodejs_compat") || holds(flags, "nodejs_compat_v2") { return .All }
+    if holds(flags, "nodejs_als") { .AsyncContext } else { .None }
 }
 
 /// A var's value as `process.env` holds it: strings as they are, other scalars flat, the rest
@@ -207,7 +206,7 @@ priv fn node_json_of(options: std.json.Value) -> str {
 
 /// The config's `node:` section for the program, or nothing without `nodejs_compat`.
 pub fn node_json(options: std.json.Value) -> str {
-    if node_enabled(options) { ",\"node\":${node_json_of(options)}" } else { "" }
+    if node_of(options) == .All { ",\"node\":${node_json_of(options)}" } else { "" }
 }
 
 /// The list at `section.list`, or at `list` when `section` is empty. Missing is empty.
