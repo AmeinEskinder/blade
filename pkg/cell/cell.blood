@@ -544,8 +544,9 @@ priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { CellServices
     })
     // Snapshots of the VMs hold no garbage either.
     let _ = ps.abi_gc_collect(mut rt)
+    ps.rt_freeze_strings(mut rt)
     // Another process has to come to the same bytes, so without anything random.
-    let base: Vec<u8> = match ps.rt_snapshot_to_bytes(ps.rt_fork(rt, 0)) { .Ok(bytes) => bytes, .Err(_) => [] }
+    let base: Vec<u8> = match ps.rt_snapshot_base_bytes(mut rt) { .Ok(bytes) => bytes, .Err(_) => [] }
     let code = ps.rt_take_program(mut rt)
     let started: Result<ps.Runtime, str> = if is_limit(out) { .Err("The program exceeded a limit: ${out.error.message}") } else if !out.ok { .Err(out.error.message.clone()) } else { .Ok(rt) }
     let program = Started { rt: started, base }

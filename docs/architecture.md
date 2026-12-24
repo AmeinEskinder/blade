@@ -98,8 +98,9 @@ caches hold. A turn's time limit uses another clock.
 
 The top level of a program, with the runtime before it, runs once per cell and program. Every VM starts as a copy of
 the VM that ran it, which costs about a millisecond. So the top level cannot do I/O, set timers or get random values:
-its result is everyone's. The compiled program is not copied: a cell runs one VM at a time and lends it the program for
-that turn.
+its result is everyone's. The compiled program and the strings that exist then are not copied: a cell runs one VM at a
+time and lends it both for that turn. Neither ever changes, so a VM holds, collects and saves only the strings it made
+itself.
 
 If the app has esbuild, `blade serve` bundles it into `DATA/.bundle` first and the cells run that. esbuild is a program
 that came with the app, so it has a jail too: the project read-only and without the data, no network, and an empty
