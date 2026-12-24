@@ -776,19 +776,33 @@ priv fn Host.index_alarm(mut h: Host, key: str, due: Option<i64>) -> bool needs 
     done.is_ok()
 }
 
+/// Commits the store `at` of the object `key`. Answers whether it could, and its alarm if that is a new one.
+///
+/// The index is a second file, and must not be late whatever fails between the two: an entry too early costs a
+/// look at the object, one too late delays its alarm. So an alarm that is new or moves earlier is noted before the
+/// commit, and one that moves later after it. That a deleted one goes from the index shows when it would be due.
+priv fn Host.commit(mut h: Host, at: u64, key: str) -> (bool, Option<i64>) needs { std.sys.Fs } {
+    let .Ok(moved) = try h.stores[at].alarm_move() else { return (false, .None) }
+    let due: Option<i64> = .None
+    let later = false
+    if moved is .Some((was, next)) {
+        due = next
+        later = was is .Some(a) && next is .Some(b) && a < b
+    }
+    if due.is_some() && !later && !h.index_alarm(key, due) { return (false, .None) }
+    let committed = (try h.stores[at].commit()).is_ok()
+    if committed { h.stores[at].shrink() }
+    h.count_disk(at)
+    if !committed { return (false, .None) }
+    if later { let _ = h.index_alarm(key, due) }
+    (true, due)
+}
+
 /// Makes an object's writes durable. Runs before anyone outside it can see their effect.
 priv fn Cell.commit(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
     let key = c.vms[at].name()
     let workers = c.workers()
-    let (ok, due) = std.sync.Shared.with_mutex<Host, (bool, Option<i64>)>(c.host, |mut h: Host| -> (bool, Option<i64>) {
-        let due = std.mem.replace(mut h.stores[at - workers].hint, .None)
-        // First, so a crash between the two leaves an index entry too many, never one too few.
-        if due.is_some() && !h.index_alarm(key, due) { return (false, .None) }
-        let committed = (try h.stores[at - workers].commit()).is_ok()
-        if committed { h.stores[at - workers].shrink() }
-        h.count_disk(at - workers)
-        (committed, due)
-    })
+    let (ok, due) = std.sync.Shared.with_mutex<Host, (bool, Option<i64>)>(c.host, |mut h: Host| -> (bool, Option<i64>) { h.commit(at - workers, key) })
     if due.is_some() { c.expect_alarm(key, due) }
     ok
 }
@@ -820,7 +834,10 @@ priv fn Cell.fire_alarm(mut c: Cell, key: str) needs { CellServices } {
     if c.vms[at].alarm { return }
     let workers = c.workers()
     let due = std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool { h.stores[at - workers].begin_alarm(now) ?? false })
-    if !c.commit(at) { return }
+    if !c.commit(at) {
+        std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.stores[at - workers].rollback() })
+        return
+    }
     if due {
         c.vms[at].alarm = true
         c.deliver(at, "{\"t\":\"alarm\"}", "")

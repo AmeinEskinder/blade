@@ -30,15 +30,16 @@ pub linear struct Store {
     /// See `Store.limit`.
     max_used: u64
     max_size: u64
-    /// The file holds a snapshot. The first write deletes it in the same
-    /// transaction, so a crash never pairs old memory with newer storage.
+    /// The file holds a snapshot. Every transaction deletes it first until one that did is
+    /// committed, so a crash never pairs old memory with newer storage.
     snapshot_stale: bool
     /// An alarm is being delivered. Its retry is already on disk, and `getAlarm` hides it.
     firing: bool
     /// Whether the program set or deleted the alarm since it began firing.
     alarm_changed: bool
-    /// The alarm the index must know about before this transaction commits.
-    hint: Option<i64>
+    /// The alarm as last committed, and whether this transaction has written another.
+    due: Option<i64>
+    due_touched: bool
     /// Up to where the log has been captured.
     captured: u64
 }
@@ -47,27 +48,32 @@ priv fn store_fail(what: str, e: bsqlite.Error) -> Error {
     Error { message: "${what}: ${if e is .Full { FULL } else { bsqlite.error_text(e) }}" }
 }
 
+priv fn cell_int(rows: bsqlite.RowSet, column: u64) -> Option<i64> {
+    match rows.cell(0, column) { .Some(v) => v.as_i64(), .None => .None }
+}
+
 /// Opens (or creates) the object's file. `replicated` ones are captured with `Store.capture`.
 pub fn Store.open(path: str, name: Option<str>, replicated: bool) -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_writer(path, std.path.parent(path) ?? ".")?
-    let ready: Result<bool, bsqlite.Error> = try {
+    let ready: Result<(bool, Option<i64>), bsqlite.Error> = try {
         let _ = db.exec("PRAGMA journal_mode=WAL")?
         if replicated { prepare_capture(mut db)? }
         let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_meta(id INTEGER PRIMARY KEY, name TEXT, alarm INTEGER, attempts INTEGER NOT NULL, build TEXT, snapshot BLOB)")?
         let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_kv(k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID")?
         let known: bsqlite.OwnedVal = match name { .Some(n) => bsqlite.OwnedVal.text(n), .None => .Null }
         let _ = db.exec_params("INSERT OR IGNORE INTO _blade_meta(id, name, attempts) VALUES (1, ?, 0)", [known])?
+        let rows = db.query("SELECT build IS NOT NULL, alarm FROM _blade_meta")?
         // Any build's: it could come back into use when that build is deployed again.
-        !db.query("SELECT 1 FROM _blade_meta WHERE build IS NOT NULL")?.is_empty()
+        (cell_int(rows, 0) == .Some(1), cell_int(rows, 1))
     }
-    let snapshot_stale = match ready {
+    let (snapshot_stale, due) = match ready {
         .Ok(found) => found,
         .Err(e) => {
             bsqlite.Database.close(move db)
             fail e
         },
     }
-    Store { path: path.clone(), db, in_tx: false, replicated, disk_bytes: 0, max_used: std.u64.MAX, max_size: std.u64.MAX, snapshot_stale, firing: false, alarm_changed: false, hint: .None, captured: 0 }
+    Store { path: path.clone(), db, in_tx: false, replicated, disk_bytes: 0, max_used: std.u64.MAX, max_size: std.u64.MAX, snapshot_stale, firing: false, alarm_changed: false, due, due_touched: false, captured: 0 }
 }
 
 /// Refuses writes once the object has `max_used` bytes, or its file has grown by `left` and is full.
@@ -109,23 +115,37 @@ priv fn Store.begin(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
     if s.in_tx { return }
     let _ = s.db.exec("BEGIN IMMEDIATE")?
     s.in_tx = true
-    if s.snapshot_stale {
-        let _ = s.db.exec("UPDATE _blade_meta SET build = NULL, snapshot = NULL")?
-        s.snapshot_stale = false
+    if s.snapshot_stale && (try s.db.exec("UPDATE _blade_meta SET build = NULL, snapshot = NULL")) is .Err(e) {
+        // The program may catch this and write again. That must not go into a transaction without it.
+        s.rollback()
+        fail e
     }
 }
 
 pub fn Store.commit(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
     if !s.in_tx { return }
+    let due = if s.due_touched { s.alarm()? } else { s.due }
     let _ = s.db.exec("COMMIT")?
     s.in_tx = false
+    s.snapshot_stale = false
+    s.due = due
+    s.due_touched = false
 }
 
-/// Drops what the running event wrote since its last commit.
+/// Drops what the running event wrote since its last commit, and an alarm that was to be delivered.
 pub fn Store.rollback(mut s: Store) needs { std.sys.Fs } {
     if !s.in_tx { return }
     let _ = try s.db.exec("ROLLBACK")
     s.in_tx = false
+    s.due_touched = false
+    s.firing = false
+}
+
+/// The alarm as last committed and as `commit` would leave it, if they differ.
+pub fn Store.alarm_move(mut s: Store) -> Option<(Option<i64>, Option<i64>)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !s.due_touched { return .None }
+    let next = s.alarm()?
+    if next == s.due { .None } else { .Some((s.due, next)) }
 }
 
 priv fn Store.scalar(mut s: Store, sql: str) -> bsqlite.OwnedVal needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -138,7 +158,7 @@ pub fn Store.name(mut s: Store) -> Option<str> needs { std.sys.Fs } fails { bsql
     s.scalar("SELECT name FROM _blade_meta")?.as_str()
 }
 
-/// The alarm on disk, whether or not it is firing.
+/// The alarm in the file, with what this transaction wrote, whether or not it is firing.
 pub fn Store.alarm(mut s: Store) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
     s.scalar("SELECT alarm FROM _blade_meta")?.as_i64()
 }
@@ -148,7 +168,7 @@ priv fn Store.set_alarm(mut s: Store, at: Option<i64>) needs { std.sys.Fs } fail
     let v: bsqlite.OwnedVal = match at { .Some(ms) => .Int(ms), .None => .Null }
     let _ = s.db.exec_params("UPDATE _blade_meta SET alarm = ?, attempts = 0", [v])?
     s.alarm_changed = true
-    s.hint = at
+    s.due_touched = true
 }
 
 /// Starts delivering the alarm, or returns `false` when none is due by `now_ms`. The retry is
@@ -159,13 +179,13 @@ pub fn Store.begin_alarm(mut s: Store, now_ms: i64) -> bool needs { std.sys.Fs }
     if due > now_ms { return false }
     let tries = s.scalar("SELECT attempts FROM _blade_meta")?.as_i64() ?? 0
     s.begin()?
+    s.due_touched = true
     if tries > 6 {
         let _ = s.db.exec("UPDATE _blade_meta SET alarm = NULL, attempts = 0")?
         return false
     }
     let retry: i64 = now_ms + (2000 << tries)
     let _ = s.db.exec_params("UPDATE _blade_meta SET alarm = ?, attempts = ?", [.Int(retry), .Int(tries + 1)])?
-    s.hint = .Some(retry)
     s.firing = true
     s.alarm_changed = false
     true
@@ -176,6 +196,7 @@ pub fn Store.finish_alarm(mut s: Store, ok: bool) needs { std.sys.Fs } fails { b
     s.firing = false
     if !ok || s.alarm_changed { return }
     s.begin()?
+    s.due_touched = true
     let _ = s.db.exec("UPDATE _blade_meta SET alarm = NULL, attempts = 0")?
 }
 

@@ -395,11 +395,50 @@ export default {
         stop_clean(p)
 
 
+def test_alarm_on_a_full_disk(work):
+    """An alarm that moves later in a turn that cannot be saved still runs when it was due."""
+    app, disk = os.path.join(work, "alarm-app"), os.path.join(work, "small")
+    os.makedirs(app)
+    os.makedirs(disk)
+    with open(os.path.join(app, "wrangler.json"), "w") as f:
+        json.dump({"main": "worker.js", "durable_objects": {"bindings": [{"name": "OBJ", "class_name": "Obj"}]}}, f)
+    with open(os.path.join(app, "worker.js"), "w") as f:
+        f.write("""import { DurableObject } from "cloudflare:workers";
+export class Obj extends DurableObject {
+  async fetch(req) {
+    const u = new URL(req.url), s = this.ctx.storage;
+    if (u.pathname === "/set") await s.setAlarm(Date.now() + 3000);
+    if (u.pathname === "/move") {
+      s.setAlarm(Date.now() + 3600000);
+      for (let i = 0; i < 12; i++) s.put("big" + i, "x".repeat(1 << 20));
+    }
+    return new Response("ran " + (await s.get("ran") ?? 0));
+  }
+  async alarm() { await this.ctx.storage.put("ran", (await this.ctx.storage.get("ran") ?? 0) + 1); }
+}
+export default { fetch: (r, env) => env.OBJ.getByName("a").fetch(r) };
+""")
+    # A small disk of its own needs a namespace, and no rights outside of it.
+    run = f"mount -t tmpfs -o size=8m tmpfs {disk} && exec {BLADE} serve {app} --port {PORT} --cells 1 --data {disk}/data"
+    p = subprocess.Popen(["unshare", "-Urm", "sh", "-c", run], stderr=subprocess.DEVNULL)
+    try:
+        check("starts on a small disk", wait_up(p, f"http://127.0.0.1:{PORT}/"))
+        get("/set")
+        code, _ = get("/move")
+        check("a turn too large for the disk fails", code == 500, code)
+        time.sleep(4.5)
+        _, body = get("/")
+        check("its alarm runs when it was due before", body == "ran 1", body)
+    finally:
+        stop_clean(p)
+
+
 def main():
     with tempfile.TemporaryDirectory() as work:
         test_signals_and_die_with_parent(work)
         test_disk_limits(work)
         test_long_sql_and_regex(work)
+        test_alarm_on_a_full_disk(work)
     raise SystemExit(bad != 0)
 
 

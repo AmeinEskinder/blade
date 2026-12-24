@@ -128,3 +128,66 @@ test "a file that is mostly free gets smaller" {
         let _ = try std.sys.Fs.remove_tree(dir)
     }
 }
+
+priv fn has_snapshot(mut s: Store) -> bool needs { std.sys.Fs } { (s.load_snapshot("build") ?? .None) is .Some(_) }
+
+priv fn set_alarm(mut s: Store, ms: i64) -> bool needs { std.sys.Fs } {
+    (try s.call(.Alarm, [.Str { value: "set" }, std.json.Value.from_f64(ms.to_f64())])).is_ok()
+}
+
+test "no write is committed without the deletion of the snapshot" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let dir = "/tmp/blade-stale-${std.sys.Clock.now()}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        if move (try Store.open("${dir}/a.sqlite", .None, false)) is .Ok(store) {
+            assert (try store.save_snapshot("build", [1, 2, 3])).is_ok()
+            Store.close(move store)
+        } else { assert false }
+        if move (try Store.open("${dir}/a.sqlite", .None, false)) is .Ok(store) {
+            // Dropped with the write that deleted it: it is there again, and the next write must delete it again.
+            assert (try put_key(mut store)).is_ok()
+            store.rollback()
+            assert has_snapshot(mut store)
+            // Its deletion fails once, and the program tries again.
+            let _ = try store.db.exec("ALTER TABLE _blade_meta RENAME TO away")
+            assert (try put_key(mut store)).is_err()
+            let _ = try store.db.exec("ALTER TABLE away RENAME TO _blade_meta")
+            assert has_snapshot(mut store)
+            assert (try put_key(mut store)).is_ok()
+            assert (try store.commit()).is_ok()
+            assert !has_snapshot(mut store)
+            Store.close(move store)
+        } else { assert false }
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "an alarm moves with the commit, not before it" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let dir = "/tmp/blade-alarm-${std.sys.Clock.now()}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        if move (try Store.open("${dir}/a.sqlite", .None, false)) is .Ok(store) {
+            assert set_alarm(mut store, 5_000)
+            assert (store.alarm_move() ?? .None) == .Some((.None, .Some(5_000)))
+            assert (try store.commit()).is_ok()
+            assert (store.alarm_move() ?? .None) is .None
+            assert set_alarm(mut store, 9_000)
+            store.rollback()
+            assert (store.alarm_move() ?? .None) is .None
+            // What `transactionSync` takes back is no move.
+            for op in ["begin", "set", "rollback"] {
+                if op == "set" { assert set_alarm(mut store, 9_000) } else { assert (try store.call(.Savepoint, [.Str { value: op.clone() }])).is_ok() }
+            }
+            assert (store.alarm_move() ?? .None) is .None
+            assert set_alarm(mut store, 9_000)
+            assert (store.alarm_move() ?? .None) == .Some((.Some(5_000), .Some(9_000)))
+            Store.close(move store)
+        } else { assert false }
+        if move (try Store.open("${dir}/a.sqlite", .None, false)) is .Ok(store) {
+            assert set_alarm(mut store, 1_000)
+            assert (store.alarm_move() ?? .None) == .Some((.Some(5_000), .Some(1_000)))
+            Store.close(move store)
+        } else { assert false }
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
