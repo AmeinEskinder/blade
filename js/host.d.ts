@@ -99,6 +99,10 @@ declare function __blade_random(count: number): string;
 declare function __blade_log(level: string, message: string): void;
 /// Sends one frame on the cell's link: the payload, then the head as JSON.
 declare function __blade_send(body: Uint8Array | string | null, head: string): void;
+/// The VM's current async context: what `AsyncLocalStorage` runs install. `js/context.ts`
+/// closes over these two; nothing else names them.
+declare function __ps_async_ctx_get(): unknown;
+declare function __ps_async_ctx_swap(next: unknown): unknown;
 /// Runs the timer `id` after `delayMs`, or never when null.
 declare function __blade_timer(id: number, delayMs: number | null): void;
 /// Whether this VM holds something a snapshot cannot keep.

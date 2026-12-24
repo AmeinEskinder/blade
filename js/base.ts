@@ -55,6 +55,17 @@ const _timers = new Map<number, TimerEntry>();
 let _lastTimer = 0;
 const _startTimer = (run: unknown, delay: number, every: boolean, args: unknown[]): number => {
   if (typeof run !== "function") throw new TypeError("A timer needs a function");
+  // The context of the call: the timer fires in a later event, whose own context is empty.
+  const ctx = __ps_async_ctx_get();
+  const atCall = run as TimerFn;
+  run = (...atFire: unknown[]): unknown => {
+    const prev = __ps_async_ctx_swap(ctx);
+    try {
+      return atCall(...atFire);
+    } finally {
+      __ps_async_ctx_swap(prev);
+    }
+  };
   const id = ++_lastTimer;
   // The range of setTimeout everywhere else; a longer delay fires at once there too.
   const ms = delay >= 0 && delay < 2 ** 31 ? Math.floor(delay) : 0;

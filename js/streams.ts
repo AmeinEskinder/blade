@@ -43,7 +43,7 @@ interface ReadableState {
   total: number;
   closeReq: boolean;
   stored: unknown;
-  reads: { res: (result: { value: unknown; done: boolean }) => void; rej: (reason: unknown) => void }[];
+  reads: { res: (result: { value: unknown; done: boolean }) => void; rej: (reason: unknown) => void; ctx: unknown }[];
   reader: ReadableStreamDefaultReader | null;
   disturbed: boolean;
   pulling: boolean;
@@ -51,6 +51,9 @@ interface ReadableState {
   started: boolean;
   hwm: number;
   sizeFn: (chunk: unknown) => number;
+  // The context of the latest public operation (or of construction): what a pull runs with
+  // when no read of its own is waiting.
+  pullCtx: unknown;
   srcPull: ((controller: ReadableController) => unknown) | null;
   srcCancel: ((reason: unknown) => unknown) | null;
   ctrl: ReadableController;
@@ -68,6 +71,18 @@ interface ReadableIterator {
   return: (value?: unknown) => Promise<ReadResult>;
   [Symbol.asyncIterator]: () => ReadableIterator;
 }
+
+/// Runs `fn` with the stream operation's context installed, putting back the old one
+/// afterwards. User callbacks (pull, transform, cancel, ...) run with the context of the
+/// operation that triggered them, not of whatever internal step scheduled them.
+const _streamIn = (ctx: unknown, fn: () => unknown): unknown => {
+  const prev = __ps_async_ctx_swap(ctx);
+  try {
+    return fn();
+  } finally {
+    __ps_async_ctx_swap(prev);
+  }
+};
 
 /// Runs `fn` after the current work. The global comes from web.js; the fallback keeps this
 /// file usable wherever only promises exist.
@@ -124,8 +139,11 @@ const _rsMaybePull = (s: ReadableState): void => {
     if (s.srcPull === null) return;
     s.pulling = true;
     let out: unknown;
+    // The oldest waiting read owns this pull when there is one; otherwise the latest
+    // public operation (or construction) does.
+    const forPull = s.reads.length > 0 ? s.reads[0].ctx : s.pullCtx;
     try {
-      out = (s.srcPull as (controller: ReadableController) => unknown)(s.ctrl);
+      out = _streamIn(forPull, () => (s.srcPull as (controller: ReadableController) => unknown)(s.ctrl));
     } catch (e) {
       s.pulling = false;
       _rsError(s, e);
@@ -217,10 +235,10 @@ const _rsRead = (s: ReadableState): Promise<ReadResult> => {
     return Promise.resolve({ value: item.value, done: false });
   }
   if (s.state === "closed") return Promise.resolve({ value: undefined, done: true });
-    const d = _defer();
-    s.reads.push({ res: d.resolve, rej: d.reject });
-    _rsMaybePull(s);
-    return d.promise as Promise<ReadResult>;
+  const d = _defer();
+  s.reads.push({ res: d.resolve, rej: d.reject, ctx: s.pullCtx });
+  _rsMaybePull(s);
+  return d.promise as Promise<ReadResult>;
   };
 
 /// Cancels the stream: waiting reads finish done, the source is told, and the stream closes.
@@ -240,7 +258,7 @@ const _rsCancel = (s: ReadableState, reason?: unknown): Promise<unknown> => {
   _rsDrainWaiters(s);
   let out: unknown;
   try {
-    out = s.srcCancel !== null ? s.srcCancel(reason) : undefined;
+    out = s.srcCancel !== null ? _streamIn(s.pullCtx, () => (s.srcCancel as (reason: unknown) => unknown)(reason)) : undefined;
   } catch (e) {
     s.state = "errored";
     s.stored = e;
@@ -274,7 +292,7 @@ class ReadableStream {
     const s: ReadableState = {
       state: "readable", queue: [], head: 0, total: 0, closeReq: false, stored: undefined,
       reads: [], reader: null, disturbed: false, pulling: false, pullScheduled: false,
-      started: false, hwm, sizeFn: size,
+      started: false, hwm, sizeFn: size, pullCtx: __ps_async_ctx_get(),
       srcPull: typeof source.pull === "function" ? source.pull : null,
       srcCancel: typeof source.cancel === "function" ? source.cancel : null,
       ctrl: null as unknown as ReadableController, drain: [], waitPull: null,
@@ -644,11 +662,13 @@ class ReadableStreamDefaultReader {
   read(): Promise<ReadResult> {
     const r = _readerStates.get(this);
     if (r === undefined || r.s === null) return Promise.reject(new TypeError("Reader has been released"));
+    r.s.pullCtx = __ps_async_ctx_get();
     return _rsRead(r.s);
   }
   cancel(reason?: unknown): Promise<unknown> {
     const r = _readerStates.get(this);
     if (r === undefined || r.s === null) return Promise.reject(new TypeError("Reader has been released"));
+    r.s.pullCtx = __ps_async_ctx_get();
     return _rsCancel(r.s, reason);
   }
   releaseLock(): void {
@@ -675,12 +695,14 @@ interface WritableSink {
 /// The state of a writable stream: its queue, its writer, and its close.
 interface WritableState {
   state: string;
-  queue: { chunk: unknown; size: number; res: (value?: unknown) => void; rej: (reason?: unknown) => void }[];
+  queue: { chunk: unknown; size: number; res: (value?: unknown) => void; rej: (reason?: unknown) => void; ctx: unknown }[];
   total: number;
   writer: WritableStreamDefaultWriter | null;
   writing: boolean;
   started: boolean;
   stored: unknown;
+  // The context `close()` ran in: what the sink's close runs with.
+  closeCtx: unknown;
   closeReq: boolean;
   closeWait: { res: (value?: unknown) => void; rej: (reason?: unknown) => void } | null;
   hwm: number;
@@ -692,7 +714,7 @@ interface WritableState {
   closedD: Deferred;
   readyD: Deferred;
   readyPending: boolean;
-  inflight: { chunk: unknown; size: number; res: (value?: unknown) => void; rej: (reason?: unknown) => void } | null;
+  inflight: { chunk: unknown; size: number; res: (value?: unknown) => void; rej: (reason?: unknown) => void; ctx: unknown } | null;
 }
 /// A chunk size that errors the stream when the strategy throws or answers badly.
 const _wsSize = (s: WritableState, chunk: unknown): number => {
@@ -754,7 +776,7 @@ const _wsPump = (s: WritableState): void => {
     s.writing = true;
     let out: unknown;
     try {
-      out = s.sinkClose !== null ? s.sinkClose(s.ctrl) : undefined;
+      out = s.sinkClose !== null ? _streamIn(s.closeCtx, () => (s.sinkClose as (controller: WritableController) => unknown)(s.ctrl)) : undefined;
       } catch (e) {
         s.writing = false;
         _wsError(s, e);
@@ -784,7 +806,7 @@ const _wsPump = (s: WritableState): void => {
   s.inflight = item;
   let out: unknown;
   try {
-    out = s.sinkWrite !== null ? s.sinkWrite(item.chunk, s.ctrl) : undefined;
+    out = s.sinkWrite !== null ? _streamIn(item.ctx, () => (s.sinkWrite as (chunk: unknown, controller: WritableController) => unknown)(item.chunk, s.ctrl)) : undefined;
   } catch (e) {
     s.writing = false;
     s.inflight = null;
@@ -814,7 +836,7 @@ const _wsPump = (s: WritableState): void => {
   });
 };
 
-const _wsWrite = (s: WritableState, chunk: unknown): Promise<unknown> => {
+const _wsWrite = (s: WritableState, chunk: unknown, ctx: unknown): Promise<unknown> => {
   if (s.state === "errored") return Promise.reject(s.stored);
   if (s.state === "closed" || s.closeReq) return Promise.reject(new TypeError("Cannot write after close"));
   let size;
@@ -824,25 +846,26 @@ const _wsWrite = (s: WritableState, chunk: unknown): Promise<unknown> => {
     return Promise.reject(e);
   }
   const d = _defer();
-  s.queue.push({ chunk, size, res: d.resolve, rej: d.reject });
+  s.queue.push({ chunk, size, res: d.resolve, rej: d.reject, ctx });
   s.total += size;
   _wsReadyUpdate(s);
   _wsPump(s);
   return d.promise;
 };
 
-const _wsClose = (s: WritableState): Promise<unknown> => {
+const _wsClose = (s: WritableState, ctx: unknown): Promise<unknown> => {
   if (s.state === "errored") return Promise.reject(s.stored);
   if (s.state === "closed") return Promise.reject(new TypeError("Stream is already closed"));
   if (s.closeReq) return Promise.reject(new TypeError("Close already requested"));
   s.closeReq = true;
+  s.closeCtx = ctx;
   const d = _defer();
   s.closeWait = { res: d.resolve, rej: d.reject };
   _wsPump(s);
   return d.promise;
 };
 
-const _wsAbort = (s: WritableState, reason?: unknown): Promise<unknown> => {
+const _wsAbort = (s: WritableState, reason: unknown, ctx: unknown): Promise<unknown> => {
   if (s.state === "closed") return Promise.resolve(undefined);
   if (s.state === "errored") return Promise.reject(s.stored);
   for (const q of s.queue) q.rej(reason);
@@ -859,7 +882,7 @@ const _wsAbort = (s: WritableState, reason?: unknown): Promise<unknown> => {
   }
   let out: unknown;
   try {
-    out = s.sinkAbort !== null ? s.sinkAbort(reason) : undefined;
+    out = s.sinkAbort !== null ? _streamIn(ctx, () => (s.sinkAbort as (reason: unknown) => unknown)(reason)) : undefined;
   } catch (e) {
     _wsError(s, e);
     return Promise.reject(e);
@@ -891,7 +914,7 @@ class WritableStream {
     const { hwm, size } = _qs(strategy);
     const s: WritableState = {
       state: "writable", queue: [], total: 0, writer: null, writing: false, started: false,
-      stored: undefined, closeReq: false, closeWait: null, hwm, sizeFn: size,
+      stored: undefined, closeCtx: undefined, closeReq: false, closeWait: null, hwm, sizeFn: size,
       sinkWrite: typeof sink.write === "function" ? sink.write : null,
       sinkClose: typeof sink.close === "function" ? sink.close : null,
       sinkAbort: typeof sink.abort === "function" ? sink.abort : null,
@@ -925,12 +948,12 @@ class WritableStream {
   abort(reason?: unknown): Promise<unknown> {
     const s = this._ws;
     if (s.writer !== null) return s.writer.abort(reason);
-    return _wsAbort(s, reason);
+    return _wsAbort(s, reason, __ps_async_ctx_get());
   }
   close(): Promise<unknown> {
     const s = this._ws;
     if (s.writer !== null) return s.writer.close();
-    return _wsClose(s);
+    return _wsClose(s, __ps_async_ctx_get());
   }
   getWriter(): WritableStreamDefaultWriter {
     const s = this._ws;
@@ -972,17 +995,17 @@ class WritableStreamDefaultWriter {
   write(chunk: unknown): Promise<unknown> {
     const w = _writerStates.get(this);
     if (w === undefined || w.s === null) return Promise.reject(new TypeError("Writer has been released"));
-    return _wsWrite(w.s, chunk);
+    return _wsWrite(w.s, chunk, __ps_async_ctx_get());
   }
   close(): Promise<unknown> {
     const w = _writerStates.get(this);
     if (w === undefined || w.s === null) return Promise.reject(new TypeError("Writer has been released"));
-    return _wsClose(w.s);
+    return _wsClose(w.s, __ps_async_ctx_get());
   }
   abort(reason?: unknown): Promise<unknown> {
     const w = _writerStates.get(this);
     if (w === undefined || w.s === null) return Promise.reject(new TypeError("Writer has been released"));
-    return _wsAbort(w.s, reason);
+    return _wsAbort(w.s, reason, __ps_async_ctx_get());
   }
   releaseLock(): void {
     const w = _writerStates.get(this);

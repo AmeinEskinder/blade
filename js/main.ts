@@ -31,7 +31,10 @@ interface AppConfig {
 type ModuleFactory = (module: { exports: unknown }, exports: unknown, require: (name: string) => unknown) => void;
 type ModuleRequire = (name: string) => unknown;
 const _require = (modules: Record<string, ModuleFactory>): ModuleRequire => {
-  const loaded: Record<string, { exports: unknown }> = { "cloudflare:workers": { exports: _WORKERS_MODULE } };
+  const loaded: Record<string, { exports: unknown }> = {
+    "cloudflare:workers": { exports: _WORKERS_MODULE },
+    "node:async_hooks": { exports: _ASYNC_HOOKS_MODULE },
+  };
   const require = (name: string): unknown => {
     if (!Object.hasOwn(loaded, name)) {
       if (!Object.hasOwn(modules, name)) throw new Error("Module not found: " + name);
@@ -53,6 +56,9 @@ const _start = (modules: Record<string, ModuleFactory>, main: string, config: Ap
 // What the cell process calls.
 const _exports = {
   async deliver(head: FrameHead, payload: string): Promise<void> {
+    // Every event starts with the empty context: whatever a previous event installed stays
+    // with the work it queued, and handlers, alarms and sockets never inherit one.
+    __ps_async_ctx_swap(undefined);
     try { _DELIVER[head.t](head, payload); } catch (e) { console.error("Uncaught", e); }
   },
 };

@@ -4,7 +4,7 @@ namespace cell
 
 /// Changes with anything that changes snapshots: the PsychoScript pin or the host functions. The
 /// runtime in js/ is part of the program itself.
-priv const ENGINE_BUILD: str = "blade 0.4.0, psychoscript 430022e57b26 with patches/"
+priv const ENGINE_BUILD: str = "blade 0.4.1, psychoscript 4e0f32a7f050 with async-context/"
 
 /// The largest program, runtime included.
 priv const MAX_SOURCE_BYTES: u64 = 4_194_304
@@ -56,7 +56,7 @@ priv fn link_modules(dir: str, main: str) -> str needs { std.sys.Fs } fails { co
         if !lowered.ok { fail config.AppError { message: "${file}: ${lowered.error}" } }
         out.push("${std.json.encode<str>(file)}: (module, exports, __outer) => {\nconst __names = {")
         for dep in lowered.deps {
-            if dep.specifier == "cloudflare:workers" { continue }
+            if dep.specifier == "cloudflare:workers" || dep.specifier == "node:async_hooks" { continue }
             let target = resolve_module(file, dep.specifier)?
             out.push("${std.json.encode<str>(dep.specifier)}: ${std.json.encode<str>(target)}, ")
             queue.push(target)
