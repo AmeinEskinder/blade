@@ -81,3 +81,55 @@ test "corrupt headers, split bad CRC-32 trailers, empty closes and trailing byte
         assert decode_pieces(fmt, twice, 64) == .Err("push")
     }
 }
+
+test "per-VM quota isolation, owner teardown, global deferral, bounded expansion and invalid 1-symbol CODES" {
+    let t = Table.new()
+    // Global scope (`owner == 0`) validates format without allocating a slot.
+    let .Ok(deferred_id) = try t.open(0, "compress", "gzip") else { assert false; return }
+    assert deferred_id == 0
+    assert (try t.open(0, "compress", "bogus")).is_err()
+
+    // VM 1 and VM 2 each get their own 256-stream quota in one shared table.
+    for _ in 0..MAX_STREAMS {
+        let .Ok(_) = try t.open(1, "compress", "gzip") else { assert false; return }
+    }
+    assert (try t.open(1, "compress", "gzip")).is_err()
+    let .Ok(vm2_h) = try t.open(2, "decompress", "gzip") else { assert false; return }
+    assert vm2_h != 0
+    // Cross-VM handle access is refused.
+    assert !t.close(1, vm2_h)
+
+    // Stopping VM 1 reclaims all 256 of its slots without touching VM 2.
+    t.release_owner(1)
+    let .Ok(vm1_again) = try t.open(1, "compress", "gzip") else { assert false; return }
+    assert t.close(1, vm1_again)
+    assert !t.close(2, vm2_h) // empty decoder reports incomplete (`false`) on close, while releasing slot
+    assert !t.close(2, vm2_h)
+
+    // Bounded decompression steps yield <= DECODE_STEP_BYTES + 258 bytes per call on large zero runs.
+    let zeros = Vec.filled(300_000, 0u8)
+    let bomb = std.compress.gzip.compress(zeros)
+    let .Ok(dh) = try t.open(3, "decompress", "gzip") else { assert false; return }
+    let total: u64 = 0
+    let steps: u64 = 0
+    let empty: Vec<u8> = []
+    let first = true
+    while true {
+        let step_res = try t.push_step(3, dh, if first { bomb } else { empty })
+        first = false
+        let .Ok((piece, more)) = step_res else { assert false; return }
+        assert piece.len() <= DECODE_STEP_BYTES + 258
+        total += piece.len()
+        steps += 1
+        if !more { break }
+    }
+    assert steps >= 4
+    assert total == 300_000
+    let .Ok(fin) = try t.finish(3, dh, false) else { assert false; return }
+    assert fin.is_empty()
+
+    // Dynamic DEFLATE block with a 1-symbol length-1 code-length (`CODES`) tree is rejected.
+    // BFINAL=1, BTYPE=2 (0b101 = 5), HLIT=0 (257), HDIST=0 (1), HCLEN=0 (4), first cl_len = 1 (0b001), rest 0.
+    let bad_dyn: Vec<u8> = [0x05, 0x00, 0x02, 0x00, 0x00, 0x00]
+    assert decode_pieces(.Raw, bad_dyn, 6).is_err()
+}

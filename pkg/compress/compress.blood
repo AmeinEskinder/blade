@@ -3,9 +3,12 @@
 /// Huffman tables in memory, never the whole input or output.
 namespace compress
 
-/// Active compression or decompression streams one host may hold at once. Cancelled, failed and
-/// finished streams release their slot at once.
+/// Active compression or decompression streams one VM may hold at once. Cancelled, failed,
+/// finished and stopped-VM streams release their slot at once.
 pub const MAX_STREAMS: u64 = 256
+/// Decoded bytes emitted by one `push`/`drain` host call before yielding to readable backpressure.
+pub const DECODE_STEP_BYTES: u64 = 65_536
+priv const MAX_SHARD_SLOTS: u64 = 1_048_576
 priv const WINDOW: u64 = 32_768
 priv const WIN_MASK: u64 = 32_767
 priv const HASH_SIZE: u64 = 4096
@@ -358,7 +361,7 @@ priv fn Huff.build(lengths: [u8]) -> Option<Huff> {
         left = (left << 1) - counts[w].to_i64()
         if left < 0 { return .None }
     }
-    // RFC 1951 permits a single-symbol length-1 incomplete distance/code-length tree, else exact Kraft equality.
+    // RFC 1951 permits a single-symbol length-1 incomplete LENS/DISTS tree, else exact Kraft equality.
     if left != 0 && !(total == 1 && max_bits == 1) { return .None }
     let offsets: [u64; 16] = [0u64; 16]
     let sum: u64 = 0
@@ -571,6 +574,13 @@ priv fn Decoder.compact_feed(mut d: Decoder) {
 }
 
 pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>) fails { CodecError } {
+    let _ = d.push_bounded(chunk, 0, mut out)?
+}
+
+/// Appends `chunk` to the decoder feed and expands up to `limit` output bytes (plus at most one
+/// 258-byte match; `0` means unbounded). Answers `true` when decoded output reached `limit` and
+/// further `push_bounded([], limit, ...)` calls are needed to drain remaining buffered input.
+pub fn Decoder.push_bounded(mut d: Decoder, chunk: [u8], limit: u64, mut out: Vec<u8>) -> bool fails { CodecError } {
     if !chunk.is_empty() {
         for i in 0..chunk.len() { d.feed.push(chunk[i]) }
     }
@@ -689,7 +699,9 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>) fails { Codec
                 if len == 0 { d.end_block() } else { d.phase = .StoredData }
             },
             .StoredData => {
+                let paused = false
                 while d.stored_left > 0 {
+                    if limit > 0 && out.len() - out_start >= limit { paused = true; break }
                     let .Some(b) = d.take_aligned_byte() else { break }
                     out.push(b)
                     d.win[d.win_pos & WIN_MASK] = b
@@ -699,6 +711,10 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>) fails { Codec
                 if out.len() > tracked {
                     d.finish_decoded_slice(out[tracked..out.len()])
                     tracked = out.len()
+                }
+                if paused {
+                    d.compact_feed()
+                    return true
                 }
                 if d.stored_left > 0 { break }
                 d.end_block()
@@ -722,7 +738,7 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>) fails { Codec
                 }
                 if d.step < d.hclen { break }
                 let .Some(h) = Huff.build(d.cl_lens) else { fail bad_data() }
-                if h.max_bits == 0 { fail bad_data() }
+                if h.max_bits == 0 || h.symbols.len() == 1 { fail bad_data() }
                 d.cl_huff = move h
                 d.dyn_lens = Vec.filled(d.hlit + d.hdist, 0u8)
                 d.dyn_idx = 0
@@ -772,7 +788,9 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>) fails { Codec
             .Compressed => {
                 let stalled = false
                 let ended_block = false
+                let paused = false
                 while true {
+                    if limit > 0 && out.len() - out_start >= limit { paused = true; break }
                     d.refill()
                     let lit_dec = match d.lit_huff.decode(d.bit_acc, d.bit_nb, 0) {
                         .Ok(.Some(pair)) => pair,
@@ -826,6 +844,10 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>) fails { Codec
                     tracked = out.len()
                 }
                 if ended_block { d.end_block() }
+                if paused {
+                    d.compact_feed()
+                    return true
+                }
                 if stalled { break }
             },
             .GzipCrc => {
@@ -865,6 +887,7 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>) fails { Codec
         }
     }
     d.compact_feed()
+    false
 }
 
 pub fn Decoder.finish(mut d: Decoder, mut out: Vec<u8>) fails { CodecError } {
@@ -873,8 +896,17 @@ pub fn Decoder.finish(mut d: Decoder, mut out: Vec<u8>) fails { CodecError } {
     if !complete { fail incomplete_data() }
 }
 
+pub fn Decoder.finish_discard(mut d: Decoder) fails { CodecError } {
+    let scratch: Vec<u8> = []
+    while d.push_bounded([], DECODE_STEP_BYTES, mut scratch)? {
+        scratch.clear()
+    }
+    let complete = d.phase == .Done && d.bit_nb == 0 && d.at == d.feed.len()
+    if !complete { fail incomplete_data() }
+}
+
 // ---------------------------------------------------------------------------
-// Per-host slot table
+// Per-host slot table (isolated per VM serial)
 // ---------------------------------------------------------------------------
 
 priv enum Entry {
@@ -883,39 +915,73 @@ priv enum Entry {
     Decode(Decoder),
 }
 
-priv struct Slot { gen: u32, entry: Entry }
+priv struct Slot { gen: u32, owner: u64, entry: Entry }
 
 pub struct Table { slots: Vec<Slot> }
 
 pub fn Table.new() -> Table {
-    Table { slots: [Slot { gen: 1, entry: .Empty } for _ in 0..MAX_STREAMS] }
+    Table { slots: [] }
 }
 
-priv fn pack_handle(index: u64, gen: u32) -> u64 { (gen.to_u64() << 16) | index }
-priv fn unpack_handle(handle: u64) -> (u64, u32) { (handle & 0xffff, ((handle >> 16) & 0xffff_ffff).to_u32()) }
+priv fn pack_handle(index: u64, gen: u32) -> u64 { (gen.to_u64() << 20) | index }
+priv fn unpack_handle(handle: u64) -> (u64, u32) { (handle & 0xfffff, ((handle >> 20) & 0xffff_ffff).to_u32()) }
+priv fn bump_gen(gen: u32) -> u32 { if gen == 0x7fff { 1 } else { gen + 1 } }
 
-pub fn Table.open(mut t: Table, mode: str, format_name: str) -> u64 fails { CodecError } {
+pub fn Table.open(mut t: Table, owner: u64, mode: str, format_name: str) -> u64 fails { CodecError } {
     let .Some(format) = parse_format(format_name) else {
         fail CodecError { kind: "TypeError", message: "Unsupported compression format: '${format_name}'" }
     }
-    let entry: Entry = if mode == "compress" { .Encode(Encoder.new(format)) }
-        else if mode == "decompress" { .Decode(Decoder.new(format)) }
-        else { fail CodecError { kind: "TypeError", message: "Unknown compression mode" } }
+    if mode != "compress" && mode != "decompress" {
+        fail CodecError { kind: "TypeError", message: "Unknown compression mode" }
+    }
+    if owner == 0 {
+        return 0
+    }
+    let active_for_owner: u64 = 0
+    let free_idx: Option<u64> = .None
     for i in 0..t.slots.len() {
         if t.slots[i].entry is .Empty {
-            let gen = t.slots[i].gen
-            t.slots[i].entry = move entry
-            return pack_handle(i, gen)
+            if free_idx is .None { free_idx = .Some(i) }
+        } else if t.slots[i].owner == owner {
+            active_for_owner += 1
         }
     }
-    fail CodecError { kind: "RangeError", message: "Too many active compression streams." }
+    if active_for_owner >= MAX_STREAMS {
+        fail CodecError { kind: "RangeError", message: "Too many active compression streams." }
+    }
+    let entry: Entry = if mode == "compress" { .Encode(Encoder.new(format)) } else { .Decode(Decoder.new(format)) }
+    if free_idx is .Some(i) {
+        let gen = t.slots[i].gen
+        t.slots[i].owner = owner
+        t.slots[i].entry = move entry
+        return pack_handle(i, gen)
+    }
+    if t.slots.len() >= MAX_SHARD_SLOTS {
+        fail CodecError { kind: "RangeError", message: "Too many active compression streams." }
+    }
+    let i = t.slots.len()
+    t.slots.push(Slot { gen: 1, owner, entry: move entry })
+    pack_handle(i, 1)
 }
 
-pub fn Table.close(mut t: Table, handle: u64) -> bool {
+pub fn Table.release_owner(mut t: Table, owner: u64) {
+    if owner == 0 { return }
+    for i in 0..t.slots.len() {
+        if !(t.slots[i].entry is .Empty) && t.slots[i].owner == owner {
+            t.slots[i].entry = .Empty
+            t.slots[i].owner = 0
+            t.slots[i].gen = bump_gen(t.slots[i].gen)
+        }
+    }
+}
+
+pub fn Table.close(mut t: Table, owner: u64, handle: u64) -> bool {
+    if owner == 0 { return false }
     let (idx, gen) = unpack_handle(handle)
-    if idx < t.slots.len() && t.slots[idx].gen == gen && !(t.slots[idx].entry is .Empty) {
+    if idx < t.slots.len() && t.slots[idx].gen == gen && t.slots[idx].owner == owner && !(t.slots[idx].entry is .Empty) {
         let taken = std.mem.replace(mut t.slots[idx].entry, .Empty)
-        t.slots[idx].gen = if gen == 0x7fff { 1 } else { gen + 1 }
+        t.slots[idx].owner = 0
+        t.slots[idx].gen = bump_gen(gen)
         return match move taken {
             .Empty => false,
             .Encode(_) => true,
@@ -925,9 +991,10 @@ pub fn Table.close(mut t: Table, handle: u64) -> bool {
     false
 }
 
-pub fn Table.push(mut t: Table, handle: u64, chunk: [u8]) -> Vec<u8> fails { CodecError } {
+pub fn Table.push_step(mut t: Table, owner: u64, handle: u64, chunk: [u8]) -> (Vec<u8>, bool) fails { CodecError } {
+    if owner == 0 { fail closed_stream() }
     let (idx, gen) = unpack_handle(handle)
-    if idx >= t.slots.len() || t.slots[idx].gen != gen {
+    if idx >= t.slots.len() || t.slots[idx].gen != gen || t.slots[idx].owner != owner {
         fail closed_stream()
     }
     let taken = std.mem.replace(mut t.slots[idx].entry, .Empty)
@@ -937,59 +1004,74 @@ pub fn Table.push(mut t: Table, handle: u64, chunk: [u8]) -> Vec<u8> fails { Cod
         .Encode(enc) => {
             enc.push(chunk, mut out)
             t.slots[idx].entry = .Encode(move enc)
-            out
+            (out, false)
         },
         .Decode(dec) => {
-            let res = try { dec.push(chunk, mut out)?; true } catch {
+            let more = try { dec.push_bounded(chunk, DECODE_STEP_BYTES, mut out)? } catch {
                 CodecError { kind, message } => {
-                    t.slots[idx].gen = if gen == 0x7fff { 1 } else { gen + 1 }
+                    t.slots[idx].owner = 0
+                    t.slots[idx].gen = bump_gen(gen)
                     fail CodecError { kind, message }
                 }
             }
-            let _ = res
             t.slots[idx].entry = .Decode(move dec)
-            out
+            (out, more)
         },
     }
 }
 
-pub fn Table.finish(mut t: Table, handle: u64) -> Vec<u8> fails { CodecError } {
+pub fn Table.finish(mut t: Table, owner: u64, handle: u64, discard: bool) -> Vec<u8> fails { CodecError } {
+    if owner == 0 { fail closed_stream() }
     let (idx, gen) = unpack_handle(handle)
-    if idx >= t.slots.len() || t.slots[idx].gen != gen {
+    if idx >= t.slots.len() || t.slots[idx].gen != gen || t.slots[idx].owner != owner {
         fail closed_stream()
     }
     let taken = std.mem.replace(mut t.slots[idx].entry, .Empty)
-    t.slots[idx].gen = if gen == 0x7fff { 1 } else { gen + 1 }
+    t.slots[idx].owner = 0
+    t.slots[idx].gen = bump_gen(gen)
     let out: Vec<u8> = []
     match move taken {
         .Empty => fail closed_stream(),
         .Encode(enc) => {
             enc.finish(mut out)
-            out
+            if discard { [] } else { out }
         },
         .Decode(dec) => {
-            dec.finish(mut out)?
-            out
+            if discard {
+                dec.finish_discard()?
+                []
+            } else {
+                dec.finish(mut out)?
+                out
+            }
         },
     }
 }
 
 /// Host entry point for `__blade_compress(data, op, a, b)`.
 /// Codec errors come back as JSON `{e, m}` so JavaScript throws the right error class.
-pub fn call(mut t: Table, op: str, a: str, b: str, chunk: [u8]) -> str {
+pub fn call(mut t: Table, owner: u64, op: str, a: str, b: str, chunk: [u8]) -> str {
     let run: Result<str, CodecError> = try {
         if op == "open" {
-            let id = t.open(a, b)?
+            let id = t.open(owner, a, b)?
             "${id}"
         } else {
             let handle = std.num.parse_u64(a) ?? 0
             if op == "close" {
-                if t.close(handle) { "true" } else { "false" }
-            } else {
-                let bytes = if op == "push" { t.push(handle, chunk)? }
-                    else if op == "finish" { t.finish(handle)? }
-                    else { fail closed_stream() }
+                if t.close(owner, handle) { "true" } else { "false" }
+            } else if op == "push" {
+                let (bytes, more) = t.push_step(owner, handle, chunk)?
+                let b64 = std.enc.base64_str(bytes, .Standard)
+                if more { "{\"d\":\"${b64}\",\"m\":true}" } else { "\"${b64}\"" }
+            } else if op == "drain" {
+                let (bytes, more) = t.push_step(owner, handle, [])?
+                let b64 = std.enc.base64_str(bytes, .Standard)
+                if more { "{\"d\":\"${b64}\",\"m\":true}" } else { "\"${b64}\"" }
+            } else if op == "finish" {
+                let bytes = t.finish(owner, handle, b == "1")?
                 "\"${std.enc.base64_str(bytes, .Standard)}\""
+            } else {
+                fail closed_stream()
             }
         }
     }

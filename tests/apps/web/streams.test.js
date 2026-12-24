@@ -638,6 +638,34 @@ export const checks = [
     await wr.write(new Uint8Array([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3]));
     await throws(() => wr.close(), TypeError);
     await throws(() => read, TypeError);
+
+    // Null-prototype cancel/abort reasons must convert without throwing TypeError.
+    const csNull = new CompressionStream("gzip");
+    const rNull = csNull.readable.getReader();
+    const pendingRead = rNull.read().then(() => "resolved", (e) => e instanceof Error);
+    await rNull.cancel(Object.create(null));
+    eq(await pendingRead, true);
+    const dsNull = new DecompressionStream("gzip");
+    const wNull = dsNull.writable.getWriter();
+    await wNull.abort(Object.create(null));
+
+    // Large zero-run decompression streams across multiple 64 KiB steps and stops on early cancel.
+    const big = new Uint8Array(200000);
+    const packedBig = await new Response(
+      new Response(big).body.pipeThrough(new CompressionStream("gzip")),
+    ).bytes();
+    const fullBig = await new Response(
+      new Response(packedBig).body.pipeThrough(new DecompressionStream("gzip")),
+    ).bytes();
+    eq(fullBig.byteLength, 200000);
+    const partialDs = new DecompressionStream("gzip");
+    const pw = partialDs.writable.getWriter();
+    const pr = partialDs.readable.getReader();
+    const writeBig = pw.write(packedBig);
+    const firstPiece = await pr.read();
+    assert(!firstPiece.done && firstPiece.value.byteLength <= 65794, "bounded first decompression step");
+    await pr.cancel("enough");
+    await writeBig;
   }],
 ];
 
