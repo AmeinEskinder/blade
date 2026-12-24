@@ -93,7 +93,7 @@ priv fn worker_cls(index: u64) -> str {
 priv fn worker_index_of_cls(cls: str) -> Option<u64> {
     if cls == wire.WORKER_CLASS { return .Some(0) }
     if cls.starts_with(wire.WORKER_CLASS) {
-        return try { .Some(std.num.parse_u64(cls[wire.WORKER_CLASS.len()..cls.len()])?) } catch { _ => .None }
+        return .Some(std.num.parse_u64(cls[wire.WORKER_CLASS.len()..cls.len()]) ?? return .None)
     }
     .None
 }
@@ -152,7 +152,7 @@ priv fn load_app(dir: str, service_dirs: [str]) -> App needs { std.sys.Fs } fail
             }
         }
         let config.Config { json: svc_json, classes: svc_classes, services: svc_needed } = config.read(svc_opts)?
-        let parsed = try { std.json.Value.parse(svc_json)? } catch { _ => std.json.object().finish() }
+        let parsed = std.json.Value.parse(svc_json) ?? std.json.object().finish()
         if has_nonempty_list(parsed, "consumers") {
             fail config.AppError { message: "service ${std.json.encode<str>(svc_name)}: queues.consumers is only supported on the main app" }
         }
@@ -181,10 +181,9 @@ priv fn load_app(dir: str, service_dirs: [str]) -> App needs { std.sys.Fs } fail
     }
 
     for target in needed {
-        let found = false
-        for p in programs {
-            if !p.name.is_empty() && p.name == target { found = true; break }
-        }
+        let found = for p in programs {
+            if !p.name.is_empty() && p.name == target { break true }
+        } else { false }
         if !found {
             fail config.AppError { message: "wrangler.json binds service ${std.json.encode<str>(target)}; pass --service DIR for it" }
         }
