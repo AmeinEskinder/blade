@@ -1,6 +1,12 @@
 SQL that programs use and the package refuses: `json_group_array` and `json_group_object`, `ORDER BY` inside an
-aggregate, subqueries at any depth that use the rows around them, also in triggers, and derived tables that do. Drizzle
-writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random queries.
+aggregate, subqueries at any depth that use the rows around them, also in triggers and in the arguments of
+aggregates, and derived tables that do. Drizzle writes all of these for `with:`.
+
+Two corrections come with it. A correlated subquery finds its rows with an index: an outer column was no key for
+one, so each outer row read the whole table. And an aggregate that names only outer columns, which SQL gives to the
+outer query, is refused instead of computed in the wrong one.
+
+`tests/sql/run.py` compares random queries of this kind with SQLite.
 
 --- a/bsqlite/README.md
 +++ b/bsqlite/README.md
@@ -429,7 +435,15 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
              let step: GsStep = if spec.distinct { GsStep.General } else { match spec.func {
 --- a/bsqlite/query/relation.blood
 +++ b/bsqlite/query/relation.blood
-@@ -427,20 +427,48 @@
+@@ -414,6 +414,7 @@
+         let target: ExprId = q.subqueries[i].target
+         let kind: SubqueryKind = q.subqueries[i].kind
+         let child: Query = parse_subquery(q.subqueries[i], mut env)?
++        if q.outer is .Some && only_outer_rows(q, target, child, mut env, depth)? { fail Error.Unsupported }
+         let probe: ExprId = q.subqueries[i].probe
+         let is_plain_sub: bool = q.subqueries[i].row_count == 0 && q.subqueries[i].row_pair == 0
+         let in_empty_in: bool = is_plain_sub && sub_only_in_empty_row_in(q, target)
+@@ -427,20 +428,48 @@
              q.arms.len() == 0 && q.sources.len() >= 1 && !q.subqueries[i].per_row &&
              q.group_by.len() == 0 && q.having is .None && q.agg_args.len() == 0 && !has_win_syntax(q) &&
              !q.defer_key_err &&
@@ -481,7 +495,7 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
                  if saved_child_d is .Some(orig_child) {
                      q.lits.truncate(saved_lits_d)
                      q.sites.truncate(saved_sites_d)
-@@ -452,12 +480,23 @@
+@@ -452,12 +481,23 @@
              } else { fail Error.Unsupported }
          }
          if lifted is .Some && env.outer is .Some { fail Error.Unsupported }
@@ -489,7 +503,7 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
 -            (per_row_proj_ok || sub_only_in_projection(mut p, q, target, false, s, mut env, depth))
 +        // Filter and GROUP BY subs run per input row even under grouping, so the
 +        // aggregate/GROUP BY/HAVING gates of `can_per_row_base` do not apply to
-+        // them; every other gate stands.
++        // them; every other gate stands. The same goes for aggregate arguments.
 +        let can_per_row_filter_base: bool = !in_empty_in && is_plain_sub &&
 +            q.arms.len() == 0 && q.sources.len() >= 1 && !q.subqueries[i].per_row &&
 +            !has_win_syntax(q) && !q.defer_key_err &&
@@ -498,7 +512,7 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
 +            !(child.limit == .Some(0) || child.bad_limit_zero || (kind is .Membership && child.bad_limit is .Some))
 +        let can_per_row_shape: bool = lifted is .None && (
 +            (can_per_row_base && (per_row_proj_ok || sub_only_in_projection(mut p, q, target, false, s, mut env, depth))) ||
-+            (can_per_row_filter_base && sub_only_in_filter_or_group(q, target))
++            (can_per_row_filter_base && (sub_only_in_filter_or_group(q, target) || sub_in_agg_arg(q, target)))
 +        )
          let child_has_tvf: bool = for cs in child.sources { if !(cs.tvf_kind is .None) { break true } } else { false }
          let skip_tvf_lift: bool = can_per_row_shape && child.sources.len() == 1 && !(child.sources[0].tvf_kind is .None)
@@ -508,7 +522,7 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
          let outer_truth: bool = !in_empty_in && child_has_outer_truth_ref(q, probe, child, s, mut env)?
          if outer_truth && !route_truth_per_row { fail Error.Unsupported }
          let has_outer_ref: bool = lifted is .None && !outer && references_outer(q, child)
-@@ -482,7 +521,7 @@
+@@ -482,7 +522,7 @@
              outer_charge = ob
          }
          let allow_per_row: bool = !outer && can_per_row_shape
@@ -519,10 +533,30 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
          }
 --- a/bsqlite/query/subquery/bind.blood
 +++ b/bsqlite/query/subquery/bind.blood
-@@ -279,6 +279,34 @@
+@@ -279,6 +279,54 @@
      false
  }
  
++/// Whether the subquery feeds an aggregate's per-row inputs (its argument,
++/// separator, filter, or order terms): it evaluates once per input row
++/// during accumulation, not once per group, so the aggregate/GROUP
++/// BY/HAVING gates do not apply to deferring it per row.
++priv fn sub_in_agg_arg(q: Query, target: ExprId) -> bool {
++    let root: ExprId = enclosing_sub_target(q, target)
++    for ai in 0..q.agg_args.len() {
++        let a = q.agg_args[ai]
++        if a.arg is .Some(e) && expr_reaches(q, e, root, 0) { return true }
++        if a.separator is .Some(e) && expr_reaches(q, e, root, 0) { return true }
++        if a.filter is .Some(e) && expr_reaches(q, e, root, 0) { return true }
++    }
++    for oi in 0..q.agg_orders.len() {
++        for t in q.agg_orders[oi] {
++            if expr_reaches(q, t.expr, root, 0) { return true }
++        }
++    }
++    false
++}
++
 +/// True when `target` is consumed only where the per-row loop folds values per
 +/// input row: the WHERE filter and GROUP BY keys. HAVING, JOIN ON, TVF args and
 +/// ORDER BY keep their refusal, as do the SELECT list and ORDER BY of aggregate
@@ -571,10 +605,80 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
              fail Error.Unsupported
          }
      } else if lookup.kind is .SelfIn && has_deferred_errs && coll != where_coll {
-@@ -645,6 +649,93 @@
-     false
+@@ -628,23 +632,176 @@
+     true
  }
  
++/// Whether a qualified name in `exprs`, or in the body of a derived table among `sources`, is one that `hits`
++/// takes and none of `sources` and `ctes` has. A body that does not parse counts: the caller then works row by
++/// row, which is right for every query. Nested subqueries are not looked into.
++priv fn names_reach(hits: (str) -> bool, lits: [u8], exprs: [ExprNode], sources: [Source], ctes: [CommonTable]) -> bool {
++    for node in exprs {
++        if node.kind is .Name && node.qualifier is .Some(qa) {
++            let qname: str = span_str(lits, qa)
++            let own: bool = for src in sources { if qualifier_matches(src, qname) { break true } } else {
++                for cte in ctes { if name_eq(cte.name, qname) { break true } } else { false }
++            }
++            if !own && hits(qname) { return true }
++        }
++    }
++    derived_reach(hits, sources)
++}
++
++/// `names_reach` for the derived tables among `sources`. They are bound once, before there is a row of the
++/// query around them.
++priv fn derived_reach(hits: (str) -> bool, sources: [Source]) -> bool {
++    for src in sources {
++        if src.sql.len == 0 { continue }
++        let parsed = try { parse_bound(src.sql, [])? }
++        let body: Query = match move parsed { .Ok(b) => b, .Err(_) => return true }
++        if names_reach(hits, body.lits.view_of(), body.exprs.view_of(), body.sources.view_of(), body.ctes.view_of()) { return true }
++    }
++    false
++}
++
+ priv fn references_outer(parent: Query, child: Query) -> bool {
++    names_reach(|name: str| names_source(parent, name), child.lits.view_of(), child.exprs.view_of(), child.sources.view_of(), child.ctes.view_of())
++}
++
++/// `names_reach` for `sub` and every subquery in it.
++priv fn subtree_reaches(hits: (str) -> bool, sub: Query, mut env: Scope, depth: u64) -> bool fails { Error } {
++    if depth > MAX_EXPR_DEPTH { return false }
++    if names_reach(hits, sub.lits.view_of(), sub.exprs.view_of(), sub.sources.view_of(), sub.ctes.view_of()) { return true }
++    for i in 0..sub.subqueries.len() {
++        let deeper: Query = parse_subquery(sub.subqueries[i], mut env)?
++        if subtree_reaches(hits, deeper, mut env, depth + 1)? { return true }
++    }
++    false
++}
++
++priv fn names_outer(q: Query, name: str) -> bool {
++    if q.outer is .Some(o) && name_eq(o.name, name) { return true }
++    for o in q.outer_extra { if name_eq(o.name, name) { return true } }
++    false
++}
++
++/// Whether the aggregate that the subquery `target` is an argument of names only outer queries: it is an
++/// aggregate of theirs then, not of `q`.
++priv fn only_outer_rows(q: Query, target: ExprId, sub: Query, mut env: Scope, depth: u64) -> bool fails { Error } {
++    let root: ExprId = enclosing_sub_target(q, target)
++    let used = false
++    for spec in q.agg_args {
++        let here = false
++        let own = false
++        for part in [spec.arg, spec.separator, spec.filter] {
++            let .Some(e) = part else { continue }
++            if expr_reaches(q, e, root, 0) { here = true }
++            if expr_matches_mode(q, e, 0, .OwnRow(false)) { own = true }
++        }
++        if !here { continue }
++        if own { return false }
++        used = true
++    }
++    if !used { return false }
++    !subtree_reaches(|name: str| names_source(q, name), sub, mut env, depth)? && subtree_reaches(|name: str| names_outer(q, name), sub, mut env, depth)?
++}
++
 +/// True when a direct nested subquery of `child` references `child`'s own
 +/// tables without a single-shot equality to ride: it will run per row of
 +/// `child` (or fail closed), so `child` itself must not decorrelate into a
@@ -587,6 +691,19 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
 +        if nested.sources.len() != 1 || nested.arms.len() != 0 || nested.group_by.len() != 0 ||
 +            nested.having is .Some || has_win(nested) {
 +            continue
++        }
++        // A derived body naming the child's tables binds once without row
++        // scopes: the child must run per row around it (or fail closed),
++        // whether or not the nested filter decorrelates on its own.
++        if derived_reach(|name: str| names_source(child, name), nested.sources.view_of()) { return true }
++        // One that has to go row by row itself does so inside of this one.
++        if child_has_deferring_sub(mut p, nested, s, mut env, depth + 1)? { return true }
++        // A reference to the child's tables from two or more levels down
++        // cannot ride the nested subquery's own single-shot execution
++        // either: stand the child down to per-row execution with row scopes.
++        for nsi in 0..nested.subqueries.len() {
++            let subnested: Query = parse_subquery(nested.subqueries[nsi], mut env)?
++            if subtree_reaches(|name: str| names_source(child, name), subnested, mut env, depth)? { return true }
 +        }
 +        let .Some(filter) = nested.filter else { continue }
 +        if !references_outer(child, nested) { continue }
@@ -601,12 +718,17 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
 +/// name, or anything neither side declares): it can only resolve through
 +/// scopes bound at run time, never once up front.
 +priv fn refs_beyond_scope(parent: Query, child: Query, env: Scope) -> bool {
-+    for node in child.exprs {
-+        if node.kind is .Name && node.qualifier is .Some(qa) {
-+            let qname: str = span_str(child.lits.view_of(), qa)
-+            let in_child: bool = for cs in child.sources {
-+                if qualifier_matches(cs, qname) { break true }
-+            } else { false }
+     for node in child.exprs {
+         if node.kind is .Name && node.qualifier is .Some(qa) {
+             let qname: str = span_str(child.lits.view_of(), qa)
+             let in_child: bool = for cs in child.sources {
+                 if qualifier_matches(cs, qname) { break true }
+             } else { false }
+-            if !in_child {
+-                for ps in parent.sources {
+-                    if qualifier_matches(ps, qname) { return true }
+-                }
+-            }
 +            if in_child { continue }
 +            let in_parent: bool = for ps in parent.sources {
 +                if qualifier_matches(ps, qname) { break true }
@@ -614,11 +736,11 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
 +            if in_parent { continue }
 +            if lookup_cte(env, qname) is .Some(_) { continue }
 +            return true
-+        }
-+    }
-+    false
-+}
-+
+         }
+     }
+     false
+ }
+ 
 +/// True when `child` defines a CTE whose body references scopes outside
 +/// `child`: the CTE would capture a different outer row on every per-row
 +/// execution, while SQLite evaluates it once. Fail closed instead.
@@ -665,7 +787,7 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
  /// Lift one equi-correlation (qualified outer column, qualified or inner-owned
  /// unqualified inner column) from the inner WHERE. EXISTS becomes a set lookup.
  /// A single aggregate becomes a GROUP BY with the correct empty-set fallback;
-@@ -715,10 +806,52 @@
+@@ -715,10 +872,52 @@
          TestKind.Exists(false)
      } else if how is .ScalarValue && child.cols.len() == 1 && child.agg_args.len() == 1 &&
          child.limit is .None && child.order.len() == 0 && !child.distinct {
@@ -719,7 +841,7 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
          grouped_agg = true
          TestKind.Scalar(fallback, 0)
      } else if how is .ScalarValue && child.cols.len() == 1 && child.agg_args.len() == 0 {
-@@ -1230,6 +1363,15 @@
+@@ -1230,6 +1429,15 @@
              else { false },
          .Like(lk) => expr_can_return_subtype(q, lk.operand, next) || expr_can_return_subtype(q, lk.pattern, next) ||
              (lk.escape is .Some(es) && expr_can_return_subtype(q, es, next)),
@@ -735,10 +857,33 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
          .Call(c) => {
              if c.func is .BitNot { return false }
              if c.func is .Json(jf) && json_fn_returns_subtype(jf) { return true }
-@@ -2524,6 +2666,78 @@
+@@ -2524,6 +2732,101 @@
      .Need
  }
  
++/// The conjuncts under `e` that use no per-row subquery, with their comparisons folded so that they can narrow
++/// the scan. `bind_query` leaves that out for a query with such subqueries. With `partial`, one that can fail
++/// is left out as well: a subquery before it may spare it that row.
++priv fn filter_for_scan(mut q: Query, t: TableRef, e: ExprId, partial: bool, depth: u32) -> Option<ExprId> fails { Error } {
++    if depth >= MAX_EXPR_DEPTH { fail Error.ResourceLimit }
++    if q.exprs[e.raw].kind is .And(a, b) {
++        let l = filter_for_scan(mut q, t, a, partial, depth + 1)?
++        let r = filter_for_scan(mut q, t, b, partial, depth + 1)?
++        if l is .None { return r }
++        if r is .None { return l }
++        if l == .Some(a) && r == .Some(b) { return .Some(e) }
++        let both = push_node(mut q, ExprKind.And(l ?? a, r ?? b))
++        q.facts.push(q.facts[e.raw])
++        return .Some(both)
++    }
++    for sub in q.subqueries {
++        if sub.per_row && expr_reaches(q, e, enclosing_sub_target(q, sub.target), 0) { return .None }
++    }
++    if partial && expr_may_fail(q, e, t.cols, 0) { return .None }
++    if q.exprs[e.raw].kind is .Bin(bn) && fold_comparison(q, t, bn) is .Some(folded) { q.exprs[e.raw].kind = folded }
++    .Some(e)
++}
++
 +/// True when the WHERE filter reaches a per-row subquery target.
 +priv fn filter_uses_per_row(q: Query) -> bool {
 +    let .Some(fe) = q.filter else { return false }
@@ -814,36 +959,39 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
  priv fn reset_per_row_state(
      mut q: Query,
      mut env: Scope,
-@@ -2583,7 +2797,11 @@
+@@ -2583,7 +2886,14 @@
              } else { false }
              if hit { break true }
          } else { false }
 -        if !q.distinct && !order_uses_per_row {
 +        // A filter over per-row subqueries cannot run during materialization:
 +        // its targets are still NULL there. The loop below folds them per row
-+        // and enforces the filter itself, so the scan runs unfiltered.
++        // and enforces the filter itself. The scan gets the part without them.
 +        let filter_per_row: bool = filter_uses_per_row(q)
-+        if !q.distinct && !order_uses_per_row && !filter_per_row {
++        // ORDER BY and LIMIT are about the rows of the result. They may only move to the scan where each row
++        // it yields becomes one of those.
++        let row_each: bool = !q.distinct && !q.has_agg && q.group_by.len() == 0 && q.having is .None && !has_win(q)
++        if row_each && !order_uses_per_row && !filter_per_row {
              q_scan.limit = q.limit
              q_scan.offset = q.offset
              if q.order.len() == 0 && q.offset == 0 && q.skip_proj > 0 { q_scan.skip_proj = q.skip_proj }
-@@ -2595,6 +2813,8 @@
+@@ -2595,7 +2905,9 @@
              q_scan.order.clear()
              q_scan.limit = .None
              q_scan.offset = 0
 +            q_scan.skip_proj = 0
-+            if filter_per_row { q_scan.filter = .None }
          }
++        if q.filter is .Some(fe) { q_scan.filter = filter_for_scan(mut q_scan, t, fe, filter_per_row, 0)? }
          let rid_e = push_node(mut q_scan, if t.root != 0 && !t.without_rowid { ExprKind.Rowid } else { ExprKind.Lit(Val.Int(0)) })
          q_scan.facts.push(ExprFacts {})
-@@ -2629,14 +2849,21 @@
+         q_scan.cols.push(ProjCol { expr: rid_e, alias: .None, is_star: false })
+@@ -2629,14 +2941,20 @@
          q_scan.resident = resident_slots(q_scan, t)
          let msink = Output.memory()
          let scan_mode = Run { destination: .Typed, depth: mode.depth + 1, header: false, pull: false, exists_only: false, trusted_indexes: mode.trusted_indexes }
 -        run_plan(mut p, mut q_scan, t, s, mut env, ids, index, scan_mode, mut mat, mut msink)?
-+        // Index bounds were planned against unfolded per-row targets; without
-+        // the filter they cannot apply, so the scan walks the whole source.
-+        let scan_index: Option<IndexPlan> = if filter_per_row { .None } else { index }
++        // `index` was chosen for the whole filter, before its comparisons were folded.
++        let scan_index: Option<IndexPlan> = if q_scan.filter is .Some { choose_index(s, q_scan, t)? } else if filter_per_row { .None } else { index }
 +        run_plan(mut p, mut q_scan, t, s, mut env, ids, scan_index, scan_mode, mut mat, mut msink)?
      }
      let mat_charge: u64 = mat.retained
@@ -861,7 +1009,7 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
      q.stream = false
      let acc = accumulator_with_key(q, mode.header, env.hash_key)
      let base_lits = q.lits.len()
-@@ -2707,64 +2934,71 @@
+@@ -2707,64 +3025,71 @@
              let saved_row_td: Vec<TempDescEntry> = enter_temp_desc(mut env)
              let done: Vec<bool> = Vec.filled(q.subqueries.len(), false)
              let in_stack: Vec<bool> = Vec.filled(q.subqueries.len(), false)
@@ -987,7 +1135,7 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
                      }
                  }
              }
-@@ -2772,6 +3006,10 @@
+@@ -2772,6 +3097,10 @@
              if sub_res is .Err(se) { fail se }
              if env.statements > max_stmts { max_stmts = env.statements }
              if env.spec_work > max_spec { max_spec = env.spec_work }
@@ -1154,6 +1302,112 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
          assert tp_rows(mut db, "SELECT (SELECT max(val) FROM kid WHERE parent = mum.id AND mum.only_m = 5) FROM mum ORDER BY id") == "200;NULL;NULL"
          assert tp_rows(mut db, "SELECT (SELECT max(val) FROM kid WHERE parent = mum.id AND only_m = 5) FROM mum ORDER BY id") == "ERR:Unsupported"
          assert tp_rows(mut db, "SELECT (SELECT value FROM json_each(j) WHERE type = d.kind) FROM (SELECT '[42]' AS j, 'integer' AS kind) d") == "42"
+--- a/bsqlite/sql/bind.blood
++++ b/bsqlite/sql/bind.blood
+@@ -199,6 +199,11 @@
+     name_eq(src.name, qualifier)
+ }
+ 
++priv fn names_source(q: Query, qualifier: str) -> bool {
++    for src in q.sources { if qualifier_matches(src, qualifier) { return true } }
++    false
++}
++
+ priv fn in_scope_str(q: Query, source: u32, qualifier: Option<str>, require_main: bool) -> bool {
+     if require_main && (source.to_u64() >= q.sources.len() || !q.sources[source].is_main_table) { return false }
+     let .Some(qual) = qualifier else { return true }
+@@ -593,6 +598,20 @@
+     }
+ }
+ 
++/// An aggregate that names only an outer query's columns is an aggregate of that query, not of this one.
++priv fn reject_outer_aggregates(q: Query) fails { Error } {
++    for spec in q.agg_args {
++        let outer = false
++        let own = false
++        for part in [spec.arg, spec.separator, spec.filter] {
++            let .Some(e) = part else { continue }
++            if expr_matches_mode(q, e, 0, .OuterName) { outer = true }
++            if expr_matches_mode(q, e, 0, .OwnRow(true)) { own = true }
++        }
++        if outer && !own { fail Error.Unsupported }
++    }
++}
++
+ /// Validates a bound TVF argument (rejecting self/later columns, windows, and
+ /// aggregates) and returns true when it references an earlier local source.
+ priv fn bind_check_tvf_arg(q: Query, e: ExprId, max_col: u64, depth: u32) -> bool fails { Error } {
+@@ -670,6 +689,11 @@
+     EpCollInclAgg,
+     Reaches(ExprId),
+     UnqualAlias(u64),
++    /// A name of an outer query. Not `NEW` or `OLD` of a trigger, which are no query's.
++    OuterName,
++    /// Something that depends on the query's own row. An unqualified name counts, and with `true` a subquery:
++    /// either may.
++    OwnRow(bool),
+ }
+ 
+ priv fn expr_matches_mode(q: Query, e: ExprId, depth: u32, mode: ExprScanMode) -> bool {
+@@ -706,8 +730,17 @@
+         }
+         return false
+     }
++    if mode is .OuterName && q.exprs[e.raw].from_outer && q.exprs[e.raw].outer_col == NO_TRIGGER_OUTER_COL { return true }
++    if mode is .OwnRow(subs) {
++        if find_sub_by_target(q, e) is .Some { return subs }
++        if q.exprs[e.raw].kind is .Col(_) | .Rowid | .CmpCol(_) { return true }
++        if q.exprs[e.raw].kind is .Name(_) {
++            let .Some(qual) = q.exprs[e.raw].qualifier else { return true }
++            return names_source(q, span_str(q.lits.view_of(), qual))
++        }
++    }
+     let is_fn: bool = mode is .FnOrAgg | .EpHasFunc
+-    let deep: bool = match mode { .EmptyInSub | .Reaches(_) | .UnqualAlias(_) => true, _ => false }
++    let deep: bool = match mode { .EmptyInSub | .Reaches(_) | .UnqualAlias(_) | .OuterName | .OwnRow(_) => true, _ => false }
+     let next = depth + 1
+     match q.exprs[e.raw].kind {
+         .Agg(i) => {
+@@ -993,6 +1026,21 @@
+     x.declared ?? (y.declared ?? Collation.Binary)
+ }
+ 
++/// Whether a comparison of `col` with the value `lit` is the one with that value written as a constant, which
++/// only takes on the column's affinity. An outer query's column brings an affinity of its own. If the inner
++/// column is numeric that makes no difference. Otherwise a numeric one would convert the inner column, and
++/// text is only left alone where it is text already.
++priv fn compares_like_constant(q: Query, col: ExprId, lit: ExprId) -> bool {
++    let theirs: Affinity = q.facts[lit.raw].aff
++    if theirs is .None { return true }
++    let node: ExprNode = q.exprs[lit.raw]
++    if !node.from_outer || node.outer_col != NO_TRIGGER_OUTER_COL { return false }
++    let own: Affinity = q.facts[col.raw].aff
++    if numeric_affinity(own) { return true }
++    if numeric_affinity(theirs) { return false }
++    match own { .Blob => true, .Text => theirs is .Text && node.kind is .Lit(.LitText { .. }), _ => false }
++}
++
+ priv fn fold_comparison(q: Query, t: TableRef, bn: ExprBin) -> Option<ExprKind> {
+     if bn.op < CMP_EQ || bn.op > CMP_GE { return .None }
+     let lk: ExprKind = q.exprs[bn.lhs.raw].kind
+@@ -1007,7 +1055,8 @@
+     }
+     let lit_node: ExprNode = q.exprs[lit_id.raw]
+     let .Lit(lit) = lit_node.kind else { return .None }
+-    if !(q.facts[lit_id.raw].aff is .None) { return .None }
++    let col_id: ExprId = if lk is .Lit { bn.rhs } else { bn.lhs }
++    if !compares_like_constant(q, col_id, lit_id) { return .None }
+     // Keep subquery targets unfolded so provenance checks retain the target link and hint.
+     if (lit_node.hint & EXPR_HINT_SCALAR_SUB) != 0 || find_sub_by_target(q, lit_id) is .Some { return .None }
+     let ci: u32 = match col { .Col(c) => c, .Rowid => ROWID_COL, _ => return .None }
+@@ -1037,6 +1086,7 @@
+         }
+     }
+     bind_names(mut q, t)?
++    if q.uses_outer { reject_outer_aggregates(q)? }
+     fts_reject_unlowered(q)?
+     bind_defaults(mut q, t)?
+     for i in 0..q.exprs.len() {
 --- a/bsqlite/sql/clauses.blood
 +++ b/bsqlite/sql/clauses.blood
 @@ -702,7 +702,7 @@
@@ -1455,6 +1709,71 @@ writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random quer
              "SELECT count(ORDER BY a) FROM t",
              "SELECT count(ALL ORDER BY a) FROM t",
              "SELECT count(ALL a ORDER BY a) FROM t",
+@@ -745,3 +757,64 @@
+         }
+     }
+ }
++
++// `with:` of Drizzle ORM: a row and what belongs to it as one JSON array, each level a scalar subquery over a
++// derived table that names the row of the level above.
++test "relations of relations as Drizzle writes them" {
++    provide { std.sys.MemFs } {
++        let db = Database.open_writer("/tp_nested", "")?
++        defer Database.close(move db)
++        assert tp_exec_err(mut db, "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER, at INTEGER)") == "OK"
++        assert tp_exec_err(mut db, "CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT NOT NULL, meta TEXT)") == "OK"
++        assert tp_exec_err(mut db, "INSERT INTO users(name) VALUES('ada'),('bob'),('cy')") == "OK"
++        assert tp_exec_err(mut db, "INSERT INTO posts VALUES(1,1,'hi',NULL),(2,1,'b',NULL),(3,1,'c',NULL),(4,2,'d',NULL)") == "OK"
++        assert tp_rows(mut db, "select \"id\", \"name\", \"age\", \"at\", (select coalesce(json_group_array(json_array(\"title\", (select json_array(\"name\") as \"data\" from (select * from \"users\" \"users_posts_user\" where \"users_posts_user\".\"id\" = \"users_posts\".\"user_id\" limit 1) \"users_posts_user\"))), json_array()) as \"data\" from \"posts\" \"users_posts\" where \"users_posts\".\"user_id\" = \"users\".\"id\") as \"posts\" from \"users\" \"users\"") == "1,ada,NULL,NULL,[[\"hi\",\"[\\\"ada\\\"]\"],[\"b\",\"[\\\"ada\\\"]\"],[\"c\",\"[\\\"ada\\\"]\"]];2,bob,NULL,NULL,[[\"d\",\"[\\\"bob\\\"]\"]];3,cy,NULL,NULL,[]"
++        assert tp_rows(mut db, "select \"id\", \"name\", \"age\", \"at\", (select coalesce(json_group_array(json_array(\"title\", (select json_array(\"name\", (select coalesce(json_group_array(json_array(\"id\", \"meta\")), json_array()) as \"data\" from \"posts\" \"users_posts_user_posts\" where (\"users_posts_user_posts\".\"user_id\" = \"users_posts_user\".\"id\" and \"users_posts_user_posts\".\"id\" > 1))) as \"data\" from (select * from \"users\" \"users_posts_user\" where \"users_posts_user\".\"id\" = \"users_posts\".\"user_id\" limit 1) \"users_posts_user\"))), json_array()) as \"data\" from (select * from \"posts\" \"users_posts\" where \"users_posts\".\"user_id\" = \"users\".\"id\" order by \"users_posts\".\"id\" desc limit 2) \"users_posts\") as \"posts\" from \"users\" \"users\"") == "1,ada,NULL,NULL,[[\"c\",\"[\\\"ada\\\",\\\"[[2,null],[3,null]]\\\"]\"],[\"b\",\"[\\\"ada\\\",\\\"[[2,null],[3,null]]\\\"]\"]];2,bob,NULL,NULL,[[\"d\",\"[\\\"bob\\\",\\\"[[4,null]]\\\"]\"]];3,cy,NULL,NULL,[]"
++    }
++}
++
++test "a limit and a grouping count result rows when a subquery runs for each input row" {
++    provide { std.sys.MemFs } {
++        let db = Database.open_writer("/tp_limit", "")?
++        defer Database.close(move db)
++        assert tp_exec_err(mut db, "CREATE TABLE u(id INTEGER PRIMARY KEY, k INT); INSERT INTO u VALUES(1,5),(2,6)") == "OK"
++        assert tp_exec_err(mut db, "CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT); INSERT INTO p VALUES(1,1),(2,1),(3,2),(4,1)") == "OK"
++        assert tp_exec_err(mut db, "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT, q TEXT); INSERT INTO c VALUES(1,1,'m'),(2,1,'n'),(3,2,'o')") == "OK"
++        let inner: str = "(SELECT q FROM c WHERE c.pid = p.id ORDER BY id LIMIT 1)"
++        assert tp_rows(mut db, "SELECT id, (SELECT group_concat(${inner}) FROM p WHERE p.uid = u.id LIMIT 1) FROM u") == "1,m,o;2,NULL"
++        assert tp_rows(mut db, "SELECT id, (SELECT group_concat(${inner}) FROM p WHERE p.uid = u.id LIMIT 1 OFFSET 1) FROM u") == "1,NULL;2,NULL"
++        assert tp_rows(mut db, "SELECT id, (SELECT count(*) FROM p WHERE p.uid <= u.id GROUP BY (SELECT count(*) FROM c WHERE c.pid <= p.id AND c.id > u.id) ORDER BY 1 DESC LIMIT 1) FROM u") == "1,2;2,3"
++    }
++}
++
++test "an aggregate that names only outer rows is refused, it belongs to the outer query" {
++    provide { std.sys.MemFs } {
++        let db = Database.open_writer("/tp_outer_agg", "")?
++        defer Database.close(move db)
++        assert tp_exec_err(mut db, "CREATE TABLE u(id INTEGER PRIMARY KEY, k INT); INSERT INTO u VALUES(1,5),(2,6)") == "OK"
++        assert tp_exec_err(mut db, "CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT); INSERT INTO p VALUES(1,1),(2,1),(3,2)") == "OK"
++        for sql in ["max(u.id)", "count(*) FILTER (WHERE u.k > 5)", "group_concat((SELECT u.k FROM p LIMIT 1))", "max((SELECT uid FROM p p2 WHERE p2.id = u.id))"] {
++            assert tp_rows(mut db, "SELECT id, (SELECT ${sql} FROM p WHERE p.uid = u.id) FROM u") == "ERR:Unsupported"
++        }
++        assert tp_rows(mut db, "SELECT id, (SELECT sum(p.id + u.k) FROM p WHERE p.uid = u.id) FROM u") == "1,13;2,9"
++        assert tp_rows(mut db, "SELECT id, (SELECT count(*) FILTER (WHERE p.id > u.id) FROM p) FROM u") == "1,2;2,1"
++    }
++}
++
++test "an outer column narrows the scan of a correlated subquery only where its affinity allows" {
++    provide { std.sys.MemFs } {
++        let db = Database.open_writer("/tp_outer_key", "")?
++        defer Database.close(move db)
++        assert tp_exec_err(mut db, "CREATE TABLE o(i INT, t TEXT, b BLOB); INSERT INTO o VALUES(1,'1','1'),(2,'a',2),(3,'A',x'61')") == "OK"
++        assert tp_exec_err(mut db, "CREATE TABLE x(i INT, t TEXT, n TEXT COLLATE NOCASE, b BLOB); INSERT INTO x VALUES(1,'1','a','1'),(2,'2','A',2),('a','a','1',x'61')") == "OK"
++        let ask = "SELECT i, (SELECT group_concat(x.rowid) FROM x WHERE x.COL = o.OUT) FROM o"
++        for (col, out, want) in [("i", "i", "1,1;2,2;3,NULL"), ("i", "t", "1,1;2,3;3,NULL"), ("t", "t", "1,1;2,3;3,NULL"), ("n", "t", "1,3;2,1,2;3,1,2"), ("i", "b", "1,1;2,2;3,NULL"), ("b", "b", "1,1;2,2;3,3"), ("b", "i", "1,1;2,2;3,NULL"), ("t", "i", "1,1;2,2;3,NULL")] {
++            for index in ["", "CREATE INDEX x1 ON x(${col})"] {
++                if index != "" { assert tp_exec_err(mut db, index) == "OK" }
++                let got = tp_rows(mut db, ask.replace("COL", col).replace("OUT", out))
++                assert got == want || got == "ERR:Unsupported"
++            }
++            assert tp_exec_err(mut db, "DROP INDEX x1") == "OK"
++        }
++    }
++}
 --- a/bsqlite/write/mutation_tests.blood
 +++ b/bsqlite/write/mutation_tests.blood
 @@ -2615,9 +2615,9 @@

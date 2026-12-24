@@ -102,6 +102,10 @@ for app in tests/apps/*/; do
     fi
 done
 
+echo "# sql"
+crash
+tests/sql/run.py "$port" 1 10 || failed=1
+
 echo "# services"
 fresh tests/services/main --service tests/services/auth
 check_app services ""

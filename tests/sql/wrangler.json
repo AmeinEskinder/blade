@@ -1,0 +1,1 @@
+{ "main": "worker.js", "no_bundle": true, "durable_objects": { "bindings": [{ "name": "SQL", "class_name": "Sql" }] } }

@@ -82,14 +82,17 @@ export class Db extends DurableObject {
       withMany: await this.nested(db),
     };
   }
-  // Rows with the rows that belong to them, with everything `with:` takes.
+  // Three relations deep, with everything `with:` takes.
   nested(db) {
     db.insert(posts).values([{ id: 2, userId: 1, title: "b" }, { id: 3, userId: 1, title: "c" }, { id: 4, userId: 2, title: "d", meta: [1] }]).run();
     return db.query.users.findMany({
       columns: { name: true },
       orderBy: (user, { asc }) => asc(user.id),
       with: {
-        posts: { columns: { id: true, meta: true }, orderBy: desc(posts.id), limit: 2, where: gt(posts.id, 1), extras: { loud: sql`upper(${posts.title})`.as("loud") } },
+        posts: {
+          columns: { title: true }, orderBy: desc(posts.id), limit: 2, extras: { loud: sql`upper(${posts.title})`.as("loud") },
+          with: { user: { columns: { name: true }, with: { posts: { columns: { id: true, meta: true }, where: gt(posts.id, 1) } } } },
+        },
       },
     });
   }
@@ -150,8 +153,11 @@ const WANT = {
     jsonEach: [["ada", 1]],
     undone: true,
     withMany: [
-      { name: "ada", posts: [{ id: 3, meta: null, loud: "C" }, { id: 2, meta: null, loud: "B" }] },
-      { name: "bob", posts: [{ id: 4, meta: [1], loud: "D" }] },
+      { name: "ada", posts: [
+        { title: "c", loud: "C", user: { name: "ada", posts: [{ id: 2, meta: null }, { id: 3, meta: null }] } },
+        { title: "b", loud: "B", user: { name: "ada", posts: [{ id: 2, meta: null }, { id: 3, meta: null }] } },
+      ] },
+      { name: "bob", posts: [{ title: "d", loud: "D", user: { name: "bob", posts: [{ id: 4, meta: [1] }] } }] },
     ],
   },
   "drizzle: D1": [[{ id: 1, name: "eve", age: null, at: null }], { name: "bob" }, { title: "note", user: { name: "eve" } }],

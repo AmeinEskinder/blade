@@ -162,8 +162,7 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
 - `node:stream`, `fs`, `net`, `http`, `zlib` and the other `node:` modules, so packages that need them, as
   `jsonwebtoken` does. `Intl`, WebAssembly, top-level `await`, `eval`, and classes that extend `Function`. A
   `FinalizationRegistry` never calls back.
-- SQL: `RIGHT` and `FULL JOIN`, `WITH RECURSIVE`. Drizzle's `with:` works one relation deep, not for relations of
-  relations.
+- SQL: `RIGHT` and `FULL JOIN`, `WITH RECURSIVE`.
 - Outbound `fetch`: IPv6, Brotli (it arrives compressed), request bodies over 8 MiB, a `User-Agent` of your own.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - RPC with functions, stubs or streams as arguments.
@@ -186,7 +185,7 @@ npm --prefix tests/workerd ci --ignore-scripts && node tests/workerd/run.mjs    
 
 `tests/workerd/` runs the same programs on BLADE and on Cloudflare's workerd. The cases in `passing.txt` must give the
 same answers, and after a fix `run.mjs --update` adds those that now do. `node tests/node/check.mjs` does it for the
-`node:` modules, with Node as the third.
+`node:` modules, with Node as the third, and `tests/sql/run.py PORT SEED SEEDS` compares random queries with SQLite.
 
 `js/` is the part of the runtime that is not Blood: TypeScript that PsychoScript strips the types from when a cell
 starts. `npm ci && npm run check` checks them. `js/conform.ts` lists what does not have Cloudflare's types yet.
