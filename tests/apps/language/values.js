@@ -78,6 +78,78 @@ export const checks = {
   "pattern: class with a dash": () => /^[\w-\.]+$/.test("a-b.c") && !/^[\w-\.]+$/.test("a+b"),
   "pattern: long list": () => { const words = Array.from({ length: 3000 }, (_, i) => "word" + i); const r = new RegExp("^(?:" + words.join("|") + ")$"); return r.test("word2999") && !r.test("word3000"); },
   "pattern: a wrong one throws where it runs": () => named("SyntaxError", () => new RegExp("(")),
+
+  "string concat: shapes and immutability": async () => {
+    let s1 = ""; for (let i = 0; i < 500; i++) s1 += "x";
+    const parts = []; for (let i = 0; i < 200; i++) parts.push("ab" + (i & 7));
+    let s2 = ""; for (const p of parts) s2 += p;
+    const o = { s: "" }; for (let i = 0; i < 500; i++) o.s += "x";
+    let s4 = ""; for (let i = 0; i < 100; i++) s4 += "0123456789";
+    let s5 = ""; for (let i = 0; i < 100; i++) s5 += i + ",";
+    let s6 = ""; for (let i = 0; i < 100; i++) s6 = `${s6}${i},`;
+    let s7 = ""; for (let i = 0; i < 500; i++) s7 += "ż";
+    const nested = { b: { c: "" } }; for (let i = 0; i < 200; i++) nested.b.c += "x";
+    const arr = [""]; for (let i = 0; i < 200; i++) arr[0] += "x";
+    let closed = ""; const push = () => { closed += "x"; }; for (let i = 0; i < 200; i++) push();
+    const self = { s: "", run() { for (let i = 0; i < 200; i++) this.s += "x"; } }; self.run();
+    let s8 = ""; for (let i = 0; i < 200; i++) s8 = s8 + "a" + "b";
+    let s9 = ""; for (let i = 0; i < 200; i++) s9 = s9 + ((i & 1) ? "x" : "ę");
+    let s10 = ""; const f = () => Promise.resolve("z"); for (let i = 0; i < 50; i++) s10 += await f();
+    let s11 = "a".repeat(2000); const s11Before = s11; for (let i = 0; i < 200; i++) s11 += "ż";
+    let s12 = ""; for (let i = 0; i < 100; i++) s12 = "x" + s12;
+    return s1.length === 500 && s2.length === 600 && o.s === s1 && s4.length === 1000 &&
+      s5 === s6 && s7.length === 500 && s7[0] === "ż" && s7[499] === "ż" &&
+      nested.b.c.length === 200 && arr[0].length === 200 && closed.length === 200 && self.s.length === 200 &&
+      s8.length === 400 && s9.length === 200 && s9[0] === "ę" && s9[1] === "x" &&
+      s10.length === 50 && s11Before.length === 2000 && s11Before[1999] === "a" &&
+      s11.length === 2200 && s11[1999] === "a" && s11[2000] === "ż" && s12.length === 100;
+  },
+  "string concat: aliases, keys, maps, exceptions, generators, unicode": () => {
+    let s = "";
+    const aliases = [];
+    const map = new Map();
+    const wm = new WeakMap();
+    const obj = {};
+    const tok = {};
+    for (let i = 0; i < 200; i++) {
+      s += (i % 5 === 0) ? "ż" : "a";
+      if (i === 50 || i === 150) {
+        aliases.push(s);
+        map.set(s, i);
+        obj[s] = i;
+        wm.set(tok, s);
+      }
+      if (s.length !== i + 1) return false;
+      if (s.charCodeAt(i) !== ((i % 5 === 0) ? 0x017c : 0x61)) return false;
+    }
+    let genOut = "";
+    function* g() { let t = ""; for (let i = 0; i < 20; i++) { t += "é"; yield t; } }
+    const seen = [...g()];
+    genOut = seen[19];
+    let caught = "";
+    try {
+      let t = "init";
+      for (let i = 0; i < 10; i++) { t += "x"; if (i === 4) { caught = t; throw new Error("boom"); } }
+    } catch {}
+    let pair = "a".repeat(100) + "\ud800";
+    const loneBefore = pair.isWellFormed();
+    pair += "\udc00";
+    const joinedOk = pair.isWellFormed();
+    const cut = pair.slice(0, 101);
+    let dbl = "ż".repeat(50);
+    const dblBefore = dbl;
+    dbl += dbl;
+    const reOk = /ż+/.test(s) && /aż/.test(s) && !/qqq/.test(s);
+    const jsonOk = JSON.parse(JSON.stringify(aliases[0])) === aliases[0];
+    return aliases[0].length === 51 && aliases[1].length === 151 &&
+      map.get(aliases[0]) === 50 && map.get(aliases[1]) === 150 &&
+      obj[aliases[0]] === 50 && obj[aliases[1]] === 150 &&
+      wm.get(tok) === aliases[1] &&
+      seen[0] === "é" && seen[19].length === 20 && genOut === seen[19] &&
+      caught === "initxxxxx" && !loneBefore && joinedOk && !cut.isWellFormed() &&
+      dblBefore.length === 50 && dbl.length === 100 && dbl.slice(50) === dblBefore &&
+      reOk && jsonOk;
+  },
 };
 
 export const kept = {
@@ -102,4 +174,26 @@ export const kept = {
   "an async function": { make: () => ({ run: async () => 5 }), test: async ({ run }) => run.constructor === (async () => {}).constructor && await run() === 5 },
   "wrapper": { make: () => Object("ab"), test: (value) => value + "c" === "abc" && Object(value) === value },
   "subclass of a typed array": { make: () => Uint8Array.of(1, 2).subarray(1), test: (value) => value[0] === 2 && Object.getPrototypeOf(value.constructor) === TypedArray },
+  "grown strings": {
+    make: () => {
+      let a = "";
+      for (let i = 0; i < 300; i++) a += "x";
+      const aAlias = a;
+      let u = "p".repeat(100);
+      for (let i = 0; i < 300; i++) u += "ż";
+      const uAlias = u;
+      return { a, aAlias, u, uAlias };
+    },
+    test: (v) => {
+      let a2 = v.a;
+      for (let i = 0; i < 300; i++) a2 += "y";
+      let u2 = v.u;
+      for (let i = 0; i < 300; i++) u2 += "ę";
+      return v.aAlias.length === 300 && v.aAlias[299] === "x" &&
+        a2.length === 600 && a2[299] === "x" && a2[300] === "y" && a2[599] === "y" &&
+        v.uAlias.length === 400 && v.uAlias[99] === "p" && v.uAlias[100] === "ż" &&
+        u2.length === 700 && u2[399] === "ż" && u2[400] === "ę" && u2[699] === "ę" &&
+        v.a === v.aAlias && v.u === v.uAlias;
+    },
+  },
 };
