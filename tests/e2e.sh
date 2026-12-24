@@ -51,7 +51,7 @@ server=
 trap 'crash; kill $server 2>/dev/null; rm -rf "$work"' EXIT
 
 echo "# units"
-check "blood test" "$(BLOOD_NO_VERDICT_CACHE=1 blood test --engine native pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/config pkg/cell pkg/front 2>&1 | grep -o 'passed=.*')" "passed=54 failed=0 skipped=0 refused=0"
+check "blood test" "$(BLOOD_NO_VERDICT_CACHE=1 blood test --engine native pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/config pkg/storage pkg/cell pkg/front 2>&1 | grep -o 'passed=.*')" "passed=55 failed=0 skipped=0 refused=0"
 
 echo "# config"
 tests/config.sh "$port" || failed=1
@@ -128,6 +128,7 @@ check "a run that fails is made again" "$(get runs)" '[["* * * * *",0],["* * * *
 echo "# fetch"
 python3 tests/fetch/server.py 8790 &
 server=$!
+for _ in $(seq 100); do curl -s -o /dev/null localhost:8790/length && break; sleep 0.05; done
 fresh tests/fetch --allow-fetch localhost
 check_app fetch ""
 for path in proxy again manual; do

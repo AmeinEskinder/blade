@@ -17,37 +17,49 @@ const _sqlCell = (v: unknown): unknown => v !== null && typeof v === "object" ? 
 interface SqlRow {
   [column: string]: unknown;
 }
+interface CursorState {
+  columns: string[];
+  rows: unknown[][];
+  written: number;
+  changed: boolean;
+  // How many statements ran; the rest is about the last.
+  statements: number;
+  at: number;
+}
+const _cursors = new WeakMap<SqlStorageCursor, CursorState>();
+const _cursorState = (cursor: SqlStorageCursor): CursorState => {
+  const s = _cursors.get(cursor);
+  if (s === undefined) throw new TypeError("Invalid SqlStorageCursor");
+  return s;
+};
 class SqlStorageCursor {
-  declare columnNames: string[];
-  declare rowsRead: number;
-  declare rowsWritten: number;
-  declare _rows: unknown[][];
-  declare _statements: number;
-  declare _at: number;
-  constructor({ c, r, w, n }: SqlCursorData) {
-    this.columnNames = c;
-    this.rowsRead = r.length;
-    this.rowsWritten = w;
-    this._rows = r;
-    // How many statements ran; the rest is about the last.
-    this._statements = n;
-    this._at = 0;
+  constructor({ c, r, w, d, n }: SqlCursorData) {
+    _cursors.set(this, { columns: c, rows: r, written: w, changed: d, statements: n, at: 0 });
   }
+  get columnNames(): string[] { return [..._cursorState(this).columns]; }
+  get rowsRead(): number { return _cursorState(this).rows.length; }
+  get rowsWritten(): number { return _cursorState(this).written; }
   next(): IteratorResult<SqlRow> {
-    if (this._at >= this._rows.length) return { done: true, value: undefined };
-    const row = this._rows[this._at++];
+    const s = _cursorState(this);
+    if (s.at >= s.rows.length) return { done: true, value: undefined };
+    const row = s.rows[s.at++];
     const value: SqlRow = {};
-    for (let i = 0; i < row.length; i++) value[this.columnNames[i]] = _sqlCell(row[i]);
+    for (let i = 0; i < row.length; i++) value[s.columns[i]] = _sqlCell(row[i]);
     return { done: false, value };
   }
   [Symbol.iterator](): SqlStorageCursor { return this; }
   toArray(): SqlRow[] { return [...this]; }
   one(): SqlRow {
     const rows = this.toArray();
-    if (rows.length !== 1) throw new Error("Expected exactly one result from SQL query, but got " + rows.length);
+    if (rows.length !== 1) {
+      throw new Error("Expected exactly one result from SQL query, but got " + (rows.length === 0 ? "no" : "multiple") + " results.");
+    }
     return rows[0];
   }
-  *raw(): Generator<unknown[]> { while (this._at < this._rows.length) yield this._rows[this._at++].map(_sqlCell); }
+  *raw(): Generator<unknown[]> {
+    const s = _cursorState(this);
+    while (s.at < s.rows.length) yield s.rows[s.at++].map(_sqlCell);
+  }
 }
 
 const _key = (k: unknown): string => {
@@ -93,7 +105,7 @@ const _transactionSync = (run: () => unknown): unknown => {
 };
 
 interface DurableObjectStorage {
-  sql: { exec: (query: unknown, ...params: unknown[]) => SqlStorageCursor };
+  sql: { exec: (query: unknown, ...params: unknown[]) => SqlStorageCursor; readonly databaseSize: number };
   kv: typeof _kv;
   get: (key: unknown) => Promise<unknown>;
   put: (key: unknown, value?: unknown) => Promise<void>;
@@ -107,7 +119,10 @@ interface DurableObjectStorage {
   sync: () => Promise<void>;
 }
 const _storage: DurableObjectStorage = {
-  sql: { exec: (query: unknown, ...params: unknown[]): SqlStorageCursor => new SqlStorageCursor(__blade_sql(String(query), params.map(_sqlParam))) },
+  sql: {
+    exec: (query: unknown, ...params: unknown[]): SqlStorageCursor => new SqlStorageCursor(__blade_sql(String(query), params.map(_sqlParam))),
+    get databaseSize(): number { return __blade_sql("", null); },
+  },
   kv: _kv,
   async get(key: unknown): Promise<unknown> {
     if (!Array.isArray(key)) return _kv.get(key);

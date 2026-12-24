@@ -76,6 +76,8 @@ export class Db extends DurableObject {
       where: db.select({ name: users.name }).from(users).where(and(gt(users.age, 20), eq(users.name, "bob"))).orderBy(desc(users.id)).all(),
       join: db.select().from(posts).innerJoin(old, eq(old.id, posts.userId)).all().map((row) => [row.old.name, row.posts.meta]),
       query: await db.query.users.findMany({ columns: { name: true }, orderBy: (user, { desc }) => desc(user.id) }),
+      withOne: await db.query.posts.findMany({ columns: { title: true }, with: { user: { columns: { name: true } } } }),
+      jsonEach: [...this.ctx.storage.sql.exec("SELECT u.name, j.value FROM users u, posts p, json_each(p.meta, '$.a') j WHERE p.user_id = u.id AND u.name GLOB 'a*'")].map((r) => [r.name, r.value]),
       undone,
     };
   }
@@ -101,8 +103,16 @@ const CHECKS = {
   "drizzle: D1": async (env) => {
     for (const table of TABLES) await env.D1.prepare(table).run();
     const db = d1(env.D1, { schema });
-    await db.batch([db.insert(users).values({ name: "eve" }), db.insert(users).values({ name: "bob", age: 3 })]);
-    return [await db.select().from(users).where(eq(users.name, "eve")), await db.query.users.findFirst({ where: gt(users.age, 1), columns: { name: true } })];
+    await db.batch([
+      db.insert(users).values({ name: "eve" }),
+      db.insert(users).values({ name: "bob", age: 3 }),
+      db.insert(posts).values({ id: 1, userId: 1, title: "note", meta: { a: [7] } }),
+    ]);
+    return [
+      await db.select().from(users).where(eq(users.name, "eve")),
+      await db.query.users.findFirst({ where: gt(users.age, 1), columns: { name: true } }),
+      await db.query.posts.findFirst({ columns: { title: true }, with: { user: { columns: { name: true } } } }),
+    ];
   },
 };
 
@@ -123,9 +133,12 @@ const WANT = {
   "zod: union, transform, JSON schema": [{ type: "box", w: 1, h: 2 }, 4, 2],
   "drizzle: Durable Object": {
     made: [1, 2], date: 5000, where: [{ name: "bob" }], join: [["ada", { a: [1] }]],
-    query: [{ name: "bob" }, { name: "ada" }], undone: true,
+    query: [{ name: "bob" }, { name: "ada" }],
+    withOne: [{ title: "hi", user: { name: "ada" } }],
+    jsonEach: [["ada", 1]],
+    undone: true,
   },
-  "drizzle: D1": [[{ id: 1, name: "eve", age: null, at: null }], { name: "bob" }],
+  "drizzle: D1": [[{ id: 1, name: "eve", age: null, at: null }], { name: "bob" }, { title: "note", user: { name: "eve" } }],
 };
 
 export default {

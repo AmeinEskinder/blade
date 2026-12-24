@@ -156,8 +156,8 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
 
 - `node:` modules, `Intl`, WebAssembly, top-level `await`, `eval`, and classes that extend `Function`. A
   `FinalizationRegistry` never calls back.
-- SQL: `json_group_array`, `RIGHT JOIN`, `WITH RECURSIVE`, `GLOB`, and most subqueries that use the row around them. So
-  Drizzle's `with:`, which loads relations, fails; its joins work.
+- SQL: `json_group_array`, `RIGHT JOIN`, `WITH RECURSIVE`, and correlated subqueries outside `SELECT` lists. So
+  Drizzle's `with:` works for `one` relations, not `many`; its joins work.
 - Outbound `fetch`: IPv6, Brotli (it arrives compressed), request bodies over 8 MiB, a `User-Agent` of your own.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - RPC with functions, stubs or streams as arguments.

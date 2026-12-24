@@ -37,12 +37,51 @@ class D1PreparedStatement {
     const [row] = (await this.all()).results;
     if (row === undefined) return null;
     if (column === undefined) return row;
-    if (!Object.hasOwn(row, column as string)) throw new Error("D1_ERROR: No such column: " + (column as string));
+    if (!Object.hasOwn(row, column as string)) {
+      throw new Error("D1_COLUMN_NOTFOUND: Column not found (" + (column as string) + ")", { cause: new Error("Column not found") });
+    }
     return row[column as string];
   }
   async raw({ columnNames = false }: { columnNames?: unknown } = {}): Promise<unknown> {
     const [{ columns, rows }] = await this._query([this]);
     return columnNames ? [columns, ...rows] : rows;
+  }
+}
+
+interface D1SessionState {
+  query: D1Query;
+  bookmark: string | null;
+  step: number;
+}
+const _d1Sessions = new WeakMap<D1DatabaseSession, D1SessionState>();
+class D1DatabaseSession {
+  constructor(baseQuery: D1Query, constraint?: unknown) {
+    const initial = constraint === undefined || constraint === "first-primary" || constraint === "first-unconstrained" ? null : String(constraint);
+    const state: D1SessionState = {
+      bookmark: initial,
+      step: 0,
+      query: async (statements) => {
+        const out = await baseQuery(statements);
+        state.bookmark = String(++state.step).padStart(16, "0");
+        return out;
+      },
+    };
+    _d1Sessions.set(this, state);
+  }
+  prepare(sql: unknown): D1PreparedStatement {
+    const s = _d1Sessions.get(this);
+    if (s === undefined) throw new TypeError("Invalid D1DatabaseSession");
+    return new D1PreparedStatement(s.query, sql, []);
+  }
+  async batch(statements: D1PreparedStatement[]): Promise<D1Result[]> {
+    const s = _d1Sessions.get(this);
+    if (s === undefined) throw new TypeError("Invalid D1DatabaseSession");
+    return (await s.query(statements)).map((answer) => answer._result());
+  }
+  getBookmark(): string | null {
+    const s = _d1Sessions.get(this);
+    if (s === undefined) throw new TypeError("Invalid D1DatabaseSession");
+    return s.bookmark;
   }
 }
 
@@ -67,5 +106,5 @@ _BINDINGS.d1 = ({ database_id }: { database_id: string }): unknown => {
     exec: (sql: unknown): Promise<unknown> => reported(stub.script(String(sql))),
   };
   // There is one copy of the database, so every session sees the latest of it.
-  return { ...database, withSession: (): unknown => ({ prepare: database.prepare, batch: database.batch, getBookmark: () => null }) };
+  return { ...database, withSession: (constraint?: unknown): unknown => new D1DatabaseSession(query, constraint) };
 };

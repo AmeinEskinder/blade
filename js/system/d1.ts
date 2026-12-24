@@ -7,10 +7,13 @@ _SYSTEM.$D1 = class $D1 extends DurableObject {
     return this.ctx.storage.transactionSync(() => statements.map(([text, params]) => {
       const start = performance.now();
       const cursor = sql.exec(text, ...params.map((v) => v !== null && typeof v === "object" ? Uint8Array.fromBase64((v as { b: string }).b) : v));
+      const info = _cursorState(cursor);
       const written = cursor.rowsWritten;
       const rows = [...cursor.raw()];
+      const duration = performance.now() - start;
       const meta = {
-        duration: performance.now() - start, changes: written, changed_db: written > 0, rows_read: rows.length, rows_written: written,
+        duration, timings: { sql_duration_ms: duration }, changes: written, changed_db: info.changed,
+        rows_read: rows.length, rows_written: written, total_attempts: 1,
         last_row_id: sql.exec("SELECT last_insert_rowid() AS id").one().id,
       };
       return { columns: cursor.columnNames, rows, meta };
@@ -20,6 +23,6 @@ _SYSTEM.$D1 = class $D1 extends DurableObject {
   async script(text: unknown): Promise<unknown> {
     const start = performance.now();
     const cursor = this.ctx.storage.transactionSync(() => this.ctx.storage.sql.exec(text)) as SqlStorageCursor;
-    return { count: cursor._statements, duration: performance.now() - start };
+    return { count: _cursorState(cursor).statements, duration: performance.now() - start };
   }
 };

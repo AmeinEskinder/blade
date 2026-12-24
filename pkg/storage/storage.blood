@@ -199,7 +199,7 @@ priv fn split_sql(sql: str) -> Vec<SqlStatement> fails { Error } {
         out.push(SqlStatement { text: sql[from..to].clone(), writes })
         words = []
     }
-    if out.is_empty() { fail Error { message: "There is no SQL statement" } }
+    if out.is_empty() { fail Error { message: "SQL code did not contain a statement." } }
     out
 }
 
@@ -295,8 +295,22 @@ priv fn Store.sql(mut s: Store, sql: str, params: [std.json.Value]) -> std.bytes
     out
 }
 
+priv fn Store.schema_version(mut s: Store) -> i64 needs { std.sys.Fs } {
+    match try s.scalar("PRAGMA schema_version") { .Ok(v) => v.as_i64() ?? 0, .Err(_) => 0 }
+}
+
+priv fn Store.database_size(mut s: Store) -> i64 needs { std.sys.Fs } fails { Error } {
+    try {
+        let pages = s.scalar("PRAGMA page_count")?.as_i64() ?? 0
+        let page_size = s.scalar("PRAGMA page_size")?.as_i64() ?? 0
+        pages * page_size
+    } catch { e => fail store_fail("SQL error", e) }
+}
+
 priv fn Store.run_statement(mut s: Store, statement: SqlStatement, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     if statement.writes { try { s.begin()? } catch { e => fail store_fail("SQL error", e) } }
+    let before_changes = s.db.total_changes()
+    let before_schema = if statement.writes { s.schema_version() } else { 0 }
     let st = try { s.db.prepare(statement.text)? } catch { e => fail store_fail("SQL error", e) }
     let rows = try collect(mut st, mut s.db, params)
     let end: Option<bsqlite.Error> = match bsqlite.Statement.finish(move st, mut s.db) {
@@ -309,8 +323,12 @@ priv fn Store.run_statement(mut s: Store, statement: SqlStatement, params: [std.
     }
     let out = match move rows { .Ok(b) => b, .Err(e) => fail e }
     if end is .Some(e) { fail store_fail("SQL error", e) }
+    let written = if statement.writes { s.db.total_changes() - before_changes } else { 0 }
+    let changed = written > 0 || (statement.writes && s.schema_version() != before_schema)
     out.push_str("],\"w\":")
-    out.push_i64(if statement.writes { s.db.changes() } else { 0 })
+    out.push_i64(written)
+    out.push_str(",\"d\":")
+    out.push_str(if changed { "true" } else { "false" })
     out
 }
 
@@ -431,6 +449,11 @@ pub enum Op { Sql, Kv, Alarm, Savepoint }
 /// Runs one storage call and returns its answer as JSON.
 pub fn Store.call(mut s: Store, op: Op, args: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     if op == .Sql {
+        if args.len() == 2 && args[1].is_null() {
+            let out = std.bytes.Bytes.new()
+            out.push_i64(s.database_size()?)
+            return out
+        }
         if args.len() != 2 || !args[1].is_array() { fail Error { message: "Bad SQL call" } }
         let params: Vec<std.json.Value> = []
         for i in 0..args[1].len() {

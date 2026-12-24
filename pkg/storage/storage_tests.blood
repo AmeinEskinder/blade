@@ -1,0 +1,64 @@
+namespace storage
+
+priv fn run_sql(mut s: Store, query: str) -> std.json.Value needs { std.sys.Fs } {
+    let empty = std.json.Value.parse("[]") ?? .Null
+    let bytes = s.call(.Sql, [.Str { value: query.clone() }, empty]) ?? std.bytes.Bytes.new()
+    std.json.Value.parse_bytes(bytes) ?? .Null
+}
+
+priv fn int_field(v: std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) { .Some(f) => f.as_i64(), .None => .None }
+}
+
+priv fn bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) { .Some(f) => f.as_bool(), .None => .None }
+}
+
+test "correlated SELECT projections, json_each, json_tree and GLOB work and DDL counts zero rows" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let dir = "/tmp/blade-storage-${std.sys.Clock.now()}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let store = match move (try Store.open("${dir}/obj.sqlite", .Some("obj"), false)) {
+            .Ok(s) => s,
+            .Err(_) => {
+                let _ = try std.sys.Fs.remove_tree(dir)
+                assert false
+                return
+            },
+        }
+        let created = run_sql(mut store, "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER, tags TEXT)")
+        assert int_field(created, "w") == .Some(0)
+        assert bool_field(created, "d") == .Some(true)
+        let noop = run_sql(mut store, "CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT)")
+        assert int_field(noop, "w") == .Some(0)
+        assert bool_field(noop, "d") == .Some(false)
+
+        let ins = run_sql(mut store, "INSERT INTO users VALUES (1, 'ada'), (2, 'bob')")
+        assert int_field(ins, "w") == .Some(2)
+        let _ = run_sql(mut store, "INSERT INTO posts VALUES (10, 1, '[\"sql\",\"blood\"]'), (11, 2, '[\"other\"]')")
+
+        // DDL after DML must not report the earlier INSERT's row count.
+        let idx = run_sql(mut store, "CREATE INDEX posts_user ON posts(user_id)")
+        assert int_field(idx, "w") == .Some(0)
+        assert bool_field(idx, "d") == .Some(true)
+
+        let rows = run_sql(
+            mut store,
+            "SELECT p.id, (SELECT json_array(u.name) FROM users u WHERE u.id = p.user_id LIMIT 1) AS owner, j.value AS tag FROM posts p, json_each(p.tags) j WHERE (SELECT u.name FROM users u WHERE u.id = p.user_id) GLOB 'a*' ORDER BY j.key",
+        )
+        let rendered = match rows.get_view("r") { .Some(v) => v.encode(), .None => "" }
+        assert rendered == "[[10,\"[\\\"ada\\\"]\",\"sql\"],[10,\"[\\\"ada\\\"]\",\"blood\"]]"
+
+        let tree = run_sql(mut store, "SELECT count(*) FROM json_tree('{\"a\":[1,2]}')")
+        let tree_rows = match tree.get_view("r") { .Some(v) => v.encode(), .None => "" }
+        assert tree_rows == "[[4]]"
+
+        let size_bytes = store.call(.Sql, [.Str { value: "" }, .Null]) ?? std.bytes.Bytes.new()
+        let size = std.num.parse_u64(std.text.from_utf8_lossy(size_bytes)) ?? 0
+        assert size > 0
+
+        let _ = try store.commit()
+        Store.close(move store)
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
