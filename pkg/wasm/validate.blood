@@ -1,0 +1,1221 @@
+/// Function body decoder, full WebAssembly validator, and bytecode lowerer.
+namespace wasm
+
+/// Immutable module metadata needed while validating function bodies.
+pub struct ModuleCtx {
+    pub types: Vec<FuncType>
+    pub func_types: Vec<u32>
+    pub tables: Vec<TableType>
+    pub memories: Vec<MemType>
+    pub globals: Vec<GlobalType>
+    pub declared_funcs: Vec<bool>
+    pub data_count: Option<u32>
+    pub elem_types: Vec<ValType>
+}
+
+@derive(Copy, Eq)
+priv enum StackVal {
+    Unknown
+    Val(ValType)
+}
+
+@derive(Copy, Eq)
+priv enum BlockKind {
+    Block
+    Loop
+    If
+    Else
+    Func
+}
+
+priv struct CtrlFrame {
+    kind: BlockKind
+    params: Vec<ValType>
+    results: Vec<ValType>
+    height: u64
+    unreachable: bool
+    loop_pc: u32
+    patch_pcs: Vec<u32>
+    br_table_patches: Vec<u32>
+    if_branch_pc: u32
+}
+
+priv const NO_PATCH: u32 = 0xffff_ffff
+
+priv struct FuncBuilder {
+    locals: Vec<ValType>
+    vals: Vec<StackVal>
+    ctrls: Vec<CtrlFrame>
+    max_operands: u64
+    code_start: u32
+}
+
+/// Validates and lowers one defined function body into `code` (starting at offset 0) and `br_targets`.
+/// `base_inst_count` is the number of instructions already emitted for earlier functions,
+/// used to enforce `MAX_CODE_INSTS` across the whole module.
+pub fn validate_and_lower_func(
+    bytes: [u8],
+    body_start: u64,
+    body_end: u64,
+    ctx: ModuleCtx,
+    type_idx: u32,
+    base_inst_count: u64,
+    mut code: Vec<Inst>,
+    mut br_targets: Vec<BrTarget>,
+) -> FuncCode fails { Invalid } {
+    let r = reader_new(body_start, body_end)
+    let ft = ctx.types[type_idx.to_u64()]
+    let params_len = ft.params.len()
+    let results_len = ft.results.len()
+
+    let locals: Vec<ValType> = Vec.with_capacity(params_len)
+    for i in 0..params_len {
+        locals.push(ft.params[i])
+    }
+
+    let num_decl = read_leb_u32(bytes, mut r)?.to_u64()
+    for _i in 0..num_decl {
+        let count = read_leb_u32(bytes, mut r)?.to_u64()
+        if locals.len() + count > MAX_LOCALS {
+            fail Invalid { why: "too many locals" }
+        }
+        let vt = decode_valtype(read_u8(bytes, mut r)?)?
+        for _j in 0..count {
+            locals.push(vt)
+        }
+    }
+
+    let non_param_locals = locals.len() - params_len
+    let code_start: u32 = 0
+    let _ = base_inst_count
+
+    let func_params: Vec<ValType> = []
+    let func_results: Vec<ValType> = Vec.with_capacity(results_len)
+    for i in 0..results_len {
+        func_results.push(ft.results[i])
+    }
+
+    let fb = FuncBuilder {
+        locals,
+        vals: [],
+        ctrls: [CtrlFrame {
+            kind: .Func,
+            params: func_params,
+            results: func_results,
+            height: 0,
+            unreachable: false,
+            loop_pc: code_start,
+            patch_pcs: [],
+            br_table_patches: [],
+            if_branch_pc: NO_PATCH,
+        }],
+        max_operands: 0,
+        code_start,
+    }
+
+    while !reader_eof(r) {
+        let op = read_u8(bytes, mut r)?
+        if fb.ctrls.is_empty() {
+            fail Invalid { why: "unexpected end" }
+        }
+        match op {
+            // --- Control flow ---
+            0x00 => {
+                // unreachable
+                emit_if_live(mut fb, mut code, Inst { op: OP_UNREACHABLE, aux: 0, imm: 0 })?
+                mark_unreachable(mut fb)
+            },
+            0x01 => {
+                // nop
+            },
+            0x02 => {
+                // block
+                let (bp, br) = decode_blocktype(bytes, mut r, ctx.types)?
+                pop_expected_types(mut fb, bp)?
+                let height = fb.vals.len()
+                push_types(mut fb, bp)
+                push_ctrl(mut fb, BlockKind.Block, move bp, move br, height, code.len().to_u32(), NO_PATCH)?
+            },
+            0x03 => {
+                // loop
+                let (bp, br) = decode_blocktype(bytes, mut r, ctx.types)?
+                pop_expected_types(mut fb, bp)?
+                let height = fb.vals.len()
+                push_types(mut fb, bp)
+                push_ctrl(mut fb, BlockKind.Loop, move bp, move br, height, code.len().to_u32(), NO_PATCH)?
+            },
+            0x04 => {
+                // if
+                let (bp, br) = decode_blocktype(bytes, mut r, ctx.types)?
+                pop_expect(mut fb, .I32)?
+                pop_expected_types(mut fb, bp)?
+                let height = fb.vals.len()
+                let if_pc: u32 = if !top_unreachable(fb) {
+                    emit_inst(mut code, Inst { op: OP_I32_EQZ, aux: 0, imm: 0 })?
+                    let pc = code.len().to_u32()
+                    emit_inst(mut code, Inst { op: OP_BR_IF_KEEP0, aux: 0, imm: 0 })?
+                    pc
+                } else {
+                    NO_PATCH
+                }
+                push_types(mut fb, bp)
+                push_ctrl(mut fb, BlockKind.If, move bp, move br, height, code.len().to_u32(), if_pc)?
+            },
+            0x05 => {
+                // else
+                if fb.ctrls.len() < 2 {
+                    fail Invalid { why: "unexpected else" }
+                }
+                let top_idx = fb.ctrls.len() - 1
+                if !(fb.ctrls[top_idx].kind is .If) {
+                    fail Invalid { why: "unexpected else" }
+                }
+                let res_copy = clone_valtypes(fb.ctrls[top_idx].results)
+                let f_height = fb.ctrls[top_idx].height
+                pop_expected_types_exact(mut fb, res_copy, f_height)?
+                let frame = pop_ctrl(mut fb)?
+                let jump_pc: u32 = if !frame.unreachable {
+                    let pc = code.len().to_u32()
+                    emit_inst(mut code, Inst { op: OP_BR_KEEP0, aux: 0, imm: 0 })?
+                    pc
+                } else {
+                    NO_PATCH
+                }
+                let else_pc = code.len().to_u32()
+                if frame.if_branch_pc != NO_PATCH {
+                    code[frame.if_branch_pc.to_u64()].imm = else_pc.to_u64()
+                }
+                let patch_pcs = frame.patch_pcs
+                if jump_pc != NO_PATCH {
+                    patch_pcs.push(jump_pc)
+                }
+                // Restore block params for the else body.
+                fb.vals.truncate(frame.height)
+                push_types(mut fb, frame.params)
+                fb.ctrls.push(CtrlFrame {
+                    kind: .Else,
+                    params: frame.params,
+                    results: frame.results,
+                    height: frame.height,
+                    unreachable: false,
+                    loop_pc: else_pc,
+                    patch_pcs,
+                    br_table_patches: frame.br_table_patches,
+                    if_branch_pc: NO_PATCH,
+                })
+            },
+            0x0b => {
+                // end
+                if fb.ctrls.is_empty() {
+                    fail Invalid { why: "unexpected end" }
+                }
+                let top_idx = fb.ctrls.len() - 1
+                if fb.ctrls[top_idx].kind is .If {
+                    // An `if` without `else` requires params == results.
+                    if !types_eq(fb.ctrls[top_idx].params, fb.ctrls[top_idx].results) {
+                        fail Invalid { why: "type mismatch" }
+                    }
+                }
+                let res_copy = clone_valtypes(fb.ctrls[top_idx].results)
+                let f_height = fb.ctrls[top_idx].height
+                pop_expected_types_exact(mut fb, res_copy, f_height)?
+                let frame = pop_ctrl(mut fb)?
+                fb.vals.truncate(frame.height)
+                let is_func = frame.kind is .Func
+                let end_pc = code.len().to_u32()
+                if frame.if_branch_pc != NO_PATCH {
+                    code[frame.if_branch_pc.to_u64()].imm = end_pc.to_u64()
+                }
+                if !(frame.kind is .Loop) {
+                    for i in 0..frame.patch_pcs.len() {
+                        let pc = frame.patch_pcs[i].to_u64()
+                        if code[pc].op == OP_BR_GENERAL || code[pc].op == OP_BR_IF_GENERAL {
+                            let bt_idx = code[pc].imm
+                            br_targets[bt_idx].pc = end_pc
+                        } else {
+                            code[pc].imm = end_pc.to_u64()
+                        }
+                    }
+                    for i in 0..frame.br_table_patches.len() {
+                        let bt_idx = frame.br_table_patches[i].to_u64()
+                        br_targets[bt_idx].pc = end_pc
+                    }
+                }
+                if is_func {
+                    if !frame.unreachable || frame.patch_pcs.len() > 0 || frame.br_table_patches.len() > 0 {
+                        emit_inst(mut code, Inst { op: OP_RETURN, aux: 0, imm: 0 })?
+                    }
+                } else {
+                    push_types(mut fb, frame.results)
+                }
+            },
+            0x0c => {
+                // br
+                let depth = read_leb_u32(bytes, mut r)?.to_u64()
+                let t_idx = target_ctrl_idx(fb, depth)?
+                let is_loop = fb.ctrls[t_idx].kind is .Loop
+                let label_types = if is_loop { fb.ctrls[t_idx].params } else { fb.ctrls[t_idx].results }
+                let keep = label_types.len()
+                let t_height = fb.ctrls[t_idx].height
+                let live = !top_unreachable(fb)
+                pop_expected_types(mut fb, label_types)?
+                if live {
+                    let drop = fb.vals.len() - t_height
+                    let pc = emit_branch(mut code, mut br_targets, keep, drop, false, is_loop, fb.ctrls[t_idx].loop_pc)?
+                    if !is_loop {
+                        fb.ctrls[t_idx].patch_pcs.push(pc)
+                    }
+                }
+                mark_unreachable(mut fb)
+            },
+            0x0d => {
+                // br_if
+                let depth = read_leb_u32(bytes, mut r)?.to_u64()
+                let t_idx = target_ctrl_idx(fb, depth)?
+                let is_loop = fb.ctrls[t_idx].kind is .Loop
+                let label_types = if is_loop { fb.ctrls[t_idx].params } else { fb.ctrls[t_idx].results }
+                let keep = label_types.len()
+                let t_height = fb.ctrls[t_idx].height
+                pop_expect(mut fb, .I32)?
+                let live = !top_unreachable(fb)
+                let lt_copy = clone_valtypes(label_types)
+                pop_expected_types(mut fb, label_types)?
+                if live {
+                    let drop = fb.vals.len() - t_height
+                    let pc = emit_branch(mut code, mut br_targets, keep, drop, true, is_loop, fb.ctrls[t_idx].loop_pc)?
+                    if !is_loop {
+                        fb.ctrls[t_idx].patch_pcs.push(pc)
+                    }
+                }
+                push_types(mut fb, lt_copy)
+            },
+            0x0e => {
+                // br_table
+                let count = read_leb_u32(bytes, mut r)?.to_u64()
+                if count > MAX_BR_TABLE_TARGETS {
+                    fail Invalid { why: "br_table exceeds maximum target limit" }
+                }
+                let targets: Vec<u64> = Vec.with_capacity(count + 1)
+                for _i in 0..count {
+                    targets.push(read_leb_u32(bytes, mut r)?.to_u64())
+                }
+                let def = read_leb_u32(bytes, mut r)?.to_u64()
+                targets.push(def)
+
+                pop_expect(mut fb, .I32)?
+                let live = !top_unreachable(fb)
+                let def_idx = target_ctrl_idx(fb, def)?
+                let def_is_loop = fb.ctrls[def_idx].kind is .Loop
+                let arity = if def_is_loop { fb.ctrls[def_idx].params.len() } else { fb.ctrls[def_idx].results.len() }
+
+                // Per spec, validate every target label against top-of-stack with matching arity.
+                for i in 0..count {
+                    let ti = target_ctrl_idx(fb, targets[i])?
+                    let is_loop = fb.ctrls[ti].kind is .Loop
+                    let lt = if is_loop { fb.ctrls[ti].params } else { fb.ctrls[ti].results }
+                    if lt.len() != arity {
+                        fail Invalid { why: "type mismatch" }
+                    }
+                    let saved = pop_expected_types_save(mut fb, lt)?
+                    push_stack_vals(mut fb, saved)
+                }
+                let def_lt = if def_is_loop { fb.ctrls[def_idx].params } else { fb.ctrls[def_idx].results }
+                pop_expected_types(mut fb, def_lt)?
+
+                if live {
+                    let base_h = fb.vals.len()
+                    let table_start = br_targets.len()
+                    for i in 0..(count + 1) {
+                        let ti = target_ctrl_idx(fb, targets[i])?
+                        let is_loop = fb.ctrls[ti].kind is .Loop
+                        let drop = base_h - fb.ctrls[ti].height
+                        let pc_target: u32 = if is_loop { fb.ctrls[ti].loop_pc } else { 0 }
+                        br_targets.push(BrTarget {
+                            pc: pc_target,
+                            keep: arity.to_u32(),
+                            drop: drop.to_u32(),
+                        })
+                        if !is_loop {
+    // Keep the validated `br_table` target indices inside this function's `br_targets` entries.
+                            patch_br_table_target(mut fb, ti, (table_start + i).to_u32())
+                        }
+                    }
+                    emit_inst(mut code, Inst { op: OP_BR_TABLE, aux: count.to_u32(), imm: table_start })?
+                }
+                mark_unreachable(mut fb)
+            },
+            0x0f => {
+                // return
+                let fr = fb.ctrls[0].results
+                pop_expected_types(mut fb, fr)?
+                emit_if_live(mut fb, mut code, Inst { op: OP_RETURN, aux: 0, imm: 0 })?
+                mark_unreachable(mut fb)
+            },
+            0x10 => {
+                // call
+                let fi = read_leb_u32(bytes, mut r)?
+                if fi.to_u64() >= ctx.func_types.len() {
+                    fail Invalid { why: "unknown function" }
+                }
+                let cft = ctx.types[ctx.func_types[fi.to_u64()].to_u64()]
+                pop_expected_types(mut fb, cft.params)?
+                push_types(mut fb, cft.results)
+                emit_if_live(mut fb, mut code, Inst { op: OP_CALL, aux: 0, imm: fi.to_u64() })?
+            },
+            0x11 => {
+                // call_indirect
+                let ti = read_leb_u32(bytes, mut r)?
+                let table_idx = read_leb_u32(bytes, mut r)?
+                if table_idx.to_u64() >= ctx.tables.len() {
+                    fail Invalid { why: "unknown table" }
+                }
+                if !(ctx.tables[table_idx.to_u64()].elem is .FuncRef) {
+                    fail Invalid { why: "type mismatch" }
+                }
+                if ti.to_u64() >= ctx.types.len() {
+                    fail Invalid { why: "unknown type" }
+                }
+                pop_expect(mut fb, .I32)?
+                let cft = ctx.types[ti.to_u64()]
+                pop_expected_types(mut fb, cft.params)?
+                push_types(mut fb, cft.results)
+                emit_if_live(mut fb, mut code, Inst { op: OP_CALL_INDIRECT, aux: table_idx, imm: ti.to_u64() })?
+            },
+            0x12 => {
+                // return_call (tail calls proposal)
+                let fi = read_leb_u32(bytes, mut r)?
+                if fi.to_u64() >= ctx.func_types.len() {
+                    fail Invalid { why: "unknown function" }
+                }
+                let cft = ctx.types[ctx.func_types[fi.to_u64()].to_u64()]
+                if !types_eq(cft.results, fb.ctrls[0].results) {
+                    fail Invalid { why: "type mismatch" }
+                }
+                pop_expected_types(mut fb, cft.params)?
+                emit_if_live(mut fb, mut code, Inst { op: OP_RETURN_CALL, aux: 0, imm: fi.to_u64() })?
+                mark_unreachable(mut fb)
+            },
+            0x13 => {
+                // return_call_indirect (tail calls proposal)
+                let ti = read_leb_u32(bytes, mut r)?
+                let table_idx = read_leb_u32(bytes, mut r)?
+                if table_idx.to_u64() >= ctx.tables.len() {
+                    fail Invalid { why: "unknown table" }
+                }
+                if !(ctx.tables[table_idx.to_u64()].elem is .FuncRef) {
+                    fail Invalid { why: "type mismatch" }
+                }
+                if ti.to_u64() >= ctx.types.len() {
+                    fail Invalid { why: "unknown type" }
+                }
+                let cft = ctx.types[ti.to_u64()]
+                if !types_eq(cft.results, fb.ctrls[0].results) {
+                    fail Invalid { why: "type mismatch" }
+                }
+                pop_expect(mut fb, .I32)?
+                pop_expected_types(mut fb, cft.params)?
+                emit_if_live(mut fb, mut code, Inst { op: OP_RETURN_CALL_INDIRECT, aux: table_idx, imm: ti.to_u64() })?
+                mark_unreachable(mut fb)
+            },
+
+            // Unsupported control-flow proposals
+            0x06 => fail Invalid { why: "exceptions proposal is not supported" },
+            0x07 => fail Invalid { why: "exceptions proposal is not supported" },
+            0x08 => fail Invalid { why: "exceptions proposal is not supported" },
+            0x09 => fail Invalid { why: "exceptions proposal is not supported" },
+            0x0a => fail Invalid { why: "exceptions proposal is not supported" },
+            0x14 => fail Invalid { why: "GC proposal is not supported" },
+            0x15 => fail Invalid { why: "GC proposal is not supported" },
+            0x18 => fail Invalid { why: "exceptions proposal is not supported" },
+            0x19 => fail Invalid { why: "exceptions proposal is not supported" },
+            0x1f => fail Invalid { why: "exceptions proposal is not supported" },
+
+            // --- Parametric ---
+            0x1a => {
+                // drop
+                let _v = pop_any(mut fb)?
+                emit_if_live(mut fb, mut code, Inst { op: OP_DROP, aux: 0, imm: 0 })?
+            },
+            0x1b => {
+                // select (untyped: numeric only)
+                pop_expect(mut fb, .I32)?
+                let t1 = pop_any(mut fb)?
+                let t2 = pop_any(mut fb)?
+                if t1 is .Val(v1) {
+                    if v1.is_ref() { fail Invalid { why: "type mismatch" } }
+                }
+                if t2 is .Val(v2) {
+                    if v2.is_ref() { fail Invalid { why: "type mismatch" } }
+                }
+                let out: StackVal = match t1 {
+                    .Unknown => t2,
+                    .Val(v1) => match t2 {
+                        .Unknown => t1,
+                        .Val(v2) => {
+                            if v1 != v2 { fail Invalid { why: "type mismatch" } }
+                            t1
+                        },
+                    },
+                }
+                push_sv(mut fb, out)
+                emit_if_live(mut fb, mut code, Inst { op: OP_SELECT, aux: 0, imm: 0 })?
+            },
+            0x1c => {
+                // select t (typed)
+                let count = read_leb_u32(bytes, mut r)?.to_u64()
+                if count != 1 {
+                    fail Invalid { why: "invalid result arity" }
+                }
+                let vt = decode_valtype(read_u8(bytes, mut r)?)?
+                pop_expect(mut fb, .I32)?
+                pop_expect(mut fb, vt)?
+                pop_expect(mut fb, vt)?
+                push_sv(mut fb, .Val(vt))
+                emit_if_live(mut fb, mut code, Inst { op: OP_SELECT, aux: 0, imm: 0 })?
+            },
+
+            // --- Variable instructions ---
+            0x20 => {
+                // local.get
+                let li = read_leb_u32(bytes, mut r)?
+                if li.to_u64() >= fb.locals.len() { fail Invalid { why: "unknown local" } }
+                push_sv(mut fb, .Val(fb.locals[li.to_u64()]))
+                emit_if_live(mut fb, mut code, Inst { op: OP_LOCAL_GET, aux: li, imm: 0 })?
+            },
+            0x21 => {
+                // local.set
+                let li = read_leb_u32(bytes, mut r)?
+                if li.to_u64() >= fb.locals.len() { fail Invalid { why: "unknown local" } }
+                pop_expect(mut fb, fb.locals[li.to_u64()])?
+                emit_if_live(mut fb, mut code, Inst { op: OP_LOCAL_SET, aux: li, imm: 0 })?
+            },
+            0x22 => {
+                // local.tee
+                let li = read_leb_u32(bytes, mut r)?
+                if li.to_u64() >= fb.locals.len() { fail Invalid { why: "unknown local" } }
+                let lt = fb.locals[li.to_u64()]
+                pop_expect(mut fb, lt)?
+                push_sv(mut fb, .Val(lt))
+                emit_if_live(mut fb, mut code, Inst { op: OP_LOCAL_TEE, aux: li, imm: 0 })?
+            },
+            0x23 => {
+                // global.get
+                let gi = read_leb_u32(bytes, mut r)?
+                if gi.to_u64() >= ctx.globals.len() { fail Invalid { why: "unknown global" } }
+                push_sv(mut fb, .Val(ctx.globals[gi.to_u64()].val))
+                emit_if_live(mut fb, mut code, Inst { op: OP_GLOBAL_GET, aux: gi, imm: 0 })?
+            },
+            0x24 => {
+                // global.set
+                let gi = read_leb_u32(bytes, mut r)?
+                if gi.to_u64() >= ctx.globals.len() { fail Invalid { why: "unknown global" } }
+                let gt = ctx.globals[gi.to_u64()]
+                if !gt.mutable { fail Invalid { why: "global is immutable" } }
+                pop_expect(mut fb, gt.val)?
+                emit_if_live(mut fb, mut code, Inst { op: OP_GLOBAL_SET, aux: gi, imm: 0 })?
+            },
+
+            // --- Table instructions ---
+            0x25 => {
+                // table.get
+                let ti = read_leb_u32(bytes, mut r)?
+                if ti.to_u64() >= ctx.tables.len() { fail Invalid { why: "unknown table" } }
+                pop_expect(mut fb, .I32)?
+                push_sv(mut fb, .Val(ctx.tables[ti.to_u64()].elem))
+                emit_if_live(mut fb, mut code, Inst { op: OP_TABLE_GET, aux: ti, imm: 0 })?
+            },
+            0x26 => {
+                // table.set
+                let ti = read_leb_u32(bytes, mut r)?
+                if ti.to_u64() >= ctx.tables.len() { fail Invalid { why: "unknown table" } }
+                pop_expect(mut fb, ctx.tables[ti.to_u64()].elem)?
+                pop_expect(mut fb, .I32)?
+                emit_if_live(mut fb, mut code, Inst { op: OP_TABLE_SET, aux: ti, imm: 0 })?
+            },
+
+            // --- Memory loads ---
+            0x28 => check_load(bytes, mut r, ctx, mut fb, mut code, 2, .I32, OP_I32_LOAD)?,
+            0x29 => check_load(bytes, mut r, ctx, mut fb, mut code, 3, .I64, OP_I64_LOAD)?,
+            0x2a => check_load(bytes, mut r, ctx, mut fb, mut code, 2, .F32, OP_F32_LOAD)?,
+            0x2b => check_load(bytes, mut r, ctx, mut fb, mut code, 3, .F64, OP_F64_LOAD)?,
+            0x2c => check_load(bytes, mut r, ctx, mut fb, mut code, 0, .I32, OP_I32_LOAD8_S)?,
+            0x2d => check_load(bytes, mut r, ctx, mut fb, mut code, 0, .I32, OP_I32_LOAD8_U)?,
+            0x2e => check_load(bytes, mut r, ctx, mut fb, mut code, 1, .I32, OP_I32_LOAD16_S)?,
+            0x2f => check_load(bytes, mut r, ctx, mut fb, mut code, 1, .I32, OP_I32_LOAD16_U)?,
+            0x30 => check_load(bytes, mut r, ctx, mut fb, mut code, 0, .I64, OP_I64_LOAD8_S)?,
+            0x31 => check_load(bytes, mut r, ctx, mut fb, mut code, 0, .I64, OP_I64_LOAD8_U)?,
+            0x32 => check_load(bytes, mut r, ctx, mut fb, mut code, 1, .I64, OP_I64_LOAD16_S)?,
+            0x33 => check_load(bytes, mut r, ctx, mut fb, mut code, 1, .I64, OP_I64_LOAD16_U)?,
+            0x34 => check_load(bytes, mut r, ctx, mut fb, mut code, 2, .I64, OP_I64_LOAD32_S)?,
+            0x35 => check_load(bytes, mut r, ctx, mut fb, mut code, 2, .I64, OP_I64_LOAD32_U)?,
+
+            // --- Memory stores ---
+            0x36 => check_store(bytes, mut r, ctx, mut fb, mut code, 2, .I32, OP_I32_STORE)?,
+            0x37 => check_store(bytes, mut r, ctx, mut fb, mut code, 3, .I64, OP_I64_STORE)?,
+            0x38 => check_store(bytes, mut r, ctx, mut fb, mut code, 2, .F32, OP_F32_STORE)?,
+            0x39 => check_store(bytes, mut r, ctx, mut fb, mut code, 3, .F64, OP_F64_STORE)?,
+            0x3a => check_store(bytes, mut r, ctx, mut fb, mut code, 0, .I32, OP_I32_STORE8)?,
+            0x3b => check_store(bytes, mut r, ctx, mut fb, mut code, 1, .I32, OP_I32_STORE16)?,
+            0x3c => check_store(bytes, mut r, ctx, mut fb, mut code, 0, .I64, OP_I64_STORE8)?,
+            0x3d => check_store(bytes, mut r, ctx, mut fb, mut code, 1, .I64, OP_I64_STORE16)?,
+            0x3e => check_store(bytes, mut r, ctx, mut fb, mut code, 2, .I64, OP_I64_STORE32)?,
+
+            0x3f => {
+                // memory.size takes a literal 0x00 byte in WebAssembly 2.0 (no multi-memory).
+                let mem_idx = read_u8(bytes, mut r)?
+                if mem_idx != 0 { fail Invalid { why: "zero byte expected" } }
+                if ctx.memories.is_empty() { fail Invalid { why: "unknown memory" } }
+                push_sv(mut fb, .Val(.I32))
+                emit_if_live(mut fb, mut code, Inst { op: OP_MEMORY_SIZE, aux: 0, imm: 0 })?
+            },
+            0x40 => {
+                // memory.grow takes a literal 0x00 byte in WebAssembly 2.0 (no multi-memory).
+                let mem_idx = read_u8(bytes, mut r)?
+                if mem_idx != 0 { fail Invalid { why: "zero byte expected" } }
+                if ctx.memories.is_empty() { fail Invalid { why: "unknown memory" } }
+                pop_expect(mut fb, .I32)?
+                push_sv(mut fb, .Val(.I32))
+                emit_if_live(mut fb, mut code, Inst { op: OP_MEMORY_GROW, aux: 0, imm: 0 })?
+            },
+
+            // --- Constants ---
+            0x41 => {
+                let v = read_leb_i32(bytes, mut r)?
+                push_sv(mut fb, .Val(.I32))
+                emit_if_live(mut fb, mut code, Inst { op: OP_I32_CONST, aux: 0, imm: v.to_u32().to_u64() })?
+            },
+            0x42 => {
+                let v = read_leb_i64(bytes, mut r)?
+                push_sv(mut fb, .Val(.I64))
+                emit_if_live(mut fb, mut code, Inst { op: OP_I64_CONST, aux: 0, imm: v.to_u64() })?
+            },
+            0x43 => {
+                let v = read_u32_le(bytes, mut r)?
+                push_sv(mut fb, .Val(.F32))
+                emit_if_live(mut fb, mut code, Inst { op: OP_F32_CONST, aux: 0, imm: v.to_u64() })?
+            },
+            0x44 => {
+                let v = read_u64_le(bytes, mut r)?
+                push_sv(mut fb, .Val(.F64))
+                emit_if_live(mut fb, mut code, Inst { op: OP_F64_CONST, aux: 0, imm: v })?
+            },
+
+            // --- i32 comparisons ---
+            0x45 => check_unop(mut fb, mut code, .I32, .I32, OP_I32_EQZ)?,
+            0x46 => check_binop(mut fb, mut code, .I32, .I32, OP_I32_EQ)?,
+            0x47 => check_binop(mut fb, mut code, .I32, .I32, OP_I32_NE)?,
+            0x48 => check_binop(mut fb, mut code, .I32, .I32, OP_I32_LT_S)?,
+            0x49 => check_binop(mut fb, mut code, .I32, .I32, OP_I32_LT_U)?,
+            0x4a => check_binop(mut fb, mut code, .I32, .I32, OP_I32_GT_S)?,
+            0x4b => check_binop(mut fb, mut code, .I32, .I32, OP_I32_GT_U)?,
+            0x4c => check_binop(mut fb, mut code, .I32, .I32, OP_I32_LE_S)?,
+            0x4d => check_binop(mut fb, mut code, .I32, .I32, OP_I32_LE_U)?,
+            0x4e => check_binop(mut fb, mut code, .I32, .I32, OP_I32_GE_S)?,
+            0x4f => check_binop(mut fb, mut code, .I32, .I32, OP_I32_GE_U)?,
+
+            // --- i64 comparisons ---
+            0x50 => check_unop(mut fb, mut code, .I64, .I32, OP_I64_EQZ)?,
+            0x51 => check_binop(mut fb, mut code, .I64, .I32, OP_I64_EQ)?,
+            0x52 => check_binop(mut fb, mut code, .I64, .I32, OP_I64_NE)?,
+            0x53 => check_binop(mut fb, mut code, .I64, .I32, OP_I64_LT_S)?,
+            0x54 => check_binop(mut fb, mut code, .I64, .I32, OP_I64_LT_U)?,
+            0x55 => check_binop(mut fb, mut code, .I64, .I32, OP_I64_GT_S)?,
+            0x56 => check_binop(mut fb, mut code, .I64, .I32, OP_I64_GT_U)?,
+            0x57 => check_binop(mut fb, mut code, .I64, .I32, OP_I64_LE_S)?,
+            0x58 => check_binop(mut fb, mut code, .I64, .I32, OP_I64_LE_U)?,
+            0x59 => check_binop(mut fb, mut code, .I64, .I32, OP_I64_GE_S)?,
+            0x5a => check_binop(mut fb, mut code, .I64, .I32, OP_I64_GE_U)?,
+
+            // --- f32 comparisons ---
+            0x5b => check_binop(mut fb, mut code, .F32, .I32, OP_F32_EQ)?,
+            0x5c => check_binop(mut fb, mut code, .F32, .I32, OP_F32_NE)?,
+            0x5d => check_binop(mut fb, mut code, .F32, .I32, OP_F32_LT)?,
+            0x5e => check_binop(mut fb, mut code, .F32, .I32, OP_F32_GT)?,
+            0x5f => check_binop(mut fb, mut code, .F32, .I32, OP_F32_LE)?,
+            0x60 => check_binop(mut fb, mut code, .F32, .I32, OP_F32_GE)?,
+
+            // --- f64 comparisons ---
+            0x61 => check_binop(mut fb, mut code, .F64, .I32, OP_F64_EQ)?,
+            0x62 => check_binop(mut fb, mut code, .F64, .I32, OP_F64_NE)?,
+            0x63 => check_binop(mut fb, mut code, .F64, .I32, OP_F64_LT)?,
+            0x64 => check_binop(mut fb, mut code, .F64, .I32, OP_F64_GT)?,
+            0x65 => check_binop(mut fb, mut code, .F64, .I32, OP_F64_LE)?,
+            0x66 => check_binop(mut fb, mut code, .F64, .I32, OP_F64_GE)?,
+
+            // --- i32 numeric ---
+            0x67 => check_unop(mut fb, mut code, .I32, .I32, OP_I32_CLZ)?,
+            0x68 => check_unop(mut fb, mut code, .I32, .I32, OP_I32_CTZ)?,
+            0x69 => check_unop(mut fb, mut code, .I32, .I32, OP_I32_POPCNT)?,
+            0x6a => check_binop(mut fb, mut code, .I32, .I32, OP_I32_ADD)?,
+            0x6b => check_binop(mut fb, mut code, .I32, .I32, OP_I32_SUB)?,
+            0x6c => check_binop(mut fb, mut code, .I32, .I32, OP_I32_MUL)?,
+            0x6d => check_binop(mut fb, mut code, .I32, .I32, OP_I32_DIV_S)?,
+            0x6e => check_binop(mut fb, mut code, .I32, .I32, OP_I32_DIV_U)?,
+            0x6f => check_binop(mut fb, mut code, .I32, .I32, OP_I32_REM_S)?,
+            0x70 => check_binop(mut fb, mut code, .I32, .I32, OP_I32_REM_U)?,
+            0x71 => check_binop(mut fb, mut code, .I32, .I32, OP_I32_AND)?,
+            0x72 => check_binop(mut fb, mut code, .I32, .I32, OP_I32_OR)?,
+            0x73 => check_binop(mut fb, mut code, .I32, .I32, OP_I32_XOR)?,
+            0x74 => check_binop(mut fb, mut code, .I32, .I32, OP_I32_SHL)?,
+            0x75 => check_binop(mut fb, mut code, .I32, .I32, OP_I32_SHR_S)?,
+            0x76 => check_binop(mut fb, mut code, .I32, .I32, OP_I32_SHR_U)?,
+            0x77 => check_binop(mut fb, mut code, .I32, .I32, OP_I32_ROTL)?,
+            0x78 => check_binop(mut fb, mut code, .I32, .I32, OP_I32_ROTR)?,
+
+            // --- i64 numeric ---
+            0x79 => check_unop(mut fb, mut code, .I64, .I64, OP_I64_CLZ)?,
+            0x7a => check_unop(mut fb, mut code, .I64, .I64, OP_I64_CTZ)?,
+            0x7b => check_unop(mut fb, mut code, .I64, .I64, OP_I64_POPCNT)?,
+            0x7c => check_binop(mut fb, mut code, .I64, .I64, OP_I64_ADD)?,
+            0x7d => check_binop(mut fb, mut code, .I64, .I64, OP_I64_SUB)?,
+            0x7e => check_binop(mut fb, mut code, .I64, .I64, OP_I64_MUL)?,
+            0x7f => check_binop(mut fb, mut code, .I64, .I64, OP_I64_DIV_S)?,
+            0x80 => check_binop(mut fb, mut code, .I64, .I64, OP_I64_DIV_U)?,
+            0x81 => check_binop(mut fb, mut code, .I64, .I64, OP_I64_REM_S)?,
+            0x82 => check_binop(mut fb, mut code, .I64, .I64, OP_I64_REM_U)?,
+            0x83 => check_binop(mut fb, mut code, .I64, .I64, OP_I64_AND)?,
+            0x84 => check_binop(mut fb, mut code, .I64, .I64, OP_I64_OR)?,
+            0x85 => check_binop(mut fb, mut code, .I64, .I64, OP_I64_XOR)?,
+            0x86 => check_binop(mut fb, mut code, .I64, .I64, OP_I64_SHL)?,
+            0x87 => check_binop(mut fb, mut code, .I64, .I64, OP_I64_SHR_S)?,
+            0x88 => check_binop(mut fb, mut code, .I64, .I64, OP_I64_SHR_U)?,
+            0x89 => check_binop(mut fb, mut code, .I64, .I64, OP_I64_ROTL)?,
+            0x8a => check_binop(mut fb, mut code, .I64, .I64, OP_I64_ROTR)?,
+
+            // --- f32 numeric ---
+            0x8b => check_unop(mut fb, mut code, .F32, .F32, OP_F32_ABS)?,
+            0x8c => check_unop(mut fb, mut code, .F32, .F32, OP_F32_NEG)?,
+            0x8d => check_unop(mut fb, mut code, .F32, .F32, OP_F32_CEIL)?,
+            0x8e => check_unop(mut fb, mut code, .F32, .F32, OP_F32_FLOOR)?,
+            0x8f => check_unop(mut fb, mut code, .F32, .F32, OP_F32_TRUNC)?,
+            0x90 => check_unop(mut fb, mut code, .F32, .F32, OP_F32_NEAREST)?,
+            0x91 => check_unop(mut fb, mut code, .F32, .F32, OP_F32_SQRT)?,
+            0x92 => check_binop(mut fb, mut code, .F32, .F32, OP_F32_ADD)?,
+            0x93 => check_binop(mut fb, mut code, .F32, .F32, OP_F32_SUB)?,
+            0x94 => check_binop(mut fb, mut code, .F32, .F32, OP_F32_MUL)?,
+            0x95 => check_binop(mut fb, mut code, .F32, .F32, OP_F32_DIV)?,
+            0x96 => check_binop(mut fb, mut code, .F32, .F32, OP_F32_MIN)?,
+            0x97 => check_binop(mut fb, mut code, .F32, .F32, OP_F32_MAX)?,
+            0x98 => check_binop(mut fb, mut code, .F32, .F32, OP_F32_COPYSIGN)?,
+
+            // --- f64 numeric ---
+            0x99 => check_unop(mut fb, mut code, .F64, .F64, OP_F64_ABS)?,
+            0x9a => check_unop(mut fb, mut code, .F64, .F64, OP_F64_NEG)?,
+            0x9b => check_unop(mut fb, mut code, .F64, .F64, OP_F64_CEIL)?,
+            0x9c => check_unop(mut fb, mut code, .F64, .F64, OP_F64_FLOOR)?,
+            0x9d => check_unop(mut fb, mut code, .F64, .F64, OP_F64_TRUNC)?,
+            0x9e => check_unop(mut fb, mut code, .F64, .F64, OP_F64_NEAREST)?,
+            0x9f => check_unop(mut fb, mut code, .F64, .F64, OP_F64_SQRT)?,
+            0xa0 => check_binop(mut fb, mut code, .F64, .F64, OP_F64_ADD)?,
+            0xa1 => check_binop(mut fb, mut code, .F64, .F64, OP_F64_SUB)?,
+            0xa2 => check_binop(mut fb, mut code, .F64, .F64, OP_F64_MUL)?,
+            0xa3 => check_binop(mut fb, mut code, .F64, .F64, OP_F64_DIV)?,
+            0xa4 => check_binop(mut fb, mut code, .F64, .F64, OP_F64_MIN)?,
+            0xa5 => check_binop(mut fb, mut code, .F64, .F64, OP_F64_MAX)?,
+            0xa6 => check_binop(mut fb, mut code, .F64, .F64, OP_F64_COPYSIGN)?,
+
+            // --- Conversions ---
+            0xa7 => check_unop(mut fb, mut code, .I64, .I32, OP_I32_WRAP_I64)?,
+            0xa8 => check_unop(mut fb, mut code, .F32, .I32, OP_I32_TRUNC_F32_S)?,
+            0xa9 => check_unop(mut fb, mut code, .F32, .I32, OP_I32_TRUNC_F32_U)?,
+            0xaa => check_unop(mut fb, mut code, .F64, .I32, OP_I32_TRUNC_F64_S)?,
+            0xab => check_unop(mut fb, mut code, .F64, .I32, OP_I32_TRUNC_F64_U)?,
+            0xac => check_unop(mut fb, mut code, .I32, .I64, OP_I64_EXTEND_I32_S)?,
+            0xad => check_unop(mut fb, mut code, .I32, .I64, OP_I64_EXTEND_I32_U)?,
+            0xae => check_unop(mut fb, mut code, .F32, .I64, OP_I64_TRUNC_F32_S)?,
+            0xaf => check_unop(mut fb, mut code, .F32, .I64, OP_I64_TRUNC_F32_U)?,
+            0xb0 => check_unop(mut fb, mut code, .F64, .I64, OP_I64_TRUNC_F64_S)?,
+            0xb1 => check_unop(mut fb, mut code, .F64, .I64, OP_I64_TRUNC_F64_U)?,
+            0xb2 => check_unop(mut fb, mut code, .I32, .F32, OP_F32_CONVERT_I32_S)?,
+            0xb3 => check_unop(mut fb, mut code, .I32, .F32, OP_F32_CONVERT_I32_U)?,
+            0xb4 => check_unop(mut fb, mut code, .I64, .F32, OP_F32_CONVERT_I64_S)?,
+            0xb5 => check_unop(mut fb, mut code, .I64, .F32, OP_F32_CONVERT_I64_U)?,
+            0xb6 => check_unop(mut fb, mut code, .F64, .F32, OP_F32_DEMOTE_F64)?,
+            0xb7 => check_unop(mut fb, mut code, .I32, .F64, OP_F64_CONVERT_I32_S)?,
+            0xb8 => check_unop(mut fb, mut code, .I32, .F64, OP_F64_CONVERT_I32_U)?,
+            0xb9 => check_unop(mut fb, mut code, .I64, .F64, OP_F64_CONVERT_I64_S)?,
+            0xba => check_unop(mut fb, mut code, .I64, .F64, OP_F64_CONVERT_I64_U)?,
+            0xbb => check_unop(mut fb, mut code, .F32, .F64, OP_F64_PROMOTE_F32)?,
+            0xbc => check_unop(mut fb, mut code, .F32, .I32, OP_I32_REINTERPRET_F32)?,
+            0xbd => check_unop(mut fb, mut code, .F64, .I64, OP_I64_REINTERPRET_F64)?,
+            0xbe => check_unop(mut fb, mut code, .I32, .F32, OP_F32_REINTERPRET_I32)?,
+            0xbf => check_unop(mut fb, mut code, .I64, .F64, OP_F64_REINTERPRET_I64)?,
+
+            // --- Sign extension ---
+            0xc0 => check_unop(mut fb, mut code, .I32, .I32, OP_I32_EXTEND8_S)?,
+            0xc1 => check_unop(mut fb, mut code, .I32, .I32, OP_I32_EXTEND16_S)?,
+            0xc2 => check_unop(mut fb, mut code, .I64, .I64, OP_I64_EXTEND8_S)?,
+            0xc3 => check_unop(mut fb, mut code, .I64, .I64, OP_I64_EXTEND16_S)?,
+            0xc4 => check_unop(mut fb, mut code, .I64, .I64, OP_I64_EXTEND32_S)?,
+
+            // --- Reference instructions ---
+            0xd0 => {
+                // ref.null
+                let rt = decode_reftype(read_u8(bytes, mut r)?)?
+                push_sv(mut fb, .Val(rt))
+                emit_if_live(mut fb, mut code, Inst { op: OP_REF_NULL, aux: 0, imm: 0 })?
+            },
+            0xd1 => {
+                // ref.is_null
+                let v = pop_any(mut fb)?
+                if v is .Val(t) {
+                    if !t.is_ref() { fail Invalid { why: "type mismatch" } }
+                }
+                push_sv(mut fb, .Val(.I32))
+                emit_if_live(mut fb, mut code, Inst { op: OP_REF_IS_NULL, aux: 0, imm: 0 })?
+            },
+            0xd2 => {
+                // ref.func
+                let fi = read_leb_u32(bytes, mut r)?
+                if fi.to_u64() >= ctx.func_types.len() {
+                    fail Invalid { why: "unknown function" }
+                }
+                if fi.to_u64() >= ctx.declared_funcs.len() || !ctx.declared_funcs[fi.to_u64()] {
+                    fail Invalid { why: "undeclared function reference" }
+                }
+                push_sv(mut fb, .Val(.FuncRef))
+                emit_if_live(mut fb, mut code, Inst { op: OP_REF_FUNC, aux: 0, imm: fi.to_u64() })?
+            },
+
+            // Unsupported reference/GC prefixes
+            0xd3 => fail Invalid { why: "GC proposal is not supported" },
+            0xd4 => fail Invalid { why: "GC proposal is not supported" },
+            0xd5 => fail Invalid { why: "GC proposal is not supported" },
+            0xd6 => fail Invalid { why: "GC proposal is not supported" },
+            0xfb => fail Invalid { why: "GC proposal is not supported" },
+            0xfd => fail Invalid { why: "SIMD proposal is not yet supported" },
+            0xfe => fail Invalid { why: "threads proposal is not supported" },
+
+            // --- 0xFC prefix: saturating trunc, bulk memory, table ops ---
+            0xfc => {
+                let sub = read_leb_u32(bytes, mut r)?
+                match sub {
+                    0 => check_unop(mut fb, mut code, .F32, .I32, OP_I32_TRUNC_SAT_F32_S)?,
+                    1 => check_unop(mut fb, mut code, .F32, .I32, OP_I32_TRUNC_SAT_F32_U)?,
+                    2 => check_unop(mut fb, mut code, .F64, .I32, OP_I32_TRUNC_SAT_F64_S)?,
+                    3 => check_unop(mut fb, mut code, .F64, .I32, OP_I32_TRUNC_SAT_F64_U)?,
+                    4 => check_unop(mut fb, mut code, .F32, .I64, OP_I64_TRUNC_SAT_F32_S)?,
+                    5 => check_unop(mut fb, mut code, .F32, .I64, OP_I64_TRUNC_SAT_F32_U)?,
+                    6 => check_unop(mut fb, mut code, .F64, .I64, OP_I64_TRUNC_SAT_F64_S)?,
+                    7 => check_unop(mut fb, mut code, .F64, .I64, OP_I64_TRUNC_SAT_F64_U)?,
+                    8 => {
+                        // memory.init dataidx 0x00
+                        let di = read_leb_u32(bytes, mut r)?
+                        let mi = read_u8(bytes, mut r)?
+                        if mi != 0 { fail Invalid { why: "zero byte expected" } }
+                        let .Some(dc) = ctx.data_count else { fail Invalid { why: "data count section required" } }
+                        if ctx.memories.is_empty() { fail Invalid { why: "unknown memory" } }
+                        if di >= dc { fail Invalid { why: "unknown data segment" } }
+                        pop_expect(mut fb, .I32)?
+                        pop_expect(mut fb, .I32)?
+                        pop_expect(mut fb, .I32)?
+                        emit_if_live(mut fb, mut code, Inst { op: OP_MEMORY_INIT, aux: di, imm: 0 })?
+                    },
+                    9 => {
+                        // data.drop dataidx
+                        let di = read_leb_u32(bytes, mut r)?
+                        let .Some(dc) = ctx.data_count else { fail Invalid { why: "data count section required" } }
+                        if di >= dc { fail Invalid { why: "unknown data segment" } }
+                        emit_if_live(mut fb, mut code, Inst { op: OP_DATA_DROP, aux: di, imm: 0 })?
+                    },
+                    10 => {
+                        // memory.copy 0x00 0x00
+                        let dst_m = read_u8(bytes, mut r)?
+                        let src_m = read_u8(bytes, mut r)?
+                        if dst_m != 0 || src_m != 0 { fail Invalid { why: "zero byte expected" } }
+                        if ctx.memories.is_empty() { fail Invalid { why: "unknown memory" } }
+                        pop_expect(mut fb, .I32)?
+                        pop_expect(mut fb, .I32)?
+                        pop_expect(mut fb, .I32)?
+                        emit_if_live(mut fb, mut code, Inst { op: OP_MEMORY_COPY, aux: 0, imm: 0 })?
+                    },
+                    11 => {
+                        // memory.fill 0x00
+                        let mi = read_u8(bytes, mut r)?
+                        if mi != 0 { fail Invalid { why: "zero byte expected" } }
+                        if ctx.memories.is_empty() { fail Invalid { why: "unknown memory" } }
+                        pop_expect(mut fb, .I32)?
+                        pop_expect(mut fb, .I32)?
+                        pop_expect(mut fb, .I32)?
+                        emit_if_live(mut fb, mut code, Inst { op: OP_MEMORY_FILL, aux: 0, imm: 0 })?
+                    },
+                    12 => {
+                        // table.init elemidx tableidx
+                        let ei = read_leb_u32(bytes, mut r)?
+                        let ti = read_leb_u32(bytes, mut r)?
+                        if ti.to_u64() >= ctx.tables.len() { fail Invalid { why: "unknown table" } }
+                        if ei.to_u64() >= ctx.elem_types.len() { fail Invalid { why: "unknown elem segment" } }
+                        if ctx.tables[ti.to_u64()].elem != ctx.elem_types[ei.to_u64()] {
+                            fail Invalid { why: "type mismatch" }
+                        }
+                        pop_expect(mut fb, .I32)?
+                        pop_expect(mut fb, .I32)?
+                        pop_expect(mut fb, .I32)?
+                        emit_if_live(mut fb, mut code, Inst { op: OP_TABLE_INIT, aux: ti, imm: ei.to_u64() })?
+                    },
+                    13 => {
+                        // elem.drop elemidx
+                        let ei = read_leb_u32(bytes, mut r)?
+                        if ei.to_u64() >= ctx.elem_types.len() { fail Invalid { why: "unknown elem segment" } }
+                        emit_if_live(mut fb, mut code, Inst { op: OP_ELEM_DROP, aux: ei, imm: 0 })?
+                    },
+                    14 => {
+                        // table.copy dst_table src_table
+                        let dst_t = read_leb_u32(bytes, mut r)?
+                        let src_t = read_leb_u32(bytes, mut r)?
+                        if dst_t.to_u64() >= ctx.tables.len() || src_t.to_u64() >= ctx.tables.len() {
+                            fail Invalid { why: "unknown table" }
+                        }
+                        if ctx.tables[dst_t.to_u64()].elem != ctx.tables[src_t.to_u64()].elem {
+                            fail Invalid { why: "type mismatch" }
+                        }
+                        pop_expect(mut fb, .I32)?
+                        pop_expect(mut fb, .I32)?
+                        pop_expect(mut fb, .I32)?
+                        emit_if_live(mut fb, mut code, Inst { op: OP_TABLE_COPY, aux: dst_t, imm: src_t.to_u64() })?
+                    },
+                    15 => {
+                        // table.grow tableidx
+                        let ti = read_leb_u32(bytes, mut r)?
+                        if ti.to_u64() >= ctx.tables.len() { fail Invalid { why: "unknown table" } }
+                        pop_expect(mut fb, .I32)?
+                        pop_expect(mut fb, ctx.tables[ti.to_u64()].elem)?
+                        push_sv(mut fb, .Val(.I32))
+                        emit_if_live(mut fb, mut code, Inst { op: OP_TABLE_GROW, aux: ti, imm: 0 })?
+                    },
+                    16 => {
+                        // table.size tableidx
+                        let ti = read_leb_u32(bytes, mut r)?
+                        if ti.to_u64() >= ctx.tables.len() { fail Invalid { why: "unknown table" } }
+                        push_sv(mut fb, .Val(.I32))
+                        emit_if_live(mut fb, mut code, Inst { op: OP_TABLE_SIZE, aux: ti, imm: 0 })?
+                    },
+                    17 => {
+                        // table.fill tableidx
+                        let ti = read_leb_u32(bytes, mut r)?
+                        if ti.to_u64() >= ctx.tables.len() { fail Invalid { why: "unknown table" } }
+                        pop_expect(mut fb, .I32)?
+                        pop_expect(mut fb, ctx.tables[ti.to_u64()].elem)?
+                        pop_expect(mut fb, .I32)?
+                        emit_if_live(mut fb, mut code, Inst { op: OP_TABLE_FILL, aux: ti, imm: 0 })?
+                    },
+                    _ => fail Invalid { why: "illegal opcode" },
+                }
+            },
+
+            _ => fail Invalid { why: "illegal opcode" },
+        }
+    }
+
+    if !fb.ctrls.is_empty() {
+        fail Invalid { why: "unexpected end" }
+    }
+
+    // Check combined instruction budget.
+    if base_inst_count + code.len() > MAX_CODE_INSTS {
+        fail Invalid { why: "module code exceeds maximum instruction limit" }
+    }
+    let code_len = code.len().to_u32() - code_start
+    FuncCode {
+        type_idx,
+        params: params_len.to_u32(),
+        non_param_locals: non_param_locals.to_u32(),
+        results: results_len.to_u32(),
+        max_operands: fb.max_operands.to_u32(),
+        code_start,
+        code_len,
+    }
+}
+
+priv fn decode_blocktype(bytes: [u8], mut r: Reader, types: [FuncType]) -> (Vec<ValType>, Vec<ValType>) fails { Invalid } {
+    let first = peek_u8(bytes, r)?
+    if first == 0x40 {
+        let _ = read_u8(bytes, mut r)?
+        return ([], [])
+    }
+    if first == 0x7f || first == 0x7e || first == 0x7d || first == 0x7c || first == 0x70 || first == 0x6f {
+        let vt = decode_valtype(read_u8(bytes, mut r)?)?
+        return ([], [vt])
+    }
+    if first == 0x7b {
+        fail Invalid { why: "SIMD proposal is not yet supported" }
+    }
+    if first == 0x63 || first == 0x64 {
+        fail Invalid { why: "GC proposal is not supported" }
+    }
+    let idx = read_leb_s33(bytes, mut r)?
+    if idx < 0 {
+        fail Invalid { why: "malformed block type" }
+    }
+    let u = idx.to_u64()
+    if u >= types.len() {
+        fail Invalid { why: "unknown type" }
+    }
+    let ft = types[u]
+    let ps: Vec<ValType> = Vec.with_capacity(ft.params.len())
+    for i in 0..ft.params.len() { ps.push(ft.params[i]) }
+    let rs: Vec<ValType> = Vec.with_capacity(ft.results.len())
+    for i in 0..ft.results.len() { rs.push(ft.results[i]) }
+    (ps, rs)
+}
+
+priv fn read_memarg(bytes: [u8], mut r: Reader, ctx: ModuleCtx, max_align: u32) -> u32 fails { Invalid } {
+    if ctx.memories.is_empty() {
+        fail Invalid { why: "unknown memory" }
+    }
+    let align = read_leb_u32(bytes, mut r)?
+    if (align & 0x40) != 0 {
+        fail Invalid { why: "multi-memory proposal is not supported" }
+    }
+    if align > max_align {
+        fail Invalid { why: "alignment must not be larger than natural" }
+    }
+    read_leb_u32(bytes, mut r)?
+}
+
+priv fn check_load(
+    bytes: [u8],
+    mut r: Reader,
+    ctx: ModuleCtx,
+    mut fb: FuncBuilder,
+    mut code: Vec<Inst>,
+    max_align: u32,
+    result: ValType,
+    op: u32,
+) fails { Invalid } {
+    let offset = read_memarg(bytes, mut r, ctx, max_align)?
+    pop_expect(mut fb, .I32)?
+    push_sv(mut fb, .Val(result))
+    emit_if_live(mut fb, mut code, Inst { op, aux: offset, imm: 0 })?
+}
+
+priv fn check_store(
+    bytes: [u8],
+    mut r: Reader,
+    ctx: ModuleCtx,
+    mut fb: FuncBuilder,
+    mut code: Vec<Inst>,
+    max_align: u32,
+    val_ty: ValType,
+    op: u32,
+) fails { Invalid } {
+    let offset = read_memarg(bytes, mut r, ctx, max_align)?
+    pop_expect(mut fb, val_ty)?
+    pop_expect(mut fb, .I32)?
+    emit_if_live(mut fb, mut code, Inst { op, aux: offset, imm: 0 })?
+}
+
+priv fn check_unop(
+    mut fb: FuncBuilder,
+    mut code: Vec<Inst>,
+    in_ty: ValType,
+    out_ty: ValType,
+    op: u32,
+) fails { Invalid } {
+    pop_expect(mut fb, in_ty)?
+    push_sv(mut fb, .Val(out_ty))
+    emit_if_live(mut fb, mut code, Inst { op, aux: 0, imm: 0 })?
+}
+
+priv fn check_binop(
+    mut fb: FuncBuilder,
+    mut code: Vec<Inst>,
+    in_ty: ValType,
+    out_ty: ValType,
+    op: u32,
+) fails { Invalid } {
+    pop_expect(mut fb, in_ty)?
+    pop_expect(mut fb, in_ty)?
+    push_sv(mut fb, .Val(out_ty))
+    emit_if_live(mut fb, mut code, Inst { op, aux: 0, imm: 0 })?
+}
+
+priv fn emit_inst(mut code: Vec<Inst>, ins: Inst) fails { Invalid } {
+    if code.len() >= MAX_CODE_INSTS {
+        fail Invalid { why: "module code exceeds maximum instruction limit" }
+    }
+    code.push(ins)
+}
+
+priv fn emit_if_live(mut fb: FuncBuilder, mut code: Vec<Inst>, ins: Inst) fails { Invalid } {
+    if !top_unreachable(fb) {
+        emit_inst(mut code, ins)?
+    }
+}
+
+priv fn emit_branch(
+    mut code: Vec<Inst>,
+    mut br_targets: Vec<BrTarget>,
+    keep: u64,
+    drop: u64,
+    is_cond: bool,
+    is_loop: bool,
+    loop_pc: u32,
+) -> u32 fails { Invalid } {
+    let pc = code.len().to_u32()
+    let target_pc: u64 = if is_loop { loop_pc.to_u64() } else { 0 }
+    if keep == 0 {
+        let op = if is_cond { OP_BR_IF_KEEP0 } else { OP_BR_KEEP0 }
+        emit_inst(mut code, Inst { op, aux: drop.to_u32(), imm: target_pc })?
+    } else if keep == 1 {
+        let op = if is_cond { OP_BR_IF_KEEP1 } else { OP_BR_KEEP1 }
+        emit_inst(mut code, Inst { op, aux: drop.to_u32(), imm: target_pc })?
+    } else {
+        let bt_idx = br_targets.len()
+        br_targets.push(BrTarget { pc: target_pc.to_u32(), keep: keep.to_u32(), drop: drop.to_u32() })
+        let op = if is_cond { OP_BR_IF_GENERAL } else { OP_BR_GENERAL }
+        emit_inst(mut code, Inst { op, aux: 0, imm: bt_idx })?
+    }
+    pc
+}
+
+priv fn patch_br_table_target(mut fb: FuncBuilder, frame_idx: u64, br_target_idx: u32) {
+    fb.ctrls[frame_idx].br_table_patches.push(br_target_idx)
+}
+
+priv fn top_unreachable(fb: FuncBuilder) -> bool {
+    fb.ctrls[fb.ctrls.len() - 1].unreachable
+}
+
+priv fn mark_unreachable(mut fb: FuncBuilder) {
+    let idx = fb.ctrls.len() - 1
+    let h = fb.ctrls[idx].height
+    fb.vals.truncate(h)
+    fb.ctrls[idx].unreachable = true
+}
+
+priv fn push_sv(mut fb: FuncBuilder, sv: StackVal) {
+    fb.vals.push(sv)
+    if !top_unreachable(fb) && fb.vals.len() > fb.max_operands {
+        fb.max_operands = fb.vals.len()
+    }
+}
+
+priv fn push_types(mut fb: FuncBuilder, types: [ValType]) {
+    for i in 0..types.len() {
+        push_sv(mut fb, .Val(types[i]))
+    }
+}
+
+priv fn pop_any(mut fb: FuncBuilder) -> StackVal fails { Invalid } {
+    let top_idx = fb.ctrls.len() - 1
+    let h = fb.ctrls[top_idx].height
+    if fb.vals.len() == h {
+        if fb.ctrls[top_idx].unreachable {
+            return .Unknown
+        }
+        fail Invalid { why: "type mismatch" }
+    }
+    fb.vals.pop() ?? .Unknown
+}
+
+priv fn pop_expect(mut fb: FuncBuilder, expected: ValType) fails { Invalid } {
+    let got = pop_any(mut fb)?
+    match got {
+        .Unknown => {},
+        .Val(v) => {
+            if v != expected {
+                fail Invalid { why: "type mismatch" }
+            }
+        },
+    }
+}
+
+priv fn pop_expected_types(mut fb: FuncBuilder, types: [ValType]) fails { Invalid } {
+    let i = types.len()
+    while i > 0 {
+        i -= 1
+        pop_expect(mut fb, types[i])?
+    }
+}
+
+priv fn push_stack_vals(mut fb: FuncBuilder, vals: [StackVal]) {
+    for i in 0..vals.len() {
+        push_sv(mut fb, vals[i])
+    }
+}
+
+priv fn pop_expected_types_save(mut fb: FuncBuilder, types: [ValType]) -> Vec<StackVal> fails { Invalid } {
+    let rev: Vec<StackVal> = Vec.with_capacity(types.len())
+    let i = types.len()
+    while i > 0 {
+        i -= 1
+        let got = pop_any(mut fb)?
+        match got {
+            .Unknown => {},
+            .Val(v) => {
+                if v != types[i] {
+                    fail Invalid { why: "type mismatch" }
+                }
+            },
+        }
+        rev.push(got)
+    }
+    let out: Vec<StackVal> = Vec.with_capacity(types.len())
+    let j = rev.len()
+    while j > 0 {
+        j -= 1
+        out.push(rev[j])
+    }
+    out
+}
+
+priv fn pop_expected_types_exact(mut fb: FuncBuilder, types: [ValType], height: u64) fails { Invalid } {
+    pop_expected_types(mut fb, types)?
+    if fb.vals.len() != height {
+        fail Invalid { why: "type mismatch" }
+    }
+}
+
+priv fn push_ctrl(
+    mut fb: FuncBuilder,
+    kind: BlockKind,
+    move params: Vec<ValType>,
+    move results: Vec<ValType>,
+    height: u64,
+    loop_pc: u32,
+    if_branch_pc: u32,
+) fails { Invalid } {
+    if fb.ctrls.len() >= MAX_NESTING_DEPTH {
+        fail Invalid { why: "nesting depth exceeds maximum limit" }
+    }
+    fb.ctrls.push(CtrlFrame {
+        kind,
+        params,
+        results,
+        height,
+        unreachable: false,
+        loop_pc,
+        patch_pcs: [],
+        br_table_patches: [],
+        if_branch_pc,
+    })
+}
+
+priv fn pop_ctrl(mut fb: FuncBuilder) -> CtrlFrame fails { Invalid } {
+    if fb.ctrls.is_empty() {
+        fail Invalid { why: "unexpected end" }
+    }
+    fb.ctrls.pop() ?? fail Invalid { why: "unexpected end" }
+}
+
+priv fn target_ctrl_idx(fb: FuncBuilder, depth: u64) -> u64 fails { Invalid } {
+    if depth >= fb.ctrls.len() {
+        fail Invalid { why: "unknown label" }
+    }
+    fb.ctrls.len() - 1 - depth
+}
+
+priv fn clone_valtypes(ts: [ValType]) -> Vec<ValType> {
+    let out: Vec<ValType> = Vec.with_capacity(ts.len())
+    for i in 0..ts.len() { out.push(ts[i]) }
+    out
+}
+
+priv fn types_eq(a: [ValType], b: [ValType]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}

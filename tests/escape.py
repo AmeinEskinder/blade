@@ -143,12 +143,15 @@ def bundler():
         finally:
             blade.kill()
             blade.wait()
-    return free.split('"')[1].split(), jailed.split()
+        open("project/leave-a-link", "w").close()
+        link = subprocess.run([BLADE, "serve", "project", "--data", "project/state", "--port", str(port)], stderr=subprocess.PIPE, text=True, env=env, timeout=20).stderr
+    return free.split('"')[1].split(), jailed.split(), link
 
 
-free, jailed = bundler()
+free, jailed, link = bundler()
 check("a hostile bundler can do everything without a jail", len(free) == 7, free)
 check("and only read the app in one", jailed == ["app"], jailed)
+check("and blade takes no link from it", "link.wasm, which is not part of a program" in link, link)
 
 
 def links():

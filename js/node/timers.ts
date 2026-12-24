@@ -1,8 +1,7 @@
-// `node:timers`, after Node's own: handles with `ref`/`unref`/`refresh` on the worker's own
-// timers, plus `setImmediate`. Times are the worker's frozen clock, like every other timer here.
-// Handles arm the program's timers through `scheduler`; closing one drops its run, while the
-// worker's own timer fires into nothing.
+// `node:timers`, after Node's own: handles with `ref`/`unref`/`refresh` for the worker's timers, plus `setImmediate`.
+// Times are the worker's frozen clock, like every other timer here. A handle's number is that of its timer.
 import { abortError, invalidArgType, VoidFn } from "node:internal/errors";
+import { setTimeout as _startOnce, setInterval as _startEvery, clearTimeout as _stop } from "node:internal/timers";
 
 const _asFunction = (run: unknown): VoidFn => {
   if (typeof run !== "function") throw invalidArgType("callback", "of type function", run);
@@ -15,81 +14,58 @@ const _asDelay = (delay: unknown): number => {
   return ms < 0 || ms >= 2 ** 31 ? 0 : Math.floor(ms);
 };
 
-let _lastId = 0;
-
 export class Timeout {
   declare private _id: number;
-  declare private _delay: number;
-  declare private _run: VoidFn;
-  declare private _args: unknown[];
-  declare private _repeat: boolean;
-  declare private _closed: boolean;
   declare private _refed: boolean;
-  constructor(run: VoidFn, delay: number, args: unknown[], repeat: boolean) {
-    this._id = ++_lastId;
-    this._run = run;
-    this._delay = delay;
-    this._args = args;
-    this._repeat = repeat;
-    this._closed = false;
+  declare private _begin: () => number;
+  constructor(begin: () => number) {
+    this._begin = begin;
+    this._id = begin();
     this._refed = true;
-    this._arm();
-  }
-  private _arm(): void {
-    const self = this;
-    const tick = (): void => {
-      if (self._closed) return;
-      if (self._repeat) self._arm();
-      self._run(...self._args);
-    };
-    scheduler.wait(this._delay).then(tick);
   }
   ref(): this { this._refed = true; return this; }
   unref(): this { this._refed = false; return this; }
   hasRef(): boolean { return this._refed; }
   refresh(): this {
-    this._closed = false;
-    this._arm();
+    _stop(this._id);
+    this._id = this._begin();
     return this;
   }
   close(): this {
-    this._closed = true;
+    _stop(this._id);
     return this;
   }
   [Symbol.toPrimitive](): number { return this._id; }
+  [Symbol.dispose](): void { _stop(this._id); }
 }
-
-let _lastImmediate = 0;
 
 class Immediate {
   declare private _id: number;
-  declare private _closed: boolean;
   declare private _refed: boolean;
   constructor(run: VoidFn, args: unknown[]) {
-    this._id = ++_lastImmediate;
-    this._closed = false;
+    this._id = _startOnce(run, 0, ...args);
     this._refed = true;
-    const self = this;
-    scheduler.wait(0).then(() => {
-      if (!self._closed) run(...args);
-    });
   }
   ref(): this { this._refed = true; return this; }
   unref(): this { this._refed = false; return this; }
   hasRef(): boolean { return this._refed; }
-  close(): void {
-    this._closed = true;
-  }
+  close(): void { _stop(this._id); }
   [Symbol.toPrimitive](): number { return this._id; }
+  [Symbol.dispose](): void { _stop(this._id); }
 }
 
-export const setTimeout = (run: unknown, delay?: unknown, ...args: unknown[]): Timeout =>
-  new Timeout(_asFunction(run), _asDelay(delay), args, false);
+export const setTimeout = (run: unknown, delay?: unknown, ...args: unknown[]): Timeout => {
+  const [f, ms] = [_asFunction(run), _asDelay(delay)];
+  return new Timeout(() => _startOnce(f, ms, ...args));
+};
 export const clearTimeout = (id: unknown): void => {
   if (id instanceof Timeout) id.close();
+  else if (typeof id === "number" || typeof id === "string") _stop(Number(id));
 };
-export const setInterval = (run: unknown, delay?: unknown, ...args: unknown[]): Timeout =>
-  new Timeout(_asFunction(run), _asDelay(delay), args, true);
+export const setInterval = (run: unknown, delay?: unknown, ...args: unknown[]): Timeout => {
+  const [f, ms] = [_asFunction(run), _asDelay(delay)];
+  return new Timeout(() => _startEvery(f, ms, ...args));
+};
 export const clearInterval = (id: unknown): void => clearTimeout(id);
 export const setImmediate = (run: unknown, ...args: unknown[]): Immediate =>
   new Immediate(_asFunction(run), args);

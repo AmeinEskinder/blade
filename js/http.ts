@@ -57,15 +57,12 @@ const _isZeroLengthBody = (body: unknown): boolean => {
   return false;
 };
 
-const _freezeHeaders = (headers: Headers): Headers => {
-  const refuse = (): never => { throw new TypeError(_IMMUTABLE_HEADERS_MSG); };
-  Object.defineProperties(headers, {
-    set: { value: refuse, configurable: true, enumerable: false, writable: true },
-    append: { value: refuse, configurable: true, enumerable: false, writable: true },
-    delete: { value: refuse, configurable: true, enumerable: false, writable: true },
-  });
-  return headers;
-};
+const _refuseChange = (): never => { throw new TypeError(_IMMUTABLE_HEADERS_MSG); };
+// Between immutable headers and Headers.prototype, so that freezing them adds nothing to the object.
+const _frozenHeaders = Object.create(Headers.prototype, Object.fromEntries(
+  ["set", "append", "delete"].map((name) => [name, { value: _refuseChange, configurable: true, writable: true }]),
+));
+const _freezeHeaders = (headers: Headers): Headers => Object.setPrototypeOf(headers, _frozenHeaders);
 
 const _blobContentType = (raw: string): string => {
   if (raw === "") return "";
@@ -181,7 +178,8 @@ interface RequestState {
   method: string;
   headers: Headers;
   redirect: string;
-  signal: AbortSignal;
+  /// Null until someone asks for it: nothing but the program could abort it.
+  signal: AbortSignal | null;
   integrity: string;
   keepalive: boolean;
   fetcher: null;
@@ -196,10 +194,15 @@ const _reqStateOf = (req: Request): RequestState => {
 };
 
 const _validateMethod = (raw: unknown): string => {
+  if (raw === "GET" || raw === "POST") return raw;
   const rawStr = String(raw);
   const upper = rawStr.toUpperCase();
   if (!_ALLOWED_METHODS.has(upper)) throw new TypeError("Invalid HTTP method string: " + rawStr);
   return upper;
+};
+
+const _absoluteUrl = (raw: string): string => {
+  try { return new URL(raw).href; } catch { throw new TypeError("Invalid URL: " + raw); }
 };
 
 const _validateRedirect = (raw: unknown): string => {
@@ -227,11 +230,7 @@ class Request extends Body {
     const initReq = init instanceof Request ? init : null;
     const hasInit = init !== undefined && init !== null;
     const o: RequestInit = hasInit ? init : {};
-    const urlStr = from ? from.url : (() => {
-      const raw = String(input);
-      try { return new URL(raw).href; }
-      catch { throw new TypeError("Invalid URL: " + raw); }
-    })();
+    const urlStr = from ? from.url : _absoluteUrl(String(input));
     // Read init fields once: an init object may be a Request or carry getters.
     const rawMethod = hasInit ? o.method : undefined;
     const rawHeaders = hasInit ? o.headers : undefined;
@@ -244,7 +243,7 @@ class Request extends Body {
     const rawCf = hasInit ? o.cf : undefined;
 
     const method = _validateMethod(rawMethod !== undefined ? rawMethod : from ? from.method : "GET");
-    const redirect = _validateRedirect(rawRedirect !== undefined ? rawRedirect : from ? from.redirect : incoming ? "manual" : "follow");
+    const redirect = rawRedirect !== undefined ? _validateRedirect(rawRedirect) : from ? from.redirect : incoming ? "manual" : "follow";
 
     let cache: string | undefined = from ? _reqStateOf(from).cache : undefined;
     if (rawCache !== undefined) {
@@ -258,14 +257,14 @@ class Request extends Body {
     }
     const integrity = "";
 
-    let signal: AbortSignal;
+    let signal: AbortSignal | null;
     if (rawSignal !== undefined && rawSignal !== null) {
       if (!(rawSignal instanceof AbortSignal)) {
         throw new TypeError("Incorrect type for the 'signal' field on 'RequestInitializerDict': the provided value is not of type 'AbortSignal'.");
       }
       signal = rawSignal;
     } else {
-      signal = from ? from.signal : new AbortController().signal;
+      signal = from ? _reqStateOf(from).signal : null;
     }
 
     const keepalive = rawKeepalive !== undefined ? Boolean(rawKeepalive) : from ? _reqStateOf(from).keepalive : false;
@@ -301,7 +300,7 @@ class Request extends Body {
   get method(): string { return _reqStateOf(this).method; }
   get headers(): Headers { return _reqStateOf(this).headers; }
   get redirect(): string { return _reqStateOf(this).redirect; }
-  get signal(): AbortSignal { return _reqStateOf(this).signal; }
+  get signal(): AbortSignal { return _reqStateOf(this).signal ??= new AbortSignal(); }
   get integrity(): string { return _reqStateOf(this).integrity; }
   get keepalive(): boolean { return _reqStateOf(this).keepalive; }
   get fetcher(): null { return _reqStateOf(this).fetcher; }
@@ -354,7 +353,7 @@ class Response extends Body {
     if (!upgrade && !(Number.isFinite(status) && status >= 200 && status <= 599)) {
       throw new RangeError("Responses may only be constructed with status codes in the range 200 to 599, inclusive.");
     }
-    if (/[\r\n]/.test(statusText)) throw new TypeError("Invalid statusText");
+    if (statusText !== "" && /[\r\n]/.test(statusText)) throw new TypeError("Invalid statusText");
     const encode = init instanceof Response ? (_resStateOf(init).encoded ? "manual" : "automatic") : o.encodeBody ?? "automatic";
     if (encode !== "automatic" && encode !== "manual") throw new TypeError(`encodeBody: unexpected value: ${encode}`);
     const nullStatus = _NULL_BODY.includes(status);
@@ -425,24 +424,31 @@ const _fetch = async (to: RpcTarget | string, request: Request, entrypoint?: str
     throw new TypeError("Cannot reconstruct a Request with a used body.");
   }
   const body = _takeBody(request);
-  signal.throwIfAborted();
+  signal?.throwIfAborted();
   const sent = _call((id) => {
     const head: FrameHead = { t: "req", id, to, kind: "http", url, method, redirect, headers: [...s.headers] };
     if (entrypoint) head.entrypoint = entrypoint;
     _sendBody(head, body);
   });
+  try {
+    const { head, payload } = await (signal === null ? sent : _unlessAborted(signal, sent));
+    return _responseOf(head, payload);
+  } catch (e) {
+    if (e instanceof Error && e.message === 'fetch failed: Received a redirect response with redirect mode set to "error".') {
+      throw new TypeError('Received a redirect response with redirect mode set to "error".');
+    }
+    throw e;
+  }
+};
+const _unlessAborted = async (signal: AbortSignal, sent: Promise<FrameAnswer>): Promise<FrameAnswer> => {
   const aborted = Promise.withResolvers();
   const onAbort = () => aborted.reject(signal.reason);
   signal.addEventListener("abort", onAbort);
   try {
-    const { head, payload } = await Promise.race([sent, aborted.promise]) as FrameAnswer;
-    return _responseOf(head, payload);
+    return await Promise.race([sent, aborted.promise]) as FrameAnswer;
   } catch (e) {
     // An answer after the abort has nobody to read its body.
     if (signal.aborted) sent.then(({ head, payload }) => (_bodyOf(head, payload) as ReadableStream | null)?.cancel?.(), () => {});
-    if (e instanceof Error && e.message === 'fetch failed: Received a redirect response with redirect mode set to "error".') {
-      throw new TypeError('Received a redirect response with redirect mode set to "error".');
-    }
     throw e;
   } finally {
     signal.removeEventListener("abort", onAbort);

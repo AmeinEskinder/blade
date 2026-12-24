@@ -14,9 +14,9 @@ pub const CRON_CLASS: str = "$$Cron"
 pub struct Config { json: str, classes: Vec<str>, services: Vec<str>, events: bool }
 
 /// What BLADE reads at the top level.
-priv const TOP_LEVEL: [str; 12] = [
+priv const TOP_LEVEL: [str; 13] = [
     "main", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
-    "services", "compatibility_date", "compatibility_flags", "migrations",
+    "services", "compatibility_date", "compatibility_flags", "migrations", "rules",
 ]
 /// Only about how Wrangler builds, deploys or serves a program: without them it does the same.
 priv const HARMLESS: [str; 25] = [
@@ -172,7 +172,7 @@ pub fn text_of(v: std.json.Value, key: str) -> str {
     match v.get_view(key) { .Some(field) => field.as_str() ?? "", .None => "" }
 }
 
-/// Which `node:` modules the compatibility flags let an app import.
+/// Which `node:` modules an app may import, from its compatibility flags and date.
 @derive(Copy, Eq)
 pub enum Node { None, AsyncContext, All }
 
@@ -182,6 +182,7 @@ pub fn node_of(options: std.json.Value) -> Node {
         _ => [],
     }
     if holds(flags, "nodejs_compat") || holds(flags, "nodejs_compat_v2") { return .All }
+    if text_of(options, "compatibility_date") >= "2026-08-04" && !holds(flags, "no_nodejs_compat") && !holds(flags, "no_nodejs_compat_v2") { return .All }
     if holds(flags, "nodejs_als") { .AsyncContext } else { .None }
 }
 
@@ -249,6 +250,22 @@ priv fn check_config(config: std.json.Value) fails { AppError } {
         let names: Vec<str> = ["tag", "new_classes", "new_sqlite_classes"]
         for change in CLASS_CHANGES { if list_of(migrations[i], "", change)?.is_empty() { names.push(change.clone()) } }
         check_fields(migrations[i], "migrations[${i}]", names)?
+    }
+    let rules = list_of(config, "", "rules")?
+    for i in 0..rules.len() {
+        check_fields(rules[i], "rules[${i}]", ["type", "globs", "fallthrough"])?
+        if text_of(rules[i], "type") != "CompiledWasm" {
+            fail refused("\"rules[${i}].type\" is not supported")
+        }
+        let globs = list_of(rules[i], "", "globs")?
+        if globs.is_empty() { fail refused("\"rules[${i}].globs\" must not be empty") }
+        for g in globs {
+            let pat = g.as_str() ?? fail refused("\"rules[${i}].globs\" must be strings")
+            if !pat.ends_with(".wasm") { fail refused("\"rules[${i}].globs\" entry ${std.json.encode<str>(pat)} is not supported") }
+        }
+        if rules[i].get_view("fallthrough") is .Some(v) && v.as_bool() is .None {
+            fail refused("\"rules[${i}].fallthrough\" must be a boolean")
+        }
     }
 }
 

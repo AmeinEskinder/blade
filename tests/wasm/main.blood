@@ -1,0 +1,773 @@
+// Runs what tests/wasm/run.sh made of the specification's tests: `wasm_spec DIR [TEST]`.
+namespace wasm_spec
+
+struct InstRecord {
+    name: str
+    module: wasm.Module
+    state: wasm.State
+    /// For each imported function `i`, the target `(inst_idx, export_func_idx)`.
+    import_funcs: Vec<(u64, u32)>
+}
+
+struct Env {
+    instances: Vec<InstRecord>
+    named: Map<str, u64>
+    registered: Map<str, u64>
+    current: Option<u64>
+}
+
+fn env_new() -> Env {
+    Env {
+        instances: [],
+        named: Map.new(),
+        registered: Map.new(),
+        current: .None,
+    }
+}
+
+fn skip_reason(name: str) -> Option<str> {
+    if name.starts_with("simd_") {
+        return .Some("SIMD")
+    }
+    if name == "obsolete-keywords" {
+        return .Some("text format only")
+    }
+    .None
+}
+
+fn out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s))
+}
+
+fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(val) {
+        return val.as_str()
+    }
+    .None
+}
+
+fn parse_u64_dec(s: str) -> u64 {
+    if s.starts_with("-") {
+        return (std.num.parse_i64(s) ?? 0).to_u64()
+    }
+    std.num.parse_u64(s) ?? 0
+}
+
+fn parse_arg(v: std.json.Value) -> u64 {
+    let ty = json_str(v, "type") ?? ""
+    let val_s = json_str(v, "value") ?? "0"
+    match ty {
+        "i32" => parse_u64_dec(val_s) & 0xffff_ffff,
+        "i64" => parse_u64_dec(val_s),
+        "f32" => parse_u64_dec(val_s) & 0xffff_ffff,
+        "f64" => parse_u64_dec(val_s),
+        "externref" => {
+            if val_s == "null" { wasm.REF_NULL } else { parse_u64_dec(val_s) + 1 }
+        },
+        "funcref" => {
+            if val_s == "null" { wasm.REF_NULL } else { wasm.ref_func(0, parse_u64_dec(val_s).to_u32()) }
+        },
+        _ => 0,
+    }
+}
+
+fn check_expected(got: u64, exp: std.json.Value) -> bool {
+    let ty = json_str(exp, "type") ?? ""
+    let val_s = json_str(exp, "value") ?? ""
+    match ty {
+        "i32" => (got & 0xffff_ffff) == (parse_u64_dec(val_s) & 0xffff_ffff),
+        "i64" => got == parse_u64_dec(val_s),
+        "f32" => {
+            let gb = (got & 0xffff_ffff).to_u32()
+            if val_s == "nan:canonical" {
+                return gb == 0x7fc0_0000 || gb == 0xffc0_0000
+            }
+            if val_s == "nan:arithmetic" {
+                return (gb & 0x7fff_ffff) > 0x7f80_0000 && (gb & 0x0040_0000) != 0
+            }
+            gb == (parse_u64_dec(val_s) & 0xffff_ffff).to_u32()
+        },
+        "f64" => {
+            if val_s == "nan:canonical" {
+                return got == 0x7ff8_0000_0000_0000 || got == 0xfff8_0000_0000_0000
+            }
+            if val_s == "nan:arithmetic" {
+                return (got & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000 && (got & 0x0008_0000_0000_0000) != 0
+            }
+            got == parse_u64_dec(val_s)
+        },
+        "externref" => {
+            if val_s == "null" { got == wasm.REF_NULL } else { got == parse_u64_dec(val_s) + 1 }
+        },
+        "funcref" => {
+            if val_s == "null" { got == wasm.REF_NULL } else { got != wasm.REF_NULL }
+        },
+        _ => false,
+    }
+}
+
+fn limits_match(actual_min: u64, actual_max: Option<u32>, req: wasm.Limits) -> bool {
+    if actual_min < req.min.to_u64() { return false }
+    if req.max is .Some(rmax) {
+        if actual_max is .Some(amax) {
+            if amax > rmax { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+fn find_export_in(m: wasm.Module, field: str) -> Option<(wasm.ExportKind, u32)> {
+    for i in 0..m.exports.len() {
+        let e = m.exports[i]
+        if e.name == field {
+            return .Some((e.kind, e.index))
+        }
+    }
+    .None
+}
+
+fn link_and_instantiate(mut env: Env, move m: wasm.Module, name: Option<str>) -> Result<u64, str> {
+    let import_funcs: Vec<(u64, u32)> = []
+    let imported_globals: Vec<u64> = []
+    let imported_tables: Vec<wasm.Table> = []
+    let imported_memory: Vec<u8> = []
+    let imported_mem_max: Option<u32> = .None
+
+    for i in 0..m.imports.len() {
+        let mod_name = m.imports[i].module
+        let field_name = m.imports[i].name
+        let .Some(src_idx) = env.registered.lookup(mod_name) else {
+            return .Err("unlinkable: unknown import")
+        }
+        let .Some((exp_kind, exp_idx)) = find_export_in(env.instances[src_idx].module, field_name) else {
+            return .Err("unlinkable: unknown import")
+        }
+        match m.imports[i].kind {
+            .Func(req_ti) => {
+                if !(exp_kind is .Func) { return .Err("unlinkable: incompatible import type") }
+                let src_m = env.instances[src_idx].module
+                let actual_ft = wasm.func_type(src_m, exp_idx)
+                if !wasm.func_type_eq(actual_ft, m.types[req_ti.to_u64()]) {
+                    return .Err("unlinkable: incompatible import type")
+                }
+                import_funcs.push((src_idx, exp_idx))
+            },
+            .Global(req_gt) => {
+                if !(exp_kind is .Global) { return .Err("unlinkable: incompatible import type") }
+                let actual_gt = env.instances[src_idx].module.globals[exp_idx.to_u64()]
+                if actual_gt.val != req_gt.val || actual_gt.mutable != req_gt.mutable {
+                    return .Err("unlinkable: incompatible import type")
+                }
+                imported_globals.push(env.instances[src_idx].state.globals[exp_idx.to_u64()])
+            },
+            .Table(req_tt) => {
+                if !(exp_kind is .Table) { return .Err("unlinkable: incompatible import type") }
+                let src_t = env.instances[src_idx].state.tables[exp_idx.to_u64()]
+                if src_t.elem != req_tt.elem || !limits_match(src_t.entries.len(), src_t.max, req_tt.limits) {
+                    return .Err("unlinkable: incompatible import type")
+                }
+                let entries: Vec<u64> = Vec.with_capacity(src_t.entries.len())
+                for j in 0..src_t.entries.len() { entries.push(src_t.entries[j]) }
+                imported_tables.push(wasm.Table { elem: src_t.elem, max: src_t.max, entries })
+            },
+            .Memory(req_mt) => {
+                if !(exp_kind is .Memory) { return .Err("unlinkable: incompatible import type") }
+                let src_pages = env.instances[src_idx].state.memory.len() / wasm.PAGE_SIZE
+                let src_max = env.instances[src_idx].state.mem_max
+                if !limits_match(src_pages, src_max, req_mt.limits) {
+                    return .Err("unlinkable: incompatible import type")
+                }
+                imported_memory = env.instances[src_idx].state.memory.clone()
+                imported_mem_max = src_max
+            },
+        }
+    }
+
+    let inst_idx = env.instances.len()
+    let state = wasm.instantiate_bare(
+        m,
+        inst_idx.to_u32(),
+        imported_globals.view_of(),
+        move imported_tables,
+        move imported_memory,
+        imported_mem_max,
+        wasm.DEFAULT_MAX_MEM_PAGES,
+        wasm.DEFAULT_MAX_TABLE_ELEMS,
+    ) catch {
+        wasm.InitError { why } => return .Err("trap:${why}")
+    }
+
+    let rec_name = if name is .Some(n) { n.clone() } else { "" }
+    env.instances.push(InstRecord {
+        name: rec_name,
+        module: m,
+        state,
+        import_funcs,
+    })
+
+    // Apply active segments sequentially and sync back even if a later segment traps.
+    let tmp_state = std.mem.replace(mut env.instances[inst_idx].state, empty_state())
+    let seg_err: Option<str> = try {
+        wasm.apply_active_segments(env.instances[inst_idx].module, mut tmp_state)?
+        .None
+    } catch {
+        wasm.InitError { why } => .Some(why)
+    }
+    env.instances[inst_idx].state = tmp_state
+    sync_imports_back(mut env, inst_idx)
+    if seg_err is .Some(why) {
+        return .Err("trap:${why}")
+    }
+
+    if env.instances[inst_idx].module.start is .Some(start_fn) {
+        let res = invoke_func(mut env, inst_idx, start_fn, [], 0)
+        if res is .Err(msg) {
+            return .Err("trap:${msg}")
+        }
+    }
+
+    if name is .Some(n) {
+        env.named.insert(n.clone(), inst_idx)
+    }
+    env.current = .Some(inst_idx)
+    .Ok(inst_idx)
+}
+
+fn sync_imports_back(mut env: Env, inst_idx: u64) {
+    let g_i: u64 = 0
+    let t_i: u64 = 0
+    let m_len = env.instances[inst_idx].module.imports.len()
+    for i in 0..m_len {
+        let mod_name = env.instances[inst_idx].module.imports[i].module.clone()
+        let field_name = env.instances[inst_idx].module.imports[i].name.clone()
+        let .Some(src_idx) = env.registered.lookup(mod_name) else { continue }
+        let .Some((_, exp_idx)) = find_export_in(env.instances[src_idx].module, field_name) else { continue }
+        match env.instances[inst_idx].module.imports[i].kind {
+            .Func(_) => {},
+            .Global(_) => {
+                let v = env.instances[inst_idx].state.globals[g_i]
+                env.instances[src_idx].state.globals[exp_idx.to_u64()] = v
+                g_i += 1
+            },
+            .Table(_) => {
+                let len = env.instances[inst_idx].state.tables[t_i].entries.len()
+                let out: Vec<u64> = Vec.with_capacity(len)
+                for j in 0..len { out.push(env.instances[inst_idx].state.tables[t_i].entries[j]) }
+                env.instances[src_idx].state.tables[exp_idx.to_u64()].entries = out
+                t_i += 1
+            },
+            .Memory(_) => {
+                let mem_copy = env.instances[inst_idx].state.memory.clone()
+                env.instances[src_idx].state.memory = mem_copy
+            },
+        }
+    }
+}
+
+fn sync_imports_in(mut env: Env, inst_idx: u64) {
+    let g_i: u64 = 0
+    let t_i: u64 = 0
+    let m_len = env.instances[inst_idx].module.imports.len()
+    for i in 0..m_len {
+        let mod_name = env.instances[inst_idx].module.imports[i].module.clone()
+        let field_name = env.instances[inst_idx].module.imports[i].name.clone()
+        let .Some(src_idx) = env.registered.lookup(mod_name) else { continue }
+        let .Some((_, exp_idx)) = find_export_in(env.instances[src_idx].module, field_name) else { continue }
+        match env.instances[inst_idx].module.imports[i].kind {
+            .Func(_) => {},
+            .Global(_) => {
+                let v = env.instances[src_idx].state.globals[exp_idx.to_u64()]
+                env.instances[inst_idx].state.globals[g_i] = v
+                g_i += 1
+            },
+            .Table(_) => {
+                let len = env.instances[src_idx].state.tables[exp_idx.to_u64()].entries.len()
+                let out: Vec<u64> = Vec.with_capacity(len)
+                for j in 0..len { out.push(env.instances[src_idx].state.tables[exp_idx.to_u64()].entries[j]) }
+                env.instances[inst_idx].state.tables[t_i].entries = out
+                t_i += 1
+            },
+            .Memory(_) => {
+                let mem_copy = env.instances[src_idx].state.memory.clone()
+                env.instances[inst_idx].state.memory = mem_copy
+            },
+        }
+    }
+}
+
+fn empty_state() -> wasm.State {
+    wasm.State {
+        instance: 0, memory: [], mem_max: .None, mem_limit: 0, globals: [], tables: [],
+        table_limit: 0, dropped_datas: [], dropped_elems: [],
+    }
+}
+
+fn invoke_func(mut env: Env, inst_idx: u64, func_idx: u32, args: [u64], depth: u64) -> Result<Vec<u64>, str> {
+    if depth >= 64 {
+        return .Err("Maximum call stack size exceeded")
+    }
+    sync_imports_in(mut env, inst_idx)
+    let run = wasm.Run.start(env.instances[inst_idx].module, func_idx, args) catch {
+        wasm.CallError { why } => return .Err(why)
+    }
+    let state = std.mem.replace(mut env.instances[inst_idx].state, empty_state())
+    let fuel: u64 = 10_000_000
+    loop {
+        let outcome = run.go(env.instances[inst_idx].module, mut state, mut fuel)
+        match outcome {
+            .Done(vals) => {
+                env.instances[inst_idx].state = state
+                sync_imports_back(mut env, inst_idx)
+                return .Ok(vals)
+            },
+            .Trap(msg) => {
+                env.instances[inst_idx].state = state
+                sync_imports_back(mut env, inst_idx)
+                return .Err(msg)
+            },
+            .OutOfFuel => {
+                env.instances[inst_idx].state = state
+                return .Err("out of fuel")
+            },
+            .Call { import, args: cargs } => {
+                env.instances[inst_idx].state = state
+                sync_imports_back(mut env, inst_idx)
+                let imp_mod = env.instances[inst_idx].module.imports[import.to_u64()].module.clone()
+                let call_res: Result<Vec<u64>, str> = if imp_mod == "spectest" {
+                    .Ok([])
+                } else {
+                    let (t_inst, t_func) = env.instances[inst_idx].import_funcs[import.to_u64()]
+                    invoke_func(mut env, t_inst, t_func, cargs.view_of(), depth + 1)
+                }
+                sync_imports_in(mut env, inst_idx)
+                state = std.mem.replace(mut env.instances[inst_idx].state, empty_state())
+                match call_res {
+                    .Ok(rets) => {
+                        run.resume(rets.view_of()) catch {
+                            wasm.CallError { why } => {
+                                env.instances[inst_idx].state = state
+                                return .Err(why)
+                            }
+                        }
+                    },
+                    .Err(msg) => {
+                        env.instances[inst_idx].state = state
+                        return .Err(msg)
+                    },
+                }
+            },
+            .CallForeign { entry, type_idx, args: cargs } => {
+                env.instances[inst_idx].state = state
+                sync_imports_back(mut env, inst_idx)
+                let target_inst = wasm.ref_instance(entry).to_u64()
+                let target_func = wasm.ref_func_idx(entry)
+                if target_inst >= env.instances.len() || target_func.to_u64() >= env.instances[target_inst].module.func_types.len() {
+                    return .Err("function signature mismatch")
+                }
+                let actual_ft = wasm.func_type(env.instances[target_inst].module, target_func)
+                let expect_ft = env.instances[inst_idx].module.types[type_idx.to_u64()]
+                if !wasm.func_type_eq(actual_ft, expect_ft) {
+                    return .Err("function signature mismatch")
+                }
+                let call_res = invoke_func(mut env, target_inst, target_func, cargs.view_of(), depth + 1)
+                sync_imports_in(mut env, inst_idx)
+                state = std.mem.replace(mut env.instances[inst_idx].state, empty_state())
+                match call_res {
+                    .Ok(rets) => {
+                        run.resume(rets.view_of()) catch {
+                            wasm.CallError { why } => {
+                                env.instances[inst_idx].state = state
+                                return .Err(why)
+                            }
+                        }
+                    },
+                    .Err(msg) => {
+                        env.instances[inst_idx].state = state
+                        return .Err(msg)
+                    },
+                }
+            },
+        }
+    }
+}
+
+fn push_sec(mut out: Vec<u8>, id: u8, body: [u8]) {
+    out.push(id)
+    loop (x: u64 = body.len()) {
+        let byte = (x & 0x7f).to_u8()
+        let next = x >> 7
+        if next == 0 {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80)
+        continue(next)
+    }
+    for i in 0..body.len() { out.push(body[i]) }
+}
+
+fn build_spectest_module() -> wasm.Module fails { wasm.Invalid } {
+    let b: Vec<u8> = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+    push_sec(mut b, 1, [
+        0x07,
+        0x60, 0x00, 0x00,
+        0x60, 0x01, 0x7f, 0x00,
+        0x60, 0x01, 0x7e, 0x00,
+        0x60, 0x01, 0x7d, 0x00,
+        0x60, 0x01, 0x7c, 0x00,
+        0x60, 0x02, 0x7f, 0x7d, 0x00,
+        0x60, 0x02, 0x7c, 0x7c, 0x00,
+    ])
+    push_sec(mut b, 3, [0x07, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06])
+    push_sec(mut b, 4, [0x01, 0x70, 0x01, 0x0a, 0x14])
+    push_sec(mut b, 5, [0x01, 0x01, 0x01, 0x02])
+    push_sec(mut b, 6, [
+        0x04,
+        0x7f, 0x00, 0x41, 0x9a, 0x05, 0x0b,
+        0x7e, 0x00, 0x42, 0x9a, 0x05, 0x0b,
+        0x7d, 0x00, 0x43, 0x66, 0xa6, 0x26, 0x44, 0x0b, // f32 = 666.6
+        0x7c, 0x00, 0x44, 0xcd, 0xcc, 0xcc, 0xcc, 0xcc, 0xd4, 0x84, 0x40, 0x0b, // f64 = 666.6
+    ])
+    push_sec(mut b, 7, [
+        0x0d,
+        0x05, 112, 114, 105, 110, 116, 0x00, 0x00,
+        0x09, 112, 114, 105, 110, 116, 95, 105, 51, 50, 0x00, 0x01,
+        0x09, 112, 114, 105, 110, 116, 95, 105, 54, 52, 0x00, 0x02,
+        0x09, 112, 114, 105, 110, 116, 95, 102, 51, 50, 0x00, 0x03,
+        0x09, 112, 114, 105, 110, 116, 95, 102, 54, 52, 0x00, 0x04,
+        0x0d, 112, 114, 105, 110, 116, 95, 105, 51, 50, 95, 102, 51, 50, 0x00, 0x05,
+        0x0d, 112, 114, 105, 110, 116, 95, 102, 54, 52, 95, 102, 54, 52, 0x00, 0x06,
+        0x05, 116, 97, 98, 108, 101, 0x01, 0x00,
+        0x06, 109, 101, 109, 111, 114, 121, 0x02, 0x00,
+        0x0a, 103, 108, 111, 98, 97, 108, 95, 105, 51, 50, 0x03, 0x00,
+        0x0a, 103, 108, 111, 98, 97, 108, 95, 105, 54, 52, 0x03, 0x01,
+        0x0a, 103, 108, 111, 98, 97, 108, 95, 102, 51, 50, 0x03, 0x02,
+        0x0a, 103, 108, 111, 98, 97, 108, 95, 102, 54, 52, 0x03, 0x03,
+    ])
+    push_sec(mut b, 10, [
+        0x07,
+        0x02, 0x00, 0x0b,
+        0x02, 0x00, 0x0b,
+        0x02, 0x00, 0x0b,
+        0x02, 0x00, 0x0b,
+        0x02, 0x00, 0x0b,
+        0x02, 0x00, 0x0b,
+        0x02, 0x00, 0x0b,
+    ])
+    wasm.parse(b.view_of())?
+}
+
+fn run_action(mut env: Env, action: std.json.Value) -> Result<Vec<u64>, str> {
+    let atype = json_str(action, "type") ?? ""
+    let field = json_str(action, "field") ?? ""
+    let inst_idx: u64 = if json_str(action, "module") is .Some(mname) {
+        let .Some(idx) = env.named.lookup(mname) else {
+            return .Err("unknown module: ${mname}")
+        }
+        idx
+    } else {
+        let .Some(idx) = env.current else {
+            return .Err("no current module")
+        }
+        idx
+    }
+    let .Some((kind, idx)) = find_export_in(env.instances[inst_idx].module, field) else {
+        return .Err("unknown export: ${field}")
+    }
+    if atype == "get" {
+        if !(kind is .Global) { return .Err("export is not global") }
+        sync_imports_in(mut env, inst_idx)
+        return .Ok([env.instances[inst_idx].state.globals[idx.to_u64()]])
+    }
+    if atype == "invoke" {
+        if !(kind is .Func) { return .Err("export is not func") }
+        let args: Vec<u64> = []
+        if action.get_view("args") is .Some(av) {
+            if av is .List { items } {
+                for i in 0..items.len() {
+                    args.push(parse_arg(items.get(i)))
+                }
+            }
+        }
+        return invoke_func(mut env, inst_idx, idx, args.view_of(), 0)
+    }
+    .Err("unknown action type: ${atype}")
+}
+
+fn run_spec_file(dir: str, name: str) -> (u64, u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let json_path = "${dir}/${name}/${name}.json"
+    let bytes = std.sys.Fs.read(json_path) catch {
+        std.sys.IoError { .. } => {
+            out("ERROR ${name}: cannot read json\n")
+            return (0, 1)
+        }
+    }
+    let doc = std.json.Value.parse_bytes(bytes.view_of()) catch {
+        std.json.Bad { .. } => {
+            out("ERROR ${name}: invalid json\n")
+            return (0, 1)
+        }
+    }
+    let .Some(cmds_val) = doc.get_view("commands") else {
+        out("ERROR ${name}: missing commands\n")
+        return (0, 1)
+    }
+    let env = env_new()
+    let spec_m = build_spectest_module() catch {
+        wasm.Invalid { why } => {
+            out("ERROR ${name}: spectest parse: ${why}\n")
+            return (0, 1)
+        }
+    }
+    let spec_s = wasm.instantiate(spec_m, 0, [], [], [], .None, wasm.DEFAULT_MAX_MEM_PAGES, wasm.DEFAULT_MAX_TABLE_ELEMS) catch {
+        wasm.InitError { why } => {
+            out("ERROR ${name}: spectest init: ${why}\n")
+            return (0, 1)
+        }
+    }
+    env.instances.push(InstRecord { name: "spectest", module: spec_m, state: spec_s, import_funcs: [] })
+    env.registered.insert("spectest", 0)
+
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let fail_msgs: Vec<str> = []
+
+    match cmds_val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let cmd = items.get(i)
+                let ctype = json_str(cmd, "type") ?? ""
+                let line = if cmd.get_view("line") is .Some(lv) { lv.as_u64() ?? 0 } else { 0 }
+
+                match ctype {
+                    "module" => {
+                        let mtype = json_str(cmd, "module_type") ?? "binary"
+                        let fname = if mtype == "text" {
+                            if json_str(cmd, "binary_filename") is .Some(bf) {
+                                bf
+                            } else {
+                                continue
+                            }
+                        } else {
+                            json_str(cmd, "filename") ?? ""
+                        }
+                        let mbytes = std.sys.Fs.read("${dir}/${name}/${fname}") catch {
+                            std.sys.IoError { .. } => {
+                                failed += 1
+                                if fail_msgs.len() < 3 { fail_msgs.push("L${line}: read ${fname}") }
+                                continue
+                            }
+                        }
+                        let m = wasm.parse(mbytes.view_of()) catch {
+                            wasm.Invalid { why } => {
+                                failed += 1
+                                if fail_msgs.len() < 3 { fail_msgs.push("L${line}: parse ${fname}: ${why}") }
+                                continue
+                            }
+                        }
+                        let mname = json_str(cmd, "name")
+                        match link_and_instantiate(mut env, move m, mname) {
+                            .Ok(_) => { passed += 1 },
+                            .Err(why) => {
+                                failed += 1
+                                if fail_msgs.len() < 3 { fail_msgs.push("L${line}: inst ${fname}: ${why}") }
+                            },
+                        }
+                    },
+                    "register" => {
+                        let as_name = json_str(cmd, "as") ?? ""
+                        let idx_opt: Option<u64> = if json_str(cmd, "name") is .Some(mn) {
+                            env.named.lookup(mn)
+                        } else {
+                            env.current
+                        }
+                        if idx_opt is .Some(idx) {
+                            env.registered.insert(as_name, idx)
+                            passed += 1
+                        } else {
+                            failed += 1
+                            if fail_msgs.len() < 3 { fail_msgs.push("L${line}: register missing module") }
+                        }
+                    },
+                    "action" => {
+                        let .Some(act) = cmd.get_view("action") else { failed += 1; continue }
+                        match run_action(mut env, act) {
+                            .Ok(_) => { passed += 1 },
+                            .Err(msg) => {
+                                failed += 1
+                                if fail_msgs.len() < 3 { fail_msgs.push("L${line}: action err: ${msg}") }
+                            },
+                        }
+                    },
+                    "assert_return" => {
+                        let .Some(act) = cmd.get_view("action") else { failed += 1; continue }
+                        match run_action(mut env, act) {
+                            .Ok(vals) => {
+                                let ok = true
+                                if cmd.get_view("expected") is .Some(ev) {
+                                    if ev is .List { items: eitems } {
+                                        if eitems.len() != vals.len() {
+                                            ok = false
+                                        } else {
+                                            for k in 0..eitems.len() {
+                                                if !check_expected(vals[k], eitems.get(k)) {
+                                                    ok = false
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if ok {
+                                    passed += 1
+                                } else {
+                                    failed += 1
+                                    if fail_msgs.len() < 3 {
+                                        let got_s = if vals.len() > 0 { "${vals[0]}" } else { "[]" }
+                                        fail_msgs.push("L${line}: return mismatch (got ${got_s})")
+                                    }
+                                }
+                            },
+                            .Err(msg) => {
+                                failed += 1
+                                if fail_msgs.len() < 3 { fail_msgs.push("L${line}: unexpected trap: ${msg}") }
+                            },
+                        }
+                    },
+                    "assert_trap" | "assert_exhaustion" => {
+                        let .Some(act) = cmd.get_view("action") else { failed += 1; continue }
+                        match run_action(mut env, act) {
+                            .Ok(_) => {
+                                failed += 1
+                                if fail_msgs.len() < 3 { fail_msgs.push("L${line}: expected trap, got ok") }
+                            },
+                            .Err(_) => { passed += 1 },
+                        }
+                    },
+                    "assert_invalid" | "assert_malformed" => {
+                        let mtype = json_str(cmd, "module_type") ?? "binary"
+                        if mtype != "binary" { continue }
+                        let fname = json_str(cmd, "filename") ?? ""
+                        let mbytes = std.sys.Fs.read("${dir}/${name}/${fname}") catch {
+                            std.sys.IoError { .. } => {
+                                failed += 1
+                                if fail_msgs.len() < 3 { fail_msgs.push("L${line}: read ${fname}") }
+                                continue
+                            }
+                        }
+                        let parsed = try {
+                            let _ = wasm.parse(mbytes.view_of())?
+                            true
+                        } catch {
+                            wasm.Invalid { .. } => false
+                        }
+                        if !parsed {
+                            passed += 1
+                        } else {
+                            failed += 1
+                            let expect_txt = json_str(cmd, "text") ?? ""
+                            if fail_msgs.len() < 3 { fail_msgs.push("L${line}: expected ${ctype} (${expect_txt}): ${fname}") }
+                        }
+                    },
+                    "assert_unlinkable" | "assert_uninstantiable" => {
+                        let mtype = json_str(cmd, "module_type") ?? "binary"
+                        if mtype != "binary" { continue }
+                        let fname = json_str(cmd, "filename") ?? ""
+                        let mbytes = std.sys.Fs.read("${dir}/${name}/${fname}") catch {
+                            std.sys.IoError { .. } => {
+                                failed += 1
+                                continue
+                            }
+                        }
+                        let m = wasm.parse(mbytes.view_of()) catch {
+                            wasm.Invalid { why } => {
+                                failed += 1
+                                if fail_msgs.len() < 3 { fail_msgs.push("L${line}: ${ctype} failed parse: ${why}") }
+                                continue
+                            }
+                        }
+                        match link_and_instantiate(mut env, move m, .None) {
+                            .Ok(_) => {
+                                failed += 1
+                                if fail_msgs.len() < 3 { fail_msgs.push("L${line}: expected ${ctype}: ${fname}") }
+                            },
+                            .Err(_) => { passed += 1 },
+                        }
+                    },
+                    _ => {
+                        failed += 1
+                        if fail_msgs.len() < 3 { fail_msgs.push("L${line}: unsupported cmd ${ctype}") }
+                    },
+                }
+            }
+        },
+        _ => {},
+    }
+
+    let total = passed + failed
+    if failed == 0 {
+        out("PASS ${name}: ${passed}/${total}\n")
+    } else {
+        out("FAIL ${name}: ${passed}/${total}\n")
+        for i in 0..fail_msgs.len() {
+            out("  ${fail_msgs[i]}\n")
+        }
+    }
+    (passed, failed)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            out("usage: wasm_spec SPEC_JSON_DIR [FILE_FILTER]\n")
+            return 2
+        }
+        let dir = args[0]
+        let filter: Option<str> = if args.len() >= 2 { .Some(args[1].clone()) } else { .None }
+        let entries = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { .. } => {
+                out("cannot list ${dir}\n")
+                return 2
+            }
+        }
+        let names: Vec<str> = []
+        for i in 0..entries.len() {
+            names.push(entries[i].name.clone())
+        }
+        names.sort()
+
+        let total_pass: u64 = 0
+        let total_fail: u64 = 0
+        let files_pass: u64 = 0
+        let files_fail: u64 = 0
+        let skipped: Vec<str> = []
+
+        for i in 0..names.len() {
+            let name = names[i]
+            if filter is .Some(f) {
+                if name != f { continue }
+            }
+            if skip_reason(name) is .Some(why) {
+                skipped.push("${name} (${why})")
+                continue
+            }
+            let (p, fl) = run_spec_file(dir, name)
+            total_pass += p
+            total_fail += fl
+            if fl == 0 { files_pass += 1 } else { files_fail += 1 }
+        }
+
+        out("\n=== SUMMARY ===\n")
+        out("files: ${files_pass} passed, ${files_fail} failed, ${skipped.len()} skipped\n")
+        out("commands: ${total_pass} passed, ${total_fail} failed\n")
+        if skipped.len() > 0 && filter is .None {
+            out("\nSkipped files:\n")
+            for i in 0..skipped.len() {
+                out("  ${skipped[i]}\n")
+            }
+        }
+        if total_fail > 0 { 1 } else { 0 }
+    }
+}

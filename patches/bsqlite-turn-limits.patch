@@ -6,9 +6,8 @@ turn instead of holding the process until the watchdog ends it.
 `PRAGMA max_page_count`, and what a caller needs to refuse a write before it reaches the cap,
 without a statement for each check.
 
-diff -ruN a/bsqlite/database.blood b/bsqlite/database.blood
---- a/bsqlite/database.blood	2026-12-24 06:02:53.000000000 +0100
-+++ b/bsqlite/database.blood	2026-12-24 11:18:47.728139419 +0100
+--- a/bsqlite/database.blood
++++ b/bsqlite/database.blood
 @@ -244,6 +244,24 @@
      db.session.pager.busy_timeout_ms = clamp_busy_timeout(timeout.ns / 1_000_000)
  }
@@ -34,9 +33,8 @@ diff -ruN a/bsqlite/database.blood b/bsqlite/database.blood
  /// A named DELETE writer checks names at entry, except for private edits
  /// under the transaction's exclusive main lock (step_idle).
  /// A descriptor-pinned read looks up none (check_read_lease): a shared
-diff -ruN a/bsqlite/query/join/plan.blood b/bsqlite/query/join/plan.blood
---- a/bsqlite/query/join/plan.blood	2026-12-24 06:02:53.000000000 +0100
-+++ b/bsqlite/query/join/plan.blood	2026-12-24 11:18:47.723673518 +0100
+--- a/bsqlite/query/join/plan.blood
++++ b/bsqlite/query/join/plan.blood
 @@ -513,7 +513,7 @@
          base_bad_limit_zero,
          base_skip_proj,
@@ -55,9 +53,8 @@ diff -ruN a/bsqlite/query/join/plan.blood b/bsqlite/query/join/plan.blood
      let probes: Vec<ProbeState> = []
      let outer_walk: TableCursor = idle_walk()
      let (plan, _) = plan_and_run_relations(
-diff -ruN a/bsqlite/query/join/probe.blood b/bsqlite/query/join/probe.blood
---- a/bsqlite/query/join/probe.blood	2026-12-24 06:02:53.000000000 +0100
-+++ b/bsqlite/query/join/probe.blood	2026-12-24 11:18:47.723702482 +0100
+--- a/bsqlite/query/join/probe.blood
++++ b/bsqlite/query/join/probe.blood
 @@ -115,6 +115,7 @@
      priv key: std.bytes.Bytes,
      priv key_peak: u64 = 0,
@@ -76,9 +73,8 @@ diff -ruN a/bsqlite/query/join/probe.blood b/bsqlite/query/join/probe.blood
  }
  
  @inline
-diff -ruN a/bsqlite/query/recursion.blood b/bsqlite/query/recursion.blood
---- a/bsqlite/query/recursion.blood	2026-12-24 11:18:47.690079818 +0100
-+++ b/bsqlite/query/recursion.blood	2026-12-24 11:18:47.724209574 +0100
+--- a/bsqlite/query/recursion.blood
++++ b/bsqlite/query/recursion.blood
 @@ -79,8 +79,9 @@
  }
  
@@ -111,9 +107,8 @@ diff -ruN a/bsqlite/query/recursion.blood b/bsqlite/query/recursion.blood
          }
      }
      if q.limit is .Some(limit) { rows.rows.truncate(limit) }
-diff -ruN a/bsqlite/session/statement/exec.blood b/bsqlite/session/statement/exec.blood
---- a/bsqlite/session/statement/exec.blood	2026-12-24 06:02:53.000000000 +0100
-+++ b/bsqlite/session/statement/exec.blood	2026-12-24 11:18:47.725025575 +0100
+--- a/bsqlite/session/statement/exec.blood
++++ b/bsqlite/session/statement/exec.blood
 @@ -789,6 +789,7 @@
  priv fn step_owned_in(mut st: Statement, mut db: Database, skip_fast_dml: bool) -> StepResult needs { std.sys.Fs } fails { Error } {
      errdefer signal_poison(mut db)
@@ -122,9 +117,8 @@ diff -ruN a/bsqlite/session/statement/exec.blood b/bsqlite/session/statement/exe
      flush_range_buf(mut db.session, mut st)
      if st.state is .Failed(e) {
          if e is .Constraint { db.session.pager.err_ext = st.failed_ext }
-diff -ruN a/bsqlite/storage/pager.blood b/bsqlite/storage/pager.blood
---- a/bsqlite/storage/pager.blood	2026-12-24 06:02:53.000000000 +0100
-+++ b/bsqlite/storage/pager.blood	2026-12-24 11:18:47.726123956 +0100
+--- a/bsqlite/storage/pager.blood
++++ b/bsqlite/storage/pager.blood
 @@ -273,6 +273,11 @@
      pub attempt: DmlAttempt = DmlAttempt {},
      pub clock_wall_ns: Option<i64> = .None,
@@ -137,9 +131,8 @@ diff -ruN a/bsqlite/storage/pager.blood b/bsqlite/storage/pager.blood
      /// When true and `clock_wall_ns` is unset, statements flagged `uses_clock` read the host wall clock.
      pub real_clock: bool = false,
      /// When false, bypasses Fast* execution and prepare shortcuts in favor of canonical paths.
-diff -ruN a/bsqlite/storage/space.blood b/bsqlite/storage/space.blood
---- a/bsqlite/storage/space.blood	2026-12-24 06:02:53.000000000 +0100
-+++ b/bsqlite/storage/space.blood	2026-12-24 11:18:47.725779300 +0100
+--- a/bsqlite/storage/space.blood
++++ b/bsqlite/storage/space.blood
 @@ -74,6 +74,7 @@
  /// drops once per grant. The page is initialized before it is returned.
  priv fn allocate_page(mut p: Pager, use_as: PageUse) -> Detached needs { std.sys.Fs } fails { Error } {

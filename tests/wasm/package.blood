@@ -1,0 +1,7 @@
+/// Spec test suite runner for `pkg/wasm`.
+Package {
+    name: "wasm_spec"
+    entry: "wasm_spec.main"
+    caps: [.Fs, .Env, .Stdio, .Clock]
+    deps: [Dep { name: "wasm", source: .Path { path: "../../pkg/wasm" } }]
+}

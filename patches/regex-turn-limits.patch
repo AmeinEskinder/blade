@@ -3,9 +3,8 @@ Optional caller-supplied upper bounds on the search-wide step and instruction ce
 multi-megabyte inputs, while letting a sandboxed runtime bound backtracking work across
 many start offsets on a large haystack.
 
-diff -ruN a/regex/pcre.blood b/regex/pcre.blood
---- a/regex/pcre.blood	2026-12-24 10:47:01.669768314 +0100
-+++ b/regex/pcre.blood	2026-12-24 10:47:01.670297898 +0100
+--- a/regex/pcre.blood
++++ b/regex/pcre.blood
 @@ -233,9 +233,19 @@
      /// Cumulative instruction ceiling of this search: `PCRE_SEARCH_INSN_BUDGET` plus the
      /// per-byte grant of `pcre_search_per_byte` for every input byte.

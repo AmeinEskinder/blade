@@ -1,0 +1,127 @@
+/// Table operations with bounds checks and V8/workerd trap messages.
+namespace wasm
+
+priv const TABLE_OOB: str = "table index is out of bounds"
+priv const ELEM_OOB: str = "element segment out of bounds"
+
+pub fn tbl_get(state: State, tbl_idx: u32, idx_raw: u64) -> Result<u64, str> {
+    let idx = idx_raw & 0xffff_ffff
+    let t = state.tables[tbl_idx.to_u64()]
+    if idx >= t.entries.len() { return .Err(TABLE_OOB) }
+    .Ok(t.entries[idx])
+}
+
+pub fn tbl_set(mut state: State, tbl_idx: u32, idx_raw: u64, val: u64) -> Result<(), str> {
+    let idx = idx_raw & 0xffff_ffff
+    let ti = tbl_idx.to_u64()
+    if idx >= state.tables[ti].entries.len() { return .Err(TABLE_OOB) }
+    state.tables[ti].entries[idx] = val
+    .Ok(())
+}
+
+pub fn tbl_grow_allowed(state: State, tbl_idx: u32, delta_raw: u64) -> bool {
+    let ti = tbl_idx.to_u64()
+    let cur = state.tables[ti].entries.len()
+    let delta = delta_raw & 0xffff_ffff
+    if state.tables[ti].max is .Some(m) && delta > m.to_u64() - cur { return false }
+    let all: u64 = 0
+    for i in 0..state.tables.len() { all += state.tables[i].entries.len() }
+    all + delta <= state.table_limit.to_u64()
+}
+
+pub fn tbl_grow_apply(mut state: State, tbl_idx: u32, init_val: u64, delta_raw: u64) -> u64 {
+    let ti = tbl_idx.to_u64()
+    let cur = state.tables[ti].entries.len()
+    let delta = delta_raw & 0xffff_ffff
+    state.tables[ti].entries.reserve(delta)
+    for _i in 0..delta {
+        state.tables[ti].entries.push(init_val)
+    }
+    cur
+}
+
+pub fn tbl_fill_check(state: State, tbl_idx: u32, dst_raw: u64, len_raw: u64) -> Result<(u64, u64), str> {
+    let ti = tbl_idx.to_u64()
+    let dst = dst_raw & 0xffff_ffff
+    let len = len_raw & 0xffff_ffff
+    let t_len = state.tables[ti].entries.len()
+    if dst > t_len || len > t_len - dst { return .Err(TABLE_OOB) }
+    .Ok((dst, len))
+}
+
+pub fn tbl_fill_apply(mut state: State, tbl_idx: u32, dst: u64, val: u64, len: u64) {
+    let ti = tbl_idx.to_u64()
+    for i in 0..len {
+        state.tables[ti].entries[dst + i] = val
+    }
+}
+
+pub fn tbl_copy_check(state: State, dst_tbl: u32, src_tbl: u32, dst_raw: u64, src_raw: u64, len_raw: u64) -> Result<(u64, u64, u64), str> {
+    let dt = dst_tbl.to_u64()
+    let st = src_tbl.to_u64()
+    let dst = dst_raw & 0xffff_ffff
+    let src = src_raw & 0xffff_ffff
+    let len = len_raw & 0xffff_ffff
+    let d_len = state.tables[dt].entries.len()
+    let s_len = state.tables[st].entries.len()
+    if dst > d_len || len > d_len - dst || src > s_len || len > s_len - src {
+        return .Err(TABLE_OOB)
+    }
+    .Ok((dst, src, len))
+}
+
+pub fn tbl_copy_apply(mut state: State, dst_tbl: u32, src_tbl: u32, dst: u64, src: u64, len: u64) {
+    if len == 0 { return }
+    let dt = dst_tbl.to_u64()
+    let st = src_tbl.to_u64()
+    if dt == st {
+        if dst < src {
+            for i in 0..len {
+                let v = state.tables[st].entries[src + i]
+                state.tables[dt].entries[dst + i] = v
+            }
+        } else if dst > src {
+            let i = len
+            while i > 0 {
+                i -= 1
+                let v = state.tables[st].entries[src + i]
+                state.tables[dt].entries[dst + i] = v
+            }
+        }
+    } else {
+        for i in 0..len {
+            let v = state.tables[st].entries[src + i]
+            state.tables[dt].entries[dst + i] = v
+        }
+    }
+}
+
+pub fn tbl_init_check(m: Module, state: State, tbl_idx: u32, elem_idx: u32, dst_raw: u64, src_raw: u64, len_raw: u64) -> Result<(u64, u64, u64), str> {
+    let ti = tbl_idx.to_u64()
+    let ei = elem_idx.to_u64()
+    let dst = dst_raw & 0xffff_ffff
+    let src = src_raw & 0xffff_ffff
+    let len = len_raw & 0xffff_ffff
+    let e_len = if state.dropped_elems[ei] { 0u64 } else { m.elems[ei].items.len() }
+    let t_len = state.tables[ti].entries.len()
+    if dst > t_len || len > t_len - dst { return .Err(TABLE_OOB) }
+    if src > e_len || len > e_len - src { return .Err(ELEM_OOB) }
+    .Ok((dst, src, len))
+}
+
+pub fn tbl_init_apply(m: Module, mut state: State, tbl_idx: u32, elem_idx: u32, dst: u64, src: u64, len: u64) {
+    let ti = tbl_idx.to_u64()
+    let ei = elem_idx.to_u64()
+    let inst_id = state.instance
+    for i in 0..len {
+        let insts = m.elems[ei].items[src + i].insts
+        let v: u64 = if insts.len() == 1 && insts[0].op == OP_REF_FUNC {
+            ref_func(inst_id, insts[0].imm.to_u32())
+        } else if insts.len() == 1 && insts[0].op == OP_REF_NULL {
+            REF_NULL
+        } else {
+            eval_const_expr(insts, state.globals, inst_id)
+        }
+        state.tables[ti].entries[dst + i] = v
+    }
+}

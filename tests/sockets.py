@@ -53,6 +53,8 @@ check("over 1 MiB in fragments", closes_with(room, 1009, (big, {"opcode": 2, "fi
 check("no mask", closes_with(room, 1002, (b"x", {"masked": False})), True)
 check("not UTF-8", closes_with(room, 1007, (b"\xff", {"fin": False}), (b"\xfe", {"opcode": 0})), True)
 check("continuing nothing", closes_with(room, 1002, (b"x", {"opcode": 0})), True)
+early = Socket(PORT, "/closed-early")
+check("closed before the upgrade", (early.receive(), early.receive()), ((1, b"last"), (8, struct.pack(">H", 4000) + b"words")))
 worker = Socket(PORT, "/echo-socket")
 check("a socket kept by the worker", worker.echo(b"hi"), (1, b"worker: hi"))
 check("no upgrade asked for", os.popen(f"curl -s -m 5 -o /dev/null -w '%{{http_code}}' localhost:{PORT}{room}").read(), "426")

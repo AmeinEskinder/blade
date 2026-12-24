@@ -158,6 +158,17 @@ check_app "language keeps" keep
 stop; start tests/apps/language
 check_app "language kept" kept
 
+echo "# wasm, after memory was saved and loaded"
+fresh tests/apps/wasm
+check_app "wasm keeps" ""
+stop; start tests/apps/wasm
+check_app "wasm kept" after-hibernate
+for i in 0 1 2 3 4 5; do check_app wasm "hostile/$i"; done
+for loop in spin spin-js spin-table; do
+    check "wasm: an endless loop of calls ends: $loop" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "localhost:$port/$loop")" 500
+done
+check "wasm: the cells never got stuck" "$(grep -c 'is stuck' "$work/log")" 0
+
 echo "# cron"
 cp -r tests/cron "$work/cron"
 { cat js/system/schedule.ts; echo 'export { _nextRun, _parseCron };'; } >"$work/cron/schedule.ts"

@@ -10,7 +10,8 @@ const _MAX_WS_QUEUE_BYTES = 67108864;
 
 interface SocketState {
   number: number;
-  peer: number | null;
+  /// The other end of a pair.
+  peer: WebSocket | null;
   // null (unaccepted), "events" (accept()), "object" (acceptWebSocket()), "sent" (handed off in 101).
   mode: string | null;
   readyState: number;
@@ -29,7 +30,8 @@ interface SocketState {
   tags: string[];
   attachment: string | null;
   autoStamp: Date | null;
-  early: [boolean, Uint8Array][];
+  /// Sent before the connection was there.
+  early: SocketQueueItem[];
   queue: SocketQueueItem[];
   queueBytes: number;
   draining: boolean;
@@ -40,9 +42,8 @@ interface SocketState {
   held: boolean;
 }
 
-// Accepted sockets by number, live paired sockets via WeakRef, and outbound net/* sockets.
+// Accepted sockets by number, and outbound net/* sockets.
 const _sockets = new Map<number, WebSocket>();
-const _pairSockets = new Map<number, WeakRef<WebSocket>>();
 const _remoteSockets = new Map<string, WebSocket>();
 const _wsStates = new WeakMap<WebSocket, SocketState>();
 
@@ -202,6 +203,18 @@ const _enqueuePeer = (peer: WebSocket, item: SocketQueueItem): void => {
   if (ps.mode === "events" || ps.mode === "object") _scheduleDrain(peer, ps);
 };
 
+const _sendEarly = (s: SocketState, ws: string): void => {
+  for (const item of s.early) {
+    if (item.kind === "msg") {
+      _send({ t: "ws-msg", ws, text: item.text }, typeof item.data === "string" ? _utf8(item.data) : item.data);
+    } else {
+      s.readyState = WebSocket.CLOSING;
+      _send({ t: "ws-close", ws, code: item.code, reason: item.reason });
+    }
+  }
+  s.early = [];
+};
+
 const _scheduleDrain = (ws: WebSocket, s: SocketState): void => {
   if (s.draining || s.queue.length === 0) return;
   s.draining = true;
@@ -218,7 +231,7 @@ const _drainPeer = (ws: WebSocket, s: SocketState): void => {
     if (s.readyState !== WebSocket.CLOSED && !s.receivedClose) {
       if (s.mode === "object" && item.text && _autoResponse !== null && item.data === _autoResponse.request) {
         s.autoStamp = new Date();
-        const peer = s.peer === null ? undefined : _pairSockets.get(s.peer)?.deref();
+        const peer = s.peer;
         if (peer) _enqueuePeer(peer, { kind: "msg", text: true, data: _autoResponse.response });
       } else {
         const payload = item.text ? (item.data as string) : _formatBinary(ws, s, item.data as Uint8Array);
@@ -239,11 +252,7 @@ const _drainPeer = (ws: WebSocket, s: SocketState): void => {
     s.readyState = WebSocket.CLOSED;
     _sockets.delete(s.number);
     _wsRelease(s);
-    if (s.peer !== null) {
-      const peer = _pairSockets.get(s.peer)?.deref();
-      if (autoReply && peer) _enqueuePeer(peer, { kind: "close", code: item.code, reason: item.reason, wasClean: true });
-      if (s.sentClose) { _pairSockets.delete(s.number); }
-    }
+    if (autoReply && s.peer) _enqueuePeer(s.peer, { kind: "close", code: item.code, reason: item.reason, wasClean: true });
   } else {
     s.readyState = WebSocket.CLOSING;
   }
@@ -338,8 +347,7 @@ class WebSocket extends EventTarget {
           state.extensions = _standardWsUrls() ? "" : null;
           state.readyState = WebSocket.OPEN;
           _remoteSockets.set(wsName, this);
-          for (const [text, bytes] of state.early) _send({ t: "ws-msg", ws: wsName, text }, bytes);
-          state.early = [];
+          _sendEarly(state, wsName);
           this.dispatchEvent(new Event("open"));
         },
         (err: unknown) => {
@@ -418,11 +426,11 @@ class WebSocket extends EventTarget {
     if (s.remote) {
       const bytes = text ? _utf8(payload as string) : payload as Uint8Array;
       if (bytes.length > _INLINE) throw new RangeError("A WebSocket message is at most 1 MiB");
-      if (s.readyState === WebSocket.CONNECTING) s.early.push([text, bytes.slice()]);
+      if (s.readyState === WebSocket.CONNECTING) s.early.push({ kind: "msg", text, data: bytes.slice() });
       else _send({ t: "ws-msg", ws: _wsName(s), text }, bytes);
       return;
     }
-    const peer = s.peer === null ? undefined : _pairSockets.get(s.peer)?.deref();
+    const peer = s.peer;
     if (peer) _enqueuePeer(peer, { kind: "msg", text, data: payload });
   }
   close(code?: unknown, reason?: unknown): void {
@@ -448,7 +456,7 @@ class WebSocket extends EventTarget {
       if (s.remote) {
         _send({ t: "ws-close", ws: _wsName(s), ...closing });
       } else {
-        const peer = s.peer === null ? undefined : _pairSockets.get(s.peer)?.deref();
+        const peer = s.peer;
         if (peer) _enqueuePeer(peer, { kind: "close", code: closing.code, reason: closing.reason, wasClean: true });
       }
       return;
@@ -460,7 +468,7 @@ class WebSocket extends EventTarget {
       if (s.remoteName === null) _socketFinishClose(this, s, closing.code, closing.reason, true);
       return;
     }
-    const peer = s.peer === null ? undefined : _pairSockets.get(s.peer)?.deref();
+    const peer = s.peer;
     if (peer) _enqueuePeer(peer, { kind: "close", code: closing.code, reason: closing.reason, wasClean: true });
   }
   serializeAttachment(value: unknown): void { _wsState(this).attachment = _encode(value); }
@@ -502,12 +510,8 @@ class WebSocketPair {
   constructor() {
     const a = new WebSocket();
     const b = new WebSocket();
-    const sa = _wsState(a);
-    const sb = _wsState(b);
-    sa.peer = sb.number;
-    sb.peer = sa.number;
-    _pairSockets.set(sa.number, new WeakRef(a));
-    _pairSockets.set(sb.number, new WeakRef(b));
+    _wsState(a).peer = b;
+    _wsState(b).peer = a;
     this[0] = a;
     this[1] = b;
   }
@@ -526,11 +530,13 @@ const _handOver = (socket: unknown): string => {
   if (!(socket instanceof WebSocket)) throw new TypeError("webSocket must be an unused end of a WebSocketPair");
   const s = _wsState(socket);
   if (s.mode !== null) throw new TypeError("webSocket must be an unused end of a WebSocketPair");
-  const mine = _sockets.get(s.peer as number);
-  if (!mine) throw new TypeError("accept() the other end of the WebSocketPair first");
+  const mine = s.peer;
+  if (!mine || !_sockets.has(_wsState(mine).number)) throw new TypeError("accept() the other end of the WebSocketPair first");
   const ms = _wsState(mine);
   ms.remote = true;
   ms.readyState = WebSocket.CONNECTING;
+  ms.early = s.queue;
+  s.queue = [];
   _wsHold(ms);
   s.mode = "sent";
   s.readyState = WebSocket.OPEN;
@@ -547,8 +553,7 @@ const _socketOpened = (head: FrameHead): void => {
   if (!socket) return;
   const s = _wsState(socket);
   s.readyState = WebSocket.OPEN;
-  for (const [text, bytes] of s.early) _send({ t: "ws-msg", ws: head.ws, text }, bytes);
-  s.early = [];
+  _sendEarly(s, head.ws as string);
 };
 const _socketMessage = async (head: FrameHead, payload: string): Promise<unknown> => {
   const socket = _socketOf(head);
@@ -597,8 +602,8 @@ const _socketContext = {
       throw new Error("Cannot call `acceptWebSocket()` if the WebSocket was already accepted via `accept()`");
     }
     if (s.mode !== null) throw new TypeError("acceptWebSocket() takes an unused end of a WebSocketPair");
-    const peer = s.peer === null ? undefined : _pairSockets.get(s.peer)?.deref();
-    if (peer !== undefined && _wsState(peer).mode !== null) {
+    const peer = s.peer;
+    if (peer !== null && _wsState(peer).mode !== null) {
       throw new Error("Cannot call `acceptWebSocket()` on this WebSocket because its pair has already been accepted or used in a Response.");
     }
     const names: string[] = [...new Set(tags as string[] ?? [])];

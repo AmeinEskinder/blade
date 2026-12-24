@@ -103,10 +103,23 @@ that turn.
 
 If the app has esbuild, `blade serve` bundles it into `DATA/.bundle` first and the cells run that. esbuild is a program
 that came with the app, so it has a jail too: the project read-only and without the data, no network, and an empty
-environment. It writes the bundle to a pipe, and `blade` to the file, so it cannot leave a link for `blade` to follow.
+environment. It can write only to an empty directory made for it, and from there BLADE takes `worker.js` and `.wasm` files,
+no links and nothing larger than 16 MiB, once every process of the jail has ended.
+
+## WebAssembly
+
+`pkg/wasm` checks the `.wasm` files an app imports when a cell starts, and a bad one keeps `blade` from starting, like a
+syntax error. It turns them into code for an interpreter. Compiled modules never change: they are beside the program,
+and lent with it. A module in the heap of a VM is a number, and the program's build covers the bytes.
+
+An instance, a memory, a table and a global are objects of the heap. The bytes of a memory are those of its
+`ArrayBuffer`, so nothing is copied between the two: a running instance takes them out of the heap, and puts them back
+before a call to JavaScript or to another instance. `memory.grow` leaves the old buffer detached, and answers -1 beyond
+the 64 MB of the VM; tables count too. The interpreter stops when its fuel is used up, so a turn has the same time limit as
+one of JavaScript, whatever it calls. Snapshots have the state of all of them, and write long runs of zeros as a number.
 
 With `nodejs_compat` the program also holds `node:buffer`, `node:process` and `node:timers`, which are behind that flag's
-globals, and every other `node:` module the app imports or asks for with `require`. One that BLADE lacks loads too, and
+globals and run when the first of those is used, and every other `node:` module the app imports or asks for with `require`. One that BLADE lacks loads too, and
 throws when it is used: packages import some that they rarely need. They are JavaScript on top of the web APIs and get
 nothing from outside the VM that a program does not have. `AsyncLocalStorage` needs the engine: every promise reaction
 carries the context of the code that made it. An event starts without one.
@@ -347,6 +360,7 @@ flowchart TD
 | `pkg/compress` | gzip and deflate in pieces, for `CompressionStream`. No capabilities |
 | `pkg/crypto` | The arithmetic of `crypto.subtle` |
 | `pkg/egress` | `egress.blood` the link and the threads, `fetch.blood` one request, `tcp.blood` the sockets, `hosts.blood` which hosts and addresses are allowed |
+| `pkg/wasm` | WebAssembly: reads, checks and runs modules. Needs nothing from outside |
 | `js/` | The runtime every VM starts with, in `js/node/` the `node:` modules, and in `js/system/` the built-in objects. `scripts/js.sh` embeds them in `pkg/cell` |
 | `vendor/` | PsychoScript with what it needs, and `bsqlite`. Not in the repository: `scripts/deps.sh` fetches the pinned sources and applies `patches/`, where each patch says why it is needed |
 | `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves, `fleet.py` runs several nodes on `fleet/s3.py`, an S3 server in memory, `escape.py` tries to leave the jails, `npm/` uses packages from npm, `workerd/` runs the same programs on workerd and compares the answers, `node/` does so for the `node:` modules, on Node too, and `sql/` compares random queries with SQLite |

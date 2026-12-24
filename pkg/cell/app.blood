@@ -7,12 +7,13 @@ namespace cell
 priv const HOST_BUILD: str = "blade 0.6.0"
 
 /// The largest program, runtime included.
-priv const MAX_SOURCE_BYTES: u64 = 4_194_304
+priv const MAX_SOURCE_BYTES: u64 = 10_485_760
 
 /// One Worker's linked program: `programs[0]` is the main app, `programs[1..]` are `--service` Workers.
 priv struct WorkerProgram {
     name: str
     source: str
+    wasms: Vec<WasmAsset>
     classes: Vec<str>
     build: str
 }
@@ -77,19 +78,19 @@ priv fn build_of_class(app: App, cls: str) -> str {
 }
 
 /// The program of the Worker in `dir`: the runtime, every module and its config.
-priv fn link_worker(dir: str, options: std.json.Value, json: str, runtime: str) -> str needs { std.sys.Fs } fails { config.AppError } {
+priv fn link_worker(dir: str, options: std.json.Value, json: str, runtime: str) -> (str, Vec<WasmAsset>) needs { std.sys.Fs } fails { config.AppError } {
     let main = config.main_of(options)
     let node = config.node_of(options)
-    let modules = link_modules(dir, main, node)?
-    "${runtime}return __runtime.start(${modules}, ${std.json.encode<str>(main)}, ${json});\n"
+    let (modules, wasms) = link_modules(dir, main, node)?
+    ("${runtime}return __runtime.start(${modules}, ${std.json.encode<str>(main)}, ${json});\n", wasms)
 }
 
 priv fn load_worker(dir: str, runtime: str) -> (WorkerProgram, config.Config) needs { std.sys.Fs } fails { config.AppError } {
     let options = config.read_file(dir)?
     let c = config.read(options)?
-    let source = link_worker(dir, options, c.json, runtime)?
+    let (source, wasms) = link_worker(dir, options, c.json, runtime)?
     let own: Vec<str> = [cls.clone() for cls in c.classes if !is_system(cls)]
-    (WorkerProgram { name: config.text_of(options, "name"), source, classes: own, build: "" }, c)
+    (WorkerProgram { name: config.text_of(options, "name"), source, wasms, classes: own, build: "" }, c)
 }
 
 /// Reads the app in `dir`, then the Workers in `service_dirs`.
@@ -127,7 +128,17 @@ priv fn load_app(dir: str, service_dirs: [str]) -> App needs { std.sys.Fs } fail
         let found = for p in programs { if p.name == name { break true } } else { false }
         if !found { fail config.AppError { message: "wrangler.json binds the service \"${name}\": give its directory with --service" } }
     }
-    for p in mut programs { p.build = std.enc.hex_32(std.crypto.sha256("${HOST_BUILD}\n${ENGINE_PIN}\n${p.source}${system}")) }
+    for i in 0..programs.len() {
+        let h = std.crypto.Sha256.new()
+        h.update("${HOST_BUILD}\n${ENGINE_PIN}\n${programs[i].source}${system}")
+        for wi in 0..programs[i].wasms.len() {
+            h.update(b"\0WASM\0")
+            h.update(programs[i].wasms[wi].name)
+            h.update(b"\0")
+            h.update(programs[i].wasms[wi].bytes)
+        }
+        programs[i].build = std.enc.hex_32(h.finish())
+    }
     let system_build = std.enc.hex_32(std.crypto.sha256("${HOST_BUILD}\n${ENGINE_PIN}\n${system}"))
     App { programs, system, classes, system_build }
 }

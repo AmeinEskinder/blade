@@ -180,3 +180,10 @@ declare module "cloudflare:sockets" {
   }
   export function connect(address: string | SocketAddress, options?: SocketOptions): Socket;
 }
+
+/// The timers of the runtime itself, for `node:timers`, which takes their place among the globals.
+declare module "node:internal/timers" {
+  export function setTimeout(run: (...args: unknown[]) => unknown, delay: number, ...args: unknown[]): number;
+  export function setInterval(run: (...args: unknown[]) => unknown, delay: number, ...args: unknown[]): number;
+  export function clearTimeout(id: number): void;
+}

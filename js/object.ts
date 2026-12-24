@@ -48,10 +48,6 @@ const _rpcNames = (Class: ObjectClass): string[] | null => {
   return [...names];
 };
 
-interface DisposablePromise extends Promise<unknown> {
-  [Symbol.dispose]?: () => void;
-}
-
 const _compatibilityFlags: Record<string, boolean> = {};
 const _Cloudflare = { compatibilityFlags: _compatibilityFlags };
 const _globalEvents = new EventTarget();
@@ -66,43 +62,30 @@ const _rpcDisposeCancels = (): boolean =>
   _flags.has("rpc_dispose_cancels_call") && !_flags.has("no_rpc_dispose_cancels_call");
 const _hasExtraHandlers = (): boolean => _flags.has("service_binding_extra_handlers");
 
-// Defers sending by a microtask when disposal cancels calls so a synchronous dispose() or
-// `using` block prevents the callee from ever running.
-const _disposableCall = (run: () => Promise<unknown>, cancelMessage: string, allowDispose: boolean = true): Promise<unknown> => {
-  if (!allowDispose) return run();
-  const cancels = _rpcDisposeCancels();
-  let disposed = false;
+const _DISPOSES_NOTHING = { value: (): void => {}, configurable: true };
+// With `using`, or a call of its Symbol.dispose, a promise can cancel the call it is for.
+const _disposableCall = (run: () => Promise<unknown>, cancelMessage: string): Promise<unknown> => {
+  if (!_rpcDisposeCancels()) return Object.defineProperty(run(), Symbol.dispose, _DISPOSES_NOTHING);
   let settled = false;
-  let rejectFn: ((reason: unknown) => void) | null = null;
-  const promise: DisposablePromise = new Promise((resolve, reject) => {
-    rejectFn = reject;
-    if (!cancels) {
-      run().then(
-        (v) => { settled = true; resolve(v); },
-        (e) => { settled = true; reject(e); },
-      );
-      return;
-    }
-    queueMicrotask(() => {
-      if (disposed) return;
-      run().then(
-        (v) => { settled = true; if (!disposed) resolve(v); },
-        (e) => { settled = true; if (!disposed) reject(e); },
-      );
-    });
+  const { promise, resolve, reject } = Promise.withResolvers();
+  // A microtask later, so that what is disposed at once never runs.
+  queueMicrotask(() => {
+    if (settled) return;
+    run().then(
+      (v) => { settled = true; resolve(v); },
+      (e) => { settled = true; reject(e); },
+    );
   });
-  Object.defineProperty(promise, Symbol.dispose, {
+  return Object.defineProperty(promise, Symbol.dispose, {
     value: () => {
-      if (!cancels || settled || disposed) return;
-      disposed = true;
+      if (settled) return;
       settled = true;
-      // Suppress unhandledrejection if a `using` block disposes without awaiting.
+      // `using` disposes without waiting for it.
       promise.catch(() => {});
-      rejectFn?.(new DOMException(cancelMessage, "AbortError"));
+      reject(new DOMException(cancelMessage, "AbortError"));
     },
     configurable: true,
   });
-  return promise;
 };
 
 const _rpcSend = async (to: RpcTarget, method: string, args: unknown[]): Promise<unknown> => {

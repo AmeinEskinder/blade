@@ -1,0 +1,331 @@
+/// Numeric, floating-point, and bit-manipulation helpers with WebAssembly semantics.
+namespace wasm
+
+priv const F32_CANON_NAN: u32 = 0x7fc0_0000
+priv const F64_CANON_NAN: u64 = 0x7ff8_0000_0000_0000
+priv const F32_SIGN: u32 = 0x8000_0000
+priv const F64_SIGN: u64 = 0x8000_0000_0000_0000
+
+priv fn f32_is_nan(x: f32) -> bool {
+    (x.to_bits() & 0x7fff_ffff) > 0x7f80_0000
+}
+
+priv fn f64_is_nan(x: f64) -> bool {
+    (x.to_bits() & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000
+}
+
+/// Converts a NaN to a quiet NaN (preserving sign and payload bits per Wasm arithmetic NaN rules).
+priv fn f32_quiet_nan(x: f32) -> u32 {
+    x.to_bits() | F32_CANON_NAN
+}
+
+priv fn f64_quiet_nan(x: f64) -> u64 {
+    x.to_bits() | F64_CANON_NAN
+}
+
+pub fn wasm_i32_div_s(a: i32, b: i32) -> Result<u64, str> {
+    if b == 0 { return .Err("divide by zero") }
+    if a == std.i32.MIN && b == -1 { return .Err("divide result unrepresentable") }
+    .Ok((a / b).to_u32().to_u64())
+}
+
+pub fn wasm_i32_div_u(a: u32, b: u32) -> Result<u64, str> {
+    if b == 0 { return .Err("divide by zero") }
+    .Ok((a / b).to_u64())
+}
+
+pub fn wasm_i32_rem_s(a: i32, b: i32) -> Result<u64, str> {
+    if b == 0 { return .Err("remainder by zero") }
+    if a == std.i32.MIN && b == -1 { return .Ok(0) }
+    .Ok((a % b).to_u32().to_u64())
+}
+
+pub fn wasm_i32_rem_u(a: u32, b: u32) -> Result<u64, str> {
+    if b == 0 { return .Err("remainder by zero") }
+    .Ok((a % b).to_u64())
+}
+
+pub fn wasm_i64_div_s(a: i64, b: i64) -> Result<u64, str> {
+    if b == 0 { return .Err("divide by zero") }
+    if a == std.i64.MIN && b == -1 { return .Err("divide result unrepresentable") }
+    .Ok((a / b).to_u64())
+}
+
+pub fn wasm_i64_div_u(a: u64, b: u64) -> Result<u64, str> {
+    if b == 0 { return .Err("divide by zero") }
+    .Ok(a / b)
+}
+
+pub fn wasm_i64_rem_s(a: i64, b: i64) -> Result<u64, str> {
+    if b == 0 { return .Err("remainder by zero") }
+    if a == std.i64.MIN && b == -1 { return .Ok(0) }
+    .Ok((a % b).to_u64())
+}
+
+pub fn wasm_i64_rem_u(a: u64, b: u64) -> Result<u64, str> {
+    if b == 0 { return .Err("remainder by zero") }
+    .Ok(a % b)
+}
+
+pub fn wasm_f32_ceil(bits: u32) -> u32 {
+    let x = std.f32.from_bits(bits)
+    if f32_is_nan(x) { return f32_quiet_nan(x) }
+    std.f32.ceil(x).to_bits()
+}
+
+pub fn wasm_f32_floor(bits: u32) -> u32 {
+    let x = std.f32.from_bits(bits)
+    if f32_is_nan(x) { return f32_quiet_nan(x) }
+    std.f32.floor(x).to_bits()
+}
+
+pub fn wasm_f32_trunc(bits: u32) -> u32 {
+    let x = std.f32.from_bits(bits)
+    if f32_is_nan(x) { return f32_quiet_nan(x) }
+    std.f32.trunc(x).to_bits()
+}
+
+pub fn wasm_f32_nearest(bits: u32) -> u32 {
+    let x = std.f32.from_bits(bits)
+    if f32_is_nan(x) { return f32_quiet_nan(x) }
+    std.f32.round_ties_even(x).to_bits()
+}
+
+pub fn wasm_f32_sqrt(bits: u32) -> u32 {
+    let x = std.f32.from_bits(bits)
+    if f32_is_nan(x) { return f32_quiet_nan(x) }
+    let r = std.f32.sqrt(x)
+    if f32_is_nan(r) { return F32_CANON_NAN }
+    r.to_bits()
+}
+
+pub fn wasm_f32_min(a_bits: u32, b_bits: u32) -> u32 {
+    let a = std.f32.from_bits(a_bits)
+    let b = std.f32.from_bits(b_bits)
+    if f32_is_nan(a) || f32_is_nan(b) { return F32_CANON_NAN }
+    if a == 0.0 && b == 0.0 {
+        return a_bits | b_bits
+    }
+    if a < b { a_bits } else { b_bits }
+}
+
+pub fn wasm_f32_max(a_bits: u32, b_bits: u32) -> u32 {
+    let a = std.f32.from_bits(a_bits)
+    let b = std.f32.from_bits(b_bits)
+    if f32_is_nan(a) || f32_is_nan(b) { return F32_CANON_NAN }
+    if a == 0.0 && b == 0.0 {
+        return a_bits & b_bits
+    }
+    if a > b { a_bits } else { b_bits }
+}
+
+pub fn wasm_f32_copysign(a_bits: u32, b_bits: u32) -> u32 {
+    (a_bits & 0x7fff_ffff) | (b_bits & F32_SIGN)
+}
+
+pub fn wasm_f64_ceil(bits: u64) -> u64 {
+    let x = std.f64.from_bits(bits)
+    if f64_is_nan(x) { return f64_quiet_nan(x) }
+    std.f64.ceil(x).to_bits()
+}
+
+pub fn wasm_f64_floor(bits: u64) -> u64 {
+    let x = std.f64.from_bits(bits)
+    if f64_is_nan(x) { return f64_quiet_nan(x) }
+    std.f64.floor(x).to_bits()
+}
+
+pub fn wasm_f64_trunc(bits: u64) -> u64 {
+    let x = std.f64.from_bits(bits)
+    if f64_is_nan(x) { return f64_quiet_nan(x) }
+    std.f64.trunc(x).to_bits()
+}
+
+pub fn wasm_f64_nearest(bits: u64) -> u64 {
+    let x = std.f64.from_bits(bits)
+    if f64_is_nan(x) { return f64_quiet_nan(x) }
+    std.f64.round_ties_even(x).to_bits()
+}
+
+pub fn wasm_f64_sqrt(bits: u64) -> u64 {
+    let x = std.f64.from_bits(bits)
+    if f64_is_nan(x) { return f64_quiet_nan(x) }
+    let r = std.f64.sqrt(x)
+    if f64_is_nan(r) { return F64_CANON_NAN }
+    r.to_bits()
+}
+
+pub fn wasm_f64_min(a_bits: u64, b_bits: u64) -> u64 {
+    let a = std.f64.from_bits(a_bits)
+    let b = std.f64.from_bits(b_bits)
+    if f64_is_nan(a) || f64_is_nan(b) { return F64_CANON_NAN }
+    if a == 0.0 && b == 0.0 {
+        return a_bits | b_bits
+    }
+    if a < b { a_bits } else { b_bits }
+}
+
+pub fn wasm_f64_max(a_bits: u64, b_bits: u64) -> u64 {
+    let a = std.f64.from_bits(a_bits)
+    let b = std.f64.from_bits(b_bits)
+    if f64_is_nan(a) || f64_is_nan(b) { return F64_CANON_NAN }
+    if a == 0.0 && b == 0.0 {
+        return a_bits & b_bits
+    }
+    if a > b { a_bits } else { b_bits }
+}
+
+pub fn wasm_f64_copysign(a_bits: u64, b_bits: u64) -> u64 {
+    (a_bits & 0x7fff_ffff_ffff_ffff) | (b_bits & F64_SIGN)
+}
+
+// --- Trapping float-to-int conversions ---
+// Bounds are exact IEEE-754 powers of two so comparisons match spec rounding to zero.
+
+pub fn wasm_i32_trunc_f32_s(bits: u32) -> Result<u64, str> {
+    let x = std.f32.from_bits(bits).to_f64()
+    if f64_is_nan(x) || x <= -2147483649.0 || x >= 2147483648.0 {
+        return .Err("float unrepresentable in integer range")
+    }
+    .Ok(x.to_i32().to_u32().to_u64())
+}
+
+pub fn wasm_i32_trunc_f32_u(bits: u32) -> Result<u64, str> {
+    let x = std.f32.from_bits(bits).to_f64()
+    if f64_is_nan(x) || x <= -1.0 || x >= 4294967296.0 {
+        return .Err("float unrepresentable in integer range")
+    }
+    .Ok(x.to_u32().to_u64())
+}
+
+pub fn wasm_i32_trunc_f64_s(bits: u64) -> Result<u64, str> {
+    let x = std.f64.from_bits(bits)
+    if f64_is_nan(x) || x <= -2147483649.0 || x >= 2147483648.0 {
+        return .Err("float unrepresentable in integer range")
+    }
+    .Ok(x.to_i32().to_u32().to_u64())
+}
+
+pub fn wasm_i32_trunc_f64_u(bits: u64) -> Result<u64, str> {
+    let x = std.f64.from_bits(bits)
+    if f64_is_nan(x) || x <= -1.0 || x >= 4294967296.0 {
+        return .Err("float unrepresentable in integer range")
+    }
+    .Ok(x.to_u32().to_u64())
+}
+
+pub fn wasm_i64_trunc_f32_s(bits: u32) -> Result<u64, str> {
+    let x = std.f32.from_bits(bits)
+    if f32_is_nan(x) || x < -9223372036854775808.0 || x >= 9223372036854775808.0 {
+        return .Err("float unrepresentable in integer range")
+    }
+    .Ok(x.to_i64().to_u64())
+}
+
+pub fn wasm_i64_trunc_f32_u(bits: u32) -> Result<u64, str> {
+    let x = std.f32.from_bits(bits)
+    if f32_is_nan(x) || x <= -1.0 || x >= 18446744073709551616.0 {
+        return .Err("float unrepresentable in integer range")
+    }
+    .Ok(x.to_u64())
+}
+
+pub fn wasm_i64_trunc_f64_s(bits: u64) -> Result<u64, str> {
+    let x = std.f64.from_bits(bits)
+    if f64_is_nan(x) || x < -9223372036854775808.0 || x >= 9223372036854775808.0 {
+        return .Err("float unrepresentable in integer range")
+    }
+    .Ok(x.to_i64().to_u64())
+}
+
+pub fn wasm_i64_trunc_f64_u(bits: u64) -> Result<u64, str> {
+    let x = std.f64.from_bits(bits)
+    if f64_is_nan(x) || x <= -1.0 || x >= 18446744073709551616.0 {
+        return .Err("float unrepresentable in integer range")
+    }
+    .Ok(x.to_u64())
+}
+
+// --- Saturating float-to-int conversions ---
+
+pub fn wasm_i32_trunc_sat_f32_s(bits: u32) -> u64 {
+    let x = std.f32.from_bits(bits).to_f64()
+    if f64_is_nan(x) { return 0 }
+    if x <= -2147483648.0 { return 0x8000_0000 }
+    if x >= 2147483647.0 { return 0x7fff_ffff }
+    x.to_i32().to_u32().to_u64()
+}
+
+pub fn wasm_i32_trunc_sat_f32_u(bits: u32) -> u64 {
+    let x = std.f32.from_bits(bits).to_f64()
+    if f64_is_nan(x) || x <= 0.0 { return 0 }
+    if x >= 4294967295.0 { return 0xffff_ffff }
+    x.to_u32().to_u64()
+}
+
+pub fn wasm_i32_trunc_sat_f64_s(bits: u64) -> u64 {
+    let x = std.f64.from_bits(bits)
+    if f64_is_nan(x) { return 0 }
+    if x <= -2147483648.0 { return 0x8000_0000 }
+    if x >= 2147483647.0 { return 0x7fff_ffff }
+    x.to_i32().to_u32().to_u64()
+}
+
+pub fn wasm_i32_trunc_sat_f64_u(bits: u64) -> u64 {
+    let x = std.f64.from_bits(bits)
+    if f64_is_nan(x) || x <= 0.0 { return 0 }
+    if x >= 4294967295.0 { return 0xffff_ffff }
+    x.to_u32().to_u64()
+}
+
+pub fn wasm_i64_trunc_sat_f32_s(bits: u32) -> u64 {
+    let x = std.f32.from_bits(bits)
+    if f32_is_nan(x) { return 0 }
+    if x <= -9223372036854775808.0 { return 0x8000_0000_0000_0000 }
+    if x >= 9223372036854775808.0 { return 0x7fff_ffff_ffff_ffff }
+    x.to_i64().to_u64()
+}
+
+pub fn wasm_i64_trunc_sat_f32_u(bits: u32) -> u64 {
+    let x = std.f32.from_bits(bits)
+    if f32_is_nan(x) || x <= 0.0 { return 0 }
+    if x >= 18446744073709551616.0 { return 0xffff_ffff_ffff_ffff }
+    x.to_u64()
+}
+
+pub fn wasm_i64_trunc_sat_f64_s(bits: u64) -> u64 {
+    let x = std.f64.from_bits(bits)
+    if f64_is_nan(x) { return 0 }
+    if x <= -9223372036854775808.0 { return 0x8000_0000_0000_0000 }
+    if x >= 9223372036854775808.0 { return 0x7fff_ffff_ffff_ffff }
+    x.to_i64().to_u64()
+}
+
+pub fn wasm_i64_trunc_sat_f64_u(bits: u64) -> u64 {
+    let x = std.f64.from_bits(bits)
+    if f64_is_nan(x) || x <= 0.0 { return 0 }
+    if x >= 18446744073709551616.0 { return 0xffff_ffff_ffff_ffff }
+    x.to_u64()
+}
+
+// --- Exact integer-to-float conversions ---
+// Blood's `.to_f32()` / `.to_f64()` handle i32/u32/i64/u64 conversions cleanly;
+// wrap `u64 -> f32` with round-to-nearest-even in case double rounding could occur.
+
+pub fn wasm_f32_convert_i64_s(v: i64) -> u32 {
+    if v < 0 {
+        let mag = (0u64.wrapping_sub(v.to_u64()))
+        return wasm_f32_convert_i64_u(mag) | F32_SIGN
+    }
+    wasm_f32_convert_i64_u(v.to_u64())
+}
+
+pub fn wasm_f32_convert_i64_u(v: u64) -> u32 {
+    // Avoid double rounding via f64 for values with > 53 significant bits.
+    if v < (1u64 << 53) {
+        return v.to_f64().to_f32().to_bits()
+    }
+    let shifted = v >> 11
+    let sticky = if (v & 0x7ff) != 0 { 1u64 } else { 0u64 }
+    ((shifted | sticky).to_f64() * 2048.0).to_f32().to_bits()
+}

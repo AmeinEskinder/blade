@@ -35,7 +35,7 @@ interface NodeProcessModule {
   default: { env: Record<string, string> };
 }
 
-type ModuleFactory = (module: { exports: unknown }, exports: unknown, require: (name: string) => unknown) => void;
+type ModuleFactory = ((module: { exports: unknown }, exports: unknown, require: (name: string) => unknown) => void) | number;
 type ModuleRequire = (name: string) => unknown;
 // The modules of Node that BLADE does not have. Packages import some that they need for a few of their functions, or on
 // Node alone, so one loads: what it is asked for is there, and throws when it is used.
@@ -67,11 +67,12 @@ const _nodeExports = (exports: Record<string, unknown>): unknown => {
   return main;
 };
 
-const _require = (modules: Record<string, ModuleFactory>, node: boolean): ModuleRequire => {
+const _require = (modules: Record<string, ModuleFactory>, node: AppConfig["node"]): ModuleRequire => {
   const loaded: Record<string, { exports: unknown }> = {
     "cloudflare:workers": { exports: _WORKERS_MODULE },
     "cloudflare:sockets": { exports: _SOCKETS_MODULE },
     "node:async_hooks": { exports: _ASYNC_HOOKS_MODULE },
+    "node:internal/timers": { exports: { setTimeout, setInterval, clearTimeout } },
   };
   const require = (given: string): unknown => {
     // `process/` is `process`, see `node_short` in pkg/cell.
@@ -86,26 +87,58 @@ const _require = (modules: Record<string, ModuleFactory>, node: boolean): Module
         return (loaded[name] = { exports: _missingModule("node:" + bare) }).exports;
       }
       const module = (loaded[name] = { exports: {} });
-      modules[name](module, module.exports, require);
-      if (name.startsWith("node:")) module.exports = _nodeExports(module.exports as Record<string, unknown>) as {};
+      const entry = modules[name];
+      if (typeof entry === "number") {
+        module.exports = { __esModule: true, default: _wasmModule(entry) };
+      } else {
+        entry(module, module.exports, require);
+        // The `process.env` workerd populates for compatibility dates from 2025-04-01 on. Assign into
+        // the object, never a new one: the named `env` import is the same reference.
+        if (name === "node:process" && node !== undefined && node.date >= "2025-04-01") Object.assign((module.exports as NodeProcessModule).default.env, node.env);
+        if (name.startsWith("node:")) module.exports = _nodeExports(module.exports as Record<string, unknown>) as {};
+      }
     }
     return loaded[name].exports;
   };
   return require;
 };
 
+/// `import(name)`, with `require` that of the module it is in.
+const _namespaces = new WeakMap<object, object>();
+const _load = async (require: ModuleRequire, name: unknown): Promise<unknown> => {
+  const exports = require(`${name}`) as object;
+  if ((exports as { __esModule?: boolean }).__esModule) return exports;
+  let namespace = _namespaces.get(exports);
+  if (namespace === undefined) _namespaces.set(exports, namespace = { default: exports, ...exports });
+  return namespace;
+};
+
+// Names whose values come from `load` when the program asks for the first of them. An object that uses none
+// would hold a third more memory with them.
+const _defineLazily = (names: string[], load: () => Record<string, unknown>): void => {
+  const define = (name: string, value: unknown): void => { Object.defineProperty(_globalThis, name, { value, writable: true, enumerable: true, configurable: true }); };
+  for (const name of names) {
+    Object.defineProperty(_globalThis, name, {
+      get(): unknown {
+        const values = load();
+        // The program may have set some of them itself by now.
+        for (const other of names) if (Object.getOwnPropertyDescriptor(_globalThis, other)?.get) define(other, values[other]);
+        return values[name];
+      },
+      set(value: unknown) { define(name, value); },
+      enumerable: true, configurable: true,
+    });
+  }
+};
+
 // The globals that `nodejs_compat` adds.
 const _defineNodeGlobals = (require: ModuleRequire, node: NonNullable<AppConfig["node"]>): void => {
-  const buffer = require("node:buffer") as { Buffer: unknown };
-  const timers = require("node:timers") as { setImmediate: unknown; clearImmediate: unknown };
-  const { default: process } = require("node:process") as NodeProcessModule;
-  _defineGlobals({
-    Buffer: buffer.Buffer, process, global: _globalThis,
-    setImmediate: timers.setImmediate, clearImmediate: timers.clearImmediate,
-  });
-  // The `process.env` workerd populates for compatibility dates from 2025-04-01 on. Assign into
-  // the object, never a new one: the named `env` import is the same reference.
-  if (node.date >= "2025-04-01") Object.assign(process.env, node.env);
+  _defineGlobals({ global: _globalThis });
+  _defineLazily(["Buffer"], () => require("node:buffer") as Record<string, unknown>);
+  _defineLazily(["process"], () => ({ process: (require("node:process") as NodeProcessModule).default }));
+  const timers = ["setImmediate", "clearImmediate"];
+  if (node.date >= "2026-02-10") timers.push("setTimeout", "setInterval", "clearTimeout", "clearInterval");
+  _defineLazily(timers, () => require("node:timers") as Record<string, unknown>);
 };
 
 const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig): typeof _exports => {
@@ -114,7 +147,7 @@ const _start = (modules: Record<string, ModuleFactory>, main: string, config: Ap
   for (const flag of _flags) _compatibilityFlags[flag] = true;
   _compatibilityFlags.rpc_dispose_cancels_call = _rpcDisposeCancels();
   for (const { type, name, value } of config.bindings) _env[name] = _BINDINGS[type](value as never);
-  const require = _require(modules, config.node !== undefined);
+  const require = _require(modules, config.node);
   if (config.node !== undefined) _defineNodeGlobals(require, config.node);
   _app = require(main) as Record<string, unknown>;
   for (const { type, value } of config.bindings) if (type === "object") _exportedClass((value as { class_name: string }).class_name);
@@ -321,6 +354,8 @@ const _alarm = async (): Promise<void> => {
   _send({ t: "alarm-done", ok: error === null });
 };
 
+// Those of `_object`.
+let _ownRpcNames: Set<string> | null = null;
 const _serve = async (head: FrameHead, payload: string): Promise<void> => {
   try {
     while (_gate !== null) await _gate;
@@ -361,7 +396,7 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
       const instance = new (rawExport as new (ctx: WorkerContext, env: Env) => Record<string, ObjectMethod>)(_workerContext, _env);
       return _answer(head, await instance[head.method as string](...(args as unknown[])));
     }
-    if (head.kind !== "rpc" || _object === null || !(_rpcNames(_object.constructor as unknown as ObjectClass) ?? []).includes(head.method as string)) {
+    if (head.kind !== "rpc" || _object === null || !(_ownRpcNames ??= new Set(_rpcNames(_object.constructor as unknown as ObjectClass))).has(head.method as string)) {
       throw new TypeError("The Durable Object has no method " + (head.method as string));
     }
     _answer(head, await (_object as unknown as Record<string, ObjectMethod>)[head.method as string](...(args as unknown[])));

@@ -97,6 +97,75 @@ export default {
       return new Response(msg);
     }
 
+    if (u.pathname === "/ws-echo") {
+      if (request.headers.get("Upgrade") !== "websocket") return new Response("plain", { status: 426 });
+      const [client, server] = Object.values(new WebSocketPair());
+      server.accept();
+      server.addEventListener("message", ({ data }) => { if (data === "bye") server.close(4001, "why"); else server.send(data); });
+      const protocol = request.headers.get("Sec-WebSocket-Protocol");
+      return new Response(null, { status: 101, webSocket: client, headers: protocol ? { "Sec-WebSocket-Protocol": protocol.split(",")[0] } : {} });
+    }
+
+    if (u.pathname === "/ws-out") {
+      const url = `ws://127.0.0.1:${u.port}/ws-echo`;
+      const open = (...args) => new Promise((resolve, reject) => {
+        const ws = new WebSocket(...args);
+        ws.addEventListener("open", () => resolve(ws));
+        ws.addEventListener("error", (e) => reject(new Error(e.message)));
+      });
+      const take = (ws, count) => new Promise((resolve) => {
+        const got = [];
+        ws.addEventListener("message", ({ data }) => { got.push(data); if (got.length === count) resolve(got); });
+        ws.addEventListener("close", (e) => resolve([e.code, e.reason, got.length]));
+      });
+      const results = {};
+      {
+        const ws = await open(url, ["chat", "other"]);
+        results.protocol = eq(ws.protocol, "chat");
+        const answers = take(ws, 2);
+        ws.send("zażółć");
+        ws.send(new Uint8Array([1, 0, 255]));
+        const [text, bytes] = await answers;
+        results.messages = eq([text, [...new Uint8Array(bytes instanceof Blob ? await bytes.arrayBuffer() : bytes)]], ["zażółć", [1, 0, 255]]);
+        ws.close(1000, "done");
+      }
+      {
+        const ws = await open(url);
+        const answers = take(ws, 3000);
+        for (let i = 0; i < 3000; i++) ws.send("m" + i);
+        const got = await answers;
+        results["a burst, in order"] = eq([got.length, got[0], got[2999]], [3000, "m0", "m2999"]);
+        const big = take(ws, 1);
+        ws.send("b".repeat(1_000_000));
+        results["a large message"] = eq((await big)[0].length, 1_000_000);
+        const ending = take(ws, 1);
+        ws.send("bye");
+        results["closed by the server"] = eq(await ending, [4001, "why", 0]);
+      }
+      {
+        const answer = await fetch(url.replace("ws:", "http:"), { headers: { Upgrade: "websocket" } });
+        const ws = answer.webSocket;
+        ws.accept();
+        const back = take(ws, 1);
+        ws.send("through fetch");
+        results["through fetch"] = eq([answer.status, await back], [101, ["through fetch"]]);
+        ws.close();
+      }
+      {
+        const all = await Promise.all(Array.from({ length: 40 }, async (_, i) => { const ws = await open(url); const back = take(ws, 1); ws.send("c" + i); const got = (await back)[0]; ws.close(); return got; }));
+        results["many at once"] = eq(all.every((x, i) => x === "c" + i), true);
+      }
+      results["a server that refuses"] = eq((await catchAsync(() => open(url.replace("ws-echo", "denied?port=1")))).includes("101"), true);
+      results["nobody there"] = eq(await catchAsync(() => open("ws://127.0.0.1:1/")).then((e) => e !== "no error"), true);
+      return Response.json(results);
+    }
+
+    if (u.pathname === "/ws-denied") return new Response(await new Promise((resolve) => {
+      const ws = new WebSocket(`ws://${u.searchParams.get("host")}:${u.port}/ws-echo`);
+      ws.addEventListener("open", () => resolve("opened"));
+      ws.addEventListener("error", (e) => resolve(e.message));
+    }));
+
     if (u.pathname === "/tls-ok") {
       const s = connect({ hostname: "127.0.0.1", port: ports.tls }, { secureTransport: "on" });
       await s.opened;

@@ -66,6 +66,13 @@ export default {
       server.addEventListener("message", ({ data }) => server.send("worker: " + data));
       return new Response(null, { status: 101, webSocket: client });
     }
+    if (kind === "closed-early") {
+      const { 0: client, 1: server } = new WebSocketPair();
+      server.accept();
+      server.send("last");
+      server.close(4000, "words");
+      return new Response(null, { status: 101, webSocket: client });
+    }
     return Response.json(await env.ROOM.getByName("checks").checks());
   },
 };

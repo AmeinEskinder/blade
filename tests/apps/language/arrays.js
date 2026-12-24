@@ -112,6 +112,17 @@ export const kept = {
     make: () => { const o = { x: 1 }; return { w: new WeakRef(o), o }; },
     test: (v) => v.w.deref() === v.o,
   },
+  "weakref of a dead object": {
+    make: async () => {
+      const refs = Array.from({ length: 50 }, (_, n) => new WeakRef({ n }));
+      await new Promise((r) => setTimeout(r, 1));
+      let junk = [];
+      for (let i = 0; i < 300000; i++) { junk.push({ i }); if (junk.length > 1000) junk = []; }
+      if (!refs.some((r) => r.deref() === undefined)) throw new Error("nothing was collected");
+      return refs;
+    },
+    test: (v) => v.length === 50 && v.every((r, n) => r.deref() === undefined || r.deref().n === n),
+  },
   "finreg": {
     make: () => { const r = new FinalizationRegistry(() => {}); const o = {}; const t = {}; r.register(o, "held", t); return { r, t, o }; },
     test: (v) => v.r.unregister(v.t) === true,

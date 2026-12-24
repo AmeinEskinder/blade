@@ -1,4 +1,4 @@
-/// The connections of `cloudflare:sockets`, all in one thread. What waits for either side is bounded by
+/// The connections of `cloudflare:sockets` and of outgoing WebSockets, all in one thread. What waits for either side is bounded by
 /// the credits of its stream. The workers look the names up.
 namespace egress
 
@@ -31,15 +31,17 @@ pub struct TcpOpen {
     pub allow_half_open: bool
 }
 
-/// Commands posted to the TCP reactor thread.
+/// What the reactor is told. A WebSocket comes with the bytes that ask for the upgrade.
 pub enum TcpCmd {
-    Open { req: TcpOpen },
+    Open { req: TcpOpen, ws: Option<http.WsClient>, offers: Option<WsOffers>, hello: std.bytes.Bytes },
     Resolved { id: u64, addrs: Result<Vec<std.sys.SocketAddr>, str> },
     TxData { tx_sid: u64, bytes: Vec<u8> },
     TxStartTls { tx_sid: u64, server_name: str },
     TxEnd { tx_sid: u64, error: Option<str> },
     RxCredit { rx_sid: u64, bytes: u64 },
     RxCancel { rx_sid: u64 },
+    WsSend { id: u64, text: bool, data: Vec<u8> },
+    WsClose { id: u64, code: u16, reason: str },
 }
 
 pub fn TcpOpen.parse(f: wire.Frame, id: u64) -> Result<TcpOpen, str> {
@@ -102,7 +104,7 @@ priv fn make_tls_handshake(server_host: str, move roots: tls.TrustStore, move fd
 }
 
 /// Active transport state of one outbound socket.
-priv enum TcpState {
+pub enum TcpState {
     WaitingDns,
     Connecting { fd: std.os.Fd, addrs: Vec<std.sys.SocketAddr>, next_addr: u64, deadline_ms: u64 },
     Plain { fd: std.os.Fd },
@@ -112,7 +114,7 @@ priv enum TcpState {
     Closed,
 }
 
-priv struct TcpConn {
+pub struct TcpConn {
     token: u64
     id: u64
     tx_sid: u64
@@ -147,6 +149,11 @@ priv struct TcpConn {
     reg_reads: bool
     reg_writes: bool
     registered: bool
+    /// The protocol between the bytes and the program, for a WebSocket.
+    ws: Option<http.WsClient>
+    offers: Option<WsOffers>
+    /// When a WebSocket has to have an answer, to its upgrade or its close.
+    answer_by: Option<u64>
     state: TcpState
 }
 
@@ -154,7 +161,7 @@ priv fn TcpConn.tx_len(c: TcpConn) -> u64 {
     (if c.tx_at < c.tx_buf.len() { c.tx_buf.len() - c.tx_at } else { 0 }) + c.post_tx.len()
 }
 
-priv fn TcpConn.tx_pending(c: TcpConn) -> u64 {
+pub fn TcpConn.tx_pending(c: TcpConn) -> u64 {
     if c.tx_at < c.tx_buf.len() { c.tx_buf.len() - c.tx_at } else { 0 }
 }
 
@@ -208,7 +215,7 @@ priv fn close_state(move st: TcpState) needs { std.sys.Net } {
     }
 }
 
-priv struct Reactor {
+pub struct Reactor {
     poller: std.sys.Poller
     conns: Vec<TcpConn>
     by_token: Map<u64, u64>
@@ -269,7 +276,11 @@ priv fn Reactor.remove_conn(mut r: Reactor, e: Egress, idx: u64) needs { std.sys
     }
 }
 
-priv fn Reactor.fail_conn(mut r: Reactor, e: Egress, idx: u64, why: str) needs { std.sys.Net, std.sys.Poll } {
+pub fn Reactor.fail_conn(mut r: Reactor, e: Egress, idx: u64, why: str) needs { std.sys.Net, std.sys.Poll } {
+    if r.conns[idx].ws is .Some(_) {
+        r.ws_end(e, idx, 1006, "")
+        return r.remove_conn(e, idx)
+    }
     let opened = r.conns[idx].opened
     let id = r.conns[idx].id
     let tx_sid = r.conns[idx].tx_sid
@@ -334,7 +345,12 @@ priv fn Reactor.deregister_current(mut r: Reactor, idx: u64) needs { std.sys.Pol
     r.conns[idx].reg_writes = false
 }
 
-priv fn Reactor.send_open(mut r: Reactor, e: Egress, idx: u64, remote: str) needs { std.sys.Net } {
+/// Tells the program that it is connected. A WebSocket is open only once the server took the upgrade.
+priv fn Reactor.send_open(mut r: Reactor, e: Egress, idx: u64, remote: str) needs { std.sys.Clock, std.sys.Net } {
+    if r.conns[idx].ws is .Some(_) {
+        r.conns[idx].answer_by = .Some(now_ms() + WS_ANSWER_MS)
+        return
+    }
     r.conns[idx].opened = true
     let id = r.conns[idx].id
     let rx_sid = r.conns[idx].rx_sid
@@ -342,7 +358,8 @@ priv fn Reactor.send_open(mut r: Reactor, e: Egress, idx: u64, remote: str) need
 }
 
 /// Flushes buffered server->client plaintext as receiver credit allows.
-priv fn Reactor.flush_rx(mut r: Reactor, e: Egress, idx: u64) needs { std.sys.Net } {
+priv fn Reactor.flush_rx(mut r: Reactor, e: Egress, idx: u64) needs { std.sys.Net, std.sys.Random } {
+    if r.conns[idx].ws is .Some(_) { return r.ws_read(e, idx) }
     let rx_sid = r.conns[idx].rx_sid
     while r.conns[idx].rx_len() > 0 && r.conns[idx].rx_credit > 0 && !r.conns[idx].rx_cancelled && !r.conns[idx].rx_ended {
         let n = std.num.min(r.conns[idx].rx_len(), std.num.min(wire.MAX_PIECE, r.conns[idx].rx_credit))
@@ -360,7 +377,7 @@ priv fn Reactor.flush_rx(mut r: Reactor, e: Egress, idx: u64) needs { std.sys.Ne
 }
 
 priv fn Reactor.send_tx_credit(mut r: Reactor, e: Egress, idx: u64, bytes: u64) needs { std.sys.Net } {
-    if bytes == 0 || r.conns[idx].tx_ended || r.conns[idx].tx_cancelled { return }
+    if bytes == 0 || r.conns[idx].ws is .Some(_) || r.conns[idx].tx_ended || r.conns[idx].tx_cancelled { return }
     let tx_sid = r.conns[idx].tx_sid
     e.send("{\"t\":\"credit\",\"sid\":${tx_sid},\"bytes\":${bytes}}", [])
 }
@@ -427,7 +444,7 @@ priv fn Reactor.on_tcp_connected(mut r: Reactor, e: Egress, idx: u64, move fd: s
     r.drive_plain(e, idx)
 }
 
-priv fn Reactor.drive_handshake(mut r: Reactor, e: Egress, idx: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+priv fn Reactor.drive_handshake(mut r: Reactor, e: Egress, idx: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     if !(r.conns[idx].state is .Handshaking { .. }) { return }
     r.deregister_current(idx)
     let st = std.mem.replace(mut r.conns[idx].state, .Closed)
@@ -558,7 +575,7 @@ priv fn Reactor.drive_plain(mut r: Reactor, e: Egress, idx: u64) needs { std.sys
     r.sync_interest(idx)
 }
 
-priv fn Reactor.drive_tls(mut r: Reactor, e: Egress, idx: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+priv fn Reactor.drive_tls(mut r: Reactor, e: Egress, idx: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     if !(r.conns[idx].state is .Tls { .. }) { return }
     r.deregister_current(idx)
     let st = std.mem.replace(mut r.conns[idx].state, .Closed)
@@ -687,6 +704,15 @@ priv fn Reactor.drive_closing(mut r: Reactor, e: Egress, idx: u64) needs { std.s
     }
 }
 
+/// Goes on with a connection that is open.
+pub fn Reactor.drive(mut r: Reactor, e: Egress, idx: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match r.conns[idx].state {
+        .Plain { .. } => r.drive_plain(e, idx),
+        .Tls { .. } => r.drive_tls(e, idx),
+        _ => (),
+    }
+}
+
 priv fn Reactor.close(move r: Reactor) needs { std.sys.Net, std.sys.Poll } {
     let Reactor { poller, conns, .. } = move r
     Vec.drain_with<TcpConn>(move conns) { move c =>
@@ -696,15 +722,9 @@ priv fn Reactor.close(move r: Reactor) needs { std.sys.Net, std.sys.Poll } {
     let _ = try std.sys.Poll.close(mut poller)
 }
 
-priv fn Reactor.handle_cmd(mut r: Reactor, e: Egress, cmd: TcpCmd) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
-    match cmd {
-        .Open { req } => {
-            if r.conns.len() >= MAX_SOCKETS {
-                e.send("{\"t\":\"res\",\"id\":${req.id},\"error\":{\"name\":\"Error\",\"message\":\"too many open sockets\"}}", [])
-                e.send("{\"t\":\"cancel\",\"sid\":${req.tx_sid}}", [])
-                e.release_tcp_sids(req.tx_sid, req.id)
-                return
-            }
+priv fn Reactor.handle_cmd(mut r: Reactor, e: Egress, move cmd: TcpCmd) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match move cmd {
+        .Open { req, ws, offers, hello } => {
             let token = r.next_token
             r.next_token += 1
             let idx = r.conns.len()
@@ -714,11 +734,11 @@ priv fn Reactor.handle_cmd(mut r: Reactor, e: Egress, cmd: TcpCmd) needs { std.s
             r.by_rx.insert(req.id, token)
             r.conns.push(TcpConn {
                 token, id: req.id, tx_sid: req.tx_sid, rx_sid: req.id, host: req.host.clone(), secure: req.secure,
-                allow_half_open: req.allow_half_open, opened: false, tx_buf: std.bytes.Bytes.new(), tx_at: 0,
+                allow_half_open: req.allow_half_open, opened: false, tx_buf: hello, tx_at: 0,
                 post_tx: std.bytes.Bytes.new(), tls_uncredited: 0, starttls_name: .None, upgraded: false,
                 tx_ended: false, tx_shutdown: false, tx_cancelled: false, rx_pending: std.bytes.Bytes.new(),
                 rx_at: 0, rx_credit: wire.STREAM_CREDIT, peer_eof: false, rx_ended: false, rx_cancelled: false,
-                reg_reads: false, reg_writes: false, registered: false, state: .WaitingDns,
+                reg_reads: false, reg_writes: false, registered: false, ws, offers, answer_by: .None, state: .WaitingDns,
             })
         },
         .Resolved { id, addrs } => {
@@ -740,11 +760,7 @@ priv fn Reactor.handle_cmd(mut r: Reactor, e: Egress, cmd: TcpCmd) needs { std.s
             } else {
                 r.conns[idx].tx_buf.push_bytes(bytes)
             }
-            match r.conns[idx].state {
-                .Plain { .. } => r.drive_plain(e, idx),
-                .Tls { .. } => r.drive_tls(e, idx),
-                _ => (),
-            }
+            r.drive(e, idx)
         },
         .TxStartTls { tx_sid, server_name } => {
             let .Some(idx) = r.find_by_tx(tx_sid) else { return }
@@ -778,11 +794,7 @@ priv fn Reactor.handle_cmd(mut r: Reactor, e: Egress, cmd: TcpCmd) needs { std.s
             let .Some(idx) = r.find_by_rx(rx_sid) else { return }
             let next = std.num.min(MAX_CREDIT, r.conns[idx].rx_credit + std.num.min(bytes, MAX_CREDIT))
             r.conns[idx].rx_credit = next
-            match r.conns[idx].state {
-                .Plain { .. } => r.drive_plain(e, idx),
-                .Tls { .. } => r.drive_tls(e, idx),
-                _ => (),
-            }
+            r.drive(e, idx)
         },
         .RxCancel { rx_sid } => {
             let .Some(idx) = r.find_by_rx(rx_sid) else { return }
@@ -800,6 +812,8 @@ priv fn Reactor.handle_cmd(mut r: Reactor, e: Egress, cmd: TcpCmd) needs { std.s
                 _ => (),
             }
         },
+        .WsSend { id, text, data } => { if r.find_by_id(id) is .Some(idx) { r.ws_send(e, idx, text, data) } },
+        .WsClose { id, code, reason } => { if r.find_by_id(id) is .Some(idx) { r.ws_close(e, idx, code, reason) } },
     }
 }
 
@@ -833,28 +847,27 @@ priv fn Reactor.handle_event(mut r: Reactor, e: Egress, token: u64) needs { std.
     else if kind == 5 { r.drive_closing(e, idx) }
 }
 
+/// Until when the connection may wait for the server, and what it is told after that.
+priv fn TcpConn.deadline(c: TcpConn) -> Option<(u64, str)> {
+    match c.state {
+        .Connecting { deadline_ms, .. } => .Some((deadline_ms, "connection timed out")),
+        .Handshaking { deadline_ms, .. } => .Some((deadline_ms, "TLS handshake timed out")),
+        _ => .Some((c.answer_by?, WS_LOST)),
+    }
+}
+
 priv fn Reactor.has_deadlines(r: Reactor) -> bool {
-    for i in 0..r.conns.len() { if r.conns[i].state is .Connecting { .. } | .Handshaking { .. } { return true } }
+    for i in 0..r.conns.len() { if r.conns[i].deadline() is .Some(_) { return true } }
     false
 }
 
-priv fn Reactor.check_deadlines(mut r: Reactor, e: Egress) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn Reactor.check_deadlines(mut r: Reactor, e: Egress) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let now = now_ms()
-    let expired: Vec<u64> = []
-    for i in 0..r.conns.len() {
-        match r.conns[i].state {
-            .Connecting { deadline_ms, .. } => if now >= deadline_ms { expired.push(r.conns[i].token) },
-            .Handshaking { deadline_ms, .. } => if now >= deadline_ms { expired.push(r.conns[i].token) },
-            _ => (),
-        }
-    }
-    for tok in expired {
-        let .Some(idx) = r.find_by_token(tok) else { continue }
-        match r.conns[idx].state {
-            .Connecting { .. } => r.fail_conn(e, idx, "connection timed out"),
-            .Handshaking { .. } => r.fail_conn(e, idx, "TLS handshake timed out"),
-            _ => (),
-        }
+    // From the end, as the last one takes the place of one that goes.
+    let i = r.conns.len()
+    while i > 0 {
+        i -= 1
+        if r.conns[i].deadline() is .Some((until, why)) && now >= until { r.fail_conn(e, i, why) }
     }
 }
 
@@ -865,25 +878,17 @@ pub fn Egress.run_tcp_reactor(e: Egress, move poller: std.sys.Poller, move roots
         next_token: 1, roots: move roots,
     }
     let events: Vec<std.sys.PollEvent> = []
-    let closed = false
     loop {
-        loop {
-            match e.tcp_cmds.try_recv() {
-                .Ok(cmd) => r.handle_cmd(e, cmd),
-                .Err(.Empty) => break,
-                .Err(.Closed) => { closed = true; break },
-            }
-        }
-        if closed { break }
         let _ = try std.sys.Poll.wait(mut r.poller, mut events, if r.has_deadlines() { .Some(TICK_MS * 1_000_000) } else { .None })
+        let is_over = false
         loop {
-            match e.tcp_cmds.try_recv() {
-                .Ok(cmd) => r.handle_cmd(e, cmd),
-                .Err(.Empty) => break,
-                .Err(.Closed) => { closed = true; break },
-            }
+            let cmd = try { e.tcp_cmds.try_recv()? } catch { err => {
+                is_over = err is .Closed
+                break
+            } }
+            r.handle_cmd(e, move cmd)
         }
-        if closed { break }
+        if is_over { break }
         for ev in events {
             let tok = ev.token.raw
             if tok != std.sys.WAKE_TOKEN.raw { r.handle_event(e, tok) }

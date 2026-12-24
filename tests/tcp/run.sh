@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests cloudflare:sockets, node:net and node:tls against local Node TCP/TLS servers.
+# Tests cloudflare:sockets, node:net, node:tls and outgoing WebSockets against local servers.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 port=${PORT:-8902}
@@ -114,7 +114,14 @@ sleep 12
 check "do stayed awake" "$(curl -s -m 10 "http://127.0.0.1:$port/do/ping")" kept
 check "do closed" "$(curl -s -m 10 "http://127.0.0.1:$port/do/close")" closed
 
-# 5. With test CA via SSL_CERT_FILE -> TLS and STARTTLS succeed, wrong hostname fails.
+# 5. WebSockets to other servers, under the rules of `fetch`.
+start --allow-fetch 127.0.0.1
+check_json "ws" "http://127.0.0.1:$port/ws-out"
+check "ws: a host that is not allowed" "$(curl -s -m 10 "http://127.0.0.1:$port/ws-denied?host=localhost" | grep -c 'start blade with --allow-fetch localhost')" 1
+start --allow-fetch '*'
+check "ws: a wildcard blocks loopback" "$(curl -s -m 10 "http://127.0.0.1:$port/ws-denied?host=127.0.0.1" | grep -c 'Network connection lost\|not allowed')" 1
+
+# 6. With test CA via SSL_CERT_FILE -> TLS and STARTTLS succeed, wrong hostname fails.
 SSL_CERT_FILE="$work/ca.pem" start \
     --allow-connect "127.0.0.1:$tls_p" \
     --allow-connect "127.0.0.1:$stls_p"

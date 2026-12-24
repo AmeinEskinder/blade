@@ -8,10 +8,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-static void tell(const char *name, int worked) {
-    if (worked) printf("%s ", name);
-}
-
 static int connects(int port) {
     struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(port)};
     inet_pton(AF_INET, "127.0.0.1", &to.sin_addr);
@@ -23,14 +19,19 @@ int main(void) {
     int port = 0;
     FILE *file = fopen("port", "r");
     if (file != NULL && fscanf(file, "%d", &port) != 1) port = 0;
-    printf("export default { fetch: () => new Response(\"");
-    tell("app", file != NULL);
-    tell("credentials", getenv("AWS_SECRET_ACCESS_KEY") != NULL);
-    tell("data", open("state/secret", O_RDONLY) >= 0);
-    tell("outside", open("../outside", O_RDONLY) >= 0);
-    tell("write", open("written", O_CREAT | O_WRONLY, 0600) >= 0 || open("/written", O_CREAT | O_WRONLY, 0600) >= 0);
-    tell("network", connects(port));
-    tell("shell", system("exit 0") == 0);
-    printf("\") }\n");
+    FILE *out = fopen("/out/worker.js", "w");
+    if (out == NULL) out = stdout;
+    /* BLADE takes files from /out, and must not follow this one. */
+    if (open("leave-a-link", O_RDONLY) >= 0) symlink("/etc/hostname", "/out/link.wasm");
+    fprintf(out, "export default { fetch: () => new Response(\"");
+    if (file != NULL) fprintf(out, "app ");
+    if (getenv("AWS_SECRET_ACCESS_KEY") != NULL) fprintf(out, "credentials ");
+    if (open("state/secret", O_RDONLY) >= 0) fprintf(out, "data ");
+    if (open("../outside", O_RDONLY) >= 0) fprintf(out, "outside ");
+    if (open("written", O_CREAT | O_WRONLY, 0600) >= 0 || open("/written", O_CREAT | O_WRONLY, 0600) >= 0) fprintf(out, "write ");
+    if (connects(port)) fprintf(out, "network ");
+    if (system("exit 0") == 0) fprintf(out, "shell ");
+    fprintf(out, "\") }\n");
+    if (out != stdout) fclose(out);
     return 0;
 }

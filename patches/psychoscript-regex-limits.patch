@@ -2,9 +2,8 @@ Cap PCRE backtracking search ceilings when a VM has a turn timeout, and call
 `try_captures_at_scratch` directly instead of re-running a failing search with `try_find_at`
 to detect `MatchLimitExceeded`.
 
-diff -ruN a/psychoscript/src/builtin/regexp.blood b/psychoscript/src/builtin/regexp.blood
---- a/psychoscript/src/builtin/regexp.blood	2026-12-24 11:18:58.834761034 +0100
-+++ b/psychoscript/src/builtin/regexp.blood	2026-12-24 11:18:58.848238365 +0100
+--- a/psychoscript/src/builtin/regexp.blood
++++ b/psychoscript/src/builtin/regexp.blood
 @@ -1222,7 +1222,17 @@
      end_units: u64,
  }
@@ -111,9 +110,8 @@ diff -ruN a/psychoscript/src/builtin/regexp.blood b/psychoscript/src/builtin/reg
          }
      }
      bi_re_put_cached(mut vm, source, flags, mode, est, move m)
-diff -ruN a/psychoscript/src/builtin/string.blood b/psychoscript/src/builtin/string.blood
---- a/psychoscript/src/builtin/string.blood	2026-12-24 11:18:58.834897711 +0100
-+++ b/psychoscript/src/builtin/string.blood	2026-12-24 11:18:58.848035695 +0100
+--- a/psychoscript/src/builtin/string.blood
++++ b/psychoscript/src/builtin/string.blood
 @@ -1171,7 +1171,7 @@
          let mode: u8 = BI_RE_MODE_FIND
          let est: u64 = std.u64.MAX

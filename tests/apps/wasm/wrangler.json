@@ -1,0 +1,7 @@
+{
+  "main": "worker.js",
+  "rules": [{ "type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": true }],
+  "durable_objects": {
+    "bindings": [{ "name": "STATE", "class_name": "WasmState" }]
+  }
+}

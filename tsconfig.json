@@ -42,6 +42,7 @@
       "node:tls": ["./js/node/tls.ts"],
       "node:url": ["./js/node/url.ts"],
       "node:util": ["./js/node/util.ts"],
+      "node:util/types": ["./js/node/util_types.ts"],
       "node:zlib": ["./js/node/zlib.ts"]
     },
     "strict": true,

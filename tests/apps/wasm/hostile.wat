@@ -1,0 +1,13 @@
+(module
+  (import "env" "first" (func $first (result i32)))
+  (import "env" "second" (func $second (result externref)))
+  (table (export "tbl") 1 funcref)
+  (func $start call $first drop)
+  (start $start)
+  (func (export "spin") (loop $again call $first drop br $again))
+  (func (export "spin_table") (loop $again i32.const 0 call_indirect (result i32) drop br $again))
+  (memory 16)
+  (func (export "fill") (result i32) i32.const 0 i32.const 7 i32.const 1048576 memory.fill i32.const 1048575 i32.load8_u)
+  (func (export "pass") (result externref) call $second)
+  (func (export "grow") (param i32) (result i32) ref.null func local.get 0 table.grow 0)
+)

@@ -1,0 +1,94 @@
+/// Linear memory operations with bounds checks and V8/workerd trap messages.
+namespace wasm
+
+priv const MEM_OOB: str = "memory access out of bounds"
+
+/// Computes effective address `addr + offset` in 64 bits and checks `ea + width <= mem_len`.
+pub fn mem_addr(mem_len: u64, addr: u64, offset: u32, width: u64) -> Result<u64, str> {
+    let ea = (addr & 0xffff_ffff) + offset.to_u64()
+    if ea > mem_len || width > mem_len - ea {
+        return .Err(MEM_OOB)
+    }
+    .Ok(ea)
+}
+
+/// Checks whether growing memory by `delta_pages` fits within `mem_max` and `mem_limit`.
+pub fn mem_grow_target(state: State, delta_pages: u32) -> Option<u64> {
+    let cur_pages = (state.memory.len() / PAGE_SIZE).to_u32()
+    let max_allowed = match state.mem_max {
+        .Some(m) => if m < state.mem_limit { m } else { state.mem_limit },
+        .None => state.mem_limit,
+    }
+    let new_pages = cur_pages.to_u64() + delta_pages.to_u64()
+    if new_pages > max_allowed.to_u64() { return .None }
+    .Some(new_pages)
+}
+
+pub fn mem_grow_apply(mut state: State, new_pages: u64) -> u64 {
+    let cur_pages = state.memory.len() / PAGE_SIZE
+    state.memory.resize_u8(new_pages * PAGE_SIZE, 0)
+    cur_pages
+}
+
+/// Validates bounds for `memory.copy` without mutating memory.
+pub fn mem_copy_check(mem_len: u64, dst_raw: u64, src_raw: u64, len_raw: u64) -> Result<(u64, u64, u64), str> {
+    let dst = dst_raw & 0xffff_ffff
+    let src = src_raw & 0xffff_ffff
+    let len = len_raw & 0xffff_ffff
+    if dst > mem_len || len > mem_len - dst || src > mem_len || len > mem_len - src {
+        return .Err(MEM_OOB)
+    }
+    .Ok((dst, src, len))
+}
+
+pub fn mem_copy_apply(mut state: State, dst: u64, src: u64, len: u64) {
+    if len > 0 && dst != src {
+        std.buf.copy_within(mut state.memory.items, dst, src, len)
+    }
+}
+
+/// Validates bounds for `memory.fill` without mutating memory.
+pub fn mem_fill_check(mem_len: u64, dst_raw: u64, len_raw: u64) -> Result<(u64, u64), str> {
+    let dst = dst_raw & 0xffff_ffff
+    let len = len_raw & 0xffff_ffff
+    if dst > mem_len || len > mem_len - dst {
+        return .Err(MEM_OOB)
+    }
+    .Ok((dst, len))
+}
+
+pub fn mem_fill_apply(mut state: State, dst: u64, byte: u8, len: u64) {
+    let i: u64 = 0
+    if len >= 8 {
+        let b = byte.to_u64()
+        let word = b | (b << 8) | (b << 16) | (b << 24) | (b << 32) | (b << 40) | (b << 48) | (b << 56)
+        while i + 8 <= len {
+            std.bytes.store_u64_le(mut state.memory.items, dst + i, word)
+            i += 8
+        }
+    }
+    while i < len {
+        state.memory[dst + i] = byte
+        i += 1
+    }
+}
+
+/// Validates bounds for `memory.init` without mutating memory.
+pub fn mem_init_check(m: Module, state: State, data_idx: u32, dst_raw: u64, src_raw: u64, len_raw: u64) -> Result<(u64, u64, u64), str> {
+    let dst = dst_raw & 0xffff_ffff
+    let src = src_raw & 0xffff_ffff
+    let len = len_raw & 0xffff_ffff
+    let di = data_idx.to_u64()
+    let d_len = if state.dropped_datas[di] { 0u64 } else { m.datas[di].data.len() }
+    let m_len = state.memory.len()
+    if src > d_len || len > d_len - src || dst > m_len || len > m_len - dst {
+        return .Err(MEM_OOB)
+    }
+    .Ok((dst, src, len))
+}
+
+pub fn mem_init_apply(m: Module, mut state: State, data_idx: u32, dst: u64, src: u64, len: u64) {
+    if len > 0 {
+        std.buf.copy_from_slice(mut state.memory.items, dst, m.datas[data_idx.to_u64()].data.view_of(), src, len)
+    }
+}

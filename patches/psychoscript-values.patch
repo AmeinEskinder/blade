@@ -2,9 +2,12 @@ Values as every JavaScript engine has them, for npm packages, which are not writ
 is probably a mistake, such as reading a property of a promise that nobody awaited; a package does it on purpose.
 
 - A promise is an object like others, and the `then` of a subclass decides what waits for it.
-- What a program puts on `globalThis` is a name; `escape` and `unescape`.
+- What a program puts on `globalThis`, also with `Object.defineProperty`, is a name; `escape` and `unescape`.
 - `Object(1)`, `new String("a")`: wrapper objects. A function or another object can stand where text is wanted.
 - One `%TypedArray%` above the twelve kinds, which makes a VM about 500 objects smaller too.
+- Classes extend `String`, `Number`, `Boolean`, `Date` and `RegExp` too.
+- `import(name)` calls `__import`, which who runs the program gives it.
+- A snapshot may hold a `WeakRef` to an object that is gone.
 - A date becomes text as in V8, and `Date.parse` reads that text and the other usual forms.
 - A regular expression that this engine cannot take throws where it is evaluated, not when the program loads.
 - A snapshot holds what the program changed about built-in objects, as `Array.prototype.last = ...` or a polyfill. It
@@ -25,7 +28,18 @@ is probably a mistake, such as reading a property of a promise that nobody await
              vm_throw_type(mut vm, "Array.from expects an iterable or array-like value, received ${desc}.")
 --- a/psychoscript/src/builtin/collections.blood
 +++ b/psychoscript/src/builtin/collections.blood
-@@ -364,6 +364,7 @@
+@@ -295,7 +295,9 @@
+         return bi_big_proto(mut vm, data.to_u64(), this_val, args)
+     }
+     if native_id == BI_DATE_CTOR {
+-        return bi_date_construct(mut vm, args, is_ctor)
++        let nt: Slot = ops_take_new_target(mut vm)
++        let made: Slot = bi_date_construct(mut vm, args, is_ctor)
++        return ops_over_target(mut vm, nt, made)
+     }
+     if native_id == BI_DATE_STATIC {
+         return bi_date_static(mut vm, data.to_u64(), args)
+@@ -364,6 +366,7 @@
      let oid: u32 = heap_alloc_native(mut vm.heap, fp, native_id, name_id, length, is_ctor, false, 0u32)
      let at: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
      vm.heap.natives[at].data = data
@@ -90,7 +104,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
  }
  
  /// `Boolean`: a ToBoolean call, a boxed wrapper under `new`, and the prototype pair.
-@@ -835,7 +855,7 @@
+@@ -835,17 +855,21 @@
          return SLOT_UNDEF
      }
      if native_id == BI_FUNCTION_CTOR {
@@ -99,7 +113,23 @@ is probably a mistake, such as reading a property of a promise that nobody await
          return SLOT_UNDEF
      }
      if native_id == BI_BOOLEAN_CTOR {
-@@ -1415,6 +1435,12 @@
+-        return bi_core_boolean_construct(mut vm, args, is_ctor)
++        let nt: Slot = ops_take_new_target(mut vm)
++        let made: Slot = bi_core_boolean_construct(mut vm, args, is_ctor)
++        return ops_over_target(mut vm, nt, made)
+     }
+     if native_id == BI_BOOLEAN_PROTO {
+         return bi_core_boolean_proto(mut vm, data.to_u64(), this_val)
+     }
+     if native_id == BI_NUMBER_CTOR {
+-        return bi_core_number_construct(mut vm, args, is_ctor)
++        let nt: Slot = ops_take_new_target(mut vm)
++        let made: Slot = bi_core_number_construct(mut vm, args, is_ctor)
++        return ops_over_target(mut vm, nt, made)
+     }
+     if native_id == BI_NUMBER_STATIC {
+         return bi_core_number_static(mut vm, data.to_u64(), args)
+@@ -1415,6 +1439,12 @@
          if d is .None { return .None }
          return .Some(if d is .Some(_) { true } else { false })
      }
@@ -112,7 +142,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
      let oid: u32 = val_as_id(value)
      if !is_sym && ops_obj_kind(vm, oid) == KIND_TYPED_VIEW {
          if str_parse_array_index(vm.strs, key) is .Some(i) {
-@@ -1461,6 +1487,12 @@
+@@ -1461,6 +1491,12 @@
          }
          return .Some(false)
      }
@@ -125,7 +155,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
      let oid: u32 = val_as_id(value)
      if bi_core_is_indexed(vm, oid) && !is_sym {
          if str_parse_array_index(vm.strs, key) is .Some(i) {
-@@ -1620,7 +1652,6 @@
+@@ -1620,7 +1656,6 @@
          vm_throw_type(mut vm, "Function.prototype.apply expects an array-like argument list.")
          return .None
      }
@@ -133,7 +163,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
      if val_is_obj(s) && ops_obj_kind(vm, val_as_id(s)) == KIND_ARRAY && !ops_arr_sparse(vm, val_as_id(s)) {
          let oid: u32 = val_as_id(s)
          let n: u64 = bi_core_array_len(vm, oid)
-@@ -1746,9 +1777,7 @@
+@@ -1746,9 +1781,7 @@
          vm_throw_type(mut vm, "Object(object) wrapper objects are not supported; use the primitive value directly.")
          return SLOT_UNDEF
      }
@@ -144,7 +174,19 @@ is probably a mistake, such as reading a property of a promise that nobody await
  }
  
  /// The oid of `s` when it is a plain ordinary object: live, `KIND_ORDINARY`, and every own
-@@ -3549,8 +3578,7 @@
+@@ -2731,6 +2764,11 @@
+         }
+     }
+     obj_define_prop(mut vm.heap, oid, key, is_sym, value, flags)
++    // The bare name means the same as the property.
++    if oid == vm.global_obj && !is_sym && vm.globals.lookup(key) is .Some(_) {
++        if (flags & PROP_ACCESSOR) != 0u8 { let _ = vm.globals.remove(key) } else { vm.globals.insert(key, value) }
++        vm.glob_cache_idx = 0xffff_ffffu32
++    }
+     true
+ }
+ 
+@@ -3549,8 +3587,7 @@
  /// `Boolean(x)` / `new Boolean(x)`.
  priv fn bi_core_boolean_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot {
      if is_ctor {
@@ -154,7 +196,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
      }
      val_bool(ops_truthy(vm, bi_core_arg(args, 0u64)))
  }
-@@ -3573,10 +3601,6 @@
+@@ -3573,10 +3610,6 @@
  
  /// `Number(x)` / `new Number(x)`.
  priv fn bi_core_number_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
@@ -165,7 +207,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
      let n: f64 = 0.0
      if args.len() > 0u64 {
          let p_opt: Option<Slot> = ops_to_primitive(mut vm, args[0u64], HINT_NUMBER)
-@@ -4462,7 +4486,7 @@
+@@ -4462,7 +4495,7 @@
          return val_str(str_intern(mut vm.strs, vm_sym_text(vm, id)))
      }
      if op == BI_SYM_VALUE_OF || op == 3u64 {
@@ -174,7 +216,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
      }
      if op == BI_SYM_DESCRIPTION {
          let d: Option<str> = vm_sym_desc(vm, id)
-@@ -5222,7 +5246,7 @@
+@@ -5222,7 +5255,7 @@
      }
      if val_is_obj(data) {
          let dk: u8 = ops_obj_kind(vm, val_as_id(data))
@@ -493,7 +535,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
  }
  
  // Allocate a RegExp after validating its pattern; None after a SyntaxError or limit violation.
-@@ -2893,9 +2918,9 @@
+@@ -2906,9 +2931,9 @@
      let fp: i32 = vm.protos.function_proto.to_i32()
      let ctor_name: u32 = str_intern(mut vm.strs, "RegExp")
      let ctor: u32 = heap_alloc_native(mut vm.heap, fp, BI_RE_CTOR, ctor_name, 2u8, true, false, 0u32)
@@ -526,7 +568,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
          vm_throw_type(mut vm, "String.raw expects a template object with a raw array.")
          return SLOT_UNDEF
      }
-@@ -1890,17 +1886,7 @@
+@@ -1886,17 +1882,7 @@
  
  /// String.prototype[Symbol.iterator]: a code-point iterator over this string.
  priv fn bi_str_m_iterator(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
@@ -545,7 +587,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
      let proto: i32 = vm.protos.iter_proto.to_i32()
      let iter_id: u32 = heap_alloc_iter(mut vm.heap, proto, ITER_STRING, val_str(this_id))
      val_obj(iter_id)
-@@ -2069,6 +2055,7 @@
+@@ -2065,6 +2051,7 @@
      let fp: i32 = vm.protos.function_proto.to_i32()
      let ctor_name: u32 = str_intern(mut vm.strs, "String")
      let ctor: u32 = heap_alloc_native(mut vm.heap, fp, BI_STR_ID_CTOR, ctor_name, 1u8, true, false, 0u32)
@@ -553,7 +595,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
      vm_define_native_method(mut vm, ctor, "fromCharCode", BI_STR_ID_FROM_CHAR_CODE, 0i64, 1u8)
      vm_define_native_method(mut vm, ctor, "fromCodePoint", BI_STR_ID_FROM_CODE_POINT, 0i64, 1u8)
      vm_define_native_method(mut vm, ctor, "raw", BI_STR_ID_RAW, 0i64, 1u8)
-@@ -2113,6 +2100,7 @@
+@@ -2109,6 +2096,7 @@
      vm_define_native_method(mut vm, sp, "search", BI_STR_ID_SEARCH, 0i64, 1u8)
      let iter_name: u32 = str_intern(mut vm.strs, "[Symbol.iterator]")
      let iter_fn: u32 = heap_alloc_native(mut vm.heap, fp, BI_STR_ID_ITERATOR, iter_name, 0u8, false, false, 0u32)
@@ -561,6 +603,19 @@ is probably a mistake, such as reading a property of a promise that nobody await
      obj_define_prop(mut vm.heap, sp, SYM_ITERATOR, true, val_obj(iter_fn), PROP_WRIT)
      vm_define_global(mut vm, "String", val_obj(ctor))
      bi_json_setup(mut vm)
+@@ -2116,7 +2104,11 @@
+ 
+ /// Dispatches one String or JSON builtin call.
+ priv fn bi_str_dispatch(mut vm: Vm, native_id: u32, _data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+-    if native_id == BI_STR_ID_CTOR { return bi_str_m_ctor(mut vm, args, is_ctor) }
++    if native_id == BI_STR_ID_CTOR {
++        let nt: Slot = ops_take_new_target(mut vm)
++        let made: Slot = bi_str_m_ctor(mut vm, args, is_ctor)
++        return ops_over_target(mut vm, nt, made)
++    }
+     if native_id == BI_STR_ID_FROM_CHAR_CODE { return bi_str_m_from_char_code(mut vm, args) }
+     if native_id == BI_STR_ID_FROM_CODE_POINT { return bi_str_m_from_code_point(mut vm, args) }
+     if native_id == BI_STR_ID_RAW { return bi_str_m_raw(mut vm, args) }
 --- a/psychoscript/src/builtin/typed.blood
 +++ b/psychoscript/src/builtin/typed.blood
 @@ -92,6 +92,9 @@
@@ -1025,6 +1080,19 @@ is probably a mistake, such as reading a property of a promise that nobody await
      bi_web_def_sym(mut vm, hp, SYM_ITERATOR, val_obj(iter_fn), PROP_WRIT)
      let tag: u32 = str_intern(mut vm.strs, "Headers")
      bi_web_def_sym(mut vm, hp, SYM_TO_STRING_TAG, val_str(tag), 0u8)
+@@ -2657,7 +2758,11 @@
+ 
+ // Run one native of the 700..=799 range.
+ priv fn bi_re_web_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+-    if native_id == BI_RE_CTOR { return bi_re_ctor(mut vm, args, is_ctor) }
++    if native_id == BI_RE_CTOR {
++        let nt: Slot = ops_take_new_target(mut vm)
++        let made: Slot = bi_re_ctor(mut vm, args, is_ctor)
++        return ops_over_target(mut vm, nt, made)
++    }
+     if native_id == BI_RE_PROTO_EXEC { return bi_re_proto_exec(mut vm, this_val, args, false) }
+     if native_id == BI_RE_PROTO_TEST { return bi_re_proto_exec(mut vm, this_val, args, true) }
+     if native_id == BI_RE_PROTO_STRING { return bi_re_proto_string(mut vm, this_val) }
 --- a/psychoscript/src/builtins_tests.blood
 +++ b/psychoscript/src/builtins_tests.blood
 @@ -86,6 +86,14 @@
@@ -1054,6 +1122,73 @@ is probably a mistake, such as reading a property of a promise that nobody await
          assert tbi_text(mut rt, "encodeURI('https://x.com/a b')") == "https://x.com/a%20b"
          assert tbi_text(mut rt, "decodeURIComponent(encodeURIComponent('h\u{e9}'))") == "hé"
          assert tbi_text(mut rt, "(()=>{try{decodeURIComponent('%E0%A4%A');return false}catch(e){return e instanceof URIError}})()") == "true"
+--- a/psychoscript/src/compiler/esm.blood
++++ b/psychoscript/src/compiler/esm.blood
+@@ -6,6 +6,8 @@
+     pub specifier: str
+     pub is_require: bool
+     pub is_json: bool
++    /// From `import("...")`: it may be missing until the program gets there.
++    pub is_dynamic: bool
+ }
+ 
+ pub struct EsmLowered {
+@@ -181,6 +183,7 @@
+         specifier: spec.clone(),
+         is_require: false,
+         is_json: is_json,
++        is_dynamic: false,
+     })
+     let q: str = esm_js_quote(spec)
+     if sub_kind == 3u8 {
+@@ -438,6 +441,7 @@
+         specifier: source.clone(),
+         is_require: false,
+         is_json: is_json,
++        is_dynamic: false,
+     })
+     state.import_counter = state.import_counter + 1u64
+     let mname: str = "__ps_m"
+@@ -467,6 +471,7 @@
+         specifier: source.clone(),
+         is_require: false,
+         is_json: is_json,
++        is_dynamic: false,
+     })
+     state.import_counter = state.import_counter + 1u64
+     let mname: str = "__ps_m"
+@@ -495,6 +500,7 @@
+         specifier: source.clone(),
+         is_require: false,
+         is_json: is_json,
++        is_dynamic: false,
+     })
+     state.import_counter = state.import_counter + 1u64
+     let mname: str = "__ps_m"
+@@ -644,6 +650,15 @@
+                 end: arena.exprs[i].end_pos,
+                 text: "__import_meta",
+             })
++        } else if kind == EXPR_IMPORT_CALL {
++            let pos: u32 = arena.exprs[i].pos
++            state.edits.push(EsmEdit { start: pos, end: pos + 6u32, text: "__import" })
++            if arena.exprs[i].d > 0u32 {
++                let arg: u32 = arena.id_pool[arena.exprs[i].c]
++                if arg.to_u64() < arena.exprs.len() && arena.exprs[arg].kind == EXPR_STR {
++                    state.deps.push(EsmDep { specifier: arena.exprs[arg].str_val.clone(), is_require: false, is_json: false, is_dynamic: true })
++                }
++            }
+         } else if kind == EXPR_CALL {
+             esm_maybe_require_dep(arena, i, mut state)
+         }
+@@ -677,6 +692,7 @@
+         specifier: arena.exprs[arg_id].str_val.clone(),
+         is_require: true,
+         is_json: false,
++        is_dynamic: false,
+     })
+ }
+ 
 --- a/psychoscript/src/compiler.blood
 +++ b/psychoscript/src/compiler.blood
 @@ -1375,7 +1375,8 @@
@@ -1163,6 +1298,15 @@ is probably a mistake, such as reading a property of a promise that nobody await
  priv fn snap_restore_one_obj(mut vm: Vm, mut r: SnapReader, cap: u64, mut seen: Vec<bool>) {
      if !snap_r_obj_open(mut r) {
          return
+@@ -1423,7 +1454,7 @@
+ priv fn snap_restore_obj_payload(mut vm: Vm, mut r: SnapReader, kind: u8, payload: u32, cap: u64) {
+     let at: u64 = payload.to_u64()
+     if at > cap {
+-        r.ok = false
++        r.ok = r.ok && kind == KIND_WEAKREF && payload == WEAKREF_DEAD
+         return
+     }
+     if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
 @@ -3064,7 +3095,7 @@
  priv fn snap_proto_acyclic(vm: Vm) -> bool {
      let n: u64 = vm.heap.objs.len()
@@ -1406,7 +1550,41 @@ is probably a mistake, such as reading a property of a promise that nobody await
          vm.globals.insert(key, val)
          vm.glob_cache_idx = 0xffff_ffffu32
      }
-@@ -3621,10 +3610,6 @@
+@@ -3409,6 +3398,8 @@
+     if nid == BI_WEAKMAP_CTOR { return true }
+     if nid == BI_WEAKSET_CTOR { return true }
+     if nid == PROM_NATIVE_CTOR { return true }
++    if nid == BI_STR_ID_CTOR || nid == BI_NUMBER_CTOR || nid == BI_BOOLEAN_CTOR { return true }
++    if nid == BI_DATE_CTOR || nid == BI_RE_CTOR { return true }
+     if nid == BI_TYPED_TA_CTOR { return true }
+     if nid == BI_TYPED_AB_CTOR { return true }
+     if nid == BI_TYPED_DV_CTOR { return true }
+@@ -3434,6 +3425,24 @@
+     .Some(fallback)
+ }
+ 
++/// Takes the staged `new.target` for a constructor that runs code of the program before it makes its
++/// object: `ops_over_target` then puts the object over the target's prototype.
++priv fn ops_take_new_target(mut vm: Vm) -> Slot {
++    std.mem.replace(mut vm.pending_new_target, SLOT_UNDEF)
++}
++
++priv fn ops_over_target(mut vm: Vm, nt: Slot, made: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    if !val_is_obj(nt) || !val_is_obj(made) { return made }
++    let oid: u32 = val_as_id(made)
++    let mark: (u64, u64) = vm_held(vm)
++    vm_hold(mut vm, made)
++    vm.pending_new_target = nt
++    let proto: Option<u32> = ops_take_new_target_proto(mut vm, vm.heap.objs[oid.to_u64()].proto.to_u32())
++    vm_release(mut vm, mark)
++    vm.heap.objs[oid.to_u64()].proto = (proto ?? return SLOT_UNDEF).to_i32()
++    made
++}
++
+ /// The prototype `map`, `then` and friends build their result over: that of the constructor that
+ /// `recv.constructor[Symbol.species]` names, or `fallback` when it names none. The constructor itself
+ /// does not run. `.None` means that a getter raised or that it is no constructor.
+@@ -3621,10 +3630,6 @@
      if val_is_obj(v) {
          let id: u32 = val_as_id(v)
          let k: u8 = ops_obj_kind(vm, id)
@@ -1417,7 +1595,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
          if k == KIND_NAMESPACE && !allow_ns {
              let root: str = ops_ns_root(vm, id)
              vm_throw_invalid_data(mut vm, "${label} cannot read ${root}: it is a namespace of host functions, not plain data. Use Object.keys(${root}) for its names.")
-@@ -3734,10 +3719,6 @@
+@@ -3734,10 +3739,6 @@
      if val_is_obj(src) {
          let sid: u32 = val_as_id(src)
          let kind: u8 = ops_obj_kind(vm, sid)
@@ -1428,7 +1606,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
          if kind == KIND_NAMESPACE {
              let root: str = ops_ns_root(vm, sid)
              vm_throw_invalid_data(mut vm, "Object destructuring cannot read ${root}: it is a namespace of host functions, not plain data. Use Object.keys(${root}) for its names.")
-@@ -3797,10 +3778,6 @@
+@@ -3797,10 +3798,6 @@
      if val_is_obj(src) {
          let sid: u32 = val_as_id(src)
          let kind: u8 = ops_obj_kind(vm, sid)
@@ -1439,7 +1617,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
          if kind == KIND_NAMESPACE {
              let root: str = ops_ns_root(vm, sid)
              vm_throw_invalid_data(mut vm, "Object spread cannot read ${root}: it is a namespace of host functions, not plain data. Use Object.keys(${root}) for its names.")
-@@ -3935,11 +3912,6 @@
+@@ -3935,11 +3932,6 @@
          return .Err(diag_new(DIAG_EXECUTION_FAILURE, "Value exceeds the maximum depth of ${max_depth}."))
      }
      let mut_val: Slot = s
@@ -1451,7 +1629,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
      let is_ns: bool = val_is_obj(mut_val) && ops_obj_kind(vm, val_as_id(mut_val)) == KIND_NAMESPACE
      if !is_ns && (val_is_obj(mut_val) || val_is_big(mut_val)) {
          let to_json: Option<Slot> = ops_get_prop(mut vm, mut_val, ATOM_TO_JSON, false)
-@@ -3955,9 +3927,6 @@
+@@ -3955,9 +3947,6 @@
      if val_is_undef(mut_val) { return .Ok(false) }
      if val_is_obj(mut_val) {
          let id: u32 = val_as_id(mut_val)

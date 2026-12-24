@@ -41,11 +41,10 @@ const _makeServiceStub = (service: string, entrypoint: string): unknown => {
         const decoded = _decode(await _textOf(resHead, payload));
         return extra ? decoded : undefined;
       };
-      const allowDispose = !extra || _rpcDisposeCancels();
       const msg = extra
         ? "The scheduled() call was canceled because its promise was disposed."
         : "The RPC call was canceled because its promise was disposed.";
-      return _disposableCall(send, msg, allowDispose);
+      return extra && !_rpcDisposeCancels() ? send() : _disposableCall(send, msg);
     },
   };
   return new Proxy(stub, {

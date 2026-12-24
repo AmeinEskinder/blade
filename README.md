@@ -82,7 +82,7 @@ npm install -D esbuild
 ```
 
 Hono, Zod, Drizzle ORM, itty-router, GraphQL, jsonwebtoken, Marked and xml2js run as they come and are part of the
-tests. A package that needs `node:` modules wants `"compatibility_flags": ["nodejs_compat"]`. `BLADE_ESBUILD` names an
+tests. A package that needs `node:` modules wants `"compatibility_flags": ["nodejs_compat"]` or a recent date. `BLADE_ESBUILD` names an
 esbuild that is somewhere else. It runs in a jail of its own: it can only read the project, which is the directory with
 the lock file, and has no network.
 
@@ -144,16 +144,20 @@ after a move); and deploying the app through the bucket.
 
 A VM gets 1 second without an `await`, and 64 MB of memory. An SQL statement that takes 0.9 seconds and a regular
 expression that searches too long fail with an error that the program can catch. On a laptop: 0.2 ms for a call to an object that writes a
-row, 2 ms to create an object, 4 ms to wake one, 60 MB/s into R2. A cell takes 20 MB, and 1 MB more
-per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 MB.
+row, 2 ms to create an object, 4 ms to wake one, 60 MB/s into R2. A cell takes 30 MB, and 1.2 MB more
+per object in memory, or 1.4 MB with `nodejs_compat`.
 
 ## Works
 
 - **Packages from npm**, with esbuild. TypeScript without it too.
-- **`node:` modules** with `nodejs_compat`: `assert`, `buffer`, `crypto` (hashes, HMAC, PBKDF2, HKDF, random, secret keys), `events`,
-  `net` and `tls` (clients), `os`, `path`, `process`, `querystring`, `stream`, `string_decoder`, `timers`, `url`, `util`,
-  `zlib` (gzip and deflate)
-  and a few smaller ones, with workerd's answers. `AsyncLocalStorage` with `nodejs_als` too.
+- **WebAssembly:** `.wasm` files that the app or a package imports, also as `x.wasm?module`; everything of WebAssembly
+  2.0 but SIMD; memory, tables and globals survive hibernation. `@resvg/resvg-wasm`, `yoga-wasm-web`, `sql.js` and
+  `@silvia-odwyer/photon` run as they are. It is interpreted: 3 to 7 times slower than workerd.
+- **`node:` modules**, with `nodejs_compat` or a compatibility date from 2026-08-04 on: `assert`, `buffer`, `crypto`
+  (hashes, HMAC, PBKDF2, HKDF, random, secret keys), `events`, `net` and `tls` (clients), `os`, `path`, `process`,
+  `querystring`, `stream`, `string_decoder`, `timers`, `url`, `util`, `zlib` (gzip and deflate) and a few smaller ones,
+  with workerd's answers. `AsyncLocalStorage` with `nodejs_als` too. `pg`, `postgres`, `mysql2`, `ioredis` and `redis`
+  reach their servers.
 - **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
   `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`; `waitUntil`, also after the answer;
   streamed bodies both ways; `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`); WebSockets,
@@ -173,14 +177,15 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
   `net.createServer` and `tls.createServer`. `node:zlib` has no Brotli, no Zstandard and no dictionaries, and every
   `level` gives the same.
 - TLS older than 1.3 for sockets.
-- `Intl`, WebAssembly, top-level `await`, and classes that extend `Function`, `String` or `Number`. A
-  `FinalizationRegistry` never calls back. `eval` and `new Function` throw, as they do on Cloudflare, so template
+- `Intl`, top-level `await`, and classes that extend `Function`. A `FinalizationRegistry` never calls back. `eval` and `new Function` throw, as they do on Cloudflare, so template
   engines that make code from text need their precompiled form.
+- WebAssembly: SIMD, threads, exceptions, `promising` and `Suspending`. Of `rules` only `CompiledWasm`. Compiling from
+  bytes throws, as on Cloudflare.
 - SQL: `RIGHT`, `FULL` and `NATURAL JOIN`, and `ORDER BY` inside a `WITH RECURSIVE`.
 - Outbound `fetch`: IPv6, Brotli (it arrives compressed), request bodies over 8 MiB.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - RPC with functions, stubs or streams as arguments.
-- Config for anything else: assets, AI, `rules`, `define`, environments, limits, Durable Objects of
+- Config for anything else: assets, AI, `define`, environments, limits, Durable Objects of
   another Worker (`script_name`), `props` and cron triggers of a bound service, most compatibility flags.
 - `crypto.subtle`: AES-CBC, 192-bit keys, an AES-GCM `iv` that does not have 12 bytes, ECDH, signing with RSA.
 - R2's SHA checksums and `ssecKey`. `ignoreSearch` and `ignoreVary` of `caches`.
@@ -199,7 +204,8 @@ npm --prefix tests/workerd ci --ignore-scripts && node tests/workerd/run.mjs    
 
 `tests/workerd/` runs the same programs on BLADE and on Cloudflare's workerd. The cases in `passing.txt` must give the
 same answers, and after a fix `run.mjs --update` adds those that now do. `node tests/node/check.mjs` does it for the
-`node:` modules, with Node as the third, and `tests/sql/run.py PORT SEED SEEDS` compares random queries with SQLite.
+`node:` modules, with Node as the third, `tests/sql/run.py PORT SEED SEEDS` compares random queries
+with SQLite, and `tests/wasm/run.sh` runs the tests of the WebAssembly specification.
 
 `js/` is the part of the runtime that is not Blood: TypeScript that PsychoScript strips the types from when a cell
 starts. `npm ci && npm run check` checks them. `js/conform.ts` lists what does not have Cloudflare's types yet.

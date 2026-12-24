@@ -1,0 +1,853 @@
+/// Top-level WebAssembly binary decoder and module-level validator.
+namespace wasm
+
+priv const WASM_MAGIC: u32 = 0x6d73_6100
+priv const WASM_VERSION: u32 = 1
+
+priv const SEC_CUSTOM: u8 = 0
+priv const SEC_TYPE: u8 = 1
+priv const SEC_IMPORT: u8 = 2
+priv const SEC_FUNCTION: u8 = 3
+priv const SEC_TABLE: u8 = 4
+priv const SEC_MEMORY: u8 = 5
+priv const SEC_GLOBAL: u8 = 6
+priv const SEC_EXPORT: u8 = 7
+priv const SEC_START: u8 = 8
+priv const SEC_ELEMENT: u8 = 9
+priv const SEC_CODE: u8 = 10
+priv const SEC_DATA: u8 = 11
+priv const SEC_DATA_COUNT: u8 = 12
+priv const SEC_TAG: u8 = 13
+
+/// Decodes, validates, and translates a WebAssembly binary module.
+pub fn parse(bytes: [u8]) -> Module fails { Invalid } {
+    if bytes.len() > MAX_MODULE_BYTES {
+        fail Invalid { why: "module exceeds maximum size limit" }
+    }
+    if bytes.len() < 8 {
+        fail Invalid { why: "unexpected end" }
+    }
+    let r = reader_new(0, bytes.len())
+    let magic = read_u32_le(bytes, mut r)?
+    if magic != WASM_MAGIC {
+        fail Invalid { why: "magic header not detected" }
+    }
+    let version = read_u32_le(bytes, mut r)?
+    if version != WASM_VERSION {
+        fail Invalid { why: "unknown binary version" }
+    }
+
+    let types: Vec<FuncType> = []
+    let imports: Vec<Import> = []
+    let func_imports: u32 = 0
+    let table_imports: u32 = 0
+    let mem_imports: u32 = 0
+    let global_imports: u32 = 0
+    let func_types: Vec<u32> = []
+    let tables: Vec<TableType> = []
+    let memories: Vec<MemType> = []
+    let globals: Vec<GlobalType> = []
+    let global_defs: Vec<GlobalDef> = []
+    let exports: Vec<Export> = []
+    let start: Option<u32> = .None
+    let elems: Vec<ElemSeg> = []
+    let datas: Vec<DataSeg> = []
+    let custom_sections: Vec<CustomSection> = []
+    let data_count: Option<u32> = .None
+    let declared_funcs: Vec<bool> = []
+    let func_count_section: u32 = 0
+    let saw_code_sec = false
+    let saw_data_sec = false
+    let code_ranges: Vec<(u64, u64)> = []
+
+    // Tracks section order index (DataCount=12 sits logically between Element=9 and Code=10).
+    let last_order: u8 = 0
+
+    while !reader_eof(r) {
+        let sec_id = read_u8(bytes, mut r)?
+        let sec_size = read_leb_u32(bytes, mut r)?.to_u64()
+        let (sec_start, sec_end) = read_bytes_range(bytes, mut r, sec_size)?
+        let sr = reader_new(sec_start, sec_end)
+
+        if sec_id == SEC_CUSTOM {
+            let name = read_name(bytes, mut sr)?
+            let data = bytes[sr.pos..sr.end].to_vec()
+            custom_sections.push(CustomSection { name, data })
+            continue
+        }
+
+        if sec_id == SEC_TAG {
+            fail Invalid { why: "exceptions proposal is not supported" }
+        }
+
+        let order: u8 = match sec_id {
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            4 => 4,
+            5 => 5,
+            6 => 6,
+            7 => 7,
+            8 => 8,
+            9 => 9,
+            12 => 10,
+            10 => 11,
+            11 => 12,
+            _ => fail Invalid { why: "malformed section id" },
+        }
+        if order <= last_order {
+            fail Invalid { why: "unexpected content after last section" }
+        }
+        last_order = order
+
+        match sec_id {
+            SEC_TYPE => decode_type_section(bytes, mut sr, mut types)?,
+            SEC_IMPORT => {
+                decode_import_section(
+                    bytes,
+                    mut sr,
+                    types,
+                    mut imports,
+                    mut func_types,
+                    mut tables,
+                    mut memories,
+                    mut globals,
+                    mut func_imports,
+                    mut table_imports,
+                    mut mem_imports,
+                    mut global_imports,
+                )?
+            },
+            SEC_FUNCTION => {
+                func_count_section = decode_function_section(bytes, mut sr, types, mut func_types)?
+            },
+            SEC_TABLE => decode_table_section(bytes, mut sr, mut tables)?,
+            SEC_MEMORY => decode_memory_section(bytes, mut sr, mut memories)?,
+            SEC_GLOBAL => {
+                decode_global_section(
+                    bytes,
+                    mut sr,
+                    global_imports.to_u64(),
+                    func_types.len(),
+                    mut globals,
+                    mut global_defs,
+                    mut declared_funcs,
+                )?
+            },
+            SEC_EXPORT => {
+                decode_export_section(
+                    bytes,
+                    mut sr,
+                    func_types.len(),
+                    tables.len(),
+                    memories.len(),
+                    globals.len(),
+                    mut exports,
+                    mut declared_funcs,
+                )?
+            },
+            SEC_START => {
+                let idx = read_leb_u32(bytes, mut sr)?
+                if idx.to_u64() >= func_types.len() {
+                    fail Invalid { why: "unknown function" }
+                }
+                let ft = types[func_types[idx.to_u64()].to_u64()]
+                if ft.params.len() != 0 || ft.results.len() != 0 {
+                    fail Invalid { why: "start function" }
+                }
+                start = .Some(idx)
+            },
+            SEC_ELEMENT => {
+                decode_element_section(
+                    bytes,
+                    mut sr,
+                    tables,
+                    globals,
+                    global_imports.to_u64(),
+                    func_types.len(),
+                    mut elems,
+                    mut declared_funcs,
+                )?
+            },
+            SEC_DATA_COUNT => {
+                let dc = read_leb_u32(bytes, mut sr)?
+                if dc.to_u64() > MAX_DATAS {
+                    fail Invalid { why: "too many data segments" }
+                }
+                data_count = .Some(dc)
+            },
+            SEC_CODE => {
+                saw_code_sec = true
+                let count = read_leb_u32(bytes, mut sr)?
+                if count != func_count_section {
+                    fail Invalid { why: "function and code section have inconsistent lengths" }
+                }
+                for _i in 0..count.to_u64() {
+                    let body_size = read_leb_u32(bytes, mut sr)?.to_u64()
+                    let body_range = read_bytes_range(bytes, mut sr, body_size)?
+                    code_ranges.push(body_range)
+                }
+            },
+            SEC_DATA => {
+                saw_data_sec = true
+                decode_data_section(
+                    bytes,
+                    mut sr,
+                    memories.len(),
+                    globals,
+                    global_imports.to_u64(),
+                    data_count,
+                    mut datas,
+                )?
+            },
+            _ => fail Invalid { why: "malformed section id" },
+        }
+
+        if !reader_eof(sr) {
+            fail Invalid { why: "section size mismatch" }
+        }
+    }
+
+    if func_count_section != 0 && !saw_code_sec {
+        fail Invalid { why: "function and code section have inconsistent lengths" }
+    }
+    if func_count_section == 0 && saw_code_sec && code_ranges.len() != 0 {
+        fail Invalid { why: "function and code section have inconsistent lengths" }
+    }
+    if data_count is .Some(dc) {
+        if !saw_data_sec && dc != 0 {
+            fail Invalid { why: "data count and data section have inconsistent lengths" }
+        }
+        if saw_data_sec && dc.to_u64() != datas.len() {
+            fail Invalid { why: "data count and data section have inconsistent lengths" }
+        }
+    }
+
+    // Ensure declared_funcs covers the full function index space.
+    while declared_funcs.len() < func_types.len() {
+        declared_funcs.push(false)
+    }
+
+    // Lower and peephole-fuse each function into a single compacted buffer so peak memory stays 1x.
+    let funcs: Vec<FuncCode> = Vec.with_capacity(code_ranges.len())
+    let fn_code: Vec<Inst> = []
+    let code: Vec<Inst> = []
+    let br_targets: Vec<BrTarget> = []
+
+    let m_ctx = ModuleCtx {
+        types,
+        func_types,
+        tables,
+        memories,
+        globals,
+        declared_funcs,
+        data_count,
+        elem_types: collect_elem_types(elems),
+    }
+
+    for i in 0..code_ranges.len() {
+        let (bs, be) = code_ranges[i]
+        let f_idx = func_imports.to_u64() + i
+        let t_idx = m_ctx.func_types[f_idx]
+        fn_code.clear()
+        let fc = validate_and_lower_func(bytes, bs, be, m_ctx, t_idx, code.len(), mut fn_code, mut br_targets)?
+        let (new_start, new_len) = peephole_func(fn_code.view_of(), 0, fc.code_len, mut br_targets, mut code)
+        funcs.push(FuncCode {
+            type_idx: fc.type_idx,
+            params: fc.params,
+            non_param_locals: fc.non_param_locals,
+            results: fc.results,
+            max_operands: fc.max_operands,
+            code_start: new_start,
+            code_len: new_len,
+        })
+    }
+
+    Module {
+        types: m_ctx.types,
+        imports,
+        func_imports,
+        table_imports,
+        mem_imports,
+        global_imports,
+        func_types: m_ctx.func_types,
+        funcs,
+        tables: m_ctx.tables,
+        memories: m_ctx.memories,
+        globals: m_ctx.globals,
+        global_defs,
+        exports,
+        start,
+        elems,
+        datas,
+        custom_sections,
+        code,
+        br_targets,
+        declared_funcs: m_ctx.declared_funcs,
+    }
+}
+
+priv fn collect_elem_types(elems: [ElemSeg]) -> Vec<ValType> {
+    let out: Vec<ValType> = Vec.with_capacity(elems.len())
+    for i in 0..elems.len() {
+        out.push(elems[i].elem_type)
+    }
+    out
+}
+
+priv fn decode_valtype(b: u8) -> ValType fails { Invalid } {
+    match b {
+        0x7f => .I32,
+        0x7e => .I64,
+        0x7d => .F32,
+        0x7c => .F64,
+        0x70 => .FuncRef,
+        0x6f => .ExternRef,
+        0x7b => fail Invalid { why: "SIMD proposal is not yet supported" },
+        0x63 => fail Invalid { why: "GC proposal is not supported" },
+        0x64 => fail Invalid { why: "GC proposal is not supported" },
+        0x6e => fail Invalid { why: "GC proposal is not supported" },
+        0x6c => fail Invalid { why: "GC proposal is not supported" },
+        0x6b => fail Invalid { why: "GC proposal is not supported" },
+        0x6a => fail Invalid { why: "GC proposal is not supported" },
+        0x69 => fail Invalid { why: "exceptions proposal is not supported" },
+        _ => fail Invalid { why: "malformed value type" },
+    }
+}
+
+priv fn decode_reftype(b: u8) -> ValType fails { Invalid } {
+    match b {
+        0x70 => .FuncRef,
+        0x6f => .ExternRef,
+        0x63 => fail Invalid { why: "GC proposal is not supported" },
+        0x64 => fail Invalid { why: "GC proposal is not supported" },
+        0x6e => fail Invalid { why: "GC proposal is not supported" },
+        0x6c => fail Invalid { why: "GC proposal is not supported" },
+        0x6b => fail Invalid { why: "GC proposal is not supported" },
+        0x6a => fail Invalid { why: "GC proposal is not supported" },
+        0x69 => fail Invalid { why: "exceptions proposal is not supported" },
+        _ => fail Invalid { why: "malformed reference type" },
+    }
+}
+
+priv fn decode_limits(bytes: [u8], mut r: Reader, is_memory: bool) -> Limits fails { Invalid } {
+    let flags = read_u8(bytes, mut r)?
+    if (flags & 0x04) != 0 {
+        fail Invalid { why: "memory64 proposal is not supported" }
+    }
+    if (flags & 0x02) != 0 {
+        if is_memory {
+            fail Invalid { why: "threads proposal (shared memory) is not supported" }
+        }
+        fail Invalid { why: "malformed limits flag" }
+    }
+    if flags > 1 {
+        fail Invalid { why: "malformed limits flag" }
+    }
+    let min = read_leb_u32(bytes, mut r)?
+    let max: Option<u32> = if flags == 1 {
+        let m = read_leb_u32(bytes, mut r)?
+        if m < min {
+            fail Invalid { why: "size minimum must not be greater than maximum" }
+        }
+        .Some(m)
+    } else {
+        .None
+    }
+    if is_memory {
+        if min > MAX_MEM_PAGES_LIMIT {
+            fail Invalid { why: "memory size must be at most 65536 pages (4GiB)" }
+        }
+        if max is .Some(m) {
+            if m > MAX_MEM_PAGES_LIMIT {
+                fail Invalid { why: "memory size must be at most 65536 pages (4GiB)" }
+            }
+        }
+    }
+    Limits { min, max }
+}
+
+priv fn decode_table_type(bytes: [u8], mut r: Reader) -> TableType fails { Invalid } {
+    let elem = decode_reftype(read_u8(bytes, mut r)?)?
+    let limits = decode_limits(bytes, mut r, false)?
+    TableType { elem, limits }
+}
+
+priv fn decode_global_type(bytes: [u8], mut r: Reader) -> GlobalType fails { Invalid } {
+    let val = decode_valtype(read_u8(bytes, mut r)?)?
+    let mut_byte = read_u8(bytes, mut r)?
+    if mut_byte > 1 {
+        fail Invalid { why: "malformed mutability" }
+    }
+    GlobalType { val, mutable: mut_byte == 1 }
+}
+
+priv fn decode_type_section(bytes: [u8], mut r: Reader, mut types: Vec<FuncType>) fails { Invalid } {
+    let count = read_leb_u32(bytes, mut r)?.to_u64()
+    if count > MAX_TYPES {
+        fail Invalid { why: "too many types" }
+    }
+    for _i in 0..count {
+        let form = read_u8(bytes, mut r)?
+        if form == 0x4e || form == 0x4f || form == 0x50 || form == 0x5e || form == 0x5f {
+            fail Invalid { why: "GC proposal is not supported" }
+        }
+        if form != 0x60 {
+            fail Invalid { why: "malformed type form" }
+        }
+        let pc = read_leb_u32(bytes, mut r)?.to_u64()
+        if pc > MAX_PARAMS {
+            fail Invalid { why: "too many function parameters" }
+        }
+        let params: Vec<ValType> = Vec.with_capacity(std.num.min(pc, reader_remaining(r)))
+        for _j in 0..pc {
+            params.push(decode_valtype(read_u8(bytes, mut r)?)?)
+        }
+        let rc = read_leb_u32(bytes, mut r)?.to_u64()
+        if rc > MAX_RESULTS {
+            fail Invalid { why: "too many function results" }
+        }
+        let results: Vec<ValType> = Vec.with_capacity(std.num.min(rc, reader_remaining(r)))
+        for _j in 0..rc {
+            results.push(decode_valtype(read_u8(bytes, mut r)?)?)
+        }
+        types.push(FuncType { params, results })
+    }
+}
+
+priv fn decode_import_section(
+    bytes: [u8],
+    mut r: Reader,
+    types: [FuncType],
+    mut imports: Vec<Import>,
+    mut func_types: Vec<u32>,
+    mut tables: Vec<TableType>,
+    mut memories: Vec<MemType>,
+    mut globals: Vec<GlobalType>,
+    mut func_imports: u32,
+    mut table_imports: u32,
+    mut mem_imports: u32,
+    mut global_imports: u32,
+) fails { Invalid } {
+    let count = read_leb_u32(bytes, mut r)?.to_u64()
+    if count > MAX_IMPORTS {
+        fail Invalid { why: "too many imports" }
+    }
+    for _i in 0..count {
+        let module = read_name(bytes, mut r)?
+        let name = read_name(bytes, mut r)?
+        let desc = read_u8(bytes, mut r)?
+        match desc {
+            0 => {
+                let ti = read_leb_u32(bytes, mut r)?
+                if ti.to_u64() >= types.len() {
+                    fail Invalid { why: "unknown type" }
+                }
+                if func_types.len() >= MAX_FUNCS {
+                    fail Invalid { why: "too many functions" }
+                }
+                func_types.push(ti)
+                func_imports += 1
+                imports.push(Import { module, name, kind: .Func(ti) })
+            },
+            1 => {
+                if tables.len() >= MAX_TABLES {
+                    fail Invalid { why: "too many tables" }
+                }
+                let tt = decode_table_type(bytes, mut r)?
+                tables.push(tt)
+                table_imports += 1
+                imports.push(Import { module, name, kind: .Table(tt) })
+            },
+            2 => {
+                if memories.len() >= MAX_MEMORIES {
+                    fail Invalid { why: "multi-memory proposal is not supported" }
+                }
+                let limits = decode_limits(bytes, mut r, true)?
+                let mt = MemType { limits }
+                memories.push(mt)
+                mem_imports += 1
+                imports.push(Import { module, name, kind: .Memory(mt) })
+            },
+            3 => {
+                if globals.len() >= MAX_GLOBALS {
+                    fail Invalid { why: "too many globals" }
+                }
+                let gt = decode_global_type(bytes, mut r)?
+                globals.push(gt)
+                global_imports += 1
+                imports.push(Import { module, name, kind: .Global(gt) })
+            },
+            4 => fail Invalid { why: "exceptions proposal is not supported" },
+            _ => fail Invalid { why: "malformed import kind" },
+        }
+    }
+}
+
+priv fn decode_function_section(
+    bytes: [u8],
+    mut r: Reader,
+    types: [FuncType],
+    mut func_types: Vec<u32>,
+) -> u32 fails { Invalid } {
+    let count = read_leb_u32(bytes, mut r)?.to_u64()
+    if func_types.len() + count > MAX_FUNCS {
+        fail Invalid { why: "too many functions" }
+    }
+    for _i in 0..count {
+        let ti = read_leb_u32(bytes, mut r)?
+        if ti.to_u64() >= types.len() {
+            fail Invalid { why: "unknown type" }
+        }
+        func_types.push(ti)
+    }
+    count.to_u32()
+}
+
+priv fn decode_table_section(bytes: [u8], mut r: Reader, mut tables: Vec<TableType>) fails { Invalid } {
+    let count = read_leb_u32(bytes, mut r)?.to_u64()
+    if tables.len() + count > MAX_TABLES {
+        fail Invalid { why: "too many tables" }
+    }
+    for _i in 0..count {
+        let tt = decode_table_type(bytes, mut r)?
+        tables.push(tt)
+    }
+}
+
+priv fn decode_memory_section(bytes: [u8], mut r: Reader, mut memories: Vec<MemType>) fails { Invalid } {
+    let count = read_leb_u32(bytes, mut r)?.to_u64()
+    if memories.len() + count > MAX_MEMORIES {
+        fail Invalid { why: "multi-memory proposal is not supported" }
+    }
+    for _i in 0..count {
+        let limits = decode_limits(bytes, mut r, true)?
+        memories.push(MemType { limits })
+    }
+}
+
+priv fn mark_declared(mut declared: Vec<bool>, func_idx: u64, total_funcs: u64) fails { Invalid } {
+    if func_idx >= total_funcs {
+        fail Invalid { why: "unknown function" }
+    }
+    if declared.len() <= func_idx {
+        declared.reserve(func_idx + 1 - declared.len())
+        while declared.len() <= func_idx {
+            declared.push(false)
+        }
+    }
+    declared[func_idx] = true
+}
+
+/// Decodes and validates a constant expression (MVP + reference types + extended const).
+priv fn decode_const_expr(
+    bytes: [u8],
+    mut r: Reader,
+    expected: ValType,
+    globals: [GlobalType],
+    max_global_idx: u64,
+    total_funcs: u64,
+    mut declared_funcs: Vec<bool>,
+) -> ConstExpr fails { Invalid } {
+    let insts: Vec<Inst> = []
+    let stack: Vec<ValType> = []
+
+    loop {
+        let op = read_u8(bytes, mut r)?
+        if op == 0x0b { break }
+        if insts.len() >= 1_024 {
+            fail Invalid { why: "constant expression too long" }
+        }
+        match op {
+            0x41 => {
+                let v = read_leb_i32(bytes, mut r)?
+                insts.push(Inst { op: OP_I32_CONST, aux: 0, imm: v.to_u32().to_u64() })
+                stack.push(.I32)
+            },
+            0x42 => {
+                let v = read_leb_i64(bytes, mut r)?
+                insts.push(Inst { op: OP_I64_CONST, aux: 0, imm: v.to_u64() })
+                stack.push(.I64)
+            },
+            0x43 => {
+                let v = read_u32_le(bytes, mut r)?
+                insts.push(Inst { op: OP_F32_CONST, aux: 0, imm: v.to_u64() })
+                stack.push(.F32)
+            },
+            0x44 => {
+                let v = read_u64_le(bytes, mut r)?
+                insts.push(Inst { op: OP_F64_CONST, aux: 0, imm: v })
+                stack.push(.F64)
+            },
+            0xd0 => {
+                let rt = decode_reftype(read_u8(bytes, mut r)?)?
+                insts.push(Inst { op: OP_REF_NULL, aux: 0, imm: 0 })
+                stack.push(rt)
+            },
+            0xd2 => {
+                let fi = read_leb_u32(bytes, mut r)?
+                mark_declared(mut declared_funcs, fi.to_u64(), total_funcs)?
+                insts.push(Inst { op: OP_REF_FUNC, aux: 0, imm: fi.to_u64() })
+                stack.push(.FuncRef)
+            },
+            0x23 => {
+                let gi = read_leb_u32(bytes, mut r)?
+                if gi.to_u64() >= max_global_idx || gi.to_u64() >= globals.len() {
+                    fail Invalid { why: "unknown global" }
+                }
+                let gt = globals[gi.to_u64()]
+                if gt.mutable {
+                    fail Invalid { why: "constant expression required" }
+                }
+                insts.push(Inst { op: OP_GLOBAL_GET, aux: gi, imm: 0 })
+                stack.push(gt.val)
+            },
+            // Extended const: i32.add, i32.sub, i32.mul
+            0x6a => pop_binop_const(mut stack, .I32, mut insts, OP_I32_ADD)?,
+            0x6b => pop_binop_const(mut stack, .I32, mut insts, OP_I32_SUB)?,
+            0x6c => pop_binop_const(mut stack, .I32, mut insts, OP_I32_MUL)?,
+            // Extended const: i64.add, i64.sub, i64.mul
+            0x7c => pop_binop_const(mut stack, .I64, mut insts, OP_I64_ADD)?,
+            0x7d => pop_binop_const(mut stack, .I64, mut insts, OP_I64_SUB)?,
+            0x7e => pop_binop_const(mut stack, .I64, mut insts, OP_I64_MUL)?,
+            _ => fail Invalid { why: "constant expression required" },
+        }
+    }
+
+    if stack.len() != 1 || stack[0] != expected {
+        fail Invalid { why: "type mismatch" }
+    }
+    ConstExpr { insts, result_type: expected }
+}
+
+priv fn pop_binop_const(mut stack: Vec<ValType>, ty: ValType, mut insts: Vec<Inst>, op: u32) fails { Invalid } {
+    if stack.len() < 2 {
+        fail Invalid { why: "type mismatch" }
+    }
+    let b = stack.pop() ?? .I32
+    let a = stack.pop() ?? .I32
+    if a != ty || b != ty {
+        fail Invalid { why: "type mismatch" }
+    }
+    stack.push(ty)
+    insts.push(Inst { op, aux: 0, imm: 0 })
+}
+
+priv fn decode_global_section(
+    bytes: [u8],
+    mut r: Reader,
+    max_global_idx: u64,
+    total_funcs: u64,
+    mut globals: Vec<GlobalType>,
+    mut global_defs: Vec<GlobalDef>,
+    mut declared_funcs: Vec<bool>,
+) fails { Invalid } {
+    let count = read_leb_u32(bytes, mut r)?.to_u64()
+    if globals.len() + count > MAX_GLOBALS {
+        fail Invalid { why: "too many globals" }
+    }
+    for _i in 0..count {
+        let gt = decode_global_type(bytes, mut r)?
+        let init = decode_const_expr(
+            bytes,
+            mut r,
+            gt.val,
+            globals,
+            max_global_idx,
+            total_funcs,
+            mut declared_funcs,
+        )?
+        globals.push(gt)
+        global_defs.push(GlobalDef { ty: gt, init })
+    }
+}
+
+priv fn decode_export_section(
+    bytes: [u8],
+    mut r: Reader,
+    num_funcs: u64,
+    num_tables: u64,
+    num_memories: u64,
+    num_globals: u64,
+    mut exports: Vec<Export>,
+    mut declared_funcs: Vec<bool>,
+) fails { Invalid } {
+    let count = read_leb_u32(bytes, mut r)?.to_u64()
+    if count > MAX_EXPORTS {
+        fail Invalid { why: "too many exports" }
+    }
+    let seen: Map<str, bool> = Map.new()
+    for _i in 0..count {
+        let name = read_name(bytes, mut r)?
+        if seen.contains(name) {
+            fail Invalid { why: "duplicate export name" }
+        }
+        seen.insert(name.clone(), true)
+        let desc = read_u8(bytes, mut r)?
+        let index = read_leb_u32(bytes, mut r)?
+        let kind: ExportKind = match desc {
+            0 => {
+                if index.to_u64() >= num_funcs {
+                    fail Invalid { why: "unknown function" }
+                }
+                mark_declared(mut declared_funcs, index.to_u64(), num_funcs)?
+                .Func
+            },
+            1 => {
+                if index.to_u64() >= num_tables {
+                    fail Invalid { why: "unknown table" }
+                }
+                .Table
+            },
+            2 => {
+                if index.to_u64() >= num_memories {
+                    fail Invalid { why: "unknown memory" }
+                }
+                .Memory
+            },
+            3 => {
+                if index.to_u64() >= num_globals {
+                    fail Invalid { why: "unknown global" }
+                }
+                .Global
+            },
+            4 => fail Invalid { why: "exceptions proposal is not supported" },
+            _ => fail Invalid { why: "malformed export kind" },
+        }
+        exports.push(Export { name, kind, index })
+    }
+}
+
+priv fn decode_element_section(
+    bytes: [u8],
+    mut r: Reader,
+    tables: [TableType],
+    globals: [GlobalType],
+    max_g: u64,
+    total_funcs: u64,
+    mut elems: Vec<ElemSeg>,
+    mut declared_funcs: Vec<bool>,
+) fails { Invalid } {
+    let count = read_leb_u32(bytes, mut r)?.to_u64()
+    if count > MAX_ELEMS {
+        fail Invalid { why: "too many element segments" }
+    }
+    let total_items: u64 = 0
+
+    for _i in 0..count {
+        let flags = read_leb_u32(bytes, mut r)?
+        if flags > 7 {
+            fail Invalid { why: "malformed element segment kind" }
+        }
+        let is_passive_or_decl = (flags & 1) != 0
+        let has_table_idx = (flags & 2) != 0 && !is_passive_or_decl
+        let is_decl = (flags & 2) != 0 && is_passive_or_decl
+        let uses_exprs = (flags & 4) != 0
+
+        let mode: ElemMode = if is_passive_or_decl {
+            if is_decl { .Declarative } else { .Passive }
+        } else {
+            let table_idx: u32 = if has_table_idx { read_leb_u32(bytes, mut r)? } else { 0 }
+            if table_idx.to_u64() >= tables.len() {
+                fail Invalid { why: "unknown table" }
+            }
+            let offset = decode_const_expr(bytes, mut r, .I32, globals, max_g, total_funcs, mut declared_funcs)?
+            .Active { table: table_idx, offset }
+        }
+
+        let elem_type: ValType = if is_passive_or_decl || has_table_idx {
+            if uses_exprs {
+                decode_reftype(read_u8(bytes, mut r)?)?
+            } else {
+                let kind = read_u8(bytes, mut r)?
+                if kind != 0x00 {
+                    fail Invalid { why: "malformed element kind" }
+                }
+                .FuncRef
+            }
+        } else {
+            .FuncRef
+        }
+
+        // Validate element type matches target table for active segments.
+        if mode is .Active { table, offset: _ } {
+            if tables[table.to_u64()].elem != elem_type {
+                fail Invalid { why: "type mismatch" }
+            }
+        }
+
+        let item_count = read_leb_u32(bytes, mut r)?.to_u64()
+        total_items += item_count
+        if total_items > MAX_ELEM_ITEMS {
+            fail Invalid { why: "too many element items" }
+        }
+        let items: Vec<ConstExpr> = Vec.with_capacity(std.num.min(item_count, reader_remaining(r)))
+        for _j in 0..item_count {
+            if uses_exprs {
+                let expr = decode_const_expr(bytes, mut r, elem_type, globals, max_g, total_funcs, mut declared_funcs)?
+                items.push(expr)
+            } else {
+                let fi = read_leb_u32(bytes, mut r)?
+                mark_declared(mut declared_funcs, fi.to_u64(), total_funcs)?
+                let insts: Vec<Inst> = [Inst { op: OP_REF_FUNC, aux: 0, imm: fi.to_u64() }]
+                items.push(ConstExpr { insts, result_type: .FuncRef })
+            }
+        }
+        elems.push(ElemSeg { elem_type, mode, items })
+    }
+}
+
+priv fn decode_data_section(
+    bytes: [u8],
+    mut r: Reader,
+    num_memories: u64,
+    globals: [GlobalType],
+    max_g: u64,
+    data_count: Option<u32>,
+    mut datas: Vec<DataSeg>,
+) fails { Invalid } {
+    let count = read_leb_u32(bytes, mut r)?.to_u64()
+    if count > MAX_DATAS {
+        fail Invalid { why: "too many data segments" }
+    }
+    if data_count is .Some(dc) {
+        if count != dc.to_u64() {
+            fail Invalid { why: "data count and data section have inconsistent lengths" }
+        }
+    }
+    let total_bytes: u64 = 0
+    let dummy_decl: Vec<bool> = []
+
+    for _i in 0..count {
+        let flags = read_leb_u32(bytes, mut r)?
+        let mode: DataMode = match flags {
+            0 => {
+                if num_memories == 0 {
+                    fail Invalid { why: "unknown memory" }
+                }
+                let offset = decode_const_expr(bytes, mut r, .I32, globals, max_g, 0, mut dummy_decl)?
+                .Active { offset }
+            },
+            1 => .Passive,
+            2 => {
+                let mem_idx = read_leb_u32(bytes, mut r)?
+                if mem_idx != 0 {
+                    fail Invalid { why: "multi-memory proposal is not supported" }
+                }
+                if num_memories == 0 {
+                    fail Invalid { why: "unknown memory" }
+                }
+                let offset = decode_const_expr(bytes, mut r, .I32, globals, max_g, 0, mut dummy_decl)?
+                .Active { offset }
+            },
+            _ => fail Invalid { why: "malformed data segment kind" },
+        }
+        let len = read_leb_u32(bytes, mut r)?.to_u64()
+        total_bytes += len
+        if total_bytes > MAX_DATA_BYTES {
+            fail Invalid { why: "data segments exceed maximum size limit" }
+        }
+        let (ds, de) = read_bytes_range(bytes, mut r, len)?
+        datas.push(DataSeg { mode, data: bytes[ds..de].to_vec() })
+    }
+}

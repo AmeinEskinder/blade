@@ -1,0 +1,247 @@
+/// Peephole superinstruction fusion and instruction stream compaction.
+namespace wasm
+
+priv fn is_direct_branch(op: u32) -> bool {
+    op == OP_BR_KEEP0 || op == OP_BR_KEEP1 || op == OP_BR_IF_KEEP0 || op == OP_BR_IF_KEEP1 ||
+    (op >= OP_I32_EQ_BR_IF_KEEP0 && op <= OP_I32_EQZ_BR_IF_KEEP0)
+}
+
+priv fn cmp_to_br_op(cmp_op: u32) -> Option<u32> {
+    match cmp_op {
+        OP_I32_EQ => .Some(OP_I32_EQ_BR_IF_KEEP0),
+        OP_I32_NE => .Some(OP_I32_NE_BR_IF_KEEP0),
+        OP_I32_LT_S => .Some(OP_I32_LT_S_BR_IF_KEEP0),
+        OP_I32_LE_S => .Some(OP_I32_LE_S_BR_IF_KEEP0),
+        OP_I32_GT_S => .Some(OP_I32_GT_S_BR_IF_KEEP0),
+        OP_I32_GE_S => .Some(OP_I32_GE_S_BR_IF_KEEP0),
+        OP_I32_LT_U => .Some(OP_I32_LT_U_BR_IF_KEEP0),
+        OP_I32_GT_U => .Some(OP_I32_GT_U_BR_IF_KEEP0),
+        OP_I32_LE_U => .Some(OP_I32_LE_U_BR_IF_KEEP0),
+        OP_I32_GE_U => .Some(OP_I32_GE_U_BR_IF_KEEP0),
+        OP_I32_EQZ => .Some(OP_I32_EQZ_BR_IF_KEEP0),
+        _ => .None,
+    }
+}
+
+priv fn get_get_i32_op(op: u32) -> Option<u32> {
+    match op {
+        OP_I32_ADD => .Some(OP_LOCAL_GET_GET_I32_ADD),
+        OP_I32_SUB => .Some(OP_LOCAL_GET_GET_I32_SUB),
+        OP_I32_MUL => .Some(OP_LOCAL_GET_GET_I32_MUL),
+        OP_I32_LT_S => .Some(OP_LOCAL_GET_GET_I32_LT_S),
+        OP_I32_LE_S => .Some(OP_LOCAL_GET_GET_I32_LE_S),
+        OP_I32_LT_U => .Some(OP_LOCAL_GET_GET_I32_LT_U),
+        OP_I32_GE_S => .Some(OP_LOCAL_GET_GET_I32_GE_S),
+        OP_I32_EQ => .Some(OP_LOCAL_GET_GET_I32_EQ),
+        OP_I32_NE => .Some(OP_LOCAL_GET_GET_I32_NE),
+        _ => .None,
+    }
+}
+
+priv fn get_const_i32_op(op: u32) -> Option<u32> {
+    match op {
+        OP_I32_ADD => .Some(OP_LOCAL_GET_CONST_I32_ADD),
+        OP_I32_SUB => .Some(OP_LOCAL_GET_CONST_I32_SUB),
+        OP_I32_LT_S => .Some(OP_LOCAL_GET_CONST_I32_LT_S),
+        OP_I32_LE_S => .Some(OP_LOCAL_GET_CONST_I32_LE_S),
+        OP_I32_LT_U => .Some(OP_LOCAL_GET_CONST_I32_LT_U),
+        OP_I32_AND => .Some(OP_LOCAL_GET_CONST_I32_AND),
+        OP_I32_SHL => .Some(OP_LOCAL_GET_CONST_I32_SHL),
+        OP_I32_SHR_U => .Some(OP_LOCAL_GET_CONST_I32_SHR_U),
+        _ => .None,
+    }
+}
+
+priv fn const_i32_op(op: u32) -> Option<u32> {
+    match op {
+        OP_I32_ADD => .Some(OP_I32_CONST_ADD),
+        OP_I32_SUB => .Some(OP_I32_CONST_SUB),
+        OP_I32_MUL => .Some(OP_I32_CONST_MUL),
+        OP_I32_AND => .Some(OP_I32_CONST_AND),
+        OP_I32_OR => .Some(OP_I32_CONST_OR),
+        OP_I32_XOR => .Some(OP_I32_CONST_XOR),
+        OP_I32_SHL => .Some(OP_I32_CONST_SHL),
+        OP_I32_SHR_U => .Some(OP_I32_CONST_SHR_U),
+        OP_I32_ROTL => .Some(OP_I32_CONST_ROTL),
+        _ => .None,
+    }
+}
+
+priv fn get_load_op(op: u32) -> Option<u32> {
+    match op {
+        OP_I32_LOAD => .Some(OP_LOCAL_GET_I32_LOAD),
+        OP_I32_LOAD8_U => .Some(OP_LOCAL_GET_I32_LOAD8_U),
+        OP_I64_LOAD => .Some(OP_LOCAL_GET_I64_LOAD),
+        OP_F64_LOAD => .Some(OP_LOCAL_GET_F64_LOAD),
+        _ => .None,
+    }
+}
+
+/// Fuses common instruction sequences within one function, compacts into `out`,
+/// and remaps every branch target in `out` and `br_targets`.
+pub fn peephole_func(
+    src: [Inst],
+    code_start: u32,
+    code_len: u32,
+    mut br_targets: Vec<BrTarget>,
+    mut out: Vec<Inst>,
+) -> (u32, u32) {
+    // `op_base` is the absolute starting PC in `out` so relative targets from `src` remap cleanly.
+    let start = code_start.to_u64()
+    let n = code_len.to_u64()
+    let new_start = out.len().to_u32()
+    if n == 0 {
+        return (new_start, 0)
+    }
+
+    // Collect every relative instruction offset targeted by any branch in this function.
+    // Note: `br_targets` entries emitted while lowering this function hold relative offsets `0..=n`.
+    let is_target: Vec<bool> = Vec.with_capacity(n)
+    for _i in 0..n { is_target.push(false) }
+
+    for i in 0..n {
+        let ins = src[start + i]
+        if is_direct_branch(ins.op) {
+            if ins.imm >= start && ins.imm < start + n {
+                is_target[ins.imm - start] = true
+            }
+        } else if ins.op == OP_BR_GENERAL || ins.op == OP_BR_IF_GENERAL {
+            let t = br_targets[ins.imm].pc.to_u64()
+            if t >= start && t < start + n {
+                is_target[t - start] = true
+            }
+        } else if ins.op == OP_BR_TABLE {
+            let cnt = ins.aux.to_u64() + 1
+            for k in 0..cnt {
+                let t = br_targets[ins.imm + k].pc.to_u64()
+                if t >= start && t < start + n {
+                    is_target[t - start] = true
+                }
+            }
+        }
+    }
+
+    // `remap[old_rel]` stores the new absolute PC in `out`.
+    let remap: Vec<u32> = Vec.with_capacity(n + 1)
+    for _i in 0..(n + 1) { remap.push(0) }
+
+    let i: u64 = 0
+    while i < n {
+        let out_pc = out.len().to_u32()
+        remap[i] = out_pc
+        let a = src[start + i]
+
+        // 4-instruction pattern: local.get s; i32.const c; i32.add; local.set d
+        if i + 3 < n && !is_target[i + 1] && !is_target[i + 2] && !is_target[i + 3] {
+            let b = src[start + i + 1]
+            let c = src[start + i + 2]
+            let d = src[start + i + 3]
+            if a.op == OP_LOCAL_GET && b.op == OP_I32_CONST && c.op == OP_I32_ADD && d.op == OP_LOCAL_SET &&
+               a.aux < 65_536 && d.aux < 65_536 {
+                out.push(Inst {
+                    op: OP_LOCAL_GET_CONST_I32_ADD_SET,
+                    aux: a.aux | (d.aux << 16),
+                    imm: b.imm,
+                })
+                i += 4
+                continue
+            }
+        }
+
+        // 3-instruction patterns
+        if i + 2 < n && !is_target[i + 1] && !is_target[i + 2] {
+            let b = src[start + i + 1]
+            let c = src[start + i + 2]
+            if a.op == OP_LOCAL_GET && b.op == OP_LOCAL_GET {
+                if get_get_i32_op(c.op) is .Some(sop) {
+                    out.push(Inst { op: sop, aux: a.aux, imm: b.aux.to_u64() })
+                    i += 3
+                    continue
+                }
+            }
+            if a.op == OP_LOCAL_GET && b.op == OP_I32_CONST {
+                if get_const_i32_op(c.op) is .Some(sop) {
+                    out.push(Inst { op: sop, aux: a.aux, imm: b.imm })
+                    i += 3
+                    continue
+                }
+            }
+        }
+
+        // 2-instruction patterns
+        if i + 1 < n && !is_target[i + 1] {
+            let b = src[start + i + 1]
+            if b.op == OP_BR_IF_KEEP0 {
+                if cmp_to_br_op(a.op) is .Some(sop) {
+                    out.push(Inst { op: sop, aux: b.aux, imm: b.imm })
+                    i += 2
+                    continue
+                }
+            }
+            if a.op == OP_I32_CONST {
+                if b.op == OP_LOCAL_SET {
+                    out.push(Inst { op: OP_I32_CONST_LOCAL_SET, aux: b.aux, imm: a.imm })
+                    i += 2
+                    continue
+                }
+                if const_i32_op(b.op) is .Some(sop) {
+                    out.push(Inst { op: sop, aux: 0, imm: a.imm })
+                    i += 2
+                    continue
+                }
+            }
+            if a.op == OP_LOCAL_GET {
+                if b.op == OP_LOCAL_SET {
+                    out.push(Inst { op: OP_LOCAL_GET_LOCAL_SET, aux: a.aux, imm: b.aux.to_u64() })
+                    i += 2
+                    continue
+                }
+                if b.op == OP_LOCAL_TEE {
+                    out.push(Inst { op: OP_LOCAL_GET_LOCAL_TEE, aux: a.aux, imm: b.aux.to_u64() })
+                    i += 2
+                    continue
+                }
+                if get_load_op(b.op) is .Some(sop) {
+                    out.push(Inst { op: sop, aux: b.aux, imm: a.aux.to_u64() })
+                    i += 2
+                    continue
+                }
+            }
+        }
+
+        out.push(a)
+        i += 1
+    }
+
+    let new_end = out.len().to_u32()
+    remap[n] = new_end
+    let new_len = new_end - new_start
+
+    // Remap all branch target PCs in the newly emitted slice of `out` and referenced `br_targets`.
+    for j in new_start.to_u64()..new_end.to_u64() {
+        let op = out[j].op
+        if is_direct_branch(op) {
+            let old_t = out[j].imm
+            if old_t >= start && old_t <= start + n {
+                out[j].imm = remap[old_t - start].to_u64()
+            }
+        } else if op == OP_BR_GENERAL || op == OP_BR_IF_GENERAL {
+            let bt_idx = out[j].imm
+            let old_t = br_targets[bt_idx].pc.to_u64()
+            if old_t >= start && old_t <= start + n {
+                br_targets[bt_idx].pc = remap[old_t - start]
+            }
+        } else if op == OP_BR_TABLE {
+            let cnt = out[j].aux.to_u64() + 1
+            let base = out[j].imm
+            for k in 0..cnt {
+                let old_t = br_targets[base + k].pc.to_u64()
+                if old_t >= start && old_t <= start + n {
+                    br_targets[base + k].pc = remap[old_t - start]
+                }
+            }
+        }
+    }
+
+    (new_start, new_len)
+}

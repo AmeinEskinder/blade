@@ -11,5 +11,5 @@ _defineGlobals({
   addEventListener: _addEventListener, removeEventListener: _removeEventListener,
   globalThis: _globalThis, self: _globalThis,
 });
-return { start: _start };
+return { start: _start, load: _load };
 })();

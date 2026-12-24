@@ -1,0 +1,184 @@
+/// Bounds-checked binary reader with strict LEB128 and UTF-8 decoding.
+namespace wasm
+
+/// Cursor over an immutable slice of WebAssembly binary bytes.
+@derive(Copy)
+pub struct Reader {
+    pub pos: u64
+    pub end: u64
+}
+
+pub fn reader_new(start: u64, end: u64) -> Reader {
+    Reader { pos: start, end }
+}
+
+pub fn reader_remaining(r: Reader) -> u64 { r.end - r.pos }
+
+pub fn reader_eof(r: Reader) -> bool { r.pos >= r.end }
+
+pub fn read_u8(bytes: [u8], mut r: Reader) -> u8 fails { Invalid } {
+    if r.pos >= r.end || r.pos >= bytes.len() {
+        fail Invalid { why: "unexpected end" }
+    }
+    let b = bytes[r.pos]
+    r.pos += 1
+    b
+}
+
+pub fn peek_u8(bytes: [u8], r: Reader) -> u8 fails { Invalid } {
+    if r.pos >= r.end || r.pos >= bytes.len() {
+        fail Invalid { why: "unexpected end" }
+    }
+    bytes[r.pos]
+}
+
+pub fn read_bytes_range(bytes: [u8], mut r: Reader, count: u64) -> (u64, u64) fails { Invalid } {
+    if count > r.end - r.pos || r.pos > bytes.len() || count > bytes.len() - r.pos {
+        fail Invalid { why: "unexpected end" }
+    }
+    let start = r.pos
+    r.pos += count
+    (start, r.pos)
+}
+
+pub fn read_u32_le(bytes: [u8], mut r: Reader) -> u32 fails { Invalid } {
+    if r.end - r.pos < 4 || bytes.len() - r.pos < 4 {
+        fail Invalid { why: "unexpected end" }
+    }
+    let v = std.bytes.load_u32_le(bytes, r.pos)
+    r.pos += 4
+    v
+}
+
+pub fn read_u64_le(bytes: [u8], mut r: Reader) -> u64 fails { Invalid } {
+    if r.end - r.pos < 8 || bytes.len() - r.pos < 8 {
+        fail Invalid { why: "unexpected end" }
+    }
+    let v = std.bytes.load_u64_le(bytes, r.pos)
+    r.pos += 8
+    v
+}
+
+/// Decodes an unsigned LEB128 `u32`, rejecting overlong encodings and unused high bits.
+pub fn read_leb_u32(bytes: [u8], mut r: Reader) -> u32 fails { Invalid } {
+    let result: u32 = 0
+    let shift: u32 = 0
+    for i in 0..5u32 {
+        let byte = read_u8(bytes, mut r)?
+        if i == 4 && (byte & 0xf0) != 0 {
+            if (byte & 0x80) != 0 {
+                fail Invalid { why: "integer representation too long" }
+            }
+            fail Invalid { why: "integer too large" }
+        }
+        result |= (byte & 0x7f).to_u32() << shift
+        if (byte & 0x80) == 0 {
+            return result
+        }
+        shift += 7
+    }
+    fail Invalid { why: "integer representation too long" }
+}
+
+/// Decodes a signed LEB128 `i32`, rejecting overlong encodings and invalid sign-extension bits.
+pub fn read_leb_i32(bytes: [u8], mut r: Reader) -> i32 fails { Invalid } {
+    let result: u32 = 0
+    let shift: u32 = 0
+    for i in 0..5u32 {
+        let byte = read_u8(bytes, mut r)?
+        if i == 4 {
+            if (byte & 0x80) != 0 {
+                fail Invalid { why: "integer representation too long" }
+            }
+            // Bit 3 is the sign bit of the 32-bit value; bits 4..6 must match bit 3.
+            let high = byte & 0x78
+            if high != 0 && high != 0x78 {
+                fail Invalid { why: "integer too large" }
+            }
+        }
+        result |= (byte & 0x7f).to_u32() << shift
+        if (byte & 0x80) == 0 {
+            if shift < 32 && (byte & 0x40) != 0 {
+                let s = shift + 7
+                if s < 32 {
+                    result |= 0xffff_ffffu32 << s
+                }
+            }
+            return result.to_i32()
+        }
+        shift += 7
+    }
+    fail Invalid { why: "integer representation too long" }
+}
+
+/// Decodes a signed LEB128 `s33` (used for block types), requiring non-negative value when returned as type index.
+pub fn read_leb_s33(bytes: [u8], mut r: Reader) -> i64 fails { Invalid } {
+    let result: u64 = 0
+    let shift: u32 = 0
+    for i in 0..5u32 {
+        let byte = read_u8(bytes, mut r)?
+        if i == 4 {
+            if (byte & 0x80) != 0 {
+                fail Invalid { why: "integer representation too long" }
+            }
+            // Bit 4 is the sign bit of the 33-bit value; bits 5..6 must match bit 4.
+            let high = byte & 0x70
+            if high != 0 && high != 0x70 {
+                fail Invalid { why: "integer too large" }
+            }
+        }
+        result |= (byte & 0x7f).to_u64() << shift.to_u64()
+        if (byte & 0x80) == 0 {
+            if (byte & 0x40) != 0 {
+                let s = shift + 7
+                if s < 64 {
+                    result |= 0xffff_ffff_ffff_ffffu64 << s.to_u64()
+                }
+            }
+            return result.to_i64()
+        }
+        shift += 7
+    }
+    fail Invalid { why: "integer representation too long" }
+}
+
+/// Decodes a signed LEB128 `i64`, rejecting overlong encodings and invalid sign-extension bits.
+pub fn read_leb_i64(bytes: [u8], mut r: Reader) -> i64 fails { Invalid } {
+    let result: u64 = 0
+    let shift: u32 = 0
+    for i in 0..10u32 {
+        let byte = read_u8(bytes, mut r)?
+        if i == 9 {
+            if (byte & 0x80) != 0 {
+                fail Invalid { why: "integer representation too long" }
+            }
+            // Bit 0 is the sign bit of the 64-bit value; bits 1..6 must match bit 0.
+            let high = byte & 0x7f
+            if high != 0 && high != 0x7f {
+                fail Invalid { why: "integer too large" }
+            }
+        }
+        result |= (byte & 0x7f).to_u64() << shift.to_u64()
+        if (byte & 0x80) == 0 {
+            if (byte & 0x40) != 0 {
+                let s = shift + 7
+                if s < 64 {
+                    result |= 0xffff_ffff_ffff_ffffu64 << s.to_u64()
+                }
+            }
+            return result.to_i64()
+        }
+        shift += 7
+    }
+    fail Invalid { why: "integer representation too long" }
+}
+
+/// Reads a length-prefixed UTF-8 name, rejecting invalid UTF-8 sequences.
+pub fn read_name(bytes: [u8], mut r: Reader) -> str fails { Invalid } {
+    let n = read_leb_u32(bytes, mut r)?.to_u64()
+    let (start, end) = read_bytes_range(bytes, mut r, n)?
+    let slice = bytes[start..end]
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => fail Invalid { why: "malformed UTF-8 encoding" }
+    }
+}

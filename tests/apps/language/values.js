@@ -11,6 +11,14 @@ const named = (name, act) => { try { act(); return false; } catch (e) { return e
 const TypedArray = Object.getPrototypeOf(Uint8Array);
 
 export const checks = {
+  "defineProperty on globalThis changes the bare name": () => {
+    const own = encodeURI;
+    let n = 0;
+    Object.defineProperty(globalThis, "encodeURI", { get: () => ++n, configurable: true });
+    const got = [encodeURI, encodeURI, globalThis.encodeURI];
+    Object.defineProperty(globalThis, "encodeURI", { value: own, writable: true, configurable: true });
+    return got.join() === "1,2,3" && encodeURI === own;
+  },
   "a property of globalThis is a name": () => { globalThis.later = 5; const seen = later; delete globalThis.later; return seen === 5 && fromGlobal === 1 && typeof later === "undefined"; },
   "a missing name throws": () => named("ReferenceError", () => missingName),
   "a global can be replaced": () => {

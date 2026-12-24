@@ -518,6 +518,24 @@ priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { CellServices
         h.vm_serial = 0
     })
     let src = match owner { .None => c.app.system.clone(), .Some(i) => c.app.programs[i].source.clone() }
+    let wasm_err: Option<str> = .None
+    if owner is .Some(i) {
+        for w in c.app.programs[i].wasms {
+            if ps.rt_add_wasm_bytes(mut rt, w.bytes) is .Err(why) {
+                wasm_err = .Some("${w.name}: ${why}")
+                break
+            }
+        }
+    }
+    if wasm_err is .Some(why) {
+        let code = ps.rt_take_program(mut rt)
+        let program = Started { rt: .Err(why), base: [] }
+        match owner {
+            .None => { c.system_program = .Some(program); c.system_code = .Some(move code) },
+            .Some(i) => { c.worker_programs[i] = .Some(program); c.worker_codes[i] = .Some(move code) },
+        }
+        return
+    }
     // The same time for everyone, whenever that is. Cloudflare's is zero too.
     let out = provide { TurnClock(std.time.Timestamp { ns: 0 }) } { ps.rt_session_start(mut rt, src) }
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {

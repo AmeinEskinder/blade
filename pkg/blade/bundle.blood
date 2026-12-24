@@ -3,6 +3,9 @@ namespace blade
 
 /// Longer than any bundling takes.
 priv const MAX_BUNDLE_NS: u64 = 60_000_000_000
+priv const MAX_BUNDLE_FILES: u64 = 128
+/// For each file that comes out.
+priv const MAX_BUNDLE_BYTES: u64 = 16_777_216
 
 /// Node's modules by the names they have without `node:`. A package that asks for one in a `try`
 /// still loads; one that cannot do without fails with its name.
@@ -66,33 +69,34 @@ priv fn find_bundler(app: str) -> Option<Bundler> needs { std.sys.Env, std.sys.F
     .Some(Bundler { esbuild: found, project })
 }
 
-/// Wrangler's options, but with syntax that PsychoScript lacks written in older words. The result
-/// goes to standard output.
+/// Wrangler's options, but with syntax that PsychoScript lacks written in older words. The script is
+/// `/out/worker.js`, beside the `.wasm` files it imports.
 priv fn esbuild_options(main: str) -> Vec<str> {
     let options: Vec<str> = [
         main.clone(), "--bundle", "--format=esm", "--platform=browser", "--target=es2024", "--conditions=workerd,worker,browser",
         "--supported:class-private-accessor=false", "--supported:class-private-brand-check=false", "--supported:class-private-field=false",
         "--supported:class-private-method=false", "--supported:class-private-static-accessor=false", "--supported:class-private-static-field=false",
         "--supported:class-private-static-method=false", "--supported:class-static-blocks=false",
-        "--log-level=warning", "--color=false", "--loader:.txt=text", "--loader:.html=text", "--loader:.sql=text", "--loader:.bin=binary",
-        "--loader:.css=empty", "--external:node:*", "--external:cloudflare:*",
+        "--log-level=warning", "--color=false", "--outdir=/out", "--entry-names=worker", "--asset-names=[name]-[hash]",
+        "--loader:.txt=text", "--loader:.html=text", "--loader:.sql=text", "--loader:.bin=binary",
+        "--loader:.wasm=copy", "--loader:.css=empty", "--external:node:*", "--external:cloudflare:*",
     ]
     for name in NODE_MODULES { options.append_move(["--external:${name}", "--external:${name}/*"]) }
     options
 }
 
 /// esbuild and the packages it reads come from the app, and run before any jail of `front` does. So
-/// they get one of their own: the project to read without what is in `hidden`, nothing to write to,
-/// no network, and none of the environment, where the bucket's credentials are.
-priv fn jailed(b: Bundler, app: str, hidden: [str], data: str, main: str) -> std.sys.Command {
+/// they get one of their own: the project to read without what is in `hidden`, the empty `stage` to
+/// write to, no network, and none of the environment.
+priv fn jailed(b: Bundler, app: str, hidden: [str], data: str, stage: str, main: str) -> std.sys.Command {
     let argv: Vec<str> = [
-        "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL",
+        "/usr/bin/prlimit", "--core=0", "--fsize=${MAX_BUNDLE_BYTES}", "--", "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL",
         "--ro-bind", b.project.clone(), b.project.clone(), "--ro-bind", b.esbuild.clone(), "/esbuild",
     ]
     for dir in hidden { argv.append_move(["--tmpfs", "${app}/${dir}"]) }
     // The project may be larger than the app.
     if data.starts_with("${b.project}/") { argv.append_move(["--tmpfs", data.clone()]) }
-    argv.append_move(["--remount-ro", "/", "--chdir", app.clone(), "--", "/esbuild"])
+    argv.append_move(["--dir", "/out", "--remount-ro", "/", "--bind", stage.clone(), "/out", "--chdir", app.clone(), "--", "/esbuild"])
     argv.append_move(esbuild_options(main))
     let command = std.sys.argv_command(argv)
     command.stdout = .Capture
@@ -100,22 +104,42 @@ priv fn jailed(b: Bundler, app: str, hidden: [str], data: str, main: str) -> std
     command
 }
 
+/// What esbuild left in `stage`. It has ended, with all it started, so nothing changes there any more.
+priv fn take_files(stage: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { config.AppError, std.sys.IoError } {
+    let files: Vec<(str, Vec<u8>)> = []
+    for entry in std.sys.Fs.list(stage)? {
+        let path = "${stage}/${entry.name}"
+        // Of a link itself, not of the file it leads to, which may be anything on this machine.
+        let found = std.sys.Fs.stat(path)?
+        if files.len() == MAX_BUNDLE_FILES || found.kind != .File || found.len > MAX_BUNDLE_BYTES || (entry.name != "worker.js" && !entry.name.ends_with(".wasm")) {
+            fail config.AppError { message: "esbuild left ${entry.name}, which is not part of a program" }
+        }
+        files.push((entry.name.clone(), std.sys.Fs.read(path)?))
+    }
+    files
+}
+
 /// Bundles the app in `app` into `out`, and answers whether it did. `out` is then an app of its own:
-/// one file, and the config. Without an esbuild, or with `no_bundle`, the app runs as it is.
+/// the script, `.wasm` files and the config. Without an esbuild, or with `no_bundle`, the app runs as it is.
 priv fn bundle(app: str, hidden: [str], data: str, out: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, std.sys.IoError } {
     let options = config.read_file(app)?
     if options.get_view("no_bundle") is .Some(v) && v.as_bool() == .Some(true) { return false }
     let bundler = find_bundler(app)? ?? return false
-    let made = try { std.sys.Process.run(jailed(bundler, app, hidden, data, config.main_of(options)))? } catch {
-        std.sys.Nonzero { output } => fail config.AppError { message: "esbuild cannot bundle the app\n${std.text.from_utf8_lossy(output.stderr).trim()}" }
-        std.sys.IoError { .. } => fail config.AppError { message: "Cannot run ${bundler.esbuild}" }
+    let stage = "${out}.stage"
+    // Anew, or a link there, which may have come with the app, would say where to write.
+    if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
+    if std.sys.Fs.exists(out)? { std.sys.Fs.remove_tree(out)? }
+    std.sys.Fs.make_dir_all(stage)?
+    let made = try { std.sys.Process.run(jailed(bundler, app, hidden, data, stage, config.main_of(options)))? } catch {
+        std.sys.Nonzero { output } => fail config.AppError { message: "esbuild cannot bundle the app\n${std.text.from_utf8_lossy(output.stderr).trim()}" },
+        std.sys.IoError { .. } => fail config.AppError { message: "Cannot run ${bundler.esbuild}" },
     }
     let warnings = std.text.from_utf8_lossy(made.stderr).trim()
     if !warnings.is_empty() { std.sys.Stdio.eprintln("[blade] ${warnings}") }
-    // Anew, or a link there, which may have come with the app, would say where to write.
-    if std.sys.Fs.exists(out)? { std.sys.Fs.remove_tree(out)? }
+    let files = take_files(stage)?
     std.sys.Fs.make_dir_all(out)?
-    std.sys.Fs.write("${out}/worker.js", std.bytes.of_str(made.stdout))?
+    for (name, bytes) in files { std.sys.Fs.write("${out}/${name}", bytes)? }
     std.sys.Fs.write("${out}/wrangler.json", std.bytes.of_str(config.with_main(options, "worker.js").encode()))?
+    std.sys.Fs.remove_tree(stage)?
     true
 }

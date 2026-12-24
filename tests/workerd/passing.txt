@@ -24,6 +24,7 @@ TransformStream
 Uint8Array.toBase64
 WeakMap/WeakSet
 WeakRef
+WebAssembly
 abort-defaults
 abort-static
 arguments methods
@@ -59,7 +60,11 @@ chunk-shadow-response-tight
 class WorkerEntrypoint default
 clone-both
 clone-consumed
+clone-wasm-module
 cloudflare:sockets connect
+codegen-eval
+codegen-wasm-import
+codegen-wasm-runtime
 compression-abort-failing-flush
 compression-abort-racing-push
 compression-cancel-releases-slot
@@ -190,6 +195,28 @@ kv-view-shadow
 label, comma, exponent, nullish
 locked-stream-messages
 new on functions
+node:assert
+node:async_hooks
+node:buffer
+node:crypto
+node:diagnostics_channel
+node:dns
+node:events
+node:fs
+node:http
+node:module
+node:net
+node:os
+node:path
+node:process
+node:querystring
+node:stream
+node:string_decoder
+node:timers/promises
+node:tls
+node:url
+node:util
+node:zlib
 performance, navigator
 pipe-backward-cancel-fails
 pipe-backward-cancel-idle

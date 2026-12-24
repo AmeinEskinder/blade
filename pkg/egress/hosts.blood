@@ -78,20 +78,9 @@ pub fn connect_allowed(host: str, port: u16, rules: [str]) -> bool {
     host_allowed(host, connect_hosts_for_port(rules, port))
 }
 
-/// Formats a hint host:port string for an allow-connect error message.
-priv fn format_host_port(host: str, port: u16) -> str {
-    let h = plain_host(host)
-    if h.contains(":") { "[${h}]:${port}" } else { "${h}:${port}" }
-}
-
-/// Checks the connect allowlist and resolves `host:port` to concrete socket addresses, refusing
-/// private, loopback, or link-local addresses unless explicitly named in a matching rule.
-pub fn resolve_connect(host: str, port: u16, rules: [str]) -> Result<Vec<std.sys.SocketAddr>, str> needs { std.sys.Dns } {
-    if port == 0 { return .Err(CONNECT_REFUSED) }
-    let hosts = connect_hosts_for_port(rules, port)
-    if !host_allowed(host, hosts) {
-        return .Err("${CONNECT_REFUSED} (start blade with --allow-connect ${format_host_port(host, port)})")
-    }
+/// The addresses of `host`, if one of `hosts` allows it. A name that only a wildcard covers never means a
+/// private, loopback or link-local one.
+pub fn look_up(host: str, port: u16, hosts: [str]) -> Result<Vec<std.sys.SocketAddr>, str> needs { std.sys.Dns } {
     let h = plain_host(host)
     if address_allowed(host, hosts) {
         if h == "localhost" { return .Ok([std.sys.SocketAddr.localhost(port), std.sys.SocketAddr.localhost_v6(port)]) }
