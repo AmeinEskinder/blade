@@ -36,6 +36,9 @@ chunk-shadow-response-dataview
 chunk-shadow-response-tight
 class WorkerEntrypoint default
 clone-both
+d1-meta
+d1-session
+d1-shape
 compression-abort-failing-flush
 compression-abort-racing-push
 compression-cancel-releases-slot
@@ -55,9 +58,6 @@ compression-string-chunks
 compression-trailer-split
 compression-trailing-bytes
 compression-truncated-close
-d1-meta
-d1-session
-d1-shape
 decompression-close-after-error
 decompression-empty-close
 decompression-invalid-chunk

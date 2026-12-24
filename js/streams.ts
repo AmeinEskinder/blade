@@ -242,15 +242,10 @@ const _rsRead = (s: ReadableState): Promise<ReadResult> => {
   return d.promise as Promise<ReadResult>;
   };
 
-const _reasonToError = (reason: unknown): Error => {
+/// `String` throws for an object without a prototype.
+const _asError = (reason: unknown): Error => {
   if (reason instanceof Error) return reason;
-  let text = "";
-  try {
-    text = String(reason);
-  } catch {
-    text = "[unconvertible reason]";
-  }
-  return new Error(text);
+  try { return new Error(String(reason)); } catch { return new Error("[unconvertible reason]"); }
 };
 
 /// Cancels the stream: waiting reads finish done, the source is told, and the stream closes.
@@ -260,7 +255,7 @@ const _rsCancel = (s: ReadableState, reason?: unknown): Promise<unknown> => {
   if (s.state === "closed") return Promise.resolve(undefined);
   if (s.state === "errored") return Promise.reject(s.stored);
   if (s.internal) {
-    const err = _reasonToError(reason);
+    const err = _asError(reason);
     for (const r of s.reads) r.rej(err);
   } else {
     for (const r of s.reads) r.res({ value: undefined, done: true });
@@ -744,7 +739,7 @@ interface WritableState {
   closedD: Deferred;
   readyD: Deferred;
   readyPending: boolean;
-  inflight: { chunk: unknown; size: number; res: (value?: unknown) => void; rej: (reason?: unknown) => void } | null;
+  inflight: { chunk: unknown; size: number; res: (value?: unknown) => void; rej: (reason?: unknown) => void; ctx: unknown } | null;
   internal: boolean;
   validate: ((chunk: unknown) => unknown) | null;
   customAbort: ((reason: unknown) => Promise<unknown>) | null;
@@ -910,7 +905,7 @@ const _wsClose = (s: WritableState, ctx: unknown): Promise<unknown> => {
   return d.promise;
 };
 
-const _wsAbort = (s: WritableState, reason?: unknown): Promise<unknown> => {
+const _wsAbort = (s: WritableState, reason: unknown, ctx: unknown): Promise<unknown> => {
   if (s.customAbort !== null) return s.customAbort(reason);
   if (s.state === "closed") return Promise.resolve(undefined);
   if (s.state === "errored") return Promise.reject(s.stored);
@@ -1333,39 +1328,50 @@ const _compressChunk = (chunk: unknown): Uint8Array => {
   throw new TypeError(_BYTE_STREAM_TYPE_ERROR);
 };
 
-const _asError = (reason: unknown): unknown => _reasonToError(reason);
+/// One `push`/`finish` answer from `pkg/compress`: base64 output plus whether more output
+/// waits behind the stream's buffered input.
+interface CompressAnswer { d: string; m: boolean }
+
+const _callCompress = (data: Uint8Array, op: "push" | "finish", id: string): CompressAnswer =>
+  _unwrapCompress(JSON.parse(_unwrapCompress(__blade_compress(data, op, id)) as string) as CompressAnswer);
+
+/// Input bytes one `push` host call takes: the encoder turns a slice into at most one block,
+/// the decoder buffers its slice and emits bounded output pieces until the reader catches up.
+/// Mirrors `ENCODE_SLICE`/`DECODE_SLICE` in `pkg/compress`.
+const _COMPRESS_PUSH_IN = { compress: 32768, decompress: 65536 };
 
 const _makeCompressionPair = (mode: "compress" | "decompress", className: string, args: IArguments): { readable: ReadableStream; writable: WritableStream } => {
   if (args.length === 0) {
     throw new TypeError(`Failed to construct '${className}': 1 argument required, but only 0 present.`);
   }
   const format = String(args[0]);
-  const opened = _unwrapCompress(__blade_compress(_EMPTY_COMPRESS, "open", mode, format)) as number;
-  // At module top level (`owner == 0`), `open` validates `format` and answers `0` so the
-  // pre-fork template never captures a live shard slot; the first write/close in a forked VM
-  // opens that VM's own handle.
-  let deferred = opened === 0;
-  let handle: number | null = deferred ? null : opened;
+  const open = (): number => _unwrapCompress(__blade_compress(_EMPTY_COMPRESS, "open", mode, format)) as number;
+  // The top level of a program runs once for all its VMs and gets 0: each opens its own codec at first use.
+  let handle: number | null = open();
+  let deferred = handle === 0;
+  if (deferred) handle = null;
   let complete = mode === "compress";
+  // While work is in flight the object must stay awake; an idle open pair holds nothing, so
+  // the object may hibernate, which drops its native codec state. Later use of its handles
+  // then fails as a closed stream.
   let held = false;
-  if (!deferred) {
+  const takeHold = (): void => {
+    if (held) return;
     try {
       __blade_hold(true);
       held = true;
-    } catch {}
-  }
-  const ensureOpen = (): number | null => {
-    if (!deferred) return handle;
-    deferred = false;
-    handle = _unwrapCompress(__blade_compress(_EMPTY_COMPRESS, "open", mode, format)) as number;
-    if (!held) {
-      try {
-        __blade_hold(true);
-        held = true;
-      } catch {}
+    } catch {
+      // Allowed at global scope too, where there is nothing to hibernate yet.
     }
-    return handle;
   };
+  // An idle open pair pins nothing: the object may hibernate, which drops its native codec
+  // state. Work takes the hold again.
+  const dropHold = (): void => {
+    if (!held) return;
+    held = false;
+    try { __blade_hold(false); } catch {}
+  };
+  const slice = _COMPRESS_PUSH_IN[mode];
   const release = (): void => {
     deferred = false;
     if (handle !== null) {
@@ -1374,10 +1380,7 @@ const _makeCompressionPair = (mode: "compress" | "decompress", className: string
       const done = __blade_compress(_EMPTY_COMPRESS, "close", id);
       if (typeof done === "boolean") complete = done;
     }
-    if (held) {
-      held = false;
-      try { __blade_hold(false); } catch {}
-    }
+    dropHold();
   };
   let cancelled = false;
   let pushing = false;
@@ -1444,84 +1447,72 @@ const _makeCompressionPair = (mode: "compress" | "decompress", className: string
     start() {},
     async write(chunk: unknown) {
       const bytes = chunk as Uint8Array;
+      if (handle === null && !deferred) return;
+      takeHold();
       pushing = true;
       try {
-        if (deferred) {
-          try {
-            ensureOpen();
-          } catch (e) {
-            pushFailed = true;
-            release();
-            if (!cancelled && rCtrl !== null) rCtrl.error(e);
-            closeWritableWithReason(e);
-            if (abortDone !== null) abortDone.resolve(undefined);
-            throw e;
-          }
-        }
-        if (handle === null) return;
-        let op: "push" | "drain" = "push";
-        let input: Uint8Array = bytes;
-        while (true) {
-          if (handle === null) return;
-          let res: string | { d: string; m: boolean };
-          try {
-            res = _unwrapCompress(__blade_compress(input, op, String(handle))) as string | { d: string; m: boolean };
-          } catch (e) {
-            pushFailed = true;
-            release();
-            if (!cancelled && rCtrl !== null) rCtrl.error(e);
-            if (ws !== null) {
-              const closedErr = new TypeError("This WritableStream has been closed.");
-              for (const q of ws.queue) q.rej(closedErr);
-              ws.queue = [];
-              if (ws.closeWait !== null) {
-                ws.closeWait.rej(aborting ? abortReason : closedErr);
-                ws.closeWait = null;
+        // One host call moves at most one input slice and decodes at most one output piece;
+        // between pieces the writer waits for the reader, so a bomb behind the input never
+        // piles decoded output ahead of it.
+        const pieces: Uint8Array[] = [];
+        for (let off = 0; off < bytes.length; off += slice) pieces.push(bytes.subarray(off, off + slice));
+        if (pieces.length === 0) pieces.push(_EMPTY_COMPRESS);
+        for (const piece of pieces) {
+          let input = piece;
+          let more = true;
+          while (more) {
+            if (handle === null && !deferred) return;
+            let answer: CompressAnswer;
+            try {
+              if (deferred) {
+                deferred = false;
+                handle = open();
               }
+              answer = _callCompress(input, "push", String(handle));
+            } catch (e) {
+              pushFailed = true;
+              release();
+              if (!cancelled && rCtrl !== null) rCtrl.error(e);
+              if (ws !== null) {
+                const closedErr = new TypeError("This WritableStream has been closed.");
+                for (const q of ws.queue) q.rej(closedErr);
+                ws.queue = [];
+                if (ws.closeWait !== null) {
+                  ws.closeWait.rej(aborting ? abortReason : closedErr);
+                  ws.closeWait = null;
+                }
+              }
+              closeWritableWithReason(e);
+              if (abortDone !== null) abortDone.resolve(undefined);
+              throw e;
             }
-            closeWritableWithReason(e);
-            if (abortDone !== null) abortDone.resolve(undefined);
-            throw e;
+            input = _EMPTY_COMPRESS;
+            more = answer.m;
+            await null;
+            if (cancelled || aborting) return;
+            if (answer.d !== "" && rCtrl !== null && rs !== null && rs.state === "readable" && !rs.closeReq) {
+              rCtrl.enqueue(Uint8Array.fromBase64(answer.d));
+            }
+            await drainReadable();
           }
-          const b64 = typeof res === "string" ? res : res.d;
-          const more = typeof res !== "string" && res.m;
-          await null;
-          if (cancelled || aborting) return;
-          if (b64 !== "" && rCtrl !== null && rs !== null && rs.state === "readable" && !rs.closeReq) {
-            rCtrl.enqueue(Uint8Array.fromBase64(b64));
-          }
-          await drainReadable();
-          if (!more || cancelled || aborting) break;
-          op = "drain";
-          input = _EMPTY_COMPRESS;
         }
       } finally {
         pushing = false;
-        if (cancelled && !aborting && ws !== null && ws.queue.length === 0 && !ws.closeReq) release();
+        // Idle, even with the pair still open: work takes the hold again. A cancelled idle
+        // pair is done entirely.
+        if (ws !== null && ws.queue.length === 0 && !ws.closeReq && !aborting) {
+          if (cancelled) release();
+          else dropHold();
+        }
       }
     },
     async close() {
-      if (aborting && handle === null && !deferred) {
+      if (aborting && handle === null) {
         finishAbort();
         return;
       }
       await null;
-      if (deferred && !aborting) {
-        try {
-          ensureOpen();
-        } catch (e) {
-          release();
-          if (!cancelled && rCtrl !== null) rCtrl.error(e);
-          if (ws !== null && ws.closeWait !== null) {
-            ws.closeWait.rej(e);
-            ws.closeWait = null;
-          }
-          closeWritableWithReason(e);
-          return;
-        }
-      }
-      let b64 = "";
-      if (handle === null) {
+      if (handle === null && !deferred) {
         if (!complete) {
           const err = new TypeError("Called close() on a decompression stream with incomplete data");
           if (!cancelled && rCtrl !== null) rCtrl.error(err);
@@ -1538,25 +1529,51 @@ const _makeCompressionPair = (mode: "compress" | "decompress", className: string
           return;
         }
       } else {
-        const id = String(handle);
+        takeHold();
+        let id = handle === null ? null : String(handle);
         handle = null;
-        try {
-          b64 = _unwrapCompress(__blade_compress(_EMPTY_COMPRESS, "finish", id, cancelled ? "1" : "")) as string;
-          complete = true;
-        } catch (e) {
-          release();
-          if (!cancelled && rCtrl !== null) rCtrl.error(e);
+        // A bomb's whole output may wait behind the stream: finish in bounded pieces, each
+        // enqueued for the reader with backpressure between them, like writes do.
+        let more = true;
+        let failed: unknown = null;
+        while (more && failed === null) {
+          let answer: CompressAnswer;
+          try {
+            if (id === null) id = String(open());
+            answer = _callCompress(_EMPTY_COMPRESS, "finish", id);
+          } catch (e) {
+            failed = e;
+            break;
+          }
+          more = answer.m;
           await null;
-          if (aborting) {
-            finishAbort();
+          if (aborting || cancelled) break;
+          if (answer.d !== "" && rCtrl !== null && rs !== null && rs.state === "readable" && !rs.closeReq) {
+            rCtrl.enqueue(Uint8Array.fromBase64(answer.d));
+          }
+          await drainReadable();
+        }
+        if (failed !== null || aborting || cancelled || more) {
+          // Torn down or left half-finished: the slot stays under its old handle, so drop it
+          // outright. Whatever used it next would only read another stream's state.
+          if (id !== null) try { __blade_compress(_EMPTY_COMPRESS, "close", id); } catch {}
+          if (failed !== null) {
+            release();
+            if (!cancelled && rCtrl !== null) rCtrl.error(failed);
+            await null;
+            if (aborting) {
+              finishAbort();
+              return;
+            }
+            if (ws !== null && ws.closeWait !== null) {
+              ws.closeWait.rej(failed);
+              ws.closeWait = null;
+            }
+            closeWritableWithReason(failed);
             return;
           }
-          if (ws !== null && ws.closeWait !== null) {
-            ws.closeWait.rej(e);
-            ws.closeWait = null;
-          }
-          closeWritableWithReason(e);
-          return;
+        } else {
+          complete = true;
         }
       }
       release();
@@ -1565,7 +1582,6 @@ const _makeCompressionPair = (mode: "compress" | "decompress", className: string
         return;
       }
       if (!cancelled && rCtrl !== null && rs !== null && rs.state === "readable" && !rs.closeReq) {
-        if (b64 !== "") rCtrl.enqueue(Uint8Array.fromBase64(b64));
         rCtrl.close();
       }
     },

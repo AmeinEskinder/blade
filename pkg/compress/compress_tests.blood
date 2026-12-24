@@ -1,5 +1,43 @@
 namespace compress
 
+/// One xorshift step, which cannot overflow; a nonzero state never hits zero. One fixed
+/// seed keeps the whole suite deterministic.
+priv fn fuzz_step(s: u64) -> u64 {
+    let x = s ^ (s << 13)
+    let y = x ^ (x >> 7)
+    y ^ (y << 17)
+}
+
+/// Decodes `packed` in `step`-sized inputs like JavaScript feeds them, looping the bounded
+/// `push` and `finish` calls until no more output waits, exactly as the runtime does.
+priv fn decode_pieces(format: Format, packed: [u8], step: u64) -> Result<Vec<u8>, str> {
+    let dec = Decoder.new(format)
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    let more = false
+    while pos < packed.len() {
+        let end = std.num.min(pos + step, packed.len())
+        more = try { dec.push(packed[pos..end], mut out, out.len() + OUT_PIECE)? } catch {
+            CodecError { .. } => return .Err("push")
+        }
+        pos = end
+    }
+    while more {
+        more = try { dec.push([], mut out, out.len() + OUT_PIECE)? } catch {
+            CodecError { .. } => return .Err("push")
+        }
+    }
+    more = try { dec.finish(mut out, out.len() + OUT_PIECE)? } catch {
+        CodecError { .. } => return .Err("finish")
+    }
+    while more {
+        more = try { dec.finish(mut out, out.len() + OUT_PIECE)? } catch {
+            CodecError { .. } => return .Err("finish")
+        }
+    }
+    .Ok(out)
+}
+
 priv fn roundtrip(format: Format, plain: [u8], step: u64) -> Option<Vec<u8>> {
     let enc = Encoder.new(format)
     let packed: Vec<u8> = []
@@ -10,29 +48,10 @@ priv fn roundtrip(format: Format, plain: [u8], step: u64) -> Option<Vec<u8>> {
         at = end
     }
     enc.finish(mut packed)
-
-    let dec = Decoder.new(format)
-    let out: Vec<u8> = []
-    let pos: u64 = 0
-    while pos < packed.len() {
-        let end = std.num.min(pos + step, packed.len())
-        if (try dec.push(packed[pos..end], mut out)).is_err() { return .None }
-        pos = end
+    match decode_pieces(format, packed, step) {
+        .Ok(out) => .Some(out),
+        .Err(_) => .None,
     }
-    if (try dec.finish(mut out)).is_err() { return .None }
-    .Some(out)
-}
-
-priv fn decode_pieces(format: Format, packed: [u8], step: u64) -> Result<Vec<u8>, str> {
-    let dec = Decoder.new(format)
-    let out: Vec<u8> = []
-    let pos: u64 = 0
-    while pos < packed.len() {
-        let end = std.num.min(pos + step, packed.len())
-        try { dec.push(packed[pos..end], mut out)? } catch { CodecError { .. } => return .Err("push") }
-        pos = end
-    }
-    try { dec.finish(mut out)?; .Ok(out) } catch { CodecError { .. } => .Err("finish") }
 }
 
 test "streaming gzip, deflate and deflate-raw round-trip across 1-byte and multi-block steps" {
@@ -64,72 +83,272 @@ test "corrupt headers, split bad CRC-32 trailers, empty closes and trailing byte
     bad_crc[gz.len() - 8] = bad_crc[gz.len() - 8] ^ 0xff
     let dec = Decoder.new(.Gzip)
     let out: Vec<u8> = []
-    assert (try dec.push(bad_crc[0..gz.len() - 8], mut out)).is_ok()
-    assert (try dec.push(bad_crc[gz.len() - 8..gz.len() - 4], mut out)).is_err()
+    assert (try dec.push(bad_crc[0..gz.len() - 8], mut out, OUT_PIECE)).is_ok()
+    assert (try dec.push(bad_crc[gz.len() - 8..gz.len() - 4], mut out, OUT_PIECE)).is_err()
 
-    // Any bytes past the end of a single stream fail on push across all three formats.
+    // Bytes past the end fail, a second gzip member too, as in workerd.
     for (fmt, packed) in [
         (Format.Gzip, gz.clone()),
         (Format.Zlib, std.compress.deflate.deflate_zlib(b"hello")),
         (Format.Raw, std.compress.deflate.deflate(b"hello")),
     ] {
-        let extra = packed.clone()
-        extra.append_move([1u8, 2, 3])
-        assert decode_pieces(fmt, extra, 64) == .Err("push")
-        let twice = packed.clone()
-        twice.append_move(packed.clone())
-        assert decode_pieces(fmt, twice, 64) == .Err("push")
+        for step in [1u64, 64] {
+            let extra = packed.clone()
+            extra.append_move([1u8, 2, 3])
+            assert decode_pieces(fmt, extra, step) == .Err("push")
+            let twice = packed.clone()
+            twice.append_move(packed.clone())
+            assert decode_pieces(fmt, twice, step) == .Err("push")
+        }
     }
 }
 
-test "per-VM quota isolation, owner teardown, global deferral, bounded expansion and invalid 1-symbol CODES" {
-    let t = Table.new()
-    // Global scope (`owner == 0`) validates format without allocating a slot.
-    let .Ok(deferred_id) = try t.open(0, "compress", "gzip") else { assert false; return }
-    assert deferred_id == 0
-    assert (try t.open(0, "compress", "bogus")).is_err()
-
-    // VM 1 and VM 2 each get their own 256-stream quota in one shared table.
-    for _ in 0..MAX_STREAMS {
-        let .Ok(_) = try t.open(1, "compress", "gzip") else { assert false; return }
-    }
-    assert (try t.open(1, "compress", "gzip")).is_err()
-    let .Ok(vm2_h) = try t.open(2, "decompress", "gzip") else { assert false; return }
-    assert vm2_h != 0
-    // Cross-VM handle access is refused.
-    assert !t.close(1, vm2_h)
-
-    // Stopping VM 1 reclaims all 256 of its slots without touching VM 2.
-    t.release_owner(1)
-    let .Ok(vm1_again) = try t.open(1, "compress", "gzip") else { assert false; return }
-    assert t.close(1, vm1_again)
-    assert !t.close(2, vm2_h) // empty decoder reports incomplete (`false`) on close, while releasing slot
-    assert !t.close(2, vm2_h)
-
-    // Bounded decompression steps yield <= DECODE_STEP_BYTES + 258 bytes per call on large zero runs.
-    let zeros = Vec.filled(300_000, 0u8)
+test "a program that calls the host function itself cannot pile up input" {
+    let t = Table.new(7)
+    let h = t.open("decompress", "gzip") ?? 0
+    let zeros: Vec<u8> = Vec.filled(100_000_000, 0u8)
     let bomb = std.compress.gzip.compress(zeros)
-    let .Ok(dh) = try t.open(3, "decompress", "gzip") else { assert false; return }
-    let total: u64 = 0
-    let steps: u64 = 0
-    let empty: Vec<u8> = []
-    let first = true
-    while true {
-        let step_res = try t.push_step(3, dh, if first { bomb } else { empty })
-        first = false
-        let .Ok((piece, more)) = step_res else { assert false; return }
-        assert piece.len() <= DECODE_STEP_BYTES + 258
-        total += piece.len()
-        steps += 1
-        if !more { break }
+    assert (try t.push(h, bomb)).is_err()
+    let refused = false
+    for _ in 0..10 {
+        match try t.push(h, bomb[0..30_000]) {
+            .Ok((bytes, _)) => assert bytes.len() <= OUT_PIECE + 258,
+            .Err(e) => { assert e.message == "Too much input at once"; refused = true },
+        }
     }
-    assert steps >= 4
-    assert total == 300_000
-    let .Ok(fin) = try t.finish(3, dh, false) else { assert false; return }
-    assert fin.is_empty()
+    assert refused
+    // Its stream goes on where it was.
+    assert (try t.push(h, [])).is_ok()
+}
 
-    // Dynamic DEFLATE block with a 1-symbol length-1 code-length (`CODES`) tree is rejected.
-    // BFINAL=1, BTYPE=2 (0b101 = 5), HLIT=0 (257), HDIST=0 (1), HCLEN=0 (4), first cl_len = 1 (0b001), rest 0.
-    let bad_dyn: Vec<u8> = [0x05, 0x00, 0x02, 0x00, 0x00, 0x00]
-    assert decode_pieces(.Raw, bad_dyn, 6).is_err()
+test "a handle of an earlier table does not fit a later one" {
+    let old = Table.new(7)
+    let h = old.open("compress", "gzip") ?? 0
+    let new = Table.new(8)
+    let _ = new.open("compress", "gzip") ?? 0
+    assert (try new.push(h, b"x")).is_err()
+    assert !new.close(h)
+}
+
+/// Builds one gzip member around a raw deflate body: any flags, fresh lengths, correct
+/// header and trailer checksums, so the parser meets every header path.
+priv fn gzip_member(flags: u8, extra: [u8], name: [u8], comment: [u8], body: [u8], payload: [u8]) -> Vec<u8> {
+    let member: Vec<u8> = [0x1fu8, 0x8b, 8, flags, 0, 0, 0, 0, 4, 255]
+    if flags & 0x04 != 0 {
+        let n = extra.len()
+        member.push((n & 0xff).to_u8())
+        member.push(((n >> 8) & 0xff).to_u8())
+        for i in 0..n { member.push(extra[i]) }
+    }
+    if flags & 0x08 != 0 {
+        for i in 0..name.len() { member.push(name[i]) }
+        member.push(0u8)
+    }
+    if flags & 0x10 != 0 {
+        for i in 0..comment.len() { member.push(comment[i]) }
+        member.push(0u8)
+    }
+    if flags & 0x02 != 0 {
+        let hcrc = std.hash.crc32_from(0, member)
+        member.push((hcrc & 0xff).to_u8())
+        member.push(((hcrc >> 8) & 0xff).to_u8())
+    }
+    for i in 0..body.len() { member.push(body[i]) }
+    let crc = std.hash.crc32_from(0, payload).to_u64()
+    for shift in [0u64, 8, 16, 24] { member.push(((crc >> shift) & 0xff).to_u8()) }
+    let size = payload.len()
+    for shift in [0u64, 8, 16, 24] { member.push(((size >> shift) & 0xff).to_u8()) }
+    member
+}
+
+test "gzip headers with every flag, empty options and odd bytes decode" {
+    let payload = std.bytes.of_str("header options payload ".repeat(50))
+    let body = std.compress.deflate.deflate(payload)
+    let members: Vec<Vec<u8>> = [gzip_member(flags, b"bonus", b"a-name", b"a comment", body, payload) for flags in [0u8, 4, 8, 16, 2, 30]]
+    members.push(gzip_member(4, [], b"", b"", body, payload))
+    // A stray byte before the comment, odd xfl/os: still just comment bytes.
+    members.push(gzip_member_quirky(body, payload, b"\xffa comment"))
+    for member in members {
+        for step in [1u64, 7, 70000] { assert decode_pieces(.Gzip, member, step) == .Ok(payload.clone()) }
+    }
+}
+
+priv fn gzip_member_quirky(body: [u8], payload: [u8], comment: [u8]) -> Vec<u8> {
+    let member: Vec<u8> = [0x1fu8, 0x8b, 8, 16, 0, 0, 0, 0, 4, 0, 255]
+    for i in 0..comment.len() { member.push(comment[i]) }
+    member.push(0u8)
+    for i in 0..body.len() { member.push(body[i]) }
+    let crc = std.hash.crc32_from(0, payload).to_u64()
+    for shift in [0u64, 8, 16, 24] { member.push(((crc >> shift) & 0xff).to_u8()) }
+    let size = payload.len()
+    for shift in [0u64, 8, 16, 24] { member.push(((size >> shift) & 0xff).to_u8()) }
+    member
+}
+
+/// Four deterministic ranges of 5000 below, one fixed seed each: 20000 streams through the
+/// decoder at chunkings from 1 byte past the output cap, plus mutants that must fail.
+priv fn fuzz_range(count: u64, seed0: u64) fails { CodecError } {
+    let seed = seed0
+    let small: [u64; 8] = [0, 1, 2, 3, 5, 7, 31, 300]
+    let steps: [u64; 10] = [1, 2, 3, 7, 100, 4096, 65535, 65536, 65537, 100000]
+    // Big inputs decode in big chunks: thousands of calls either way, tens of thousands
+    // only for streams a test can hold.
+    let big_steps: [u64; 5] = [4096, 65535, 65536, 65537, 100000]
+    for i in 0..count {
+        seed = fuzz_step(seed)
+        let pick = seed % 20
+        let size = if pick < 8 {
+            small[pick]
+        } else if pick < 18 {
+            300 + seed % 2000
+        } else if pick == 18 {
+            20000
+        } else {
+            70000
+        }
+        let plain = Vec.filled(size, 0u8)
+        seed = fuzz_step(seed)
+        if seed % 4 == 1 {
+            for j in 0..size { plain[j] = (j % 251).to_u8() }
+        } else if seed % 4 == 2 {
+            let s = seed
+            for j in 0..size {
+                s = fuzz_step(s)
+                plain[j] = (s & 0xff).to_u8()
+            }
+        } else if seed % 4 == 3 {
+            let s = seed
+            let run: [u8; 16] = [0u8; 16]
+            for j in 0..16 {
+                s = fuzz_step(s)
+                run[j] = (s & 0xff).to_u8()
+            }
+            for j in 0..size { plain[j] = run[j % 16] }
+        }
+        let fmt = if seed % 3 == 0 { Format.Gzip } else if seed % 3 == 1 { Format.Zlib } else { Format.Raw }
+        seed = fuzz_step(seed)
+        let step = if size > 5000 { big_steps[seed % 5] } else { steps[seed % 10] }
+        // This encoder's stream decodes back, fed odd block splits, at any chunking.
+        seed = fuzz_step(seed)
+        let enc_step = if size > 5000 { 1000 + seed % 40000 } else { 1 + seed % 777 }
+        let enc = Encoder.new(fmt)
+        let packed: Vec<u8> = []
+        let at: u64 = 0
+        while at < plain.len() {
+            let end = std.num.min(at + enc_step, plain.len())
+            enc.push(plain[at..end], mut packed)
+            at = end
+        }
+        enc.finish(mut packed)
+        assert decode_pieces(fmt, packed, step) == .Ok(plain.clone())
+        // The standard library's stream decodes at any chunking, across the output cap.
+        seed = fuzz_step(seed)
+        if seed % 5 == 0 {
+            let std_packed = match fmt {
+                .Gzip => std.compress.gzip.compress(plain),
+                .Zlib => std.compress.deflate.deflate_zlib(plain),
+                .Raw => std.compress.deflate.deflate(plain),
+            }
+            assert decode_pieces(fmt, std_packed, step) == .Ok(plain.clone())
+        }
+        // Through the table exactly as JavaScript drives it: sliced inputs, bounded calls.
+        // The packed bytes come from this encoder, whose output the library case checks.
+        if i % 500 == 0 {
+            let enc = Encoder.new(fmt)
+            let mine: Vec<u8> = []
+            enc.push(plain, mut mine)
+            enc.finish(mut mine)
+            let name = match fmt {
+                .Gzip => "gzip",
+                .Zlib => "deflate",
+                .Raw => "deflate-raw",
+            }
+            let t = Table.new(1)
+            let h = t.open("decompress", name)?
+            let out: Vec<u8> = []
+            let pos: u64 = 0
+            while pos < mine.len() {
+                let end = std.num.min(pos + DECODE_SLICE, mine.len())
+                let first = true
+                let more = true
+                while more {
+                    if first {
+                        let (bytes, m) = t.push(h, mine[pos..end])?
+                        out.append_move(bytes)
+                        more = m
+                        first = false
+                    } else {
+                        let (bytes, m) = t.push(h, [])?
+                        out.append_move(bytes)
+                        more = m
+                    }
+                }
+                pos = end
+            }
+            let more = true
+            while more {
+                let (bytes, m) = t.finish(h)?
+                out.append_move(bytes)
+                more = m
+            }
+            // The final finish released the slot: closing again finds nothing, leaking
+            // nothing and freeing nothing twice.
+            assert !t.close(h)
+            assert out == plain
+        }
+        // Mutants must fail: any truncation, a broken magic, a flipped trailer checksum,
+        // one trailing byte. Small streams only: big ones already proved the paths above.
+        // The mutants derive from this encoder's output, whose validity the library case
+        // and the python cross-check prove.
+        if i % 4 == 0 && packed.len() > 8 && packed.len() < 6000 {
+            seed = fuzz_step(seed)
+            let cut = seed % packed.len()
+            assert decode_pieces(fmt, packed[0..cut], step).is_err()
+            if fmt is .Gzip || fmt is .Zlib {
+                let bad = packed.clone()
+                bad[0] = bad[0] ^ 0xff
+                assert decode_pieces(fmt, bad, step).is_err()
+            }
+            if fmt is .Gzip {
+                let bad = packed.clone()
+                bad[packed.len() - 5] = bad[packed.len() - 5] ^ 0x01
+                assert decode_pieces(fmt, bad, step).is_err()
+            } else if fmt is .Zlib {
+                let bad = packed.clone()
+                bad[packed.len() - 1] = bad[packed.len() - 1] ^ 0x01
+                assert decode_pieces(fmt, bad, step).is_err()
+            }
+            let trailed = packed.clone()
+            trailed.push(0u8)
+            assert decode_pieces(fmt, trailed, step).is_err()
+        }
+        seed = fuzz_step(seed)
+    }
+}
+
+test "a code length table of one code is refused, as by zlib" {
+    let block: Vec<u8> = [0x05, 0x00, 0x02, 0x00, 0x00, 0x00]
+    assert decode_pieces(.Raw, block, 6).is_err()
+}
+
+test "the top level of a program opens nothing" {
+    assert call_shared("open", "compress", "gzip") == "0"
+    assert call_shared("open", "compress", "bogus").starts_with("{")
+    assert call_shared("push", "0", "").starts_with("{")
+}
+
+test "seeded fuzz 1/4: 5000 round trips, chunkings and mutants" {
+    fuzz_range(5000, 0x243F6A8885A308D3)?
+}
+
+test "seeded fuzz 2/4: 5000 round trips, chunkings and mutants" {
+    fuzz_range(5000, 0x452821E638019499)?
+}
+
+test "seeded fuzz 3/4: 5000 round trips, chunkings and mutants" {
+    fuzz_range(5000, 0xB5297A4D16FF6C91)?
+}
+
+test "seeded fuzz 4/4: 5000 round trips, chunkings and mutants" {
+    fuzz_range(5000, 0x72BE5D74D6F50B4F)?
 }

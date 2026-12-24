@@ -153,11 +153,12 @@ priv fn Cell.refuse(c: Cell, id: u64, why: str) needs { std.sys.Net } {
 /// Points the host functions at the VM about to run. Returns what time it is for its turn.
 priv fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Clock } {
     let now = std.sys.Clock.wall()
-    let serial: u64 = if at < c.vms.len() { c.vms[at].serial } else { 0 }
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
         h.log_lines = 0
-        h.serial = serial
         h.active = if at == WORKER { .None } else { .Some(at - 1) }
+        // The top level runs before any VM exists; streams it opens wait under serial zero.
+        // They belong to no VM: the worker that runs the module keeps using them.
+        h.vm_serial = if at < c.vms.len() { c.vms[at].serial } else { 0 }
         // bsqlite's own clock is a constant unless it is set.
         if at != WORKER { h.stores[at - 1].db.set_clock_wall_ns(now.ns) }
     })
@@ -272,12 +273,14 @@ pub fn Cell.stop_vm(mut c: Cell, at: u64, why: str) needs { std.sys.Fs, std.sys.
     if c.vms[at].dead is .Some(_) { return }
     std.sys.Stdio.eprintln("[blade] stopped ${c.vms[at].name()}: ${printable(why)}")
     c.vms[at].dead = .Some(why.clone())
+    // Its streams die with it: later use of their handles fails instead of reaching new state.
+    let stopped_serial = c.vms[at].serial
+    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.drop_codecs(stopped_serial) })
     c.vms[at].gated.clear()
+    if at != WORKER {
+        std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.stores[at - 1].rollback() })
+    }
     let serial = c.vms[at].serial
-    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
-        if at != WORKER { h.stores[at - 1].rollback() }
-        h.codecs.release_owner(serial)
-    })
     c.fail_owed(serial, why)
     for sid in c.receiving.keys() {
         if c.receiving.lookup(sid) is .Some(s) && s == serial {
@@ -528,7 +531,9 @@ priv fn Cell.start_vm(mut c: Cell, at: u64, name: Option<str>) needs { CellServi
 /// Where the worker is, once it runs. `Err` says why it cannot.
 priv fn Cell.open_worker(mut c: Cell) -> Result<u64, str> needs { CellServices } {
     if c.vms[WORKER].dead is .Some(_) {
+        let old_serial = c.vms[WORKER].serial
         let rt = match move c.copy_program(wire.WORKER_CLASS) { .Ok(rt) => rt, .Err(why) => return .Err(why) }
+        std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.drop_codecs(old_serial) })
         c.vms[WORKER] = c.add_vm(wire.WORKER_CLASS, "${c.shard}", move rt)
         c.start_vm(WORKER, .None)
     }
@@ -602,10 +607,12 @@ priv fn Cell.close_object(mut c: Cell, at: u64) needs { std.sys.Clock, std.sys.F
     // Also what a VM committed before it was stopped.
     if c.replicated && c.file_of(c.vms[at].cls, c.vms[at].obj) is .Some(_) && c.has_changes(at) { let _ = c.capture(at) }
     if saved { std.sys.Stdio.eprintln("[blade] hibernated ${c.vms[at].name()}") }
-    let serial = c.vms[at].serial
+    // Hibernation keeps no codec state: the snapshot never holds it, so an old handle that a
+    // woken VM still has fails as a closed stream instead of reading fresh state.
+    let closed_serial = c.vms[at].serial
+    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.drop_codecs(closed_serial) })
     let _ = try c.vms.swap_remove(at)
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
-        h.codecs.release_owner(serial)
         match move (try h.stores.swap_remove(at - 1)) { .Ok(store) => storage.Store.close(move store), .Err(_) => () }
     })
 }
