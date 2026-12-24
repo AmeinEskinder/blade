@@ -1,0 +1,83 @@
+namespace intl
+
+test "every table opens" {
+    let tables = Tables.new()
+    assert tables.find("en", "name/Ml") == .Some("[\"January\",\"February\",\"March\",\"April\",\"May\",\"June\",\"July\",\"August\",\"September\",\"October\",\"November\",\"December\"]")
+    assert tables.find("=zones", "gmt") == .Some("\"UTC\"")
+    assert tables.find("=zones", "europe/warsaw") == .Some("\"Europe/Warsaw\"")
+    // From the language that it builds on, and its own.
+    assert tables.find("en-GB", "name/Vl") == tables.find("en", "name/Vl")
+    assert tables.find("en-GB", "pattern/--i2") != tables.find("en", "pattern/--i2")
+    assert tables.find("en", "name/zz") is .None
+    assert tables.find("en", "") == .Some("true")
+    assert tables.find("tlh", "") is .None
+    assert tables.find("tlh", "number") is .None
+    let count: u64 = 0
+    for line in DATA.lines() {
+        let name = line.split("\t")[0]
+        if name.is_empty() { continue }
+        count += 1
+        let want = if name == "=root" { "units" } else if name == "=zones" { "utc" } else if name == "=collate" { "root" } else { "number" }
+        assert tables.find(name, want) is .Some(_)
+    }
+    assert count > 400
+    assert tables.open.len() == MAX_OPEN
+}
+
+test "segmenter grapheme word sentence" {
+    assert segment("grapheme", "") == "[]"
+    assert segment("grapheme", "a😀b") == "[1,3,4]"
+    assert segment("grapheme", "e\u{0301}x") == "[2,3]"
+    assert segment("grapheme", "a\r\nb") == "[1,3,4]"
+    assert segment("word", "Hello, world! 3.14") == "[5,1,6,0,7,0,12,1,13,0,14,0,18,1]"
+    assert segment("word", "It's a_b") == "[4,1,5,0,8,1]"
+    assert segment("sentence", "Hello world! Next.") == "[13,18]"
+    assert segment("sentence", "Price is 3.14. Done.") == "[15,20]"
+    // Edges: only marks, replacement char, Bengali/Tamil viramas, 1 MB of spaces.
+    assert segment("grapheme", "\u{0301}\u{0300}") == "[2]"
+    assert segment("word", "\u{0301}\u{0300}") == "[2,0]"
+    assert segment("sentence", "\u{0301}\u{0300}") == "[2]"
+    assert segment("grapheme", "\u{FFFD}") == "[1]"
+    assert segment("word", "\u{FFFD}") == "[1,0]"
+    assert segment("sentence", "\u{FFFD}") == "[1]"
+    // Bengali and Tamil words must not split at their virama.
+    assert segment("word", "ক্ষ") == "[3,1]"
+    assert segment("word", "த்த") == "[3,1]"
+    // 1 MB of spaces after a full stop completes in linear time with no truncation.
+    let spaces = std.text.repeat(" ", 1_000_000)
+    assert segment("word", spaces) == "[1000000,0]"
+    assert segment("sentence", "a.${spaces}") == "[1000002]"
+    assert segment("sentence", "a.${spaces}B") == "[1000002,1000003]"
+}
+
+test "collator sort keys" {
+    let tables = Tables.new()
+    // Empty text and marks only.
+    assert tables.sort_key("|v|f|0|0|0", "") == "\"!!!\""
+    let m1 = tables.sort_key("|v|f|0|0|0", "a\u{0301}\u{0300}")
+    let m2 = tables.sort_key("|v|f|0|0|0", "a\u{0300}\u{0301}")
+    assert m1 != m2
+    // Precomposed equals decomposed.
+    assert tables.sort_key("|v|f|0|0|0", "é") == tables.sort_key("|v|f|0|0|0", "e\u{0301}")
+    // Replacement char.
+    assert tables.sort_key("|v|f|0|0|0", "\u{FFFD}") != "\"!!!\""
+    // Numeric weights sit between punctuation and letters.
+    let kp = tables.sort_key("|v|f|0|1|0", "-")
+    let k2 = tables.sort_key("|v|f|0|1|0", "2")
+    let k10 = tables.sort_key("|v|f|0|1|0", "10")
+    let ka = tables.sort_key("|v|f|0|1|0", "a")
+    assert kp < k2
+    assert k2 < k10
+    assert k10 < ka
+    // Polish ł after l, Swedish ä after z, German phonebook ä after ae.
+    assert tables.sort_key("pl|v|f|0|0|0", "l") < tables.sort_key("pl|v|f|0|0|0", "ł")
+    assert tables.sort_key("sv|v|f|0|0|0", "z") < tables.sort_key("sv|v|f|0|0|0", "ä")
+    assert tables.sort_key("de-phonebk|v|f|0|0|0", "ae") < tables.sort_key("de-phonebk|v|f|0|0|0", "ä")
+    assert tables.sort_key("de-phonebk|v|f|0|0|0", "ä") < tables.sort_key("de-phonebk|v|f|0|0|0", "af")
+    // French-CA backwards accents: côte < coté.
+    assert tables.sort_key("fr-CA|v|f|0|0|0", "côte") < tables.sort_key("fr-CA|v|f|0|0|0", "coté")
+    // Chinese pinyin: 北京 < 广州 < 上海 < 深圳.
+    assert tables.sort_key("zh|v|f|0|0|1", "北京") < tables.sort_key("zh|v|f|0|0|1", "广州")
+    assert tables.sort_key("zh|v|f|0|0|1", "广州") < tables.sort_key("zh|v|f|0|0|1", "上海")
+    assert tables.sort_key("zh|v|f|0|0|1", "上海") < tables.sort_key("zh|v|f|0|0|1", "深圳")
+}

@@ -10,6 +10,7 @@ FormData multipart
 Function constructor refused
 Headers getSetCookie
 IdentityTransformStream, FixedLength
+Intl.DateTimeFormat
 Iterator helpers
 Object.groupBy, structuredClone
 Object.setPrototypeOf
@@ -193,6 +194,7 @@ kv-list
 kv-string-chunk
 kv-view-shadow
 label, comma, exponent, nullish
+localeCompare, normalize
 locked-stream-messages
 new on functions
 node:assert
@@ -252,6 +254,7 @@ raw-string-response
 readable-basics
 readable-cancel-states
 regex named groups, lookbehind
+regex u, y, d, v
 reportError
 request-body-used-incoming
 request-body-used-incoming-post

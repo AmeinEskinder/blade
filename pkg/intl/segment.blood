@@ -1,0 +1,289 @@
+/// Cuts text into characters, words and sentences by the rules of UAX #29, in one pass. The classes of characters
+/// beyond ASCII are in `segment_tables.blood`, read from the pinned workerd.
+namespace intl
+
+priv const MAX_OUTPUT_BYTES: u64 = 16_777_216
+priv const TOO_LARGE: str = "{\"e\":\"Output too large for Intl.Segmenter\"}"
+
+// Word break classes (must match scripts/intl/segment.mjs).
+priv const WB_OTHER: u8 = 0;      priv const WB_CR: u8 = 1;       priv const WB_LF: u8 = 2;       priv const WB_NEWLINE: u8 = 3
+priv const WB_EXTEND: u8 = 4;     priv const WB_ZWJ: u8 = 5;      priv const WB_FORMAT: u8 = 6;   priv const WB_RI: u8 = 7
+priv const WB_HEBREW: u8 = 8;     priv const WB_ALETTER: u8 = 9;  priv const WB_SQUOTE: u8 = 10;  priv const WB_DQUOTE: u8 = 11
+priv const WB_MIDNUMLET: u8 = 12; priv const WB_MIDLETTER: u8 = 13; priv const WB_MIDNUM: u8 = 14; priv const WB_NUMERIC: u8 = 15
+priv const WB_EXTENDNUMLET: u8 = 16; priv const WB_WSEGSPACE: u8 = 17; priv const WB_KATAKANA: u8 = 18
+priv const WB_EXTPICT: u8 = 19; priv const WB_SA: u8 = 20
+
+// Sentence break classes (must match scripts/intl/segment.mjs).
+priv const SB_OTHER: u8 = 0;      priv const SB_CR: u8 = 1;       priv const SB_LF: u8 = 2;       priv const SB_SEP: u8 = 3
+priv const SB_SP: u8 = 4;         priv const SB_LOWER: u8 = 5;    priv const SB_UPPER: u8 = 6;    priv const SB_OLETTER: u8 = 7
+priv const SB_NUMERIC: u8 = 8;    priv const SB_ATERM: u8 = 9;    priv const SB_STERM: u8 = 10;   priv const SB_CLOSE: u8 = 11
+priv const SB_SCONTINUE: u8 = 12; priv const SB_EXTEND: u8 = 13;  priv const SB_FORMAT: u8 = 14
+
+// Word pending-mid states (WB6, WB7b, WB12) and sentence states.
+priv const MID_NONE: u8 = 0; priv const MID_AH: u8 = 1; priv const MID_HEB_DQ: u8 = 2; priv const MID_NUM: u8 = 3
+priv const ST_NORMAL: u8 = 0; priv const ST_ATERM: u8 = 1; priv const ST_STERM: u8 = 2; priv const ST_ATERM_CLOSE: u8 = 3
+priv const ST_STERM_CLOSE: u8 = 4; priv const ST_ATERM_SP: u8 = 5; priv const ST_STERM_SP: u8 = 6
+priv const ST_ATERM_WAIT: u8 = 7
+
+// Packed word-step decision: pend(0..2) | wl(2..4) | ri(4..6) | cut_pend(6) | cut_prev(7) | keep_p1(8).
+priv const WL_KEEP: u16 = 0; priv const WL_OFF: u16 = 4; priv const WL_ON: u16 = 8; priv const WL_CLS: u16 = 12
+priv const RI_KEEP: u16 = 0; priv const RI_ZERO: u16 = 16; priv const RI_ONE: u16 = 32; priv const RI_INC: u16 = 48
+priv const W_PEND: u16 = 64; priv const W_PREV: u16 = 128; priv const W_KEEP_P1: u16 = 256
+
+// Packed sentence-step decision: st(0..3) | cut(3..5) | prev_cased(5) | last_cased(6) | save_sb8(7).
+priv const S_SB8: u8 = 8; priv const S_PREV: u8 = 16
+priv const S_PC: u8 = 32; priv const S_LC: u8 = 64; priv const S_SAVE: u8 = 128
+
+priv struct Cuts { out: std.bytes.Bytes, last: u64, first: bool, overflow: bool }
+
+priv fn Cuts.new() -> Cuts {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    Cuts { out, last: 0, first: true, overflow: false }
+}
+
+priv fn Cuts.cut(mut c: Cuts, end: u64, word: i8) {
+    if c.overflow || end <= c.last { return }
+    if !c.first { c.out.push_byte(',') }
+    c.first = false
+    c.out.push_str("${end}")
+    if word >= 0 { c.out.push_str(if word > 0 { ",1" } else { ",0" }) }
+    c.last = end
+    if c.out.len() > MAX_OUTPUT_BYTES { c.overflow = true }
+}
+
+priv fn Cuts.finish(mut c: Cuts) -> str {
+    if c.overflow { return TOO_LARGE }
+    c.out.push_byte(']')
+    std.text.from_utf8_lossy(c.out)
+}
+
+/// Where to cut `text`, in UTF-16 units, as a JSON list. After the end of each word stands whether it is one.
+/// `{"e":"..."}` if that is longer than `MAX_OUTPUT_BYTES`.
+priv fn segment(granularity: str, text: str) -> str {
+    if text.is_empty() { return "[]" }
+    if granularity == "word" { return segment_word(text) }
+    if granularity == "sentence" { return segment_sentence(text) }
+    segment_grapheme(text)
+}
+
+priv fn lookup_range(ranges: [u64], cp: u32) -> u8 {
+    let key = cp.to_u64()
+    let lo: u64 = 0; let hi = ranges.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let packed = ranges[mid]
+        if key < (packed >> 26) { hi = mid }
+        else if key > ((packed >> 5) & 0x1FFFFF) { lo = mid + 1 }
+        else { return (packed & 31).to_u8() }
+    }
+    0
+}
+
+priv fn wb_class(c: u32) -> u8 {
+    if c >= 128 { return lookup_range(WB_RANGES, c) }
+    if c == 0x0D { WB_CR } else if c == 0x0A { WB_LF }
+    else if c == 0x0B || c == 0x0C { WB_NEWLINE }
+    else if c >= '0' && c <= '9' { WB_NUMERIC }
+    else if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { WB_ALETTER }
+    else if c == ' ' || c == '\t' { WB_WSEGSPACE }
+    else if c == '\'' { WB_SQUOTE } else if c == '"' { WB_DQUOTE }
+    else if c == '.' { WB_MIDNUMLET } else if c == ':' { WB_MIDLETTER }
+    else if c == ',' || c == ';' { WB_MIDNUM } else if c == '_' { WB_EXTENDNUMLET }
+    else { WB_OTHER }
+}
+
+priv fn sb_class(c: u32) -> u8 {
+    if c >= 128 { return lookup_range(SB_RANGES, c) }
+    if c == 0x0D { SB_CR } else if c == 0x0A { SB_LF }
+    else if c == ' ' || c == '\t' || c == 0x0B || c == 0x0C { SB_SP }
+    else if c == '.' { SB_ATERM } else if c == '!' || c == '?' { SB_STERM }
+    else if c == '"' || c == '\'' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' { SB_CLOSE }
+    else if c == ',' || c == '-' || c == ':' { SB_SCONTINUE }
+    else if c >= '0' && c <= '9' { SB_NUMERIC }
+    else if c >= 'a' && c <= 'z' { SB_LOWER }
+    else if c >= 'A' && c <= 'Z' { SB_UPPER }
+    else { SB_OTHER }
+}
+
+priv fn is_ah(c: u8) -> bool { c == WB_ALETTER || c == WB_HEBREW }
+priv fn is_nl(c: u8) -> bool { c == WB_CR || c == WB_LF || c == WB_NEWLINE }
+priv fn is_wl(c: u8) -> bool { c == WB_ALETTER || c == WB_HEBREW || c == WB_NUMERIC || c == WB_KATAKANA || c == WB_SA }
+priv fn is_parasep(c: u8) -> bool { c == SB_CR || c == SB_LF || c == SB_SEP }
+priv fn is_saterm(c: u8) -> bool { c == SB_ATERM || c == SB_STERM }
+priv fn term_st(c: u8) -> u8 { if c == SB_ATERM { ST_ATERM } else if c == SB_STERM { ST_STERM } else { ST_NORMAL } }
+
+priv fn utf16_len(bytes: [u8], from: u64, to: u64) -> u64 {
+    let units: u64 = 0; let i = from
+    while i < to {
+        let b = bytes[i]
+        if b < 0x80 { i += 1; units += 1 }
+        else if b < 0xE0 { i += 2; units += 1 }
+        else if b < 0xF0 { i += 3; units += 1 }
+        else { i += 4; units += 2 }
+    }
+    units
+}
+
+priv fn segment_grapheme(text: str) -> str {
+    let bytes: [u8] = text
+    let cuts = Cuts.new()
+    let at: u64 = 0; let u16_pos: u64 = 0
+    while at < bytes.len && !cuts.overflow {
+        let next = std.text.next_grapheme_bytes(bytes, at)
+        let step = if next <= at { at + 1 } else { next }
+        u16_pos += utf16_len(bytes, at, step)
+        cuts.cut(u16_pos, -1)
+        at = step
+    }
+    cuts.finish()
+}
+
+priv fn wb_pair_joins(p: u8, n: u8, ri_run: u64) -> bool {
+    (is_ah(p) && is_ah(n))                                                                   // WB5
+        || (p == WB_HEBREW && n == WB_SQUOTE)                                                // WB7a
+        || (p == WB_NUMERIC && n == WB_NUMERIC)                                              // WB8
+        || (is_ah(p) && n == WB_NUMERIC) || (p == WB_NUMERIC && is_ah(n))                    // WB9, WB10
+        || (p == WB_KATAKANA && n == WB_KATAKANA)                                            // WB13
+        || ((is_ah(p) || p == WB_NUMERIC || p == WB_KATAKANA || p == WB_EXTENDNUMLET) && n == WB_EXTENDNUMLET) // WB13a
+        || (p == WB_EXTENDNUMLET && (is_ah(n) || n == WB_NUMERIC || n == WB_KATAKANA))       // WB13b
+        || (p == WB_RI && n == WB_RI && (ri_run & 1) == 1)                                   // WB15, WB16
+}
+
+priv fn wb_decide(raw_prev: u8, p1: u8, pend: u8, ri_run: u64, cls: u8) -> u16 {
+    let keep_p = pend.to_u16()
+    if raw_prev == WB_CR && cls == WB_LF { return keep_p }                                     // WB3
+    if is_nl(raw_prev) { return W_PREV | WL_CLS | RI_ONE }                                     // WB3a
+    if is_nl(cls) { return (if pend != MID_NONE { W_PEND } else { 0 }) | W_PREV | WL_OFF | RI_ZERO } // WB3b
+    if raw_prev == WB_ZWJ && cls == WB_EXTPICT { return keep_p | RI_ZERO }                     // WB3c
+    if raw_prev == WB_WSEGSPACE && cls == WB_WSEGSPACE { return keep_p }                       // WB3d
+    if cls == WB_EXTEND || cls == WB_FORMAT || cls == WB_ZWJ { return keep_p | W_KEEP_P1 }     // WB4
+
+    // Resolve any pending mid-character lookahead (WB6/7, WB7b/7c, WB11/12).
+    let cp: u16 = 0
+    if pend != MID_NONE {
+        let done = (pend == MID_AH && is_ah(cls)) || (pend == MID_HEB_DQ && cls == WB_HEBREW)
+            || (pend == MID_NUM && cls == WB_NUMERIC)
+        if done { return WL_ON | RI_ONE }
+        cp = W_PEND
+    }
+    if p1 == WB_HEBREW && cls == WB_SQUOTE { return cp | RI_ZERO }                             // WB7a
+    if is_ah(p1) && (cls == WB_MIDLETTER || cls == WB_MIDNUMLET || cls == WB_SQUOTE) {
+        return cp | RI_ZERO | MID_AH.to_u16()                                                  // WB6
+    }
+    if p1 == WB_HEBREW && cls == WB_DQUOTE { return cp | RI_ZERO | MID_HEB_DQ.to_u16() }       // WB7b
+    if p1 == WB_NUMERIC && (cls == WB_MIDNUM || cls == WB_MIDNUMLET || cls == WB_SQUOTE) {
+        return cp | RI_ZERO | MID_NUM.to_u16()                                                 // WB12
+    }
+    if wb_pair_joins(p1, cls, ri_run) { return cp | (if is_wl(cls) { WL_ON } else { WL_KEEP }) | RI_INC }
+    cp | W_PREV | WL_CLS | RI_ONE                                                              // WB999
+}
+
+priv fn segment_word(text: str) -> str {
+    let cuts = Cuts.new()
+    let at: u64 = 0; let n = text.len; let u16_pos: u64 = 0
+    let has_prev = false; let raw_prev = WB_OTHER; let p1 = WB_OTHER; let p1_end: u64 = 0
+    let pend = MID_NONE; let p2_end: u64 = 0; let wl_mid = false; let cur_wl = false; let ri_run: u64 = 0
+    while at < n && !cuts.overflow {
+        let dec = std.text.decode_char_bounded(text, at, n)
+        let cp: u32 = dec.c
+        let cls = wb_class(cp)
+        let prev_u16 = u16_pos
+        u16_pos += if cp >= 0x10000 { 2 } else { 1 }
+        at += if dec.len == 0 { 1 } else { dec.len }
+        if !has_prev {
+            has_prev = true; raw_prev = cls; p1 = cls; p1_end = u16_pos
+            cur_wl = is_wl(cls); ri_run = if cls == WB_RI { 1 } else { 0 }
+            continue
+        }
+        let d = wb_decide(raw_prev, p1, pend, ri_run, cls)
+        if (d & W_PEND) != 0 { cuts.cut(p2_end, if wl_mid { 1 } else { 0 }); cur_wl = false }
+        if (d & W_PREV) != 0 { cuts.cut(prev_u16, if cur_wl { 1 } else { 0 }) }
+        let np = (d & 3).to_u8()
+        if np != MID_NONE && np != pend { p2_end = p1_end; wl_mid = cur_wl }
+        pend = np
+        let wo = d & 12
+        if wo == WL_OFF { cur_wl = false } else if wo == WL_ON { cur_wl = true } else if wo == WL_CLS { cur_wl = is_wl(cls) }
+        let ro = d & 48
+        if ro == RI_ZERO { ri_run = 0 }
+        else if ro == RI_ONE { ri_run = if cls == WB_RI { 1 } else { 0 } }
+        else if ro == RI_INC { ri_run = if cls == WB_RI { ri_run + 1 } else { 0 } }
+        raw_prev = cls; p1_end = u16_pos
+        if (d & W_KEEP_P1) == 0 { p1 = cls }
+    }
+    if has_prev && !cuts.overflow {
+        if pend != MID_NONE { cuts.cut(p2_end, if wl_mid { 1 } else { 0 }); cur_wl = false }
+        cuts.cut(u16_pos, if cur_wl { 1 } else { 0 })
+    }
+    cuts.finish()
+}
+
+priv fn sb_decide(raw_prev: u8, st: u8, prev_cased: bool, last_cased: bool, cls: u8) -> u8 {
+    let pc: u8 = if prev_cased { S_PC } else { 0 }
+    let lc: u8 = if last_cased { S_LC } else { 0 }
+    let cc: u8 = if cls == SB_UPPER || cls == SB_LOWER { S_LC } else { 0 }
+    if raw_prev == SB_CR && cls == SB_LF { return st | pc | lc }                                // SB3
+    if is_parasep(raw_prev) { return term_st(cls) | S_PREV | cc }                              // SB4
+    if cls == SB_EXTEND || cls == SB_FORMAT { return st | pc | lc }                            // SB5
+
+    // Handle SB8 pending lookahead (ATerm Close* Sp* followed by non-stopping chars).
+    let cut: u8 = 0
+    let cur_st = st
+    if cur_st == ST_ATERM_WAIT {
+        if cls == SB_LOWER { return ST_NORMAL | pc | S_LC }                                    // SB8
+        if cls != SB_OLETTER && cls != SB_UPPER && !is_parasep(cls) && !is_saterm(cls) {
+            return cur_st | pc | lc
+        }
+        cut = S_SB8
+        cur_st = ST_NORMAL
+    }
+    if cur_st == ST_NORMAL {
+        let nst = term_st(cls)
+        return nst | cut | (if nst != ST_NORMAL { if last_cased { S_PC } else { 0 } } else { pc }) | cc
+    }
+    let is_af = cur_st == ST_ATERM || cur_st == ST_ATERM_CLOSE || cur_st == ST_ATERM_SP
+    let has_sp = cur_st == ST_ATERM_SP || cur_st == ST_STERM_SP
+    if cur_st == ST_ATERM && cls == SB_NUMERIC { return ST_NORMAL | cut | pc }                 // SB6
+    if cur_st == ST_ATERM && prev_cased && cls == SB_UPPER { return ST_NORMAL | cut | pc | S_LC } // SB7
+    if cls == SB_SCONTINUE || is_saterm(cls) { return term_st(cls) | cut }                     // SB8a
+    if !has_sp && cls == SB_CLOSE {                                                            // SB9
+        return (if is_af { ST_ATERM_CLOSE } else { ST_STERM_CLOSE }) | cut | pc | lc
+    }
+    if cls == SB_SP { return (if is_af { ST_ATERM_SP } else { ST_STERM_SP }) | cut | pc | lc } // SB9, SB10
+    if is_parasep(cls) { return ST_NORMAL | cut | pc }                                         // SB9, SB10
+    if is_af {
+        if cls == SB_LOWER { return ST_NORMAL | cut | pc | S_LC }                              // SB8
+        if cls != SB_UPPER && cls != SB_OLETTER { return ST_ATERM_WAIT | cut | pc | lc | S_SAVE } // SB8
+    }
+    ST_NORMAL | S_PREV | pc | cc                                                               // SB11
+}
+
+priv fn segment_sentence(text: str) -> str {
+    let cuts = Cuts.new()
+    let at: u64 = 0; let n = text.len; let u16_pos: u64 = 0
+    let has_prev = false; let raw_prev = SB_OTHER; let st = ST_NORMAL
+    let prev_cased = false; let last_cased = false; let sb8_cut: u64 = 0
+    while at < n && !cuts.overflow {
+        let dec = std.text.decode_char_bounded(text, at, n)
+        let cp: u32 = dec.c
+        let cls = sb_class(cp)
+        let prev_u16 = u16_pos
+        u16_pos += if cp >= 0x10000 { 2 } else { 1 }
+        at += if dec.len == 0 { 1 } else { dec.len }
+        if !has_prev {
+            has_prev = true; raw_prev = cls; st = term_st(cls)
+            last_cased = cls == SB_UPPER || cls == SB_LOWER
+            continue
+        }
+        let d = sb_decide(raw_prev, st, prev_cased, last_cased, cls)
+        if (d & S_SB8) != 0 { cuts.cut(sb8_cut, -1) }
+        else if (d & S_PREV) != 0 { cuts.cut(prev_u16, -1) }
+        if (d & S_SAVE) != 0 { sb8_cut = prev_u16 }
+        st = d & 7; prev_cased = (d & S_PC) != 0; last_cased = (d & S_LC) != 0; raw_prev = cls
+    }
+    if has_prev && !cuts.overflow {
+        if st == ST_ATERM_WAIT && sb8_cut < u16_pos { cuts.cut(sb8_cut, -1) }
+        cuts.cut(u16_pos, -1)
+    }
+    cuts.finish()
+}

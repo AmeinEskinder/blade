@@ -1,0 +1,475 @@
+/// Sort keys for `Intl.Collator`: ASCII strings that sort as their texts do. The weights are the table `=collate` of
+/// js/intl/data.txt, unpacked once per cell, so no VM holds them.
+namespace intl
+
+priv const MAX_COLLATE_BYTES: u64 = 1_048_576
+priv const MAX_TAILORS: u64 = 32
+priv const SCALE: u32 = 16
+priv const HANG_START: u32 = 0xAC00; priv const HANG_END: u32 = 0xD7A3
+priv const HAN_START: u32 = 0x4E00;  priv const HAN_END: u32 = 0x9FFF
+priv const HAN_EXT_START: u32 = 0x3400; priv const HAN_EXT_END: u32 = 0x4DBF
+priv const HANG_GAP_AT: u32 = 159_700; priv const HANG_SHIFT: u32 = 16_000
+priv const HAN_BASE_P: u32 = 200_000; priv const HAN_EXT_BASE_P: u32 = 260_000; priv const FALLBACK_BASE_P: u32 = 300_000
+priv const SCRIPT_HANG: u64 = 8; priv const SCRIPT_HAN: u64 = 10; priv const SCRIPT_COUNT: u64 = 12
+
+// Base-62 digits ordered strictly ascending in ASCII; level separator '!' (33) sorts below '0' (48).
+priv const B62: [u8; 62] = [
+    48,49,50,51,52,53,54,55,56,57,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,
+    97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,
+]
+
+// Packed BMP entry: bits 0..18 primary, 18..22 secondary, 22..26 tertiary, 26 variable, 27..29 case, 29 present.
+priv fn pack_entry(p: u32, s: u32, t: u32, v: u32, u: u32) -> u32 {
+    (p & 0x3FFFF) | ((std.num.min(s, 15) & 15) << 18) | ((std.num.min(t, 15) & 15) << 22)
+        | ((v & 1) << 26) | ((u & 3) << 27) | (1 << 29)
+}
+
+priv struct SeqEntry { cp: u32, seq: Vec<u32> }
+@derive(Copy) priv struct TailorPrimary { cp: u32, p: u32 }
+priv struct ContrEntry { seq: str, p: u32 }
+@derive(Copy) priv struct ScriptRange { id: u64, min_p: u32, max_p: u32 }
+@derive(Copy) priv struct Spec { sens: u8, cf: u8, ignore_punct: bool, numeric: bool, pinyin: bool }
+priv struct Tailoring {
+    key: str, back: bool, has_reorder: bool, ranks: Vec<u8>,
+    primary: Vec<TailorPrimary>, exp: Vec<SeqEntry>, contr: Vec<ContrEntry>,
+}
+pub struct Collate {
+    bmp: Vec<u32>, nfd: Vec<SeqEntry>, ign: Vec<u32>, exp: Vec<SeqEntry>,
+    scripts: Vec<ScriptRange>, pinyin: Vec<u16>, tailors: Vec<Tailoring>, p_zero: u32,
+}
+priv struct Weights { prim_r: Vec<u8>, prim_p: Vec<u32>, sec: Vec<u16>, cases: Vec<u8>, tert: Vec<u16>, quat: Vec<u32> }
+
+priv fn Weights.push(mut w: Weights, r: u8, p: u32, s: u16, u: u8, tt: u16) {
+    w.prim_r.push(r); w.prim_p.push(p); w.sec.push(s); w.cases.push(u); w.tert.push(tt)
+}
+
+priv fn parse_b36(bytes: [u8], from: u64, to: u64) -> i64 {
+    if from >= to { return 0 }
+    let i = from; let neg = bytes[i] == '-'
+    if neg { i += 1 }
+    let val: i64 = 0
+    while i < to {
+        let b = bytes[i]
+        let d: i64 = if b >= '0' && b <= '9' { (b - '0').to_i64() }
+            else if b >= 'a' && b <= 'z' { (b - 'a').to_i64() + 10 }
+            else if b >= 'A' && b <= 'Z' { (b - 'A').to_i64() + 10 } else { 0 }
+        val = val * 36 + d; i += 1
+    }
+    if neg { -val } else { val }
+}
+priv fn parse_b36_u32(bytes: [u8], from: u64, to: u64) -> u32 {
+    let v = parse_b36(bytes, from, to)
+    if v < 0 { 0 } else { v.to_u32() }
+}
+priv fn json_str(raw: Option<str>) -> str {
+    let .Some(text) = raw else { return "" }
+    let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return "" }
+    (v.as_str() ?? "").clone()
+}
+priv fn scan_to(bytes: [u8], from: u64, limit: u64, delim: u8) -> u64 {
+    let i = from; while i < limit && bytes[i] != delim { i += 1 }; i
+}
+
+priv fn parse_root_bmp(raw: str) -> Vec<u32> {
+    let bmp: Vec<u32> = Vec.filled(65_536, 0)
+    let bytes: [u8] = raw
+    let cp: i64 = 0; let p: i64 = 0; let s: u32 = 0; let t: u32 = 0
+    let start: u64 = 0
+    while start < bytes.len {
+        let end = scan_to(bytes, start, bytes.len, ',')
+        if end > start {
+            if bytes[start] == '+' {
+                let star = scan_to(bytes, start + 1, end, '*')
+                let is_var = bytes[end - 1] == '!'
+                let count = parse_b36_u32(bytes, star + 1, if is_var { end - 1 } else { end }).to_u64()
+                cp += parse_b36(bytes, start + 1, star)
+                let v: u32 = if is_var { 1 } else { 0 }
+                for k in 0..count {
+                    p += 1
+                    let idx = (cp + k.to_i64()).to_u64()
+                    if idx < 65_536 { bmp[idx] = pack_entry(p.to_u32() * SCALE, 0, 0, v, 0) }
+                }
+                cp += count.to_i64() - 1; s = 0; t = 0
+            } else {
+                let tend = end; let v: u32 = 0; let u: u32 = 0
+                while tend > start {
+                    let last = bytes[tend - 1]
+                    if last == '!' { v = 1; tend -= 1 }
+                    else if last == '^' { u = 2; tend -= 1 }
+                    else if last == '~' { u = 1; tend -= 1 }
+                    else { break }
+                }
+                let colon = scan_to(bytes, start, tend, ':')
+                if colon < tend {
+                    let c2 = scan_to(bytes, colon + 1, tend, ':')
+                    let c3 = scan_to(bytes, c2 + 1, tend, ':')
+                    cp += parse_b36(bytes, start, colon); p += parse_b36(bytes, colon + 1, c2)
+                    s = parse_b36_u32(bytes, c2 + 1, c3); t = parse_b36_u32(bytes, c3 + 1, tend)
+                } else if tend > start {
+                    let last = bytes[tend - 1]
+                    if last == '>' { cp += parse_b36(bytes, start, tend - 1); s += 1; t = 0 }
+                    else if last == '/' { cp += parse_b36(bytes, start, tend - 1); t += 1 }
+                    else if last == '=' { cp += parse_b36(bytes, start, tend - 1) }
+                    else { cp += parse_b36(bytes, start, tend); p += 1; s = 0; t = 0 }
+                }
+                if cp >= 0 && cp < 65_536 { bmp[cp.to_u64()] = pack_entry(p.to_u32() * SCALE, s, t, v, u) }
+            }
+        }
+        start = end + 1
+    }
+    bmp
+}
+
+/// Parses pre-sorted `"cp:c0.c1,..."` base-36 entries (used for nfd, root exp, and tailored exp).
+priv fn parse_seqs(raw: str) -> Vec<SeqEntry> {
+    let out: Vec<SeqEntry> = []
+    let bytes: [u8] = raw
+    let start: u64 = 0
+    while start < bytes.len {
+        let end = scan_to(bytes, start, bytes.len, ',')
+        let colon = scan_to(bytes, start, end, ':')
+        if colon < end {
+            let seq: Vec<u32> = []
+            let at = colon + 1
+            while at < end {
+                let dot = scan_to(bytes, at, end, '.')
+                seq.push(parse_b36_u32(bytes, at, dot))
+                at = dot + 1
+            }
+            out.push(SeqEntry { cp: parse_b36_u32(bytes, start, colon), seq })
+        }
+        start = end + 1
+    }
+    out
+}
+
+priv fn parse_ign(raw: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let bytes: [u8] = raw
+    let start: u64 = 0
+    while start < bytes.len {
+        let end = scan_to(bytes, start, bytes.len, ',')
+        let colon = scan_to(bytes, start, end, ':')
+        if colon < end {
+            let cp = parse_b36_u32(bytes, start, colon)
+            let dot = scan_to(bytes, colon + 1, end, '.')
+            let sec = parse_b36_u32(bytes, colon + 1, dot)
+            let tert = if dot < end { parse_b36_u32(bytes, dot + 1, end) } else { 0 }
+            out.push(((cp & 0xFFFF) << 10) | ((sec & 0xFF) << 2) | (tert & 3))
+        }
+        start = end + 1
+    }
+    out
+}
+
+priv fn parse_scripts(raw: str) -> Vec<ScriptRange> {
+    let out: Vec<ScriptRange> = []
+    let val = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return out }
+    if val is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .List { items: r } && r.len() >= 3 {
+                let id = (r[0].as_i64() ?? 11).to_u64()
+                out.push(ScriptRange { id, min_p: (r[1].as_i64() ?? 0).to_u32(), max_p: (r[2].as_i64() ?? 0).to_u32() })
+            }
+        }
+    }
+    out
+}
+
+priv fn Collate.load(mut tables: Tables) -> Collate {
+    let bmp = parse_root_bmp(json_str(tables.find("=collate", "root")))
+    let p_zero = bmp[48] & 0x3FFFF
+    Collate {
+        bmp, nfd: parse_seqs(json_str(tables.find("=collate", "nfd"))), ign: parse_ign(json_str(tables.find("=collate", "ign"))),
+        exp: parse_seqs(json_str(tables.find("=collate", "exp"))),
+        scripts: parse_scripts(tables.find("=collate", "scripts") ?? "[]"),
+        pinyin: [], tailors: [], p_zero,
+    }
+}
+
+priv fn find_seq(list: [SeqEntry], cp: u32) -> Option<u64> {
+    let lo: u64 = 0; let hi = list.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if list[mid].cp == cp { return .Some(mid) }
+        if list[mid].cp < cp { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+priv fn find_ign(list: [u32], cp: u32) -> Option<(u32, u32)> {
+    if cp >= 65_536 { return .None }
+    let lo: u64 = 0; let hi = list.len
+    while lo < hi {
+        let mid = (lo + hi) / 2; let cur = list[mid] >> 10
+        if cur == cp { return .Some(((list[mid] >> 2) & 0xFF, list[mid] & 3)) }
+        if cur < cp { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+priv fn find_p(list: [TailorPrimary], cp: u32) -> Option<u32> {
+    let lo: u64 = 0; let hi = list.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if list[mid].cp == cp { return .Some(list[mid].p) }
+        if list[mid].cp < cp { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < s.len {
+        let dec = std.text.decode_char_bounded(s, at, s.len)
+        let _ = out.push_scalar(std.text.lower_char(dec.c))
+        at += if dec.len == 0 { 1 } else { dec.len }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn is_upper(cp: u32) -> bool { let ch = std.text.Char(cp); std.text.lower_char(ch) != ch && std.text.upper_char(ch) == ch }
+priv fn is_cased_upper(cp: u32) -> bool { let ch = std.text.Char(cp); std.text.lower_char(ch) != ch }
+
+priv fn parse_tailoring(key: str, raw: Option<str>) -> Tailoring {
+    let ranks: Vec<u8> = Vec.filled(SCRIPT_COUNT, 0)
+    let back = false; let has_reorder = false
+    let primary: Vec<TailorPrimary> = []; let exp: Vec<SeqEntry> = []; let contr: Vec<ContrEntry> = []
+    if raw is .Some(text) {
+        let parsed = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => std.json.object().finish() }
+        if parsed is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if k == "back" { back = values[i].as_bool() ?? false }
+                else if k == "r" && values[i] is .List { items } {
+                    has_reorder = true
+                    for r in 0..std.num.min(items.len(), SCRIPT_COUNT) { ranks[r] = (items[r].as_i64() ?? 0).to_u8() }
+                } else if k == "p" && values[i] is .List { items } {
+                    for r in 0..items.len() {
+                        if items[r] is .List { items: q } && q.len() >= 2 {
+                            primary.push(TailorPrimary { cp: (q[0].as_i64() ?? 0).to_u32(), p: (q[1].as_i64() ?? 0).to_u32() })
+                        }
+                    }
+                } else if k == "e" { exp = parse_seqs((values[i].as_str() ?? "").clone()) }
+                else if k == "c" && values[i] is .List { items } {
+                    for r in 0..items.len() {
+                        if items[r] is .List { items: q } && q.len() >= 2 {
+                            contr.push(ContrEntry { seq: (q[0].as_str() ?? "").clone(), p: (q[1].as_i64() ?? 0).to_u32() })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Tailoring { key: key.clone(), back, has_reorder, ranks, primary, exp, contr }
+}
+
+priv fn load_pinyin(mut tables: Tables, mut c: Collate) {
+    let text = json_str(tables.find("=collate", "zh-pinyin"))
+    let ranks: Vec<u16> = Vec.filled((HAN_END - HAN_START + 1).to_u64(), 0)
+    let at: u64 = 0; let rank: u16 = 1
+    while at < text.len {
+        let dec = std.text.decode_char_bounded(text, at, text.len)
+        let cp: u32 = dec.c
+        if cp >= HAN_START && cp <= HAN_END { ranks[(cp - HAN_START).to_u64()] = rank }
+        rank += 1
+        at += if dec.len == 0 { 1 } else { dec.len }
+    }
+    c.pinyin = ranks
+}
+
+priv fn script_rank_of(c: Collate, t: Tailoring, raw_p: u32) -> u8 {
+    if !t.has_reorder || raw_p == 0 { return 0 }
+    if raw_p >= HAN_BASE_P { return t.ranks[SCRIPT_HAN] }
+    for i in 0..c.scripts.len() {
+        let sc = c.scripts[i]
+        if raw_p >= sc.min_p && raw_p <= sc.max_p { return t.ranks[sc.id] }
+    }
+    0
+}
+
+/// Script rank and primary weight for Hangul syllables, Han ideographs (with or without pinyin), and Extension A.
+priv fn computed_cp(c: Collate, t: Tailoring, pinyin: bool, cp: u32) -> Option<(u8, u32)> {
+    if cp >= HANG_START && cp <= HANG_END {
+        return .Some((if t.has_reorder { t.ranks[SCRIPT_HANG] } else { 0 }, HANG_GAP_AT + (cp - HANG_START)))
+    }
+    if cp >= HAN_START && cp <= HAN_END {
+        let rank: u32 = if pinyin && !c.pinyin.is_empty() { c.pinyin[(cp - HAN_START).to_u64()].to_u32() } else { 0 }
+        return .Some((if t.has_reorder { t.ranks[SCRIPT_HAN] } else { 0 },
+            HAN_BASE_P + (if rank > 0 { rank } else { 30_000 + (cp - HAN_START) })))
+    }
+    if cp >= HAN_EXT_START && cp <= HAN_EXT_END {
+        return .Some((if t.has_reorder { t.ranks[SCRIPT_HAN] } else { 0 }, HAN_EXT_BASE_P + (cp - HAN_EXT_START)))
+    }
+    .None
+}
+
+priv fn push_cp(c: Collate, t: Tailoring, spec: Spec, cp: u32, from_upper: bool, sec_boost: u16, mut w: Weights) {
+    if computed_cp(c, t, spec.pinyin, cp) is .Some((r, p)) {
+        w.push(r, p, 1 + sec_boost, 0, 1); return
+    }
+    // Tailored expansions (e.g. German phonebook ä -> ae) and overrides before root expansions (Danish æ after z).
+    if find_seq(t.exp, cp) is .Some(at) {
+        let up = from_upper || is_cased_upper(cp)
+        for i in 0..t.exp[at].seq.len() {
+            push_cp(c, t, spec, t.exp[at].seq[i], up && i == 0, sec_boost + (if i == 0 { 1 } else { 0 }), mut w)
+        }
+        return
+    }
+    if find_p(t.primary, cp) is .Some(p) {
+        let up = from_upper || is_upper(cp)
+        w.push(script_rank_of(c, t, p), p, 1 + sec_boost, if up { 2 } else { 0 }, if up { 2 } else { 1 }); return
+    }
+    if find_seq(c.exp, cp) is .Some(at) {
+        let up = from_upper || is_cased_upper(cp)
+        let e_s = if cp < 65_536 && (c.bmp[cp.to_u64()] & (1 << 29)) != 0 { (c.bmp[cp.to_u64()] >> 18) & 15 } else { 0 }
+        let bonus: u16 = if e_s > 0 { e_s.to_u16() } else { 1 }
+        for i in 0..c.exp[at].seq.len() {
+            push_cp(c, t, spec, c.exp[at].seq[i], up && i == 0, sec_boost + (if i == 0 { bonus } else { 0 }), mut w)
+        }
+        return
+    }
+    if find_seq(c.nfd, cp) is .Some(at) {
+        let up = from_upper || is_upper(cp)
+        for i in 0..c.nfd[at].seq.len() { push_cp(c, t, spec, c.nfd[at].seq[i], up && i == 0, sec_boost, mut w) }
+        return
+    }
+    // Combining marks append their own secondary and tertiary weights without summing onto the preceding element.
+    if find_ign(c.ign, cp) is .Some((ms, mt)) {
+        w.sec.push(2 + ms.to_u16()); w.tert.push(1 + mt.to_u16()); return
+    }
+    if cp < 65_536 {
+        let e = c.bmp[cp.to_u64()]
+        if (e & (1 << 29)) != 0 {
+            let raw_p = e & 0x3FFFF
+            let p = if raw_p >= HANG_GAP_AT { raw_p + HANG_SHIFT } else { raw_p }
+            if spec.ignore_punct && ((e >> 26) & 1) != 0 { w.quat.push(p); return }
+            let u = if from_upper { 2 } else { (e >> 27) & 3 }
+            let et = (e >> 22) & 15
+            let tt = if from_upper && et == 0 { 1 } else { et }
+            w.push(script_rank_of(c, t, raw_p), p, 1 + ((e >> 18) & 15).to_u16() + sec_boost, u.to_u8(), 1 + tt.to_u16())
+            return
+        }
+    }
+    w.push(if t.has_reorder { 200 } else { 0 }, FALLBACK_BASE_P + cp, 1 + sec_boost, 0, 1)
+}
+
+priv fn push_b62(mut out: std.bytes.Bytes, val: u64, width: u64) {
+    if width == 1 { out.push_byte(B62[std.num.min(val, 61)]); return }
+    if width == 2 {
+        let v = std.num.min(val, 3843)
+        out.push_byte(B62[v / 62]); out.push_byte(B62[v % 62]); return
+    }
+    let v = std.num.min(val, 14_776_335)
+    let v1 = v / 62; let v2 = v1 / 62
+    out.push_byte(B62[v2 / 62]); out.push_byte(B62[v2 % 62]); out.push_byte(B62[v1 % 62]); out.push_byte(B62[v % 62])
+}
+
+priv fn push_number(c: Collate, t: Tailoring, bytes: [u8], at: u64, mut w: Weights) -> u64 {
+    let j = at
+    while j < bytes.len && bytes[j] >= '0' && bytes[j] <= '9' { j += 1 }
+    let nz = at
+    while nz < j && bytes[nz] == '0' { nz += 1 }
+    let dstart = if nz == j { j - 1 } else { nz }
+    let num_rank = script_rank_of(c, t, c.p_zero)
+    w.prim_r.push(num_rank); w.prim_p.push(c.p_zero)
+    let rem = j - dstart
+    while rem >= 60 { w.prim_r.push(num_rank); w.prim_p.push(c.p_zero + 61); rem -= 60 }
+    w.prim_r.push(num_rank); w.prim_p.push(c.p_zero + rem.to_u32())
+    for k in dstart..j { w.prim_r.push(num_rank); w.prim_p.push(c.p_zero + (bytes[k] - '0').to_u32()) }
+    w.sec.push(1); w.cases.push(0); w.tert.push(1 + std.num.min(nz - at, 3800).to_u16())
+    j
+}
+
+priv fn parse_spec(spec: str) -> (str, Spec) {
+    let sbytes: [u8] = spec
+    let bar = scan_to(sbytes, 0, sbytes.len, '|')
+    (std.text.from_utf8_lossy(sbytes[0..bar]), Spec {
+        sens: if bar + 1 < sbytes.len { sbytes[bar + 1] } else { 'v' },
+        cf: if bar + 3 < sbytes.len { sbytes[bar + 3] } else { 'f' },
+        ignore_punct: bar + 5 < sbytes.len && sbytes[bar + 5] == '1',
+        numeric: bar + 7 < sbytes.len && sbytes[bar + 7] == '1',
+        pinyin: bar + 9 < sbytes.len && sbytes[bar + 9] == '1',
+    })
+}
+
+priv fn collect_weights(c: Collate, t: Tailoring, spec: Spec, text: str) -> Weights {
+    let w = Weights { prim_r: [], prim_p: [], sec: [], cases: [], tert: [], quat: [] }
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < text.len {
+        if spec.numeric && bytes[at] >= '0' && bytes[at] <= '9' { at = push_number(c, t, bytes, at, mut w); continue }
+        let matched = for i in 0..t.contr.len() {
+            let slen = t.contr[i].seq.len
+            if at + slen <= text.len && text.is_char_boundary(at + slen) && lower_str(text[at..at + slen]) == t.contr[i].seq {
+                let p = t.contr[i].p
+                let is_up = is_cased_upper(std.text.decode_char_bounded(text, at, text.len).c)
+                w.push(script_rank_of(c, t, p), p, 1, if is_up { 2 } else { 0 }, if is_up { 2 } else { 1 })
+                at += slen
+                break true
+            }
+        } else { false }
+        if matched { continue }
+        let dec = std.text.decode_char_bounded(text, at, text.len)
+        push_cp(c, t, spec, dec.c, false, 0, mut w)
+        at += if dec.len == 0 { 1 } else { dec.len }
+    }
+    w
+}
+
+priv fn write_key(w: Weights, spec: Spec, has_reorder: bool, is_back: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..w.prim_p.len() {
+        if has_reorder { push_b62(mut out, w.prim_r[i].to_u64(), 1) }
+        push_b62(mut out, w.prim_p[i].to_u64(), 4)
+    }
+    if spec.sens == 'a' || spec.sens == 'v' {
+        out.push_byte('!')
+        if is_back {
+            let i = w.sec.len()
+            while i > 0 { i -= 1; push_b62(mut out, w.sec[i].to_u64(), 2) }
+        } else {
+            for i in 0..w.sec.len() { push_b62(mut out, w.sec[i].to_u64(), 2) }
+        }
+    }
+    if spec.sens == 'c' || spec.sens == 'v' {
+        out.push_byte('!')
+        for i in 0..w.cases.len() {
+            let raw_u = w.cases[i]
+            let mapped = if spec.cf == 'u' { if raw_u == 2 { 0 } else if raw_u == 0 { 2 } else { 1 } } else { raw_u.to_u64() }
+            push_b62(mut out, mapped, 1)
+        }
+    }
+    if spec.sens == 'v' {
+        out.push_byte('!')
+        for i in 0..w.tert.len() { push_b62(mut out, w.tert[i].to_u64(), 2) }
+        if spec.ignore_punct && !w.quat.is_empty() {
+            out.push_byte('!')
+            for i in 0..w.quat.len() { push_b62(mut out, w.quat[i].to_u64(), 4) }
+        }
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out)
+}
+
+/// Computes the UCA-style ASCII sort key for `text` under `"<tailor>|<sens>|<caseFirst>|<ignorePunct>|<numeric>|<pinyin>"`.
+/// Returns a JSON string, or `{"e":"..."}` when `text` exceeds `MAX_COLLATE_BYTES`.
+pub fn Tables.sort_key(mut t: Tables, spec_text: str, text: str) -> str {
+    if text.len > MAX_COLLATE_BYTES { return "{\"e\":\"Input text too long for Intl.Collator\"}" }
+    let (tkey, spec) = parse_spec(spec_text)
+    let col = if std.mem.replace(mut t.collate, .None) is .Some(c) { move c } else { Collate.load(mut t) }
+    if spec.pinyin && col.pinyin.is_empty() { load_pinyin(mut t, mut col) }
+    let ti = col.tailors.len()
+    for i in 0..col.tailors.len() { if col.tailors[i].key == tkey { ti = i; break } }
+    if ti == col.tailors.len() {
+        let made = parse_tailoring(tkey, if tkey.is_empty() { .None } else { t.find("=collate", "t/${tkey}") })
+        if col.tailors.len() >= MAX_TAILORS { let _ = (try col.tailors.remove(0)).ok() }
+        col.tailors.push(made)
+        ti = col.tailors.len() - 1
+    }
+    let w = collect_weights(col, col.tailors[ti], spec, text)
+    let has_reorder = col.tailors[ti].has_reorder
+    let is_back = col.tailors[ti].back
+    t.collate = .Some(move col)
+    write_key(w, spec, has_reorder, is_back)
+}

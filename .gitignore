@@ -3,6 +3,7 @@ bin/
 .blood/
 .blade/
 pkg/cell/js.blood
+pkg/intl/data.blood
 __pycache__/
 dist/
 node_modules/

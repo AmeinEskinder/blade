@@ -149,6 +149,10 @@ declare function __blade_compress(
   b?: string,
 ): number | string | boolean | { e: string; m: string } | null;
 
+/// A line of the tables of `Intl`, js/intl/data.txt; whether there is such a table if `key` is empty.
+/// With the table `=sort` the sort key of `text` for a collator, and with `=cut` where its characters, words or sentences end.
+declare function __blade_intl(table: string, key: string, text?: string): unknown;
+
 /// Ambient type declarations for `cloudflare:sockets`, implemented in `js/sockets.ts`.
 declare module "cloudflare:sockets" {
   export interface SocketAddress {

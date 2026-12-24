@@ -343,6 +343,7 @@ flowchart TD
   cell --> storage
   storage --> ltx
   cell --> crypto
+  cell --> intl
 ```
 
 | Path | |
@@ -363,6 +364,7 @@ flowchart TD
 | `pkg/crypto` | The arithmetic of `crypto.subtle` |
 | `pkg/egress` | `egress.blood` the link and the threads, `fetch.blood` one request, `tcp.blood` the sockets, `hosts.blood` which hosts and addresses are allowed |
 | `pkg/wasm` | WebAssembly: reads, checks and runs modules. Needs nothing from outside |
-| `js/` | The runtime every VM starts with, in `js/node/` the `node:` modules, and in `js/system/` the built-in objects. `scripts/js.sh` embeds them in `pkg/cell` |
+| `pkg/intl` | What `Intl` knows: `intl.blood` finds single lines in the packed tables of `js/intl/data.txt`, `collate.blood` makes sort keys, `segment.blood` cuts text into characters, words and sentences. A cell has the tables, a VM never holds one |
+| `js/` | The runtime every VM starts with, in `js/node/` the `node:` modules, in `js/intl/` the classes of `Intl`, each loaded at its first use, with their data, which `scripts/intl/build.mjs` reads out of workerd, and in `js/system/` the built-in objects. `scripts/js.sh` embeds them in `pkg/cell` |
 | `vendor/` | PsychoScript with what it needs, and `bsqlite`. Not in the repository: `scripts/deps.sh` fetches the pinned sources and applies `patches/`, where each patch says why it is needed |
-| `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves, `fleet.py` runs several nodes on `fleet/s3.py`, an S3 server in memory, `escape.py` tries to leave the jails, `npm/` uses packages from npm, `workerd/` runs the same programs on workerd and compares the answers, `node/` does so for the `node:` modules, on Node too, and `sql/` compares random queries with SQLite |
+| `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves, `fleet.py` runs several nodes on `fleet/s3.py`, an S3 server in memory, `escape.py` tries to leave the jails, `npm/` uses packages from npm, `workerd/` runs the same programs on workerd and compares the answers, `node/` does so for the `node:` modules, on Node too, `intl/` asks workerd and BLADE random questions about `Intl`, and `sql/` compares random queries with SQLite |

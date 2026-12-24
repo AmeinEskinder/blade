@@ -1,0 +1,6 @@
+/// `intl`: what the languages, regions and time zones of `Intl` look like, line by line.
+Package {
+    name: "intl"
+    deps: []
+    caps: []
+}

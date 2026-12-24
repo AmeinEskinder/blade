@@ -1,0 +1,87 @@
+/// The tables of js/intl/data.txt, which scripts/intl/build.mjs describes. A program asks for single
+/// lines, so no VM holds a table, and a cell unpacks one when a program first asks for it.
+namespace intl
+
+/// How many unpacked tables a cell keeps: some 100 KiB each for a language, a few for a region.
+priv const MAX_OPEN: u64 = 12
+priv const MAX_TABLE_BYTES: u64 = 4_194_304
+/// More tables than any region builds on.
+priv const MAX_DEPTH: u64 = 32
+
+priv struct Table { name: str, text: Vec<u8> }
+
+pub struct Tables { open: Vec<Table>, collate: Option<Collate> }
+
+pub fn Tables.new() -> Tables { Tables { open: [], collate: .None } }
+
+/// What the runtime asks for, as JSON: a line of a table, or one of the two answers about a text that are worked out
+/// here, its sort key and where to cut it.
+pub fn Tables.answer(mut t: Tables, name: str, key: str, text: str) -> str {
+    if name == "=sort" { return t.sort_key(key, text) }
+    if name == "=cut" { return segment(key, text) }
+    t.find(name, key) ?? "null"
+}
+
+/// The JSON at `key` of the table `name`, or of those it builds on; `true` for no key if there is such a table.
+pub fn Tables.find(mut t: Tables, name: str, key: str) -> Option<str> {
+    if key.is_empty() { return if value_in(DATA, 0, name) is .Some(_) { .Some("true") } else { .None } }
+    let at_table = name.clone()
+    for _ in 0..MAX_DEPTH {
+        let at = t.unpack(at_table)?
+        let text: [u8] = t.open[at].text
+        let first = line_end(text, 0)
+        if value_in(text, first + 1, key) is .Some((from, to)) {
+            return if from == to { .None } else { .Some(std.text.from_utf8_lossy(text[from..to])) }
+        }
+        if first == 0 { return .None }
+        at_table = std.text.from_utf8_lossy(text[0..first])
+    }
+    .None
+}
+
+/// Where the table `name` is in `open`.
+priv fn Tables.unpack(mut t: Tables, name: str) -> Option<u64> {
+    for i in 0..t.open.len() { if t.open[i].name == name { return .Some(i) } }
+    let all: [u8] = DATA
+    let (from, to) = value_in(all, 0, name)?
+    let packed: Vec<u8> = Vec.filled((to - from) / 4 * 3 + 3, 0u8)
+    let size = (try std.enc.base64_decode_into(all[from..to], .Standard, mut packed)).ok()?
+    let text = (try std.compress.deflate.inflate_raw(packed[0..size], MAX_TABLE_BYTES)).ok()?
+    if t.open.len() >= MAX_OPEN { let _ = try t.open.remove(0) }
+    t.open.push(Table { name: name.clone(), text })
+    .Some(t.open.len() - 1)
+}
+
+priv fn line_end(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && text[at] != '\n' { at += 1 }
+    at
+}
+
+/// The bounds of what follows `key` and a tab in the sorted lines from `start` on.
+priv fn value_in(text: [u8], start: u64, key: str) -> Option<(u64, u64)> {
+    let low = start
+    let high = text.len()
+    while low < high {
+        let line = (low + high) / 2
+        while line > low && text[line - 1] != '\n' { line -= 1 }
+        let order = compare_key(text[line..text.len()], key)
+        if order == 0 {
+            let from = line + key.len() + 1
+            return .Some((from, line_end(text, from)))
+        }
+        if order > 0 { high = line } else { low = line_end(text, line) + 1 }
+    }
+    .None
+}
+
+/// Whether the key of the line comes before (-1) or after `key`, or is it.
+priv fn compare_key(line: [u8], key: str) -> i64 {
+    for i in 0..line.len() {
+        let mine = line[i]
+        let other = if i < key.len() { key.byte(i) } else { '\t' }
+        if mine != other { return if mine < other { -1 } else { 1 } }
+        if i == key.len() { return 0 }
+    }
+    -1
+}

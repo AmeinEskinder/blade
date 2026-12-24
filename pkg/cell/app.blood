@@ -3,8 +3,8 @@
 namespace cell
 
 /// Changes when the host functions do, which a snapshot names by number. One of another build is not read. The engine
-/// is in `ENGINE_PIN`, and the runtime in js/ is part of the program itself.
-priv const HOST_BUILD: str = "blade 0.6.0"
+/// is in `ENGINE_PIN`, the data of `Intl` in `intl.DATA_PIN`, and the runtime in js/ is part of the program itself.
+priv const HOST_BUILD: str = "blade 0.7.0"
 
 /// The largest program, runtime included.
 priv const MAX_SOURCE_BYTES: u64 = 10_485_760
@@ -130,7 +130,7 @@ priv fn load_app(dir: str, service_dirs: [str]) -> App needs { std.sys.Fs } fail
     }
     for i in 0..programs.len() {
         let h = std.crypto.Sha256.new()
-        h.update("${HOST_BUILD}\n${ENGINE_PIN}\n${programs[i].source}${system}")
+        h.update("${HOST_BUILD}\n${ENGINE_PIN}\n${intl.DATA_PIN}\n${programs[i].source}${system}")
         for wi in 0..programs[i].wasms.len() {
             h.update(b"\0WASM\0")
             h.update(programs[i].wasms[wi].name)
@@ -139,6 +139,6 @@ priv fn load_app(dir: str, service_dirs: [str]) -> App needs { std.sys.Fs } fail
         }
         programs[i].build = std.enc.hex_32(h.finish())
     }
-    let system_build = std.enc.hex_32(std.crypto.sha256("${HOST_BUILD}\n${ENGINE_PIN}\n${system}"))
+    let system_build = std.enc.hex_32(std.crypto.sha256("${HOST_BUILD}\n${ENGINE_PIN}\n${intl.DATA_PIN}\n${system}"))
     App { programs, system, classes, system_build }
 }
