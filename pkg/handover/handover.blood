@@ -1,0 +1,40 @@
+/// Open descriptors for other processes: to one that is about to start, and to one that runs.
+namespace handover
+
+/// What `front` is given: these, and by its port in the switch the link to each other process.
+pub const CLIENTS: u8 = 255
+pub const NODES: u8 = 254
+
+/// What `front` says in return: this once it serves, and the port of a process that has to be replaced.
+pub const SERVING: u8 = 255
+
+/// Implemented in handover.c.
+pub extern service Descriptors {
+    fn blade_inherit(fd: i32) -> i32 fails { std.os.Errno } = "blade_inherit";
+    fn blade_give(link: i32, what: u8, fd: i32) -> i32 fails { std.os.Errno } = "blade_give";
+    fn blade_take(link: i32) -> i64 fails { std.os.Errno } = "blade_take";
+    fn blade_unread_terminal() -> i32 fails { std.os.Errno } = "blade_unread_terminal";
+}
+
+/// Lets processes that start from now on have `fd`, under the number that it answers.
+pub fn inherit(fd: std.os.Fd) -> i32 needs { Descriptors } fails { std.os.Errno } {
+    let raw = fd.borrow().raw_fd()
+    let _ = Descriptors.blade_inherit(raw)?
+    raw
+}
+
+/// Gives a copy of `fd` to the process at the other end of the Unix socket `link`.
+pub fn give(link: std.os.Fd, what: u8, fd: std.os.Fd) needs { Descriptors } fails { std.os.Errno } {
+    let _ = Descriptors.blade_give(link.borrow().raw_fd(), what, fd.borrow().raw_fd())?
+}
+
+/// What was given over `link`, after the byte that says what it is. Fails with `EAGAIN` if there is
+/// nothing yet, and with `EPIPE` once there never will be.
+pub fn take(link: std.os.Fd) -> (u8, std.os.Fd) needs { Descriptors } fails { std.os.Errno } {
+    let got = Descriptors.blade_take(link.borrow().raw_fd())?
+    ((got & 255).to_u8(), std.os.from_raw((got >> 8).to_i32()))
+}
+
+/// What is typed into the terminal of this process is no business of those that write their errors to it.
+/// Fails if the terminal belongs to another user, as after `su`.
+pub fn unread_terminal() needs { Descriptors } fails { std.os.Errno } { let _ = Descriptors.blade_unread_terminal()? }

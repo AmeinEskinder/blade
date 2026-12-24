@@ -94,35 +94,22 @@ priv fn Fleet.stop(f: Fleet) needs { FleetServices } {
     std.sys.Process.exit(0)
 }
 
-/// Reads the first frame that has something to say.
-priv fn first_frame(link: std.os.Fd, mut input: std.bytes.Bytes) -> Option<wire.Frame> needs { std.sys.Net } {
-    loop {
-        if (try { wire.next(mut input)? } catch { wire.BadFrame { .. } => return .None }) is .Some(f) { return .Some(f) }
-        if (std.sys.Net.recv_upto(link, mut input, LINK_READ_BYTES) ?? 0) == 0 { return .None }
-    }
-}
-
-priv fn Fleet.run_thread(f: Fleet, me: u64, read_already: std.bytes.Bytes) needs { FleetServices } {
+priv fn Fleet.run_thread(f: Fleet, me: u64) needs { FleetServices } {
     if me == 0 {
-        let input = read_already.clone()
+        let input = std.bytes.Bytes.new()
         f.read_link(mut input)
     } else if me == 1 { f.keep_lease() } else if me == 2 { f.watch_alarms() } else if me < 3 + SWEEPERS { f.sweep() } else { f.work() }
 }
 
-/// Runs the process, over the socket `front` made for it. The local copies of objects go to `data`,
-/// which holds nothing that the bucket does not have.
-pub fn run(link_path: str, data: str, cells: u64) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } fails { std.sys.IoError } {
-    provide { http.DnsLookup, http.HostLookup.Cached(ADDRESS_NS), http.Client.Reactor(bucket.client_config()) } { serve(link_path, data, cells)? }
+/// Runs the process, over its link to `front`. The local copies of objects go to `data`, which holds
+/// nothing that the bucket does not have.
+pub fn run(link_fd: i32, data: str, cells: u64, settings: Settings) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { http.DnsLookup, http.HostLookup.Cached(ADDRESS_NS), http.Client.Reactor(bucket.client_config()) } { serve(link_fd, data, cells, settings)? }
 }
 
-priv fn serve(link_path: str, data: str, cells: u64) -> u8 needs { FleetServices, std.sys.Unix } fails { std.sys.IoError } {
-    let link = std.sys.Unix.connect(link_path)?
-    send_frame(link, "{\"t\":\"hello\",\"role\":\"fleet\"}")
-    let input = std.bytes.Bytes.new()
-    let joined = try {
-        let start = first_frame(link, mut input) ?? fail CannotJoin { why: "the front process is gone" }
-        join(start, data)?
-    }
+priv fn serve(link_fd: i32, data: str, cells: u64, settings: Settings) -> u8 needs { FleetServices } fails { std.sys.IoError } {
+    let link = std.os.from_raw(link_fd)
+    let joined = try join(settings, data)
     let member = match move joined {
         .Ok(m) => m,
         .Err(CannotJoin { why }) => {
@@ -138,7 +125,7 @@ priv fn serve(link_path: str, data: str, cells: u64) -> u8 needs { FleetServices
         lease: std.sync.Mutex.new<Held>(lease), gone: std.sync.Mutex.new<Set<str>>(Set.new<str>()), objects: std.sync.Mutex.new<Map<str, Jobs>>(Map.new<str, Jobs>()),
         errands: std.sync.Channel.unbounded<Errand>(), litter: std.sync.Channel.unbounded<Litter>(), asked: std.sync.Mutex.new<Map<u64, Asked>>(Map.new<u64, Asked>()),
     }
-    let _ = std.tasks.run_workers<()>(3 + SWEEPERS + WORKERS, |me: u64| { f.run_thread(me, input) })
+    let _ = std.tasks.run_workers<()>(3 + SWEEPERS + WORKERS, |me: u64| { f.run_thread(me) })
     // Only for the compiler: `stop` has ended the process.
     let Fleet { link, sending, lease, gone, objects, errands, litter, asked, .. } = move f
     std.sys.Net.close_quiet(move link)

@@ -1,4 +1,4 @@
-namespace front
+namespace keeper
 
 /// What `filter` says to a call: an interpreter of the instructions it uses. 0 is no answer.
 priv fn verdict(filter: std.bytes.Bytes, machine: u32, number: u32, arguments: [u32]) -> u32 {
@@ -21,10 +21,30 @@ priv fn verdict(filter: std.bytes.Bytes, machine: u32, number: u32, arguments: [
 
 priv fn on_x86(role: Role, number: u32, arguments: [u32]) -> u32 { verdict(seccomp_filter(role, .X86, false), X86_64, number, arguments) }
 
+test "front has the sockets it was given, and opens some only to reach other nodes" {
+    let alone = Role.Front { nodes: false }
+    let one_of_many = Role.Front { nodes: true }
+    for role in [alone, one_of_many] {
+        // accept4, recvmsg, and no names of files to change, no listener, no threads.
+        assert on_x86(role, 44, [3, 0, 1, 0x4000]) == ALLOW
+        assert on_x86(role, 44, [3, 0, 1, 0x4000 | MSG_FASTOPEN]) == KILL
+        for allowed in [0u32, 45, 47, 288] { assert on_x86(role, allowed, []) == ALLOW }
+        for other in [49u32, 50, 87, 82, 83, 73, 435] { assert on_x86(role, other, []) == KILL }
+        assert on_x86(role, 56, [CLONE_THREAD]) == KILL
+        for family in [1u32, 16, 17, 38] { assert on_x86(role, 41, [family]) == KILL }
+    }
+    for family in [2u32, 10] {
+        assert on_x86(alone, 41, [family]) == KILL
+        assert on_x86(one_of_many, 41, [family]) == ALLOW
+    }
+    assert on_x86(alone, 42, []) == KILL
+    assert on_x86(one_of_many, 42, []) == ALLOW
+}
+
 test "a cell has its link and its files, and nothing else" {
     let cell = Role.Cell
-    assert on_x86(cell, 41, [1]) == ALLOW
-    for family in [2u32, 10, 16, 17, 38] { assert on_x86(cell, 41, [family]) == KILL }
+    for family in [1u32, 2, 10, 16, 17, 38] { assert on_x86(cell, 41, [family]) == KILL }
+    assert on_x86(cell, 42, []) == KILL
     for allowed in [0u32, 1, 87, 231] { assert on_x86(cell, allowed, []) == ALLOW }
     // bind, clone as a thread, clone3, kill, ptrace, mount, bpf, io_uring_setup, memfd_create.
     for other in [49u32, 435, 62, 101, 165, 321, 425, 319] { assert on_x86(cell, other, []) == KILL }
@@ -39,7 +59,10 @@ test "threads but no processes for those with a network" {
         assert on_x86(role, 56, [17]) == KILL
         assert on_x86(role, 435, []) == FAIL_WITH | 38
         assert on_x86(role, 41, [10]) == ALLOW
-        assert on_x86(role, 41, [17]) == KILL
+        for protocol in [0u32, TCP, UDP] { assert on_x86(role, 41, [2, 1, protocol]) == ALLOW }
+        // SCTP and MPTCP.
+        for protocol in [132u32, 262] { assert on_x86(role, 41, [2, 1, protocol]) == KILL }
+        for family in [1u32, 17] { assert on_x86(role, 41, [family]) == KILL }
         assert on_x86(role, 54, [3, 6, 1]) == ALLOW
         assert on_x86(role, 54, [3, 6, 2]) == KILL
         assert on_x86(role, 54, [3, 1, 1]) == KILL

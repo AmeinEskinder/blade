@@ -119,9 +119,9 @@ priv fn Egress.work(e: Egress, me: u64) needs { http.HostLookup, std.sys.Clock, 
     }
 }
 
-pub fn run(link_path: str, rules: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.TlsRoots, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { std.sys.IoError } {
-    let link = std.sys.Unix.connect(link_path)?
-    send_frame(link, "{\"t\":\"hello\",\"role\":\"egress\"}", [])
+pub fn run(link_fd: i32, rules: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.TlsRoots, std.sys.Random, std.tasks.Tasks } {
+    let link = std.os.from_raw(link_fd)
+    send_frame(link, "{\"t\":\"ready\"}", [])
     let notes: Vec<std.sync.Channel<Note>> = Vec.new_linear<std.sync.Channel<Note>>()
     for _ in 0..WORKERS { notes.push_linear(std.sync.Channel.unbounded<Note>()) }
     let e = Egress {

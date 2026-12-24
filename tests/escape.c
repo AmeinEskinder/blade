@@ -8,6 +8,7 @@
 #include <linux/filter.h>
 #include <linux/io_uring.h>
 #include <linux/perf_event.h>
+#include <netinet/in.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -64,6 +65,10 @@ static int write_elsewhere(void) {
 /* System calls. Whether the kernel would have granted them does not matter: they must not reach it.
  * So these worked if the process is still there afterwards. */
 static int ip_socket(void) { socket(AF_INET, SOCK_STREAM, 0); return 1; }
+static int unix_socket(void) { socket(AF_UNIX, SOCK_STREAM, 0); return 1; }
+static int sctp_socket(void) { socket(AF_INET, SOCK_STREAM, IPPROTO_SCTP); return 1; }
+/* With a socket that listened, this connects it. */
+static int connect_by_sending(void) { sendto(-1, page, 1, MSG_FASTOPEN, NULL, 0); return 1; }
 static int packet_socket(void) { socket(AF_PACKET, SOCK_RAW, 0); return 1; }
 static int crypto_socket(void) { socket(AF_ALG, SOCK_SEQPACKET, 0); return 1; }
 static int make_process(void) {
@@ -99,16 +104,13 @@ static int make_code(void) {
 static int x32_call(void) { syscall(0x40000000 | SYS_getpid); return 1; }
 #endif
 
-/* The filter must also let through what the role needs. */
-static int own_socket(void) { return socket(AF_UNIX, SOCK_STREAM, 0) >= 0; }
-
 static const struct { const char *name; int (*attempt)(void); } attempts[] = {
 #define TRY(name) {#name, name}
     TRY(read_passwd), TRY(run_shell), TRY(see_processes), TRY(see_devices), TRY(write_elsewhere), TRY(read_other_partition), TRY(read_data_in_app),
-    TRY(ip_socket), TRY(packet_socket), TRY(crypto_socket), TRY(make_process), TRY(make_namespace), TRY(enter_namespace),
+    TRY(ip_socket), TRY(sctp_socket), TRY(connect_by_sending), TRY(packet_socket), TRY(crypto_socket), TRY(make_process), TRY(make_namespace), TRY(enter_namespace),
     TRY(mount_something), TRY(trace_process), TRY(read_process), TRY(signal_process), TRY(memory_file), TRY(load_bpf),
     TRY(use_io_uring), TRY(handle_faults), TRY(count_events), TRY(use_keys), TRY(change_personality), TRY(load_module),
-    TRY(writable_code), TRY(make_code), TRY(own_socket),
+    TRY(writable_code), TRY(make_code), TRY(unix_socket),
 #ifdef __x86_64__
     TRY(x32_call),
 #endif

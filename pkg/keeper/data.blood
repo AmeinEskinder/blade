@@ -1,7 +1,7 @@
 /// The data directory before any process starts: one directory per partition, and moving
 /// what 0.1.0-beta.1 wrote (`CLASS/ID...` and `alarms-N.sqlite`, each with their `-wal` and
 /// `-shm` files) into it.
-namespace front
+namespace keeper
 
 /// Makes all 16 partition directories, and without a bucket moves the files of 0.1.0-beta.1 into
 /// them by renaming. With a bucket the files are copies that the fleet process deletes at start,
@@ -9,12 +9,20 @@ namespace front
 /// after a crash in the middle: a file that is already gone was moved by the run that did not
 /// finish. A file that would be overwritten fails instead, so nothing is ever lost quietly.
 pub fn prepare_data(data: str, replicated: bool) needs { std.sys.Fs } fails { StartError } {
-    for partition in 0..wire.PARTITIONS {
-        try { std.sys.Fs.make_dir_all(wire.part_dir(data, partition))? } catch { _ => fail StartError { message: "Cannot make the data directory ${data}" } }
-    }
+    for partition in 0..wire.PARTITIONS { own_dir(wire.part_dir(data, partition))? }
     if replicated { return }
     move_alarms(data)?
     move_classes(data)?
+}
+
+/// Makes `path` a directory. A link there may have come with the app, which could have what follows
+/// written or deleted anywhere that the user can: it is refused.
+pub fn own_dir(path: str) needs { std.sys.Fs } fails { StartError } {
+    if std.sys.Fs.exists(path) ?? true {
+        if !is_dir(path) { fail StartError { message: "${path} is a link or a file. blade needs a directory of its own there" } }
+        return
+    }
+    try { std.sys.Fs.make_dir_all(path)? } catch { _ => fail StartError { message: "Cannot make the directory ${path}" } }
 }
 
 /// The path of `inner` in the directory `outer`, which is empty if they are the same. Both have no
@@ -87,6 +95,7 @@ priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { StartError }
     [entry.name.clone() for entry in entries]
 }
 
+/// A link to one is not one.
 priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     match (try std.sys.Fs.stat(path)) { .Ok(found) => found.kind == std.sys.FileKind.Dir, .Err(_) => false }
 }

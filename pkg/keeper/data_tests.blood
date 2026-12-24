@@ -1,4 +1,4 @@
-namespace front
+namespace keeper
 
 test "where the data is, seen from the app" {
     assert path_in("/a/app", "/a/app/.blade") == .Some(".blade")

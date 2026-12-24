@@ -893,11 +893,10 @@ priv fn open_alarms(data: str, partition: u64, mut alarms: Map<str, i64>) -> bsq
     db
 }
 
-/// The `blade cell` process: shard `shard` of `cells`, over the socket `front` made for it.
+/// The `blade cell` process: shard `shard` of `cells`, over its link to `front`.
 /// `replicated` ones own only the objects that `front` gives them.
-pub fn run(link_path: str, dir: str, data: str, shard: u64, cells: u64, replicated: bool, service_dirs: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix } fails { std.sys.IoError } {
-    let link = std.sys.Unix.connect(link_path)?
-    send_frame(link, "{\"t\":\"hello\",\"role\":\"cell\",\"shard\":${shard}}", [])
+pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated: bool, service_dirs: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+    let link = std.os.from_raw(link_fd)
     let done = try run_shard(link, dir, data, shard, cells, replicated, service_dirs)
     if done is .Err(config.AppError { message }) { send_frame(link, "{\"t\":\"failed\",\"message\":${std.json.encode<str>(message)}}", []) }
     std.sys.Net.close_quiet(move link)

@@ -1,17 +1,11 @@
-/// Starts and stops the processes that `front` serves the app with, each in a jail of its own and
-/// at the other end of a socket.
-namespace front
+/// The jail that each process gets, and how one starts in it.
+namespace keeper
 
 /// Address space of a cell: twice what as many quiet objects as it may hold take.
 priv const CELL_MEMORY_BYTES: u64 = 2_147_483_648
 /// For a process with a network. Mostly addresses that its threads reserve and never use. What bounds
 /// its memory is the number of requests it takes on.
 priv const NETWORK_MEMORY_BYTES: u64 = 8_589_934_592
-/// Silence after which a process is stuck: longer than one turn and what it may overrun.
-priv const MAX_SILENCE_MS: u64 = 3000
-/// Loading and compiling the app, or making sure of the bucket.
-priv const MAX_START_MS: u64 = 30_000
-
 /// An additional Worker directory mounted read-only into every cell for service bindings.
 pub struct ServiceApp {
     pub dir: str
@@ -47,22 +41,6 @@ pub struct BucketOptions {
     advertise: std.sys.SocketAddr
 }
 
-/// One child process and the socket to it.
-pub linear struct Process {
-    /// Its port in the switch.
-    port: u64
-    child: std.sys.IoChild
-    /// The listener it will connect to; from then on the connection.
-    socket: Socket
-    connected: bool
-    ready: bool
-    /// Where the listener's socket file is, until it has served.
-    socket_dir: str
-    started_ms: u64
-    /// When it last showed that it is alive.
-    heard_ms: u64
-}
-
 /// The binary that runs in every jail, and what it needs there.
 priv struct Binary {
     path: str
@@ -71,7 +49,7 @@ priv struct Binary {
     libraries: Vec<str>
 }
 
-priv fn Binary.find() -> Binary needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { StartError } {
+pub fn Binary.find() -> Binary needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { StartError } {
     let path = try { std.sys.Process.self_path()? } catch { _ => fail StartError { message: "Cannot find the blade binary" } }
     let machine = match std.os.host_arch() { .Some(.X86_64) => Machine.X86, .Some(.Aarch64) => Machine.Arm, _ => fail StartError { message: "blade runs on x86-64 and arm64" } }
     let maps = try { std.sys.Fs.read_text("/proc/self/maps")? } catch { _ => fail StartError { message: "Cannot read /proc/self/maps" } }
@@ -100,16 +78,37 @@ priv fn Binary.binds(b: Binary) -> Vec<str> {
 /// A process in its jail: no files but the binary and `binds`, no other processes in sight, no
 /// capabilities, and only the system calls of its role. PsychoScript already denies programs all of
 /// it; this is what remains if PsychoScript or Blood has a hole.
-priv struct Jailed { role: Role, memory: u64, binds: Vec<str>, args: Vec<str> }
+priv struct Jailed {
+    role: Role
+    memory: u64
+    binds: Vec<str>
+    /// What it gets on its command line, after the number of the descriptor of its link.
+    args: Vec<str>
+    /// All of its environment. Others can read a command line, but not this.
+    env: Vec<str>
+}
 
-priv fn Jailed.command(j: Jailed, binary: Binary, socket: str) -> std.sys.Command {
+/// `inherited` is the number of the descriptor that it keeps.
+priv fn Jailed.command(j: Jailed, binary: Binary, inherited: i32) -> std.sys.Command {
     let argv: Vec<str> = ["/usr/bin/prlimit", "--as=${j.memory}", "--core=0", "--nofile=4096", "--",
-        "/usr/bin/bwrap", "--unshare-all", "--as-pid-1", "--clearenv", "--cap-drop", "ALL", "--seccomp", "0", "--ro-bind", socket.clone(), "/link"]
+        "/usr/bin/bwrap", "--unshare-all", "--as-pid-1", "--cap-drop", "ALL", "--seccomp", "0"]
     argv.append_move(binary.binds())
     argv.append_move(j.binds.clone())
-    argv.append_move(["--remount-ro", "/", "--", "/blade"])
+    argv.append_move(["--remount-ro", "/", "--", "/blade", j.role.name(), "${inherited}"])
     argv.append_move(j.args.clone())
-    std.sys.argv_command(argv)
+    let command = std.sys.argv_command(argv)
+    command.env = .Some(j.env.clone())
+    command
+}
+
+/// The process that reads what comes from clients. It gets its sockets over its link and can open none,
+/// but in a fleet, where it connects to the other nodes. It ends with this process, whatever it is doing.
+priv fn front_jail(o: Options) -> Jailed {
+    let nodes = o.bucket is .Some(_)
+    let binds: Vec<str> = ["--die-with-parent"]
+    if nodes { binds.push("--share-net") }
+    let args: Vec<str> = ["${o.cells}", if o.allowed.is_empty() { "no-fetch" } else { "fetch" }, if nodes { "replicated" } else { "local" }]
+    Jailed { role: .Front { nodes }, memory: NETWORK_MEMORY_BYTES, binds, args, env: [] }
 }
 
 /// A cell sees only the partitions it owns: one bind per partition, and nothing else of the data
@@ -117,7 +116,7 @@ priv fn Jailed.command(j: Jailed, binary: Binary, socket: str) -> std.sys.Comman
 priv fn cell_jail(o: Options, shard: u64) -> Jailed {
     let binds: Vec<str> = ["--ro-bind", o.app.clone(), "/app"]
     for dir in o.hidden { binds.append_move(["--tmpfs", "/app/${dir}", "--remount-ro", "/app/${dir}"]) }
-    let args: Vec<str> = ["cell", "/link", "/app", "/data", "${shard}", "${o.cells}", if o.bucket is .Some(_) { "replicated" } else { "local" }]
+    let args: Vec<str> = ["/app", "/data", "${shard}", "${o.cells}", if o.bucket is .Some(_) { "replicated" } else { "local" }]
     for i in 0..o.services.len() {
         binds.append_move(["--ro-bind", o.services[i].dir.clone(), "/services/${i}"])
         for dir in o.services[i].hidden { binds.append_move(["--tmpfs", "/services/${i}/${dir}", "--remount-ro", "/services/${i}/${dir}"]) }
@@ -127,13 +126,15 @@ priv fn cell_jail(o: Options, shard: u64) -> Jailed {
         if partition % o.cells != shard { continue }
         binds.append_move(["--bind", wire.part_dir(o.data, partition), wire.part_dir("/data", partition)])
     }
-    Jailed { role: .Cell, memory: CELL_MEMORY_BYTES, binds, args }
+    Jailed { role: .Cell, memory: CELL_MEMORY_BYTES, binds, args, env: [] }
 }
 
 /// The network, with what name resolution and certificates need.
 priv fn network() -> Vec<str> {
     let binds: Vec<str> = ["--share-net"]
-    for path in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/ssl", "/etc/ca-certificates", "/etc/pki"] {
+    // Beside the certificates, distributions keep private keys.
+    for path in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/ssl/certs", "/etc/ssl/cert.pem", "/etc/ssl/ca-bundle.pem",
+        "/etc/ca-certificates", "/etc/pki/tls/certs", "/etc/pki/tls/cacert.pem", "/etc/pki/ca-trust"] {
         binds.append_move(["--ro-bind-try", path.clone(), path.clone()])
     }
     binds
@@ -141,16 +142,23 @@ priv fn network() -> Vec<str> {
 
 /// The only process with both a network and something a program chose. It gets no data.
 priv fn egress_jail(o: Options) -> Jailed {
-    let args: Vec<str> = ["egress", "/link"]
-    args.append_move(o.allowed.clone())
-    Jailed { role: .Egress, memory: NETWORK_MEMORY_BYTES, binds: network(), args }
+    Jailed { role: .Egress, memory: NETWORK_MEMORY_BYTES, binds: network(), args: o.allowed.clone(), env: [] }
 }
 
-/// Has the data and the network, but no program and nothing of the app.
-priv fn fleet_jail(o: Options) -> Jailed {
+/// Has the data, the network and the bucket's credentials, but no program and nothing of the app.
+priv fn fleet_jail(o: Options, b: BucketOptions) -> Jailed {
     let binds = network()
     binds.append_move(["--bind", o.data.clone(), "/data"])
-    Jailed { role: .Fleet, memory: NETWORK_MEMORY_BYTES, binds, args: ["fleet", "/link", "/data", "${o.cells}"] }
+    let args: Vec<str> = ["/data", "${o.cells}", b.url.clone(), b.endpoint.clone(), b.zone.clone(), b.advertise.text()]
+    let env: Vec<str> = ["AWS_ACCESS_KEY_ID=${b.access_key}", "AWS_SECRET_ACCESS_KEY=${b.secret}"]
+    if b.token is .Some(token) { env.push("AWS_SESSION_TOKEN=${token}") }
+    Jailed { role: .Fleet, memory: NETWORK_MEMORY_BYTES, binds, args, env }
+}
+
+/// The jail of the process at `port` of the switch.
+priv fn jail_of(o: Options, port: u64) -> Jailed {
+    if port < o.cells { return cell_jail(o, port) }
+    match o.bucket { .Some(b) => if port == wire.fleet_port(o.cells) { fleet_jail(o, b) } else { egress_jail(o) }, .None => egress_jail(o) }
 }
 
 /// Fails with what is missing on this machine.
@@ -160,66 +168,34 @@ pub fn check_tools() needs { std.sys.Fs } fails { StartError } {
     }
 }
 
-/// Starts the process for `port`: that shard's cell, or after the last one the egress or the fleet process.
-pub fn Process.start(o: Options, port: u64, now_ms: u64) -> Process needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Unix } fails { StartError } {
-    let binary = Binary.find()?
-    let socket_dir = make_socket_dir()?
-    let socket = "${socket_dir}/link"
-    let fd = try { std.sys.Unix.listen(socket, 1)? } catch { _ => fail StartError { message: "Cannot listen on ${socket}" } }
-    let jailed = if port < o.cells { cell_jail(o, port) } else if port == egress_port(o.cells) { egress_jail(o) } else { fleet_jail(o) }
-    // `detached` gives the jail a session of its own, so it has no terminal to type into and one
-    // kill of its process group reaches every process in it.
-    let options = std.sys.SpawnOptions {
-        stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: true,
+/// Starts a process. Answers it, and this end of the link that is all it has to talk over.
+priv fn start(jailed: Jailed, binary: Binary) -> (std.os.Fd, std.sys.IoChild) needs { handover.Descriptors, std.sys.Net, std.sys.Process, std.sys.Unix } fails { StartError } {
+    let pair = match move (try std.sys.Unix.pair()) { .Ok(pair) => pair, .Err(_) => fail StartError { message: "Cannot make a socket" } }
+    let (ours, theirs) = move pair
+    // From here to the end of this function. The next process must not get it too.
+    defer std.sys.Net.close_quiet(move theirs)
+    let started: Result<std.sys.IoChild, StartError> = try {
+        let inherited = handover.inherit(theirs)?
+        // `detached` gives the jail a session of its own, so it has no terminal to type into and one
+        // kill of its process group reaches every process in it.
+        let options = std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: true,
+        }
+        Result<std.sys.IoChild, StartError>.Ok(move std.sys.spawn_io(jailed.command(binary, inherited), options)?)
+    } catch {
+        std.os.Errno { .. } => .Err(StartError { message: "Cannot make a socket" }),
+        std.sys.IoError { .. } => .Err(StartError { message: "Cannot start bwrap" }),
     }
-    match move (try std.sys.spawn_io(jailed.command(binary, socket), options)) {
+    match move started {
         .Ok(child) => {
             // It is smaller than a pipe holds. Without all of it bwrap starts nothing.
             let _ = try child.write_all(seccomp_filter(jailed.role, binary.machine, !binary.libraries.is_empty()))
             child.close_stdin()
-            Process {
-                port, child: move child, socket: Socket.new(move fd), connected: false, ready: false, socket_dir,
-                started_ms: now_ms, heard_ms: now_ms,
-            }
+            (move ours, move child)
         },
-        .Err(_) => {
-            std.sys.Net.close_quiet(move fd)
-            fail StartError { message: "Cannot start bwrap" }
+        .Err(e) => {
+            std.sys.Net.close_quiet(move ours)
+            fail e
         },
     }
-}
-
-/// A directory of an unguessable name for one socket. It exists only until its process connects.
-priv fn make_socket_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { StartError } {
-    let parent = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
-    let made = try {
-        let dir = "${parent}/blade-${std.enc.hex_str(std.sys.Random.bytes(16)?)}"
-        std.sys.Fs.make_dir_all(dir)?
-        dir
-    } catch { _ => fail StartError { message: "Cannot make a directory for sockets in ${parent}" } }
-    made
-}
-
-/// Kills the process and everything in its jail.
-pub fn Process.kill(move p: Process) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
-    let Process { child, socket, connected, socket_dir, .. } = move p
-    std.sys.IoChild.abort(move child)
-    Socket.close(move socket)
-    // Nothing depends on the directory being gone.
-    if !connected { let _ = try std.sys.Fs.remove_tree(socket_dir) }
-}
-
-/// Takes the connection the listener was for, and swaps it in.
-pub fn Process.connect(mut p: Process) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
-    let link = std.sys.Unix.accept(p.socket.fd)?
-    std.sys.Net.close_quiet(move std.mem.replace(mut p.socket.fd, move link))
-    p.connected = true
-    std.sys.Fs.remove_tree(p.socket_dir)?
-    std.sys.Net.set_nonblocking(p.socket.fd, true)?
-}
-
-/// Whether the process has been silent for too long, or ended before it ever spoke.
-pub fn Process.is_stuck(mut p: Process, now_ms: u64) -> bool {
-    if !p.connected && (p.child.try_wait() ?? .None) is .Some(_) { return true }
-    now_ms >= if p.ready { p.heard_ms + MAX_SILENCE_MS } else { p.started_ms + MAX_START_MS }
 }

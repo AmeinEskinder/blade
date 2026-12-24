@@ -26,7 +26,7 @@ pub fn Switch.port_of(mut s: Switch, cls: str, id: str, now_ms: u64) -> u64 {
 /// Asks the fleet process where the object that `port` stands for is.
 pub fn Switch.locate(mut s: Switch, port: u64, now_ms: u64) {
     let .Some(Sought { cls, id }) = s.links[port].finds.clone() else { return }
-    s.say(fleet_port(s.cells), "{\"t\":\"locate\",\"port\":${port},\"cls\":${std.json.encode<str>(cls)},\"obj\":\"${id}\"}", now_ms)
+    s.say(wire.fleet_port(s.cells), "{\"t\":\"locate\",\"port\":${port},\"cls\":${std.json.encode<str>(cls)},\"obj\":\"${id}\"}", now_ms)
 }
 
 /// Whether an answer about `port` is still wanted: `f` names the object it stood for then.

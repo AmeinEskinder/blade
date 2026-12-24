@@ -119,11 +119,12 @@ after a move); and deploying the app through the bucket.
 
 ## How it works
 
-- **Front process:** serves HTTP and WebSockets, routes, and kills any other process that is silent for 3 seconds. Runs
-  no program code.
-- **Cell processes:** each in a `bwrap` jail with no network, no capabilities, 2 GB of address space, no files but the
-  app and the data of its own objects, and a short list of system calls, any other of which ends it. A cell holds one VM
-  for the worker and one per object, and owns its share of the objects.
+- **`blade serve`** only starts and ends the others. Each gets a `bwrap` jail of its own: no capabilities, no files but
+  those named here, no network unless it needs one, and a short list of system calls, any other of which ends it.
+- **Front process:** serves HTTP and WebSockets, routes, and has any other process replaced that is silent for 3 seconds.
+  Runs no program code. It has no files, and can open no connection but to other nodes.
+- **Cell processes:** no network, 2 GB of address space, and only the app and the data of its own objects. A cell holds
+  one VM for the worker and one per object, and owns its share of the objects.
 - **Egress process:** outbound `fetch`, only if a host is allowed. It can't see the app or its data.
 - **Fleet process:** only with a bucket. It has the credentials, and sees neither the app nor any program.
 - **Storage:** one SQLite file per object. What an event writes until its next `await` is one transaction, committed

@@ -52,9 +52,6 @@ pub struct Link {
     finds: Option<Sought>
 }
 
-priv fn egress_port(cells: u64) -> u64 { cells }
-priv fn fleet_port(cells: u64) -> u64 { cells + 1 }
-
 priv fn Link.new(patience_ms: u64) -> Link {
     Link { used: true, ready: false, held: std.VecDeque.new<wire.Frame>(), held_since: 0, patience_ms, finds: .None }
 }
@@ -84,7 +81,7 @@ pub struct Switch {
 
 pub fn Switch.new(cells: u64, egress: bool, replicated: bool) -> Switch requires cells > 0 && cells <= wire.PARTITIONS {
     Switch {
-        links: [Link.new(MAX_HELD_MS) for _ in 0..=fleet_port(cells)], cells, egress, replicated, routes: Map.new<str, u64>(), turn: 0, last_number: 0,
+        links: [Link.new(MAX_HELD_MS) for _ in 0..=wire.fleet_port(cells)], cells, egress, replicated, routes: Map.new<str, u64>(), turn: 0, last_number: 0,
         requests: Map.new<u64, Request>(), streams: Map.new<u64, Stream>(), senders: Map.new<Sender, u64>(),
         sockets: Map.new<str, u64>(), out: std.VecDeque.new<Routed>(),
     }
@@ -92,7 +89,7 @@ pub fn Switch.new(cells: u64, egress: bool, replicated: bool) -> Switch requires
 
 /// A new port below `FIRST_CLIENT`.
 pub fn Switch.open_port(mut s: Switch, patience_ms: u64) -> u64 {
-    for port in fleet_port(s.cells) + 1..s.links.len() {
+    for port in wire.fleet_port(s.cells) + 1..s.links.len() {
         if !s.links[port].used {
             s.links[port] = Link.new(patience_ms)
             return port
@@ -103,7 +100,7 @@ pub fn Switch.open_port(mut s: Switch, patience_ms: u64) -> u64 {
 }
 
 /// Whether another node is at `port`.
-pub fn Switch.is_node(s: Switch, port: u64) -> bool { port > fleet_port(s.cells) && port < s.links.len() }
+pub fn Switch.is_node(s: Switch, port: u64) -> bool { port > wire.fleet_port(s.cells) && port < s.links.len() }
 
 pub fn Switch.send(mut s: Switch, port: u64, move frame: wire.Frame, now_ms: u64) {
     if port < s.links.len() && !s.links[port].ready {
@@ -146,7 +143,7 @@ pub fn Switch.drop_port(mut s: Switch, port: u64, now_ms: u64) {
         s.links[port].ready = false
         s.links[port].held.clear()
         s.links[port].finds = .None
-        s.links[port].used = port <= fleet_port(s.cells)
+        s.links[port].used = port <= wire.fleet_port(s.cells)
     }
     for number in s.requests.keys() {
         if s.requests.lookup(number) is .Some(r) && (r.from == port || r.to == port) {
@@ -209,7 +206,7 @@ priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64)
         }
         return .Ok(s.turn)
     }
-    if to.as_str() == .Some("net") { return if s.egress { .Ok(egress_port(s.cells)) } else { .Err(NO_FETCH) } }
+    if to.as_str() == .Some("net") { return if s.egress { .Ok(wire.egress_port(s.cells)) } else { .Err(NO_FETCH) } }
     let obj = match to.get_view("obj") { .Some(v) => v.as_str() ?? "", .None => "" }
     let cls = match to.get_view("cls") { .Some(v) => v.as_str() ?? "", .None => "" }
     if !wire.valid_object_id(obj) || cls.is_empty() { return .Err(wire.NO_OBJECT) }

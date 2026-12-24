@@ -8,38 +8,20 @@ pub linear struct Fleet {
     nodes: Vec<Node>
     membership: Membership
     /// Objects on nodes that could not be reached, by port, and when to ask about them again.
-    unreachable: Vec<Restart>
+    unreachable: Vec<Unreachable>
 }
 
-priv fn listen_for_nodes(address: std.sys.SocketAddr) -> Vec<std.os.Fd> needs { std.sys.Net } fails { std.sys.IoError } {
-    let fd = std.sys.Net.listen(address, std.sys.ListenOptions {})?
-    let ready = try std.sys.Net.set_nonblocking(fd, true)
-    if ready is .Err(e) {
-        std.sys.Net.close_quiet(move fd)
-        fail e
-    }
-    let listener = Vec.new_linear<std.os.Fd>()
-    listener.push_linear(move fd)
-    move listener
-}
+@derive(Copy)
+priv struct Unreachable { port: u64, at_ms: u64 }
 
-pub fn Fleet.new(bucket: Option<BucketOptions>) -> Fleet needs { std.sys.Net } fails { std.sys.IoError } {
-    let listener = match bucket { .Some(b) => listen_for_nodes(b.advertise)?, .None => Vec.new_linear<std.os.Fd>() }
-    Fleet { listener: move listener, nodes: Vec.new_linear<Node>(), membership: Membership { name: "", secret: [] }, unreachable: [] }
+pub fn Fleet.new() -> Fleet {
+    Fleet { listener: Vec.new_linear<std.os.Fd>(), nodes: Vec.new_linear<Node>(), membership: Membership { name: "", secret: [] }, unreachable: [] }
 }
 
 pub fn Fleet.close(move fleet: Fleet) needs { std.sys.Net } {
     let Fleet { listener, nodes, .. } = move fleet
     std.Vec.drain_with<std.os.Fd>(move listener) { move fd => std.sys.Net.close_quiet(move fd) }
     std.Vec.drain_with<Node>(move nodes) { move n => Node.close(move n) }
-}
-
-/// Tells the fleet process what it works with. Not on its command line, which others can read.
-pub fn start_frame(b: BucketOptions) -> str {
-    let fields = [("url", b.url.clone()), ("endpoint", b.endpoint.clone()), ("region", b.zone.clone()), ("access", b.access_key.clone()), ("secret", b.secret.clone()), ("token", b.token.clone() ?? ""), ("address", b.advertise.text())]
-    let head = "{\"t\":\"start\""
-    for (key, value) in fields { head = "${head},\"${key}\":${std.json.encode<str>(value)}" }
-    "${head}}"
 }
 
 /// The fleet process has a lease: this node has a name now.
@@ -59,7 +41,7 @@ pub fn Front.take_from_fleet(mut f: Front, t: str, frame: wire.Frame) -> bool ne
         if f.switch.is_finding(port, frame) { f.switch.drop_port(port, now) }
     } else if t == "stored" || t == "durable" || t == "lost" {
         if t == "lost" { f.switch.lost(frame, now) }
-        f.switch.send(wire.partition_of(frame.text("obj") ?? "") % f.options.cells, frame.clone(), now)
+        f.switch.send(wire.partition_of(frame.text("obj") ?? "") % f.cells, frame.clone(), now)
     } else { return false }
     true
 }
@@ -95,7 +77,7 @@ priv fn Front.reach(mut f: Front, sought: u64, name: str, address: str) needs { 
 }
 
 /// The node there did not answer. Once its lease has expired, the object can be had.
-priv fn Front.ask_again(mut f: Front, sought: u64) { f.fleet.unreachable.push(Restart { port: sought, at_ms: f.now.ms + ASK_AGAIN_MS }) }
+priv fn Front.ask_again(mut f: Front, sought: u64) { f.fleet.unreachable.push(Unreachable { port: sought, at_ms: f.now.ms + ASK_AGAIN_MS }) }
 
 priv fn Front.add_node(mut f: Front, move n: Node) needs { FrontServices } {
     let port = n.port

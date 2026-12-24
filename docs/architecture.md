@@ -14,25 +14,33 @@ flowchart LR
   S1 --> D
 ```
 
-Four kinds of process, all the same binary. They talk only through **links**: Unix sockets that carry the frames below.
+Five kinds of process, all the same binary. They talk only through **links**: Unix sockets that carry the frames below.
 
 | Process | Runs | Can reach |
 |---|---|---|
-| `front` | No program code. Serves HTTP and WebSockets, routes frames, watches the others | Everything the user can |
+| `blade serve` | Starts the others and ends them. Reads nothing from clients or programs | Everything the user can |
+| `front` | No program code. Serves HTTP and WebSockets, routes frames, watches the others | Its sockets. With a bucket, the network too, for the other nodes |
 | `cell` | Every VM of its shard | Its link, the app (read-only), its partitions' directories |
 | `egress` | Outbound `fetch`, only when a host is allowed | Its link and the network |
 | `fleet` | Everything about the bucket, only when there is one | Its link, the data directory and the network |
 
-Each of the other three runs in a jail that `bwrap` makes, as its only process: no files but the binary and what the table
+Each but the first runs in a jail that `bwrap` makes, as its only process: no files but the binary and what the table
 says, no `/proc`, no capabilities, and no network of the machine unless it needs one. `seccomp.blood` lists the system
 calls that each role may make. Any other ends the process: nothing in the jail can start a process, open a kind of socket
 that the role has no use for, or reach the parts of the kernel where most of its holes were. A released binary is static,
-so its jail holds no library, and nothing in it may make memory executable. `tests/escape.py` tries to get out.
+so its jail holds no library, and nothing in it may make memory executable, though a cell and `fleet` could still write a
+program into the data directory and become it, under the same list. `tests/escape.py` tries to get out.
+
+A process gets its link as an open descriptor when it starts, and can neither find nor open another one. The first
+process (`pkg/keeper`) opens the sockets that `front` listens on, makes the links, and sends `front` its ends of them. All
+that `front` can say in return is a byte: that it serves, or which process to replace. The bucket's credentials go from
+the first process to `fleet`, past `front`. When `front` ends everything ends, and it ends with the first process.
 
 A cell's jail holds only the partitions it owns, bound to `/data/part-0` through `/data/part-f`.
-Nothing else of the data directory is in it, not even the names of what it does not own.
+Nothing else of the data directory is in it, not even the names of what it does not own. A link where one of blade's own
+directories should be is refused: it may have come with the app. The jails write errors to the terminal, but cannot read it.
 
-Trust runs one way. `front` treats every frame as hostile input, `cell` treats every host call as hostile input, and
+Trust runs one way. `blade serve` does not trust `front`, `front` treats every frame as hostile input, `cell` treats every host call as hostile input, and
 nothing in JavaScript is a security boundary.
 
 ## Objects and shards
@@ -44,7 +52,7 @@ process owns an object at a time, so its file has one writer. On disk an object 
 `DATA/part-X/CLASS/ID.sqlite`, or with a bucket `DATA/part-X/CLASS/ID.EPOCH.sqlite` with its `LTX`
 changes beside it, where `X` is the partition's hex digit. The alarm index is
 `DATA/part-X/alarms.sqlite`, one file per partition, so the number of cells can change between runs.
-0.1.0-beta.1 wrote `DATA/CLASS/ID.sqlite` and `DATA/alarms-N.sqlite` instead; the front process moves
+0.1.0-beta.1 wrote `DATA/CLASS/ID.sqlite` and `DATA/alarms-N.sqlite` instead; `blade serve` moves
 those into the partition directories, with their logs first, before any process starts.
 
 Every cell also has a worker VM, and one for each `--service`. `front` hands their requests to the cells in turn. A
@@ -178,9 +186,8 @@ refuses any other nonsense at the expense of that program alone.
 
 | `t` | From | Fields |
 |---|---|---|
-| `hello` | cell, egress, fleet | `role`: `"cell"`, `"egress"` or `"fleet"`; `shard`: number, for a cell. First frame on a link |
-| `ready` | cell | The app loaded and requests can come |
-| `failed` | cell | `message`: why the app cannot start. The cell then exits |
+| `ready` | cell, egress, fleet | Requests can come. From `fleet` with the node's name as `node` and the fleet's `secret` |
+| `failed` | cell, fleet | `message`: why the app cannot start. The process then exits |
 | `ping`, `pong` | front, then back | |
 
 A process ends when its link closes. Without a bucket a cell first hibernates what it can.
@@ -245,7 +252,6 @@ An object is named by `cls` and `obj` here.
 
 | `t` | From, to | Fields | Meaning |
 |---|---|---|---|
-| `start` | front, fleet | `url`, `endpoint`, `region`, `access`, `secret`, `token`, `address` | What the process works with. It answers `ready` with the node's name as `node` and the fleet's `secret` |
 | `locate` | front, fleet | object, `port` | Where is it? `port` comes back in the answer |
 | `here` | fleet, front | object, `port`, `epoch`, `last` | On this node, since `epoch`, with the changes up to `last` |
 | `there` | fleet, front | object, `port`, `node`, `address` | On that node |
@@ -273,10 +279,14 @@ refuses the rest. Access that a caller passes on is not limited by it, but shows
 
 ```mermaid
 flowchart TD
+  blade --> keeper
   blade --> front
   blade --> cell
   blade --> egress
   blade --> fleet
+  keeper --> handover
+  front --> handover
+  keeper --> wire
   front --> wire
   cell --> wire
   egress --> wire
@@ -294,7 +304,9 @@ flowchart TD
 | `pkg/blade` | The binary: its command line, which process it is, and in `bundle.blood` the call to esbuild |
 | `pkg/config` | Reads and checks `wrangler.json` |
 | `pkg/wire` | Frames, and the names of objects in them. No capabilities |
-| `pkg/front` | `front.blood` main loop, `data.blood` the data directory, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `spawn.blood` and `seccomp.blood` jails; for several nodes `routes.blood` where objects are, `nodes.blood` and `fleet.blood` the links to other nodes |
+| `pkg/keeper` | `keeper.blood` starting, replacing and ending processes, `spawn.blood` and `seccomp.blood` jails, `data.blood` the data directory |
+| `pkg/handover` | Open descriptors for other processes. A few lines of C, the only ones, for what Blood's library lacks |
+| `pkg/front` | `front.blood` main loop, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `process.blood` the other processes; for several nodes `routes.blood` where objects are, `nodes.blood` and `fleet.blood` the links to other nodes |
 | `pkg/cell` | `cell.blood` main loop and turns, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `modules.blood` its files and the `node:` modules it imports, `replicate.blood` waiting for the bucket |
 | `pkg/fleet` | `fleet.blood` the link and the threads, `objects.blood` one job after another per object, `replica.blood` taking over, committing and merging, `lease.blood`, `wake.blood` alarms, `sweep.blood` deleting, `records.blood` what the bucket holds |
 | `pkg/bucket` | An S3 client, on connections that it keeps |

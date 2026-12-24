@@ -1,12 +1,14 @@
 /// BLADE, Blood Lang Actor Durable Execution: a runtime for Durable Objects. The binary,
-/// whose first argument says which of the four processes it is.
+/// whose first argument says which of the five kinds of process it is.
 Package {
     name: "blade"
     entry: "blade.main"
     deps: [
         Dep { name: "wire", caps: [] }
+        Dep { name: "handover", allow_ffi: true, caps: [] }
         Dep { name: "config", caps: [.Fs] }
-        Dep { name: "front", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "keeper", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "front", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "cell", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "fleet", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "egress", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

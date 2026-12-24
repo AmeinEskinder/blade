@@ -51,7 +51,7 @@ server=
 trap 'crash; kill $server 2>/dev/null; rm -rf "$work"' EXIT
 
 echo "# units"
-check "blood test" "$(BLOOD_NO_VERDICT_CACHE=1 blood test --engine native pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/config pkg/storage pkg/compress pkg/cell pkg/front 2>&1 | grep -o 'passed=.*')" "passed=68 failed=0 skipped=0 refused=0"
+check "blood test" "$(BLOOD_NO_VERDICT_CACHE=1 blood test --engine native pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/config pkg/storage pkg/compress pkg/cell pkg/front pkg/keeper pkg/handover 2>&1 | grep -o 'passed=.*')" "passed=70 failed=0 skipped=0 refused=0"
 
 echo "# config"
 tests/config.sh "$port" || failed=1
@@ -176,7 +176,7 @@ done
 fresh tests/fetch --allow-fetch '*'
 check "* does not allow the operator's own network" "$(get alone)" "TypeError: fetch failed: no public address for localhost"
 egress=/proc/$(processes egress | tail -1)
-check "jail of egress: neither the app nor its data" "$(ls "$egress/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "blade etc link "
+check "jail of egress: neither the app nor its data" "$(ls "$egress/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "blade etc "
 fresh tests/fetch
 check "nothing is allowed unless it is asked for" "$(get alone)" "TypeError: Outbound fetch is disabled; start blade with --allow-fetch HOST"
 kill "$server"
@@ -215,13 +215,21 @@ check "an alarm that never returns is stopped" "$(get poisoned)" 0
 
 cell=$(processes cell | head -1); jail="/proc/$cell"
 check "jail: no network" "$(awk 'NR>2 && $1!="lo:"' "$jail/net/dev" | wc -l)" 0
-check "jail: no files of the system" "$(ls "$jail/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "app blade data link "
+check "jail: no files of the system" "$(ls "$jail/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "app blade data "
 check "jail: no capabilities" "$(awk '/CapEff/{print $2}' "$jail/status")" 0000000000000000
 check "jail: a filter for system calls" "$(awk '/^Seccomp:/{print $2}' "$jail/status")" 2
 check "jail: no terminal" "$(ps -o tty= -p "$cell" | tr -d ' ')" "?"
+jail="/proc/$(processes front)"
+check "jail: front has no network and no files" "$(awk 'NR>2 && $1!="lo:"' "$jail/net/dev" | wc -l) $(ls "$jail/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "0 blade "
+check "jail: front has a filter and no capabilities" "$(awk '/^Seccomp:|CapEff/{print $2}' "$jail/status" | tr '\n' ' ')" "0000000000000000 2 "
 kill -9 "$front"; wait "$front" 2>/dev/null
 for _ in $(seq 40); do kill -0 "$cell" 2>/dev/null || break; sleep 0.05; done
-check "cells end with the front process" "$(kill -0 "$cell" 2>&1 | grep -c 'No such process')" 1
+check "cells end with blade" "$(kill -0 "$cell" 2>&1 | grep -c 'No such process')" 1
+front=""
+start examples/counter
+cell=$(processes cell | head -1)
+kill -9 "$(processes front)"; wait "$front" 2>/dev/null; ended=$?
+check "blade ends with front" "$ended $(tail -1 "$work/log") $(kill -0 "$cell" 2>&1 | grep -c 'No such process')" "1 blade: The front process ended 1"
 front=""
 
 echo "# the beta.1 layout"

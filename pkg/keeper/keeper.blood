@@ -1,0 +1,170 @@
+/// The process that `blade serve` is itself. It opens the sockets to listen on and starts every other
+/// process in a jail, with a link to `front`. It alone has the rights of the user, so it reads nothing
+/// that comes from a client or a program: only single bytes from `front`, whose worst can be to have
+/// processes restarted.
+namespace keeper
+
+priv const MIN_BACKOFF_MS: u64 = 500
+priv const MAX_BACKOFF_MS: u64 = 30_000
+/// How long a process has to live for its next restart to be quick again.
+priv const HEALTHY_MS: u64 = 60_000
+/// How long `front` may take to end once its link has, and how long that of the last run may keep the
+/// port.
+priv const MAX_ENDING_MS: u64 = 1000
+priv const LISTEN_RETRY_MS: u64 = 20
+/// Bytes to read at a time from `front`, each of which is a message.
+priv const MAX_SAID: u64 = 64
+
+/// Why nothing can be served.
+pub struct StartError { pub message: str }
+
+/// One process with its program's port in the switch.
+priv linear struct Running { port: u64, child: std.sys.IoChild, started_ms: u64 }
+
+/// When a process starts again.
+@derive(Copy)
+priv struct Restart { port: u64, at_ms: u64 }
+
+priv linear struct Keeper {
+    options: Options
+    binary: Binary
+    /// To `front`.
+    link: std.os.Fd
+    front: std.sys.IoChild
+    running: Vec<Running>
+    restarts: Vec<Restart>
+    /// By port.
+    backoff_ms: Vec<u64>
+}
+
+bundle KeeperServices = {
+    handover.Descriptors, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Unix
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Listens on `address`. The process that did so in the last run may only just be ending.
+priv fn listen(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let end = now_ms() + MAX_ENDING_MS
+    loop {
+        match move (try std.sys.Net.listen(address, std.sys.ListenOptions {})) {
+            .Ok(fd) => return move fd,
+            .Err(e) => if now_ms() >= end || e.kind != (.Other { code: std.os.EADDRINUSE }) { fail e },
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: LISTEN_RETRY_MS.to_i64() * 1_000_000 })
+    }
+}
+
+priv fn front_is_gone(_e: std.os.Errno) -> StartError { StartError { message: "The front process ended" } }
+
+/// Opens a socket for others to connect to, and gives it to `front`. Answers its port.
+priv fn give_listener(link: std.os.Fd, what: u8, address: std.sys.SocketAddr) -> u16 needs { handover.Descriptors, std.sys.Clock, std.sys.Net } fails { StartError, std.sys.IoError } {
+    let fd = listen(address)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let port = std.sys.Net.local_port(fd)?
+    match (try handover.give(link, what, fd)) { .Ok(_) => port, .Err(e) => fail front_is_gone(e) }
+}
+
+/// Whether there has to be a process at `port`.
+priv fn Options.wants(o: Options, port: u64) -> bool {
+    port < o.cells || (port == wire.egress_port(o.cells) && !o.allowed.is_empty()) || (port == wire.fleet_port(o.cells) && o.bucket is .Some(_))
+}
+
+/// Starts the process at `port`, and gives `front` its link.
+priv fn Keeper.start_process(mut k: Keeper, port: u64) needs { KeeperServices } fails { StartError } {
+    let (link, child) = start(jail_of(k.options, port), k.binary)?
+    k.running.push_linear(Running { port, child: move child, started_ms: now_ms() })
+    let given = try handover.give(k.link, port.to_u8(), link)
+    std.sys.Net.close_quiet(move link)
+    if given is .Err(e) { fail front_is_gone(e) }
+}
+
+/// Ends the process at `port`, which `front` has no more use for, and plans its replacement.
+priv fn Keeper.replace_process(mut k: Keeper, port: u64) needs { KeeperServices } fails { StartError } {
+    for i in 0..k.running.len() {
+        if k.running[i].port != port { continue }
+        let r = match move (try k.running.swap_remove(i)) { .Ok(r) => r, .Err(_) => return }
+        let Running { child, started_ms, .. } = move r
+        std.sys.IoChild.abort(move child)
+        let now = now_ms()
+        if now >= started_ms + HEALTHY_MS { k.backoff_ms[port] = MIN_BACKOFF_MS }
+        k.restarts.push(Restart { port, at_ms: now + k.backoff_ms[port] })
+        k.backoff_ms[port] = std.num.min(k.backoff_ms[port] * 2, MAX_BACKOFF_MS)
+        return
+    }
+    fail StartError { message: "The front process makes no sense" }
+}
+
+/// Starts what is due. Answers how long to sleep until the next is.
+priv fn Keeper.start_due(mut k: Keeper) -> Option<u64> needs { KeeperServices } fails { StartError } {
+    let next: Option<u64> = .None
+    let now = now_ms()
+    for restart in std.mem.replace(mut k.restarts, []) {
+        if restart.at_ms <= now {
+            k.start_process(restart.port)?
+            continue
+        }
+        k.restarts.push(restart)
+        next = .Some(std.num.min(next ?? MAX_BACKOFF_MS, restart.at_ms - now))
+    }
+    next
+}
+
+/// Does what `front` says until it ends. `url` is where it serves, for the user.
+priv fn Keeper.run(mut k: Keeper, mut poller: std.sys.Poller, url: str) needs { KeeperServices } fails { StartError, std.sys.IoError } {
+    std.sys.Poll.register_fd(mut poller, k.link.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    for port in 0..k.backoff_ms.len() { if k.options.wants(port) { k.start_process(port)? } }
+    let events: Vec<std.sys.PollEvent> = []
+    let said = std.bytes.Bytes.new()
+    let is_serving = false
+    loop {
+        let sleep_ms = k.start_due()?
+        let _ = std.sys.Poll.wait(mut poller, mut events, match sleep_ms { .Some(ms) => .Some(ms * 1_000_000), .None => .None })?
+        if events.is_empty() { continue }
+        if (std.sys.Net.recv_upto(k.link, mut said, MAX_SAID) ?? 0) == 0 { return }
+        for word in said.view_of().to_vec() {
+            if word == handover.SERVING {
+                if !is_serving { std.sys.Stdio.eprintln("[blade] listening on ${url}") }
+                is_serving = true
+            } else { k.replace_process(word.to_u64())? }
+        }
+        said.clear()
+    }
+}
+
+/// Serves `o.app`. It only returns when that has ended.
+pub fn serve(move o: Options) -> u8 needs { KeeperServices } fails { StartError, std.sys.IoError } requires o.cells > 0 && o.cells <= wire.PARTITIONS {
+    prepare_data(o.data, o.bucket is .Some(_))?
+    // Of another user's terminal they can read what is typed, which is that user's choice.
+    let _ = try handover.unread_terminal()
+    let binary = Binary.find()?
+    let poller = std.sys.Poll.open()?
+    let (link, front) = start(front_jail(o), binary)?
+    let k = Keeper {
+        options: o, binary, link: move link, front: move front, running: Vec.new_linear<Running>(), restarts: [],
+        backoff_ms: [MIN_BACKOFF_MS for _ in 0..=wire.fleet_port(o.cells)],
+    }
+    let failure: Option<StartError> = try {
+        let port = give_listener(k.link, handover.CLIENTS, std.sys.SocketAddr.v4(k.options.address, k.options.port))?
+        if k.options.bucket is .Some(b) { let _ = give_listener(k.link, handover.NODES, b.advertise)? }
+        k.run(mut poller, "http://${k.options.address.text()}:${port}")?
+        Option<StartError>.None
+    } catch {
+        StartError { message } => .Some(StartError { message }),
+        std.sys.IoError { path, .. } => .Some(StartError { message: "I/O error: ${path}" }),
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    let Keeper { link, front, running, .. } = move k
+    // It says itself what was wrong with the app, and ends with 1.
+    let ended: Option<std.sys.Exit> = if failure is .None { front.wait_within(MAX_ENDING_MS * 1_000_000) ?? Option<std.sys.Exit>.None } else { .None }
+    std.sys.IoChild.abort(move front)
+    std.Vec.drain_with<Running>(move running) { move r =>
+        let Running { child, .. } = move r
+        std.sys.IoChild.abort(move child)
+    }
+    std.sys.Net.close_quiet(move link)
+    if failure is .Some(e) { fail e }
+    if ended != .Some(.Code { code: 1 }) { fail StartError { message: "The front process ended" } }
+    1
+}

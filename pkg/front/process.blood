@@ -1,0 +1,22 @@
+/// The other processes of this node, as `front` knows them: a link, and whether something is heard on it.
+namespace front
+
+/// Silence after which a process is stuck: longer than one turn and what it may overrun.
+priv const MAX_SILENCE_MS: u64 = 3000
+/// Loading and compiling the app, or making sure of the bucket.
+priv const MAX_START_MS: u64 = 30_000
+
+/// One process and the link to it.
+pub linear struct Process {
+    /// Its port in the switch.
+    port: u64
+    socket: Socket
+    ready: bool
+    started_ms: u64
+    /// When it last showed that it is alive.
+    heard_ms: u64
+}
+
+pub fn Process.is_stuck(p: Process, now_ms: u64) -> bool {
+    now_ms >= if p.ready { p.heard_ms + MAX_SILENCE_MS } else { p.started_ms + MAX_START_MS }
+}

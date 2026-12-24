@@ -1,0 +1,34 @@
+namespace handover
+
+priv fn is_empty(link: std.os.Fd) -> bool needs { Descriptors, std.sys.Net } {
+    match move (try take(link)) {
+        .Ok((_, fd)) => {
+            std.sys.Net.close_quiet(move fd)
+            false
+        },
+        .Err(_) => true,
+    }
+}
+
+test "a descriptor arrives with its byte, once" {
+    provide { Descriptors, std.sys.Net.Live, std.sys.Unix.Live } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer { std.sys.Net.close_quiet(move a); std.sys.Net.close_quiet(move b) }
+        let (c, d) = std.sys.Unix.pair()?
+        defer { std.sys.Net.close_quiet(move c); std.sys.Net.close_quiet(move d) }
+        assert is_empty(b)
+        give(a, 7, c)?
+        let (what, fd) = move take(b)?
+        defer std.sys.Net.close_quiet(move fd)
+        assert what == 7
+        std.sys.Net.send(fd, [1, 2, 3])?
+        let got = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(d, mut got, 10)? == 3
+        assert is_empty(b)
+        // Bytes without a descriptor are no message.
+        std.sys.Net.send(a, [9])?
+        assert is_empty(b)
+        std.sys.Net.shutdown_write(a)?
+        assert is_empty(b)
+    }
+}

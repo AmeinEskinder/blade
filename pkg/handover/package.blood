@@ -1,0 +1,8 @@
+/// `handover`: gives an open descriptor to another process.
+Package {
+    name: "handover"
+    ffi: Ffi {
+        symbols: ["blade_inherit", "blade_give", "blade_take", "blade_unread_terminal"]
+        linux: Link { c_sources: ["handover.c"] }
+    }
+}

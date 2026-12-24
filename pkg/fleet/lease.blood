@@ -41,12 +41,21 @@ pub linear struct Member {
     lock: std.os.Fd
 }
 
-/// Joins the fleet that `start` describes, with `data` as the place for local copies.
-pub fn join(start: wire.Frame, data: str) -> Member needs { FleetServices } fails { CannotJoin } {
-    let token = start.text("token") ?? ""
-    let b = bucket.Bucket.new(start.text("url") ?? "", start.text("endpoint") ?? "", start.text("region") ?? "", start.text("access") ?? "", start.text("secret") ?? "", if token.is_empty() { .None } else { .Some(token) })
+/// The bucket that makes the fleet, and where other nodes reach this one.
+pub struct Settings {
+    pub url: str
+    pub endpoint: str
+    pub zone: str
+    pub access_key: str
+    pub secret: str
+    pub token: Option<str>
+    pub address: str
+}
+
+/// Joins the fleet of `s`, with `data` as the place for local copies.
+pub fn join(s: Settings, data: str) -> Member needs { FleetServices } fails { CannotJoin } {
+    let b = bucket.Bucket.new(s.url, s.endpoint, s.zone, s.access_key, s.secret, s.token.clone())
         ?? fail CannotJoin { why: "The bucket's address or its credentials make no sense" }
-    let address = start.text("address") ?? ""
     let node = random_hex(NAME_BYTES)?
     let lock = lock_data(data)?
     let joined: Result<(str, Held), str> = try {
@@ -54,7 +63,7 @@ pub fn join(start: wire.Frame, data: str) -> Member needs { FleetServices } fail
         let secret = fleet_secret(b)?
         clear_data(b, data, node)?
         let held = Held.starting_now()
-        let .Stored(etag) = b.put(lease_key(node), new_lease(node, address), .New)? else { fail CannotJoin { why: "Another node has the same name" } }
+        let .Stored(etag) = b.put(lease_key(node), new_lease(node, s.address), .New)? else { fail CannotJoin { why: "Another node has the same name" } }
         Result.Ok((secret, Held { etag, ..held }))
     } catch {
         CannotJoin { why } => Result.Err(why),
@@ -62,7 +71,7 @@ pub fn join(start: wire.Frame, data: str) -> Member needs { FleetServices } fail
         std.sys.IoError { path, .. } => Result.Err("I/O error ${path}"),
     }
     match joined {
-        .Ok((secret, lease)) => Member { bucket: b, node, address, secret, lease, lock: move lock },
+        .Ok((secret, lease)) => Member { bucket: b, node, address: s.address.clone(), secret, lease, lock: move lock },
         .Err(why) => {
             std.sys.Fs.close_quiet(move lock)
             fail CannotJoin { why }

@@ -84,12 +84,14 @@ priv fn esbuild_options(main: str) -> Vec<str> {
 /// esbuild and the packages it reads come from the app, and run before any jail of `front` does. So
 /// they get one of their own: the project to read without what is in `hidden`, nothing to write to,
 /// no network, and none of the environment, where the bucket's credentials are.
-priv fn jailed(b: Bundler, app: str, hidden: [str], main: str) -> std.sys.Command {
+priv fn jailed(b: Bundler, app: str, hidden: [str], data: str, main: str) -> std.sys.Command {
     let argv: Vec<str> = [
         "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL",
         "--ro-bind", b.project.clone(), b.project.clone(), "--ro-bind", b.esbuild.clone(), "/esbuild",
     ]
     for dir in hidden { argv.append_move(["--tmpfs", "${app}/${dir}"]) }
+    // The project may be larger than the app.
+    if data.starts_with("${b.project}/") { argv.append_move(["--tmpfs", data.clone()]) }
     argv.append_move(["--remount-ro", "/", "--chdir", app.clone(), "--", "/esbuild"])
     argv.append_move(esbuild_options(main))
     let command = std.sys.argv_command(argv)
@@ -100,16 +102,18 @@ priv fn jailed(b: Bundler, app: str, hidden: [str], main: str) -> std.sys.Comman
 
 /// Bundles the app in `app` into `out`, and answers whether it did. `out` is then an app of its own:
 /// one file, and the config. Without an esbuild, or with `no_bundle`, the app runs as it is.
-priv fn bundle(app: str, hidden: [str], out: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, std.sys.IoError } {
+priv fn bundle(app: str, hidden: [str], data: str, out: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, std.sys.IoError } {
     let options = config.read_file(app)?
     if options.get_view("no_bundle") is .Some(v) && v.as_bool() == .Some(true) { return false }
     let bundler = find_bundler(app)? ?? return false
-    let made = try { std.sys.Process.run(jailed(bundler, app, hidden, config.main_of(options)))? } catch {
+    let made = try { std.sys.Process.run(jailed(bundler, app, hidden, data, config.main_of(options)))? } catch {
         std.sys.Nonzero { output } => fail config.AppError { message: "esbuild cannot bundle the app\n${std.text.from_utf8_lossy(output.stderr).trim()}" }
         std.sys.IoError { .. } => fail config.AppError { message: "Cannot run ${bundler.esbuild}" }
     }
     let warnings = std.text.from_utf8_lossy(made.stderr).trim()
     if !warnings.is_empty() { std.sys.Stdio.eprintln("[blade] ${warnings}") }
+    // Anew, or a link there, which may have come with the app, would say where to write.
+    if std.sys.Fs.exists(out)? { std.sys.Fs.remove_tree(out)? }
     std.sys.Fs.make_dir_all(out)?
     std.sys.Fs.write("${out}/worker.js", std.bytes.of_str(made.stdout))?
     std.sys.Fs.write("${out}/wrangler.json", std.bytes.of_str(config.with_main(options, "worker.js").encode()))?
