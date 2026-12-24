@@ -19,26 +19,29 @@ export interface Thunk {
   (): unknown;
 }
 
-const _coded = (code: string | null, message: string, Base: new (message?: string) => Error = Error): CodedError => {
+export const coded = (code: string | null, message: string, Base: new (message?: string) => Error = Error): CodedError => {
   const e = new Base(message) as CodedError;
   if (code !== null) e.code = code;
   return e;
 };
 
 export const notImplemented = (name: string): CodedError =>
-  _coded("ERR_METHOD_NOT_IMPLEMENTED", "The " + name + " method is not implemented");
+  coded("ERR_METHOD_NOT_IMPLEMENTED", "The " + name + " method is not implemented");
 
-/// `value` as the message's Received part: Node quotes strings and names instances.
+/// What was given instead of the right type, in Node's words.
 const _received = (value: unknown): string => {
-  if (typeof value === "string") return "'" + value + "'";
-  if (value === null) return "null";
+  if (value === null || value === undefined) return String(value);
   if (typeof value === "object") {
     const name = (value as object).constructor?.name;
     return name && name !== "Object" ? "an instance of " + name : "an instance of Object";
   }
   if (typeof value === "function") return "function " + ((value as Function).name || "(anonymous)");
-  return String(value);
+  const text = _shown(value);
+  return "type " + typeof value + " (" + (text.length > 28 ? text.slice(0, 25) + "..." : text) + ")";
 };
+/// A value of the right type that is not one of those allowed.
+const _shown = (value: unknown): string =>
+  typeof value === "string" ? "'" + value + "'" : typeof value === "bigint" ? value + "n" : value !== null && typeof value === "object" ? _received(value) : String(value);
 
 /// What an aborted wait rejects with: the reason when it is already an abort, else a fresh one.
 /// Node and workerd ignore a custom reason here and report the generic abort.
@@ -48,19 +51,19 @@ export const abortError = (reason: unknown): unknown =>
     : new DOMException("The operation was aborted.", "AbortError");
 
 export const invalidArgType = (name: string, expected: string, actual: unknown): TypeError =>
-  _coded("ERR_INVALID_ARG_TYPE", "The \"" + name + "\" argument must be " + expected + ". Received " + _received(actual), TypeError) as TypeError;
+  coded("ERR_INVALID_ARG_TYPE", "The \"" + name + "\" argument must be " + expected + ". Received " + _received(actual), TypeError) as TypeError;
 
 export const missingArgs = (...names: string[]): TypeError =>
-  _coded("ERR_MISSING_ARGS", names.map((n) => "The \"" + n + "\" argument must be specified").join(", "), TypeError) as TypeError;
+  coded("ERR_MISSING_ARGS", names.map((n) => "The \"" + n + "\" argument must be specified").join(", "), TypeError) as TypeError;
 
 export const invalidArgValue = (name: string, value: unknown, reason = "is invalid"): TypeError =>
-  _coded("ERR_INVALID_ARG_VALUE", "The argument '" + name + "' " + reason + ". Received " + _received(value), TypeError) as TypeError;
+  coded("ERR_INVALID_ARG_VALUE", "The argument '" + name + "' " + reason + ". Received " + _shown(value), TypeError) as TypeError;
 
 export const outOfRange = (name: string, range: string, value: unknown): RangeError =>
-  _coded("ERR_OUT_OF_RANGE", "The value of \"" + name + "\" is out of range. It must be " + range + ". Received " + _received(value), RangeError) as RangeError;
+  coded("ERR_OUT_OF_RANGE", "The value of \"" + name + "\" is out of range. It must be " + range + ". Received " + _shown(value), RangeError) as RangeError;
 
 export const unknownEncoding = (encoding: unknown): TypeError =>
-  _coded("ERR_UNKNOWN_ENCODING", "Unknown encoding: " + String(encoding), TypeError) as TypeError;
+  coded("ERR_UNKNOWN_ENCODING", "Unknown encoding: " + String(encoding), TypeError) as TypeError;
 
 export const validateString = (value: unknown, name: string): void => {
   if (typeof value !== "string") throw invalidArgType(name, "of type string", value);

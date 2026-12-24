@@ -493,11 +493,18 @@ priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { CellServices
     }
     let rt = new_runtime()
     let _ = c.activate(WORKER)
-    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.global = true })
+    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
+        h.global = true
+        // Its codecs are nobody's: no VM has this number.
+        h.vm_serial = 0
+    })
     let src = match owner { .None => c.app.system.clone(), .Some(i) => c.app.programs[i].source.clone() }
     // The same time for everyone, whenever that is. Cloudflare's is zero too.
     let out = provide { TurnClock(std.time.Timestamp { ns: 0 }) } { ps.rt_session_start(mut rt, src) }
-    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.global = false })
+    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
+        h.global = false
+        h.drop_codecs(h.vm_serial)
+    })
     // Snapshots of the VMs hold no garbage either.
     let _ = ps.abi_gc_collect(mut rt)
     // Another process has to come to the same bytes, so without anything random.

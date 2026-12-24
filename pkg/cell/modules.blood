@@ -2,10 +2,10 @@
 namespace cell
 
 /// The `node:` modules BLADE has, by the name after the prefix.
-priv const NODE_SUPPORTED: [str; 19] = [
+priv const NODE_SUPPORTED: [str; 24] = [
     "assert", "assert/strict", "async_hooks", "buffer", "constants", "crypto", "diagnostics_channel", "events", "os",
-    "path", "path/posix", "process", "punycode", "querystring", "string_decoder", "timers", "timers/promises",
-    "url", "util",
+    "path", "path/posix", "process", "punycode", "querystring", "stream", "stream/consumers", "stream/promises",
+    "stream/web", "string_decoder", "timers", "timers/promises", "url", "util", "zlib",
 ]
 
 /// Every other module Node has, by the name `import ... from "..."` uses without `node:`.
@@ -21,9 +21,11 @@ priv fn holds(names: [str], name: str) -> bool {
     false
 }
 
-/// The name after `node:`, or the specifier itself for a bare builtin.
+/// The name after `node:`, or the specifier itself for a bare builtin. Packages write `process/` for the one
+/// from npm, a copy for browsers; ours does as well.
 priv fn node_short(spec: str) -> str {
-    if spec.starts_with("node:") { spec[5..spec.len()].clone() } else { spec.clone() }
+    let name = if spec.starts_with("node:") { spec[5..spec.len()] } else { spec }
+    if name.ends_with("/") { name[0..name.len() - 1].clone() } else { name.clone() }
 }
 
 /// The module `spec` names when `from` imports it: a file of the app, or a `node:` module when the
@@ -79,11 +81,24 @@ priv fn node_source(name: str) -> Option<str> {
     if name == "node:process" { return .Some(NODE_PROCESS_JS.clone()) }
     if name == "node:punycode" { return .Some(NODE_PUNYCODE_JS.clone()) }
     if name == "node:querystring" { return .Some(NODE_QUERYSTRING_JS.clone()) }
+    if name == "node:internal/stream_duplex" { return .Some(NODE_INTERNAL_STREAM_DUPLEX_JS.clone()) }
+    if name == "node:internal/stream_finished" { return .Some(NODE_INTERNAL_STREAM_FINISHED_JS.clone()) }
+    if name == "node:internal/stream_operators" { return .Some(NODE_INTERNAL_STREAM_OPERATORS_JS.clone()) }
+    if name == "node:internal/stream_pipeline" { return .Some(NODE_INTERNAL_STREAM_PIPELINE_JS.clone()) }
+    if name == "node:internal/stream_readable" { return .Some(NODE_INTERNAL_STREAM_READABLE_JS.clone()) }
+    if name == "node:internal/stream_state" { return .Some(NODE_INTERNAL_STREAM_STATE_JS.clone()) }
+    if name == "node:internal/stream_web" { return .Some(NODE_INTERNAL_STREAM_WEB_JS.clone()) }
+    if name == "node:internal/stream_writable" { return .Some(NODE_INTERNAL_STREAM_WRITABLE_JS.clone()) }
+    if name == "node:stream" { return .Some(NODE_STREAM_JS.clone()) }
+    if name == "node:stream/consumers" { return .Some(NODE_STREAM_CONSUMERS_JS.clone()) }
+    if name == "node:stream/promises" { return .Some(NODE_STREAM_PROMISES_JS.clone()) }
+    if name == "node:stream/web" { return .Some(NODE_STREAM_WEB_JS.clone()) }
     if name == "node:string_decoder" { return .Some(NODE_STRING_DECODER_JS.clone()) }
     if name == "node:timers" { return .Some(NODE_TIMERS_JS.clone()) }
     if name == "node:timers/promises" { return .Some(NODE_PROMISES_JS.clone()) }
     if name == "node:url" { return .Some(NODE_URL_JS.clone()) }
     if name == "node:util" { return .Some(NODE_UTIL_JS.clone()) }
+    if name == "node:zlib" { return .Some(NODE_ZLIB_JS.clone()) }
     .None
 }
 

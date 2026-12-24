@@ -295,6 +295,16 @@ pub fn Encoder.push(mut e: Encoder, chunk: [u8], mut out: Vec<u8>) {
     }
 }
 
+/// Gives out everything so far, up to a whole byte: an empty block that is stored has that effect.
+pub fn Encoder.flush(mut e: Encoder, mut out: Vec<u8>) {
+    e.emit_header(mut out)
+    let tail = std.mem.replace(mut e.pending, [])
+    e.encode_piece(tail, false, mut out)
+    e.bits.put(mut out, 0, 3)
+    e.bits.align(mut out)
+    out.append_move([0x00u8, 0x00, 0xff, 0xff])
+}
+
 pub fn Encoder.finish(mut e: Encoder, mut out: Vec<u8>) {
     e.emit_header(mut out)
     let tail = std.mem.replace(mut e.pending, [])
@@ -434,6 +444,10 @@ priv fn Huff.decode(h: Huff, bit_acc: u64, bit_nb: u64, skip: u64) -> Result<Opt
 
 pub struct Decoder {
     format: Format
+    /// As in Node: `gzip` data may be several files in a row, and what comes after the end is ignored.
+    lenient: bool
+    /// Something was ignored.
+    surplus: bool
     phase: Phase
     step: u64
     feed: Vec<u8>
@@ -441,7 +455,7 @@ pub struct Decoder {
     bit_acc: u64
     bit_nb: u64
     flags: u8
-    saved_cmf: u8
+    first_byte: u8
     hcrc: u32
     extra_left: u64
     stored_left: u64
@@ -462,22 +476,23 @@ pub struct Decoder {
     adler: u32
 }
 
-pub fn Decoder.new(format: Format) -> Decoder {
+pub fn Decoder.new(format: Format, lenient: bool) -> Decoder {
     let phase: Phase = match format {
         .Gzip => .GzipHeader,
         .Zlib => .ZlibHeader,
         .Raw => .BlockHeader,
     }
     Decoder {
-        format, phase, step: 0, feed: [], at: 0, bit_acc: 0, bit_nb: 0,
-        flags: 0, saved_cmf: 0, hcrc: 0, extra_left: 0, stored_left: 0, last_block: false,
+        format, lenient, surplus: false, phase, step: 0, feed: [], at: 0, bit_acc: 0, bit_nb: 0,
+        flags: 0, first_byte: 0, hcrc: 0, extra_left: 0, stored_left: 0, last_block: false,
         hlit: 0, hdist: 0, hclen: 0, cl_lens: [], dyn_lens: [], dyn_idx: 0,
         cl_huff: Huff.empty(), lit_huff: Huff.empty(), dist_huff: Huff.empty(),
         win: [], win_pos: 0, member_crc: 0, member_out: 0, adler: 1,
     }
 }
 
-priv fn bad_data() -> CodecError { CodecError { kind: "TypeError", message: "Decompression failed." } }
+/// `message` is the one of zlib. Only `node:zlib` tells it.
+priv fn bad_data(move message: str) -> CodecError { CodecError { kind: "Z_DATA_ERROR", message } }
 priv fn trailing_data() -> CodecError { CodecError { kind: "TypeError", message: "Trailing bytes after end of compressed data" } }
 priv fn incomplete_data() -> CodecError { CodecError { kind: "TypeError", message: "Called close() on a decompression stream with incomplete data" } }
 priv fn closed_stream() -> CodecError { CodecError { kind: "TypeError", message: "This WritableStream has been closed." } }
@@ -609,14 +624,14 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
             .GzipHeader => {
                 let .Some(b) = d.take_aligned_byte() else { break }
                 if d.step == 0 {
-                    if b != 0x1f { fail bad_data() }
+                    d.first_byte = b
                     d.hcrc = 0
                 } else if d.step == 1 {
-                    if b != 0x8b { fail bad_data() }
+                    if d.first_byte != 0x1f || b != 0x8b { fail bad_data("incorrect header check") }
                 } else if d.step == 2 {
-                    if b != 8 { fail bad_data() }
+                    if b != 8 { fail bad_data("unknown compression method") }
                 } else if d.step == 3 {
-                    if (b & 0xe0) != 0 { fail bad_data() }
+                    if (b & 0xe0) != 0 { fail bad_data("unknown header flags set") }
                     d.flags = b
                 }
                 d.update_hcrc(b)
@@ -669,18 +684,20 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                 let b0 = d.take_aligned_byte() ?? 0
                 let b1 = d.take_aligned_byte() ?? 0
                 let want = b0.to_u32() | (b1.to_u32() << 8)
-                if want != (d.hcrc & 0xffff) { fail bad_data() }
+                if want != (d.hcrc & 0xffff) { fail bad_data("header crc mismatch") }
                 d.advance_gzip_opt(4)
             },
             .ZlibHeader => {
                 let .Some(b) = d.take_aligned_byte() else { break }
                 if d.step == 0 {
-                    if (b & 0x0f) != 8 || (b >> 4) > 7 { fail bad_data() }
-                    d.saved_cmf = b
+                    d.first_byte = b
                     d.step = 1
                 } else {
-                    let check = d.saved_cmf.to_u32() * 256 + b.to_u32()
-                    if (check % 31) != 0 || (b & 0x20) != 0 { fail bad_data() }
+                    let check = d.first_byte.to_u32() * 256 + b.to_u32()
+                    if (check % 31) != 0 { fail bad_data("incorrect header check") }
+                    if (d.first_byte & 0x0f) != 8 { fail bad_data("unknown compression method") }
+                    if (d.first_byte >> 4) > 7 { fail bad_data("invalid window size") }
+                    if (b & 0x20) != 0 { fail bad_data("Missing dictionary") }
                     d.step = 0
                     d.win_pos = 0
                     d.adler = 1
@@ -701,7 +718,7 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                 } else if btype == 2 {
                     d.phase = .DynHeader
                 } else {
-                    fail bad_data()
+                    fail bad_data("invalid block type")
                 }
             },
             .StoredHeader => {
@@ -712,7 +729,7 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                 let b3 = (d.take_aligned_byte() ?? 0).to_u64()
                 let len = b0 | (b1 << 8)
                 let nlen = b2 | (b3 << 8)
-                if (len ^ 0xffff) != nlen { fail bad_data() }
+                if (len ^ 0xffff) != nlen { fail bad_data("invalid stored block lengths") }
                 d.stored_left = len
                 if len == 0 { d.end_block() } else { d.phase = .StoredData }
             },
@@ -738,7 +755,7 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                 d.hlit = 257 + (hdr & 0x1f)
                 d.hdist = 1 + ((hdr >> 5) & 0x1f)
                 d.hclen = 4 + ((hdr >> 10) & 0x0f)
-                if d.hlit > 286 || d.hdist > 30 { fail bad_data() }
+                if d.hlit > 286 || d.hdist > 30 { fail bad_data("too many length or distance symbols") }
                 d.cl_lens = Vec.filled(19, 0u8)
                 d.step = 0
                 d.phase = .DynClLengths
@@ -750,9 +767,9 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                     d.step += 1
                 }
                 if d.step < d.hclen { break }
-                let .Some(h) = Huff.build(d.cl_lens) else { fail bad_data() }
+                let .Some(h) = Huff.build(d.cl_lens) else { fail bad_data("invalid code lengths set") }
                 // zlib refuses a table of one code here, unlike for distances.
-                if h.symbols.len() < 2 { fail bad_data() }
+                if h.symbols.len() < 2 { fail bad_data("invalid code lengths set") }
                 d.cl_huff = move h
                 d.dyn_lens = Vec.filled(d.hlit + d.hdist, 0u8)
                 d.dyn_idx = 0
@@ -766,7 +783,7 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                     let decoded = match d.cl_huff.decode(d.bit_acc, d.bit_nb, 0) {
                         .Ok(.Some(pair)) => pair,
                         .Ok(.None) => { stalled = true; break },
-                        .Err(_) => fail bad_data(),
+                        .Err(_) => fail bad_data("invalid code lengths set"),
                     }
                     let (sym_u16, w) = decoded
                     let sym = sym_u16.to_u64()
@@ -780,9 +797,9 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                         d.drop_bits(w)
                         let add = d.take_bits(extra) ?? 0
                         let rep: u64 = if sym == 16 { 3 + add } else if sym == 17 { 3 + add } else { 11 + add }
-                        if d.dyn_idx + rep > total { fail bad_data() }
+                        if d.dyn_idx + rep > total { fail bad_data("invalid bit length repeat") }
                         let val: u8 = if sym == 16 {
-                            if d.dyn_idx == 0 { fail bad_data() }
+                            if d.dyn_idx == 0 { fail bad_data("invalid bit length repeat") }
                             d.dyn_lens[d.dyn_idx - 1]
                         } else { 0u8 }
                         for _ in 0..rep {
@@ -792,9 +809,9 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                     }
                 }
                 if stalled { break }
-                if d.dyn_lens[256] == 0 { fail bad_data() }
-                let .Some(lh) = Huff.build(d.dyn_lens[0..d.hlit]) else { fail bad_data() }
-                let .Some(dh) = Huff.build(d.dyn_lens[d.hlit..total]) else { fail bad_data() }
+                if d.dyn_lens[256] == 0 { fail bad_data("invalid code -- missing end-of-block") }
+                let .Some(lh) = Huff.build(d.dyn_lens[0..d.hlit]) else { fail bad_data("invalid literal/lengths set") }
+                let .Some(dh) = Huff.build(d.dyn_lens[d.hlit..total]) else { fail bad_data("invalid distances set") }
                 d.lit_huff = move lh
                 d.dist_huff = move dh
                 d.phase = .Compressed
@@ -808,7 +825,7 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                     let lit_dec = match d.lit_huff.decode(d.bit_acc, d.bit_nb, 0) {
                         .Ok(.Some(pair)) => pair,
                         .Ok(.None) => { stalled = true; break },
-                        .Err(_) => fail bad_data(),
+                        .Err(_) => fail bad_data("invalid literal/length code"),
                     }
                     let (sym_u16, lw) = lit_dec
                     let sym = sym_u16.to_u64()
@@ -823,7 +840,7 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                         ended_block = true
                         break
                     } else {
-                        if sym >= 286 { fail bad_data() }
+                        if sym >= 286 { fail bad_data("invalid literal/length code") }
                         let li = sym - 257
                         let lex = LEN_EXTRA[li]
                         if !d.ensure_bits(lw + lex) { stalled = true; break }
@@ -831,11 +848,11 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                         let dist_dec = match d.dist_huff.decode(d.bit_acc, d.bit_nb, lw + lex) {
                             .Ok(.Some(pair)) => pair,
                             .Ok(.None) => { stalled = true; break },
-                            .Err(_) => fail bad_data(),
+                            .Err(_) => fail bad_data("invalid distance code"),
                         }
                         let (dsym_u16, dw) = dist_dec
                         let dsym = dsym_u16.to_u64()
-                        if dsym >= 30 { fail bad_data() }
+                        if dsym >= 30 { fail bad_data("invalid distance code") }
                         let dex = DIST_EXTRA[dsym]
                         if !d.ensure_bits(lw + lex + dw + dex) { stalled = true; break }
                         d.drop_bits(lw)
@@ -843,7 +860,7 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                         d.drop_bits(dw)
                         let dist = DIST_BASE[dsym] + (if dex > 0 { d.take_bits(dex) ?? 0 } else { 0 })
                         let avail_hist = std.num.min(WINDOW, d.win_pos)
-                        if dist > avail_hist { fail bad_data() }
+                        if dist > avail_hist { fail bad_data("invalid distance too far back") }
                         for _ in 0..length {
                             let b = d.win[(d.win_pos - dist) & WIN_MASK]
                             out.push(b)
@@ -866,7 +883,7 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                 let b2 = (d.take_aligned_byte() ?? 0).to_u32()
                 let b3 = (d.take_aligned_byte() ?? 0).to_u32()
                 let want = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
-                if want != d.member_crc { fail bad_data() }
+                if want != d.member_crc { fail bad_data("incorrect data check") }
                 d.phase = .GzipIsize
             },
             .GzipIsize => {
@@ -876,7 +893,7 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                 let b2 = (d.take_aligned_byte() ?? 0).to_u64()
                 let b3 = (d.take_aligned_byte() ?? 0).to_u64()
                 let want = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
-                if want != (d.member_out & 0xffff_ffff) { fail bad_data() }
+                if want != (d.member_out & 0xffff_ffff) { fail bad_data("incorrect length check") }
                 d.phase = .Done
             },
             .ZlibAdler => {
@@ -886,11 +903,22 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                 let b2 = (d.take_aligned_byte() ?? 0).to_u32()
                 let b3 = (d.take_aligned_byte() ?? 0).to_u32()
                 let want = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
-                if want != d.adler { fail bad_data() }
+                if want != d.adler { fail bad_data("incorrect data check") }
                 d.phase = .Done
             },
             .Done => {
-                if d.has_aligned_bytes(1) { fail trailing_data() }
+                if !d.has_aligned_bytes(1) { break }
+                if !d.lenient { fail trailing_data() }
+                let next = if d.bit_nb >= 8 { (d.bit_acc & 0xff).to_u8() } else { d.feed[d.at] }
+                if d.format is .Gzip && next != 0 && !d.surplus {
+                    d.step = 0
+                    d.phase = .GzipHeader
+                    continue
+                }
+                d.surplus = true
+                d.bit_acc = 0
+                d.bit_nb = 0
+                d.at = d.feed.len()
                 break
             },
         }
@@ -907,6 +935,15 @@ pub fn Decoder.finish(mut d: Decoder, mut out: Vec<u8>, out_limit: u64) -> bool 
     let complete = d.phase == .Done && d.bit_nb == 0 && d.at == d.feed.len()
     if !complete { fail incomplete_data() }
     false
+}
+
+/// What the program is told: the web's streams give no reason.
+priv fn Decoder.failure(d: Decoder, move kind: str, move message: str) -> CodecError {
+    if d.lenient {
+        if kind == "Z_DATA_ERROR" { CodecError { kind, message } }
+        else { CodecError { kind: "Z_BUF_ERROR", message: "unexpected end of file" } }
+    } else if kind == "Z_DATA_ERROR" { CodecError { kind: "TypeError", message: "Decompression failed." } }
+    else { CodecError { kind, message } }
 }
 
 // ---------------------------------------------------------------------------
@@ -945,8 +982,8 @@ pub fn Table.open(mut t: Table, mode: str, format_name: str) -> u64 fails { Code
     let .Some(format) = parse_format(format_name) else {
         fail CodecError { kind: "TypeError", message: "Unsupported compression format: '${format_name}'" }
     }
-    let entry: Entry = if mode == "compress" { .Encode(Encoder.new(format)) }
-        else if mode == "decompress" { .Decode(Decoder.new(format)) }
+    let entry: Entry = if mode == "compress" || mode == "deflate" { .Encode(Encoder.new(format)) }
+        else if mode == "decompress" || mode == "inflate" { .Decode(Decoder.new(format, mode == "inflate")) }
         else { fail CodecError { kind: "TypeError", message: "Unknown compression mode" } }
     let found: Option<u64> = .None
     for i in 0..t.slots.len() {
@@ -1014,13 +1051,36 @@ pub fn Table.push(mut t: Table, handle: u64, chunk: [u8]) -> (Vec<u8>, bool) fai
             let more = try { dec.push(chunk, mut out, OUT_PIECE)? } catch {
                 CodecError { kind, message } => {
                     t.slots[idx].gen = next_gen(gen)
-                    fail CodecError { kind, message }
+                    fail dec.failure(move kind, move message)
                 }
             }
             t.slots[idx].entry = .Decode(move dec)
             (out, more)
         },
     }
+}
+
+/// Gives out what an encoder still holds. A decoder never holds anything.
+pub fn Table.flush(mut t: Table, handle: u64) -> Vec<u8> fails { CodecError } {
+    let (idx, gen) = unpack_handle(handle)
+    if idx >= t.slots.len() || t.slots[idx].gen != gen { fail closed_stream() }
+    let out: Vec<u8> = []
+    let entry = match move std.mem.replace(mut t.slots[idx].entry, .Empty) {
+        .Encode(enc) => {
+            enc.flush(mut out)
+            Entry.Encode(move enc)
+        },
+        other => other,
+    }
+    t.slots[idx].entry = move entry
+    out
+}
+
+/// Whether a lenient decoder has left something after the end of its data.
+pub fn Table.has_surplus(t: Table, handle: u64) -> bool {
+    let (idx, gen) = unpack_handle(handle)
+    if idx >= t.slots.len() || t.slots[idx].gen != gen { return false }
+    match t.slots[idx].entry { .Decode(dec) => dec.surplus, _ => false }
 }
 
 /// Finishes the stream, answering like `push`. A decoder with more output waiting keeps its
@@ -1043,7 +1103,7 @@ pub fn Table.finish(mut t: Table, handle: u64) -> (Vec<u8>, bool) fails { CodecE
             let more = try { dec.finish(mut out, OUT_PIECE)? } catch {
                 CodecError { kind, message } => {
                     t.slots[idx].gen = next_gen(gen)
-                    fail CodecError { kind, message }
+                    fail dec.failure(move kind, move message)
                 }
             }
             if more {
@@ -1057,16 +1117,19 @@ pub fn Table.finish(mut t: Table, handle: u64) -> (Vec<u8>, bool) fails { CodecE
 }
 
 /// What the top level of a program gets. It runs once for every VM that will be a copy of it, so a codec
-/// opened here would belong to all of them: `open` only checks its arguments and answers 0.
-pub fn call_shared(op: str, mode: str, format: str) -> str {
-    let table = Table.new(1)
-    let answer = call(mut table, op, mode, format, [])
-    if op == "open" && !answer.starts_with("{") { "0" } else { answer }
+/// that is left open here would belong to all of them, and is lost. The web's streams open theirs before
+/// they need it: for those `open` only checks its arguments and answers 0.
+pub fn call_shared(mut t: Table, op: str, a: str, b: str, chunk: [u8]) -> str {
+    if op != "open" || (a != "compress" && a != "decompress") { return call(mut t, op, a, b, chunk) }
+    let answer = call(mut Table.new(1), op, a, b, [])
+    if answer.starts_with("{") { answer } else { "0" }
 }
 
-/// Host entry point for `__blade_compress(data, op, a, b)`.
-/// Push and finish answers carry base64 output plus whether more output waits, as
-/// `{"d", "m"}`; codec errors come back as `{e, m}` so JavaScript throws the right class.
+/// Host entry point for `__blade_compress(data, op, a, b)`. `open` takes a mode and a format: `compress` and
+/// `decompress` are for the web's streams, `deflate` and `inflate` for `node:zlib`.
+/// The other answers carry base64 output plus whether more output waits, as `{"d", "m"}`, with `"o"`
+/// once a decoder ignores what follows its data; codec errors come back as `{e, m}` so JavaScript
+/// throws the right class.
 pub fn call(mut t: Table, op: str, a: str, b: str, chunk: [u8]) -> str {
     let run: Result<str, CodecError> = try {
         if op == "open" {
@@ -1079,9 +1142,11 @@ pub fn call(mut t: Table, op: str, a: str, b: str, chunk: [u8]) -> str {
             } else {
                 let (bytes, more) = if op == "push" { t.push(handle, chunk)? }
                     else if op == "finish" { t.finish(handle)? }
+                    else if op == "flush" { (t.flush(handle)?, false) }
                     else { fail closed_stream() }
                 let flag = if more { "true" } else { "false" }
-                "{\"d\":\"${std.enc.base64_str(bytes, .Standard)}\",\"m\":${flag}}"
+                let end = if t.has_surplus(handle) { ",\"o\":true" } else { "" }
+                "{\"d\":\"${std.enc.base64_str(bytes, .Standard)}\",\"m\":${flag}${end}}"
             }
         }
     }

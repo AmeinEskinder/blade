@@ -11,10 +11,12 @@ import { checks as pathChecks, meta as pathMeta } from "./path.test.js";
 import { checks as processChecks, meta as processMeta } from "./process.test.js";
 import { checks as punycodeChecks, meta as punycodeMeta } from "./punycode.test.js";
 import { checks as querystringChecks, meta as querystringMeta } from "./querystring.test.js";
+import { checks as streamChecks, meta as streamMeta } from "./stream.test.js";
 import { checks as decoderChecks, meta as decoderMeta } from "./string_decoder.test.js";
 import { checks as timersChecks, meta as timersMeta } from "./timers.test.js";
 import { checks as urlChecks, meta as urlMeta } from "./url.test.js";
 import { checks as utilChecks, meta as utilMeta } from "./util.test.js";
+import { checks as zlibChecks, meta as zlibMeta } from "./zlib.test.js";
 
 const groups = [
   ["assert", assertChecks, assertMeta],
@@ -28,10 +30,12 @@ const groups = [
   ["process", processChecks, processMeta],
   ["punycode", punycodeChecks, punycodeMeta],
   ["querystring", querystringChecks, querystringMeta],
+  ["stream", streamChecks, streamMeta],
   ["string_decoder", decoderChecks, decoderMeta],
   ["timers", timersChecks, timersMeta],
   ["url", urlChecks, urlMeta],
   ["util", utilChecks, utilMeta],
+  ["zlib", zlibChecks, zlibMeta],
 ];
 
 export default {
@@ -41,7 +45,7 @@ export default {
       const meta = {};
       for (const [group, , report] of groups) {
         try {
-          meta[group] = report();
+          meta[group] = await report();
         } catch (e) {
           meta[group] = "THREW " + String((e && e.message) || e);
         }

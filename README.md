@@ -146,8 +146,8 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
 
 - **Packages from npm**, with esbuild. TypeScript without it too.
 - **`node:` modules** with `nodejs_compat`: `assert`, `buffer`, `crypto` (hashes, HMAC, PBKDF2, HKDF, random, secret keys), `events`,
-  `os`, `path`, `process`, `querystring`, `string_decoder`, `timers`, `url`, `util` and a few smaller ones, with
-  workerd's answers. `AsyncLocalStorage` with `nodejs_als` too.
+  `os`, `path`, `process`, `querystring`, `stream`, `string_decoder`, `timers`, `url`, `util`, `zlib` (gzip and deflate)
+  and a few smaller ones, with workerd's answers. `AsyncLocalStorage` with `nodejs_als` too.
 - **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
   `fetch` and RPC, to itself and to other Workers; `waitUntil`, also after the answer; streamed bodies both ways;
   `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`); WebSockets; timers; `fetch` with an allowlist; `crypto.subtle` (digests, HMAC, AES-GCM, HKDF, PBKDF2,
@@ -161,8 +161,8 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
 
 ## Doesn't
 
-- `node:stream`, `fs`, `net`, `http`, `zlib` and the other `node:` modules, and `cloudflare:sockets`. A package may
-  import them, and gets an error when it uses one.
+- `node:fs`, `net`, `http` and the other `node:` modules, and `cloudflare:sockets`. A package may import them, and gets an
+  error when it uses one. `node:zlib` has no Brotli, no Zstandard and no dictionaries, and every `level` gives the same.
 - `Intl`, WebAssembly, top-level `await`, and classes that extend `Function`, `String` or `Number`. A
   `FinalizationRegistry` never calls back. `eval` and `new Function` throw, as they do on Cloudflare, so template
   engines that make code from text need their precompiled form.

@@ -94,7 +94,10 @@ throws when it is used: packages import some that they rarely need. They are Jav
 nothing from outside the VM that a program does not have. `AsyncLocalStorage` needs the engine: every promise reaction
 carries the context of the code that made it. An event starts without one.
 
-A `CompressionStream` has its state outside the VM, in a table that belongs to it. A call decodes at most 64 KiB and the
+`node:stream` follows Node's own algorithm, because packages count on the order of its events, but `process.nextTick` is
+a microtask, as in workerd. `tests/node/` compares that order on Node, workerd and BLADE.
+
+A `CompressionStream`, and a stream of `node:zlib`, has its state outside the VM, in a table that belongs to it. A call decodes at most 64 KiB and the
 reader sets the pace, so what expands to gigabytes costs no more than what is read. The state does not hibernate: a
 stream that was open then fails.
 

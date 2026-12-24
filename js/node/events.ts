@@ -15,40 +15,78 @@ export const errorMonitor = Symbol("events.errorMonitor");
 export const captureRejectionSymbol = Symbol("nodejs.rejection");
 export const defaultMaxListeners = 10;
 
-type Listener = (...args: unknown[]) => unknown;
+interface Listener {
+  (...args: unknown[]): unknown;
+  /// What was given to `once`, on the function that stands for it.
+  listener?: Listener;
+}
+type Listeners = Map<string | symbol, Listener[]>;
 
 const _isThenable = (value: unknown): boolean =>
   value !== null && (typeof value === "object" || typeof value === "function") &&
-  typeof (value as Promise<unknown>).catch === "function";
-interface Entry {
-  fn: Listener;
-  once: boolean;
-}
+  typeof (value as Promise<unknown>).then === "function";
 
 // An object may use the methods without the constructor having run for it.
-const _held = (emitter: EventEmitter): Map<string | symbol, Entry[]> => {
+const _held = (emitter: EventEmitter): Listeners => {
   if (emitter._listeners === undefined) _begin(emitter);
   return emitter._listeners;
-};
-
-const _entriesOf = (emitter: EventEmitter, event: string | symbol): Entry[] => {
-  let list = _held(emitter).get(event);
-  if (list === undefined) {
-    list = [];
-    _held(emitter).set(event, list);
-  }
-  return list;
 };
 
 const _begin = (emitter: EventEmitter, options?: { captureRejections?: boolean }): void => {
   emitter._listeners = new Map();
   emitter._maxListeners = undefined;
   emitter._captureRejections = options?.captureRejections === true ||
-    (emitter.constructor as typeof EventEmitter).captureRejections === true;
+    (emitter.constructor as typeof EventEmitter)?.captureRejections === true;
+};
+
+const _add = (emitter: EventEmitter, event: string | symbol, listener: Listener, prepend: boolean): EventEmitter => {
+  validateFunction(listener, "listener");
+  const held = _held(emitter);
+  // Before the listener is there, so that one for "newListener" can go in front of it.
+  if (held.has("newListener")) emitter.emit("newListener", event, listener.listener ?? listener);
+  const list = held.get(event);
+  if (list === undefined) {
+    held.set(event, [listener]);
+    return emitter;
+  }
+  if (prepend) list.unshift(listener); else list.push(listener);
+  const max = emitter.getMaxListeners();
+  const warned = list as Listener[] & { warned?: boolean };
+  if (max > 0 && list.length > max && !warned.warned) {
+    warned.warned = true;
+    console.error("(node) MaxListenersExceededWarning: Possible EventEmitter memory leak detected. " + list.length + " " + String(event) + " listeners added.");
+  }
+  return emitter;
+};
+
+const _once = (emitter: EventEmitter, event: string | symbol, listener: Listener): Listener => {
+  validateFunction(listener, "listener");
+  let fired = false;
+  const wrapped: Listener = function (this: unknown, ...args: unknown[]): unknown {
+    if (fired) return undefined;
+    emitter.removeListener(event, wrapped);
+    fired = true;
+    return listener.apply(emitter, args);
+  };
+  wrapped.listener = listener;
+  return wrapped;
+};
+
+/// A promise that a listener gave was rejected.
+const _captured = (emitter: EventEmitter, error: unknown, event: string | symbol, args: unknown[]): void => {
+  const handler = (emitter as unknown as Record<symbol, unknown>)[captureRejectionSymbol];
+  if (typeof handler === "function") {
+    handler.call(emitter, error, event, ...args);
+    return;
+  }
+  // Without another round of the same.
+  const before = emitter._captureRejections;
+  emitter._captureRejections = false;
+  try { emitter.emit("error", error); } finally { emitter._captureRejections = before; }
 };
 
 class _EventEmitter {
-  declare _listeners: Map<string | symbol, Entry[]>;
+  declare _listeners: Listeners;
   declare _maxListeners: number | undefined;
   declare _captureRejections: boolean;
   constructor(options?: { captureRejections?: boolean }) {
@@ -73,146 +111,85 @@ class _EventEmitter {
     return this._maxListeners ?? (this.constructor as typeof EventEmitter).defaultMaxListeners ?? defaultMaxListeners;
   }
 
-  _remember(event: string | symbol, fn: Listener, once: boolean, prepend: boolean): void {
-    const list = _entriesOf(this, event);
-    const entry: Entry = { fn, once };
-    if (prepend) list.unshift(entry); else list.push(entry);
-    const max = this.getMaxListeners();
-    if (max > 0 && list.length > max && !(entry as Entry & { warned?: boolean }).warned) {
-      (entry as Entry & { warned?: boolean }).warned = true;
-      console.error("(node) MaxListenersExceededWarning: Possible EventEmitter memory leak detected. " + list.length + " " + String(event) + " listeners added.");
-    }
-    if (event !== "newListener") this.emit("newListener", event, fn);
-  }
-
-  addListener(eventName: string | symbol, listener: Listener): this {
-    validateFunction(listener, "listener");
-    this._remember(eventName, listener, false, false);
-    return this;
-  }
-
-  on(eventName: string | symbol, listener: Listener): this {
-    return this.addListener(eventName, listener);
-  }
-
-  prependListener(eventName: string | symbol, listener: Listener): this {
-    validateFunction(listener, "listener");
-    this._remember(eventName, listener, false, true);
-    return this;
-  }
-
-  once(eventName: string | symbol, listener: Listener): this {
-    validateFunction(listener, "listener");
-    this._remember(eventName, listener, true, false);
-    return this;
-  }
-
+  // Neither of a pair of names calls the other: a class may replace both with one function that calls either.
+  addListener(eventName: string | symbol, listener: Listener): this { return _add(this, eventName, listener, false) as this; }
+  on(eventName: string | symbol, listener: Listener): this { return _add(this, eventName, listener, false) as this; }
+  prependListener(eventName: string | symbol, listener: Listener): this { return _add(this, eventName, listener, true) as this; }
+  once(eventName: string | symbol, listener: Listener): this { return this.on(eventName, _once(this, eventName, listener)); }
   prependOnceListener(eventName: string | symbol, listener: Listener): this {
-    validateFunction(listener, "listener");
-    this._remember(eventName, listener, true, true);
-    return this;
+    return this.prependListener(eventName, _once(this, eventName, listener));
   }
-
-  removeListener(eventName: string | symbol, listener: Listener): this {
-    validateFunction(listener, "listener");
-    const list = _held(this).get(eventName);
-    if (list !== undefined) {
-      const at = list.findIndex((entry) => entry.fn === listener);
-      if (at >= 0) {
-        list.splice(at, 1);
-        if (list.length === 0) _held(this).delete(eventName);
-        this.emit("removeListener", eventName, listener);
-      }
-    }
-    return this;
-  }
-
-  off(eventName: string | symbol, listener: Listener): this {
-    return this.removeListener(eventName, listener);
-  }
+  removeListener(eventName: string | symbol, listener: Listener): this { return _remove(this, eventName, listener) as this; }
+  off(eventName: string | symbol, listener: Listener): this { return _remove(this, eventName, listener) as this; }
 
   removeAllListeners(eventName?: string | symbol): this {
-    if (eventName === undefined) {
-      const names = [..._held(this).keys()];
-      for (const name of names) this.removeAllListeners(name);
-      return this;
-    }
-    const list = _held(this).get(eventName);
-    if (list !== undefined) {
-      const fns = list.map((entry) => entry.fn);
-      _held(this).delete(eventName);
-      for (const fn of fns) this.emit("removeListener", eventName, fn);
+    const held = _held(this);
+    if (!held.has("removeListener")) {
+      if (eventName === undefined) held.clear(); else held.delete(eventName);
+    } else if (eventName === undefined) {
+      for (const name of [...held.keys()]) if (name !== "removeListener") this.removeAllListeners(name);
+      held.clear();
+    } else {
+      for (const listener of [...(held.get(eventName) ?? [])].reverse()) this.removeListener(eventName, listener);
     }
     return this;
   }
 
   listeners(eventName: string | symbol): Listener[] {
-    return [...(_held(this).get(eventName) ?? [])].map((entry) => entry.fn);
+    return (_held(this).get(eventName) ?? []).map((listener) => listener.listener ?? listener);
   }
 
   rawListeners(eventName: string | symbol): Listener[] {
-    const self = this;
-    return [...(_held(this).get(eventName) ?? [])].map((entry) => {
-      if (!entry.once) return entry.fn;
-      const once = (...args: unknown[]): unknown => {
-        self.removeListener(eventName, once);
-        return entry.fn(...args);
-      };
-      return Object.assign(once, { listener: entry.fn });
-    });
-  }
-
-  private _captureError(error: unknown, eventName: string | symbol, args: unknown[]): void {
-    this.emit(captureRejectionSymbol, error, eventName, ...args);
-    const direct = (this as unknown as Record<symbol, unknown>)[captureRejectionSymbol];
-    if (typeof direct === "function") (direct as Listener)(error, eventName, ...args);
+    return [...(_held(this).get(eventName) ?? [])];
   }
 
   emit(eventName: string | symbol, ...args: unknown[]): boolean {
-    const self = this;
-    const list = _held(this).get(eventName);
+    const held = _held(this);
+    const list = held.get(eventName);
     if (eventName === "error") {
-      const error = args[0];
-      if (list === undefined || list.length === 0) {
-        const monitors = _held(this).get(errorMonitor);
-        if (monitors !== undefined) for (const entry of [...monitors]) entry.fn.apply(this, args);
-        if (error instanceof Error) throw error;
-        throw _unhandledError(error);
+      if (held.has(errorMonitor)) this.emit(errorMonitor, ...args);
+      if (list === undefined) {
+        const error = args[0];
+        throw error instanceof Error ? error : _unhandledError(error);
       }
     }
-    if (list === undefined || list.length === 0) return false;
-    for (const entry of [...list]) {
-      if (entry.once) this.removeListener(eventName, entry.fn);
-      try {
-        const result = entry.fn.apply(this, args) as unknown;
-        if (eventName !== captureRejectionSymbol && this._captureRejections && _isThenable(result)) {
-          (result as Promise<unknown>).catch((error: unknown) => self._captureError(error, eventName, args));
-        }
-      } catch (error) {
-        if (eventName !== captureRejectionSymbol && this._captureRejections) {
-          self._captureError(error, eventName, args);
-          continue;
-        }
-        throw error;
+    if (list === undefined) return false;
+    // A listener may add and remove others, which changes nothing for this event.
+    for (const listener of list.length === 1 ? [list[0]] : [...list]) {
+      const result = listener.apply(this, args);
+      if (this._captureRejections && _isThenable(result)) {
+        const self = this;
+        (result as Promise<unknown>).then(undefined, (error: unknown) => {
+          queueMicrotask(() => _captured(self, error, eventName, args));
+        });
       }
-    }
-    const monitors = _held(this).get(errorMonitor);
-    if (eventName !== errorMonitor && monitors !== undefined) {
-      for (const entry of [...monitors]) entry.fn.apply(this, args);
     }
     return true;
   }
 
   listenerCount(eventName: string | symbol, listener?: Listener): number {
-    const list = _held(this).get(eventName) ?? [];
-    if (listener === undefined) return list.length;
-    return list.filter((entry) => entry.fn === listener).length;
+    const list = _held(this).get(eventName);
+    if (list === undefined) return 0;
+    if (listener === undefined || listener === null) return list.length;
+    return list.filter((entry) => entry === listener || entry.listener === listener).length;
   }
 
   eventNames(): Array<string | symbol> {
-    return [..._held(this).keys()].filter((name) => (_held(this).get(name) ?? []).length > 0);
+    return [..._held(this).keys()];
   }
 }
+
+const _remove = (emitter: EventEmitter, event: string | symbol, listener: Listener): EventEmitter => {
+  validateFunction(listener, "listener");
+  const held = _held(emitter);
+  const list = held.get(event);
+  if (list === undefined) return emitter;
+  const at = list.findLastIndex((entry) => entry === listener || entry.listener === listener);
+  if (at < 0) return emitter;
+  if (list.length === 1) held.delete(event); else list.splice(at, 1);
+  if (held.has("removeListener")) emitter.emit("removeListener", event, listener);
+  return emitter;
+};
 export type EventEmitter = _EventEmitter;
 export const EventEmitter = callable(_EventEmitter, "EventEmitter", (self, args) => _begin(self as EventEmitter, args[0] as undefined));
 

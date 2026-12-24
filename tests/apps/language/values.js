@@ -55,6 +55,14 @@ export const checks = {
   "code from text is refused": () => named("EvalError", () => eval("1")) && named("EvalError", () => new Function("return 1")) && named("EvalError", () => Function("a", "return a")()),
   "a function's prototype can be replaced": () => { function Old() {} Old.prototype = { hi: () => 1 }; Object.setPrototypeOf(Old, class Base {}); Old.prototype = { hi: () => 2 }; return new Old().hi() === 2; },
   "a function becomes text": () => (function plain() {}) + "" !== "" && typeof ({} + (() => 1)) === "string" && Number.isNaN(+function () {}),
+  "a function says its kind": () => {
+    const kinds = [async () => {}, function* () {}, async function* () {}];
+    const names = ["AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction"];
+    const [Async] = kinds.map((f) => f.constructor);
+    return kinds.every((f, i) => f.constructor.name === names[i] && f[Symbol.toStringTag] === names[i] && f instanceof f.constructor && f instanceof Function) &&
+      !((() => {}) instanceof Async) && !(kinds[1] instanceof Async) && (() => {}).constructor === Function && Object.getPrototypeOf(Async) === Function &&
+      Object.getPrototypeOf(Async.prototype) === Function.prototype && kinds[0].call.length === 1 && named("EvalError", () => new Async("return 1"));
+  },
   "native functions have a name and length": () => Array.prototype.push.name === "push" && parseInt.length === 2 && Math.max.name === "max",
 
   "pattern: class with a dash": () => /^[\w-\.]+$/.test("a-b.c") && !/^[\w-\.]+$/.test("a+b"),
@@ -81,6 +89,7 @@ export const kept = {
       Object.isFrozen(Reflect) && new Uint8Array([7]).at(0) === 107 && (1).toExponential === undefined && Object.keys([]).length === 0,
   },
   "subclass of Promise": { make: () => [new Lazy(() => 7)], test: async ([value]) => value instanceof Lazy && await value === 7 },
+  "an async function": { make: () => ({ run: async () => 5 }), test: async ({ run }) => run.constructor === (async () => {}).constructor && await run() === 5 },
   "wrapper": { make: () => Object("ab"), test: (value) => value + "c" === "abc" && Object(value) === value },
   "subclass of a typed array": { make: () => Uint8Array.of(1, 2).subarray(1), test: (value) => value[0] === 2 && Object.getPrototypeOf(value.constructor) === TypedArray },
 };

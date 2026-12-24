@@ -9,8 +9,10 @@ system=(system/classes system/queue system/schedule system/cron system/blobs sys
 # The node: modules, as app.blood's node_source names them: one constant per module, so that a
 # program holds only the modules it imports. Files under internal/ are shared pieces that no app
 # may import; their constants carry the INTERNAL_ mark.
-node=(buffer events util path posix assert strict url querystring string_decoder process timers promises os diagnostics_channel punycode constants crypto)
-nodeinternal=(errors path assert equal callable)
+node=(buffer events util path posix assert strict url querystring string_decoder process timers promises os diagnostics_channel punycode constants crypto
+    stream stream_promises stream_consumers stream_web zlib)
+nodeinternal=(errors path assert equal callable
+    stream_state stream_finished stream_readable stream_writable stream_duplex stream_web stream_pipeline stream_operators)
 nodeconst() {
     case $1 in
         strict) printf STRICT ;; posix) printf POSIX ;; promises) printf PROMISES ;;

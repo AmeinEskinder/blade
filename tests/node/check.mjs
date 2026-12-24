@@ -110,7 +110,7 @@ async function main() {
   process.env.FOO = "bar";
   process.env.NUM = "3";
   process.env.EMPTY = "";
-  const files = ["assert", "buffer", "constants", "crypto", "diagnostics_channel", "events", "os", "path", "process", "punycode", "querystring", "string_decoder", "timers", "url", "util"];
+  const files = ["assert", "buffer", "constants", "crypto", "diagnostics_channel", "events", "os", "path", "process", "punycode", "querystring", "stream", "string_decoder", "timers", "url", "util", "zlib"];
   const nodeResults = {};
   const nodeMeta = {};
   for (const name of files) {
@@ -123,7 +123,7 @@ async function main() {
         nodeResults[`${name}: ${check}`] = String((e && e.stack) || e);
       }
     }
-    nodeMeta[name] = mod.meta();
+    nodeMeta[name] = await mod.meta();
   }
 
   const dir = await mkdtemp(join(tmpdir(), "blade-node-"));
@@ -158,23 +158,29 @@ async function main() {
   }
   // Meta: blade must equal workerd exactly. Node may differ only in identity values.
   const loose = new Set(["process.version", "process.node", "process.versions", "process.cwd", "buffer.kMaxLength", "buffer.poolSize", "buffer.inspectMax", "assert.loose", "assert.strictIs", "assert.message", "crypto.heap", "crypto.constantsKeys", "crypto.fillView", "crypto.hashes", "crypto.ciphers", "crypto.curves", "util.promisifyCustom", "util.predicates", "events.asyncId", "os.release", "os.version", "os.hostname", "os.tmpdir", "os.user", "os.ifaces", "os.cpuCount", "process.title", "process.argv"]);
+  // In these workerd is wrong, and Node is the one to follow.
+  for (const key of ["compose", "Duplex.from"]) workerdMeta.stream[key] = nodeMeta.stream[key];
   for (const group of Object.keys(workerdMeta).sort()) {
     if (only && group !== only) continue;
     const w = JSON.stringify(workerdMeta[group]);
     const b = JSON.stringify(bladeMeta[group]);
     const n = JSON.stringify(nodeMeta[group]);
-    if (b !== w) {
+    const report = (name, theirs) => {
       failed++;
-      console.log(`META-DIFF ${group}: blade=${b} workerd=${w}`);
-    }
+      const of = { [name]: JSON.parse(theirs), workerd: JSON.parse(w) };
+      for (const key of Object.keys({ ...of[name], ...of.workerd })) {
+        const [a, c] = [JSON.stringify(of[name][key]), JSON.stringify(of.workerd[key])];
+        if (a !== c && !(name === "node" && loose.has(`${group}.${key}`))) console.log(`META-DIFF ${group}.${key}:\n  ${name}=${a}\n  workerd=${c}`);
+      }
+    };
+    if (b !== w) report("blade", b);
     const strip = (json, keys) => {
       const o = JSON.parse(json);
       for (const k of keys) delete o[k];
       return JSON.stringify(o);
     };
     if (strip(n, [...loose].filter((k) => k.startsWith(group + ".")).map((k) => k.slice(group.length + 1))) !== strip(w, [...loose].filter((k) => k.startsWith(group + ".")).map((k) => k.slice(group.length + 1)))) {
-      failed++;
-      console.log(`META-DIFF ${group}: node=${n} workerd=${w}`);
+      report("node", n);
     }
   }
   await cleanUp();

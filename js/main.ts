@@ -39,7 +39,7 @@ type ModuleRequire = (name: string) => unknown;
 // Node alone, so one loads: what it is asked for is there, and throws when it is used.
 const _NODE_MISSING = new Set((
   "child_process cluster console dgram dns dns/promises domain fs fs/promises http http2 https inspector module net path/win32 perf_hooks " +
-  "readline readline/promises repl stream stream/consumers stream/promises stream/web sys tls tty util/types v8 vm worker_threads zlib"
+  "readline readline/promises repl sys tls tty util/types v8 vm worker_threads"
 ).split(" "));
 const _missing = (name: string) => function (): never { throw new Error(name + " is not supported by BLADE"); };
 const _missingModule = (name: string): unknown => {
@@ -71,7 +71,9 @@ const _require = (modules: Record<string, ModuleFactory>, node: boolean): Module
     "cloudflare:sockets": { exports: { connect: _missing("cloudflare:sockets.connect") } },
     "node:async_hooks": { exports: _ASYNC_HOOKS_MODULE },
   };
-  const require = (name: string): unknown => {
+  const require = (given: string): unknown => {
+    // `process/` is `process`, see `node_short` in pkg/cell.
+    let name = given.replace(/\/$/, "");
     const known = (name: string): boolean => Object.hasOwn(loaded, name) || Object.hasOwn(modules, name);
     // A bare name reaches its `node:` module: `require("buffer")` loads "node:buffer".
     if (!known(name) && known("node:" + name)) name = "node:" + name;

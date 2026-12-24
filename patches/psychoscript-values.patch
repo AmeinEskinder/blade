@@ -10,6 +10,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
 - A snapshot holds what the program changed about built-in objects, as `Array.prototype.last = ...` or a polyfill. It
   left them out, so they were gone when an object woke.
 - `eval` and `Function` throw an `EvalError`, as in workerd.
+- An `async` function, a generator and both at once each have a prototype of their own kind, which packages look at.
 
 --- a/psychoscript/src/builtin/array.blood
 +++ b/psychoscript/src/builtin/array.blood
@@ -70,7 +71,26 @@ is probably a mistake, such as reading a property of a promise that nobody await
      let cid: u32 = val_as_id(ctor)
      vm.heap.objs[cid.to_u64()].proto = fp.to_i32()
      bi_core_def(mut vm, cid, "prototype", val_obj(fp), 6u8)
-@@ -835,7 +843,7 @@
+@@ -333,6 +341,18 @@
+     bi_core_def_sym(mut vm, fp, SYM_HAS_INSTANCE, hi, PROP_FIXED)
+     bi_core_def(mut vm, cid, "length", val_int(1i32), 0u8)
+     bi_core_def_name(mut vm, cid, "Function", 0u8)
++    for (proto, name) in [
++        (vm.protos.async_fn_proto, "AsyncFunction"), (vm.protos.gen_fn_proto, "GeneratorFunction"),
++        (vm.protos.async_gen_fn_proto, "AsyncGeneratorFunction"),
++    ] {
++        // Reached through a function only, and fails like `Function`.
++        let kind: Slot = bi_core_new_native(mut vm, name, BI_FUNCTION_CTOR, 0i64, 1u8, true)
++        vm.heap.objs[val_as_id(kind).to_u64()].proto = cid.to_i32()
++        bi_core_def(mut vm, val_as_id(kind), "prototype", val_obj(proto), 0u8)
++        bi_core_def(mut vm, proto, "constructor", kind, 0u8)
++        let tag: u32 = str_intern(mut vm.strs, name)
++        bi_core_def_sym(mut vm, proto, SYM_TO_STRING_TAG, val_str(tag), 0u8)
++    }
+ }
+ 
+ /// `Boolean`: a ToBoolean call, a boxed wrapper under `new`, and the prototype pair.
+@@ -835,7 +855,7 @@
          return SLOT_UNDEF
      }
      if native_id == BI_FUNCTION_CTOR {
@@ -79,7 +99,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
          return SLOT_UNDEF
      }
      if native_id == BI_BOOLEAN_CTOR {
-@@ -1415,6 +1423,12 @@
+@@ -1415,6 +1435,12 @@
          if d is .None { return .None }
          return .Some(if d is .Some(_) { true } else { false })
      }
@@ -92,7 +112,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
      let oid: u32 = val_as_id(value)
      if !is_sym && ops_obj_kind(vm, oid) == KIND_TYPED_VIEW {
          if str_parse_array_index(vm.strs, key) is .Some(i) {
-@@ -1461,6 +1475,12 @@
+@@ -1461,6 +1487,12 @@
          }
          return .Some(false)
      }
@@ -105,7 +125,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
      let oid: u32 = val_as_id(value)
      if bi_core_is_indexed(vm, oid) && !is_sym {
          if str_parse_array_index(vm.strs, key) is .Some(i) {
-@@ -1620,7 +1640,6 @@
+@@ -1620,7 +1652,6 @@
          vm_throw_type(mut vm, "Function.prototype.apply expects an array-like argument list.")
          return .None
      }
@@ -113,7 +133,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
      if val_is_obj(s) && ops_obj_kind(vm, val_as_id(s)) == KIND_ARRAY && !ops_arr_sparse(vm, val_as_id(s)) {
          let oid: u32 = val_as_id(s)
          let n: u64 = bi_core_array_len(vm, oid)
-@@ -1746,9 +1765,7 @@
+@@ -1746,9 +1777,7 @@
          vm_throw_type(mut vm, "Object(object) wrapper objects are not supported; use the primitive value directly.")
          return SLOT_UNDEF
      }
@@ -124,7 +144,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
  }
  
  /// The oid of `s` when it is a plain ordinary object: live, `KIND_ORDINARY`, and every own
-@@ -3549,8 +3566,7 @@
+@@ -3549,8 +3578,7 @@
  /// `Boolean(x)` / `new Boolean(x)`.
  priv fn bi_core_boolean_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot {
      if is_ctor {
@@ -134,7 +154,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
      }
      val_bool(ops_truthy(vm, bi_core_arg(args, 0u64)))
  }
-@@ -3573,10 +3589,6 @@
+@@ -3573,10 +3601,6 @@
  
  /// `Number(x)` / `new Number(x)`.
  priv fn bi_core_number_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
@@ -145,7 +165,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
      let n: f64 = 0.0
      if args.len() > 0u64 {
          let p_opt: Option<Slot> = ops_to_primitive(mut vm, args[0u64], HINT_NUMBER)
-@@ -4462,7 +4474,7 @@
+@@ -4462,7 +4486,7 @@
          return val_str(str_intern(mut vm.strs, vm_sym_text(vm, id)))
      }
      if op == BI_SYM_VALUE_OF || op == 3u64 {
@@ -154,7 +174,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
      }
      if op == BI_SYM_DESCRIPTION {
          let d: Option<str> = vm_sym_desc(vm, id)
-@@ -5222,7 +5234,7 @@
+@@ -5222,7 +5246,7 @@
      }
      if val_is_obj(data) {
          let dk: u8 = ops_obj_kind(vm, val_as_id(data))
@@ -254,8 +274,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
      } else {
 -        year_r.1
 +        BiDateDay { year: bi_date_full_year(c.1, c.2), month: a.1 - 1i64, day: b.1, at }
-     }
--    at = bi_date_skip_spaces(s, year_r.0)
++    }
 +    if found.month < 0i64 || found.month > 11i64 { return .None }
 +    .Some(found)
 +}
@@ -274,7 +293,8 @@ is probably a mistake, such as reading a property of a promise that nobody await
 +    let found: BiDateDay = match bi_date_digits(s) {
 +        .Some(v) => v,
 +        .None => match bi_date_words(s) { .Some(v) => v, .None => return .None },
-+    }
+     }
+-    at = bi_date_skip_spaces(s, year_r.0)
 +    let at: u64 = found.at
      let hours: i64 = 0i64
      let minutes: i64 = 0i64
@@ -1175,10 +1195,11 @@ is probably a mistake, such as reading a property of a promise that nobody await
      if vm.heap.combinators.len() > 0u64 {
          b.push_str(",\"combinators\":")
          snap_w_combinators(mut b, vm)
-@@ -534,6 +536,28 @@
+@@ -533,6 +535,28 @@
+     }
      b.push_byte(0x5du8)
  }
- 
++
 +/// The built-in objects that are not what a new VM has: `Array.prototype.last = ...`, a polyfill, or a name that the
 +/// program put on the global object.
 +priv fn snap_w_changed_builtins(mut b: std.bytes.Bytes, vm: Vm) {
@@ -1200,10 +1221,9 @@ is probably a mistake, such as reading a property of a promise that nobody await
 +    }
 +    b.push_byte(0x5du8)
 +}
-+
+ 
  priv fn snap_w_one_obj(mut b: std.bytes.Bytes, vm: Vm, id: u64) {
      let alive: bool = vm.heap.objs[id].alive
-     let kind: u8 = vm.heap.objs[id].kind
 --- a/psychoscript/src/snapshot.blood
 +++ b/psychoscript/src/snapshot.blood
 @@ -24,7 +24,7 @@
@@ -1551,7 +1571,28 @@ is probably a mistake, such as reading a property of a promise that nobody await
          let w: u32 = prom_new(mut vm)
 --- a/psychoscript/src/vm.blood
 +++ b/psychoscript/src/vm.blood
-@@ -645,6 +645,9 @@
+@@ -34,6 +34,10 @@
+ priv struct BuiltinProtos {
+     object_proto: u32
+     function_proto: u32
++    /// `AsyncFunction.prototype` and the others: what tells a program the kind of a function.
++    async_fn_proto: u32
++    gen_fn_proto: u32
++    async_gen_fn_proto: u32
+     array_proto: u32
+     string_proto: u32
+     number_proto: u32
+@@ -399,6 +403,9 @@
+     BuiltinProtos {
+         object_proto: 0u32
+         function_proto: 0u32
++        async_fn_proto: 0u32
++        gen_fn_proto: 0u32
++        async_gen_fn_proto: 0u32
+         array_proto: 0u32
+         string_proto: 0u32
+         number_proto: 0u32
+@@ -645,6 +652,9 @@
          i += 1u64
      }
      vm.heap.builtin_watermark = n.to_u32()
@@ -1561,7 +1602,26 @@ is probably a mistake, such as reading a property of a promise that nobody await
  }
  
  /// Builds every base prototype, then lets the built-in modules attach methods and constructors:
-@@ -3642,6 +3645,15 @@
+@@ -656,6 +666,10 @@
+     let object_proto: u32 = vm_new_proto(mut vm, null_proto)
+     let obj_i: i32 = object_proto.to_i32()
+     let function_proto: u32 = vm_new_proto(mut vm, obj_i)
++    let fn_i: i32 = function_proto.to_i32()
++    let async_fn_proto: u32 = vm_new_proto(mut vm, fn_i)
++    let gen_fn_proto: u32 = vm_new_proto(mut vm, fn_i)
++    let async_gen_fn_proto: u32 = vm_new_proto(mut vm, fn_i)
+     let array_proto: u32 = heap_alloc_array(mut vm.heap, obj_i)
+     vm.heap.objs[array_proto.to_u64()].flags = vm.heap.objs[array_proto.to_u64()].flags | OBJ_BUILTIN
+     let string_proto: u32 = vm_new_proto(mut vm, obj_i)
+@@ -712,6 +726,7 @@
+     vm.protos = BuiltinProtos {
+         object_proto: object_proto
+         function_proto: function_proto
++        async_fn_proto, gen_fn_proto, async_gen_fn_proto
+         array_proto: array_proto
+         string_proto: string_proto
+         number_proto: number_proto
+@@ -3642,6 +3657,15 @@
      obj_define_prop(mut vm.heap, obj_id, name_id, false, Slot { raw: acc.to_u64() }, PROP_ACCESSOR | PROP_FIXED)
  }
  
@@ -1577,7 +1637,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
  /// Defines the global binding `name` (an undeclared read of it then resolves; absence throws).
  priv fn vm_define_global(mut vm: Vm, name: str, val: Slot) {
      let id: u32 = str_intern(mut vm.strs, name)
-@@ -4528,7 +4540,7 @@
+@@ -4528,7 +4552,7 @@
          vm.heap.generators[gpay].saved = saved
          vm.heap.generators[gpay].state = GEN_SUSPENDED_AWAIT
          vm_pop_frame(mut vm)
@@ -1586,7 +1646,26 @@ is probably a mistake, such as reading a property of a promise that nobody await
              val_as_id(awaited)
          } else {
              let w: u32 = prom_new(mut vm)
-@@ -5474,10 +5486,16 @@
+@@ -4838,8 +4862,16 @@
+ /// A closure object for prototype `proto_id`, resolving its capture list against frame `fi`.
+ priv fn vm_make_closure(mut vm: Vm, proto_id: u32, fi: u64) -> Slot {
+     if !vm_check_obj_limit(mut vm) { return SLOT_UNDEF }
+-    let closure_proto: i32 = vm.protos.function_proto.to_i32()
+-    let id: u32 = heap_alloc_closure(mut vm.heap, closure_proto, proto_id)
++    let closure_proto: u32 = vm.protos.function_proto
++    if proto_id.to_u64() < vm.program.protos.len() {
++        let is_async: bool = vm.program.protos[proto_id.to_u64()].is_async
++        if vm.program.protos[proto_id.to_u64()].is_generator {
++            closure_proto = if is_async { vm.protos.async_gen_fn_proto } else { vm.protos.gen_fn_proto }
++        } else if is_async {
++            closure_proto = vm.protos.async_fn_proto
++        }
++    }
++    let id: u32 = heap_alloc_closure(mut vm.heap, closure_proto.to_i32(), proto_id)
+     if proto_id.to_u64() < vm.program.protos.len() {
+         let plen: u32 = vm.program.protos[proto_id.to_u64()].length
+         let pname: u32 = vm.program.protos[proto_id.to_u64()].name
+@@ -5474,10 +5506,16 @@
                          continue
                      }
                  }
@@ -1605,7 +1684,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
              }
              29u8 => { // OP_THIS
                  let v: Slot = vm.frames[fi].this_val
-@@ -9201,11 +9219,13 @@
+@@ -9201,11 +9239,13 @@
          let val_g: Slot = if found is .Some(v) {
              if !val_is_uninit(v) { v } else { SLOT_UNDEF }
          } else {
@@ -1621,7 +1700,7 @@ is probably a mistake, such as reading a property of a promise that nobody await
              let d: Slot = lbl_derived(mut vm, "typeof", [val_g], r, lbl_set_of(vm, val_g))
              if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
          } else {
-@@ -9320,9 +9340,7 @@
+@@ -9320,9 +9360,7 @@
          } else if val_is_obj(v) {
              let vid: u32 = val_as_id(v)
              let vk: u8 = ops_obj_kind(vm, vid)

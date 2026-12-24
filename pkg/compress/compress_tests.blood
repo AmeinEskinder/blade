@@ -11,7 +11,7 @@ priv fn fuzz_step(s: u64) -> u64 {
 /// Decodes `packed` in `step`-sized inputs like JavaScript feeds them, looping the bounded
 /// `push` and `finish` calls until no more output waits, exactly as the runtime does.
 priv fn decode_pieces(format: Format, packed: [u8], step: u64) -> Result<Vec<u8>, str> {
-    let dec = Decoder.new(format)
+    let dec = Decoder.new(format, false)
     let out: Vec<u8> = []
     let pos: u64 = 0
     let more = false
@@ -81,7 +81,7 @@ test "corrupt headers, split bad CRC-32 trailers, empty closes and trailing byte
     // Bad CRC-32 must fail the push that completes the 4 CRC bytes, even before ISIZE arrives.
     let bad_crc = gz.clone()
     bad_crc[gz.len() - 8] = bad_crc[gz.len() - 8] ^ 0xff
-    let dec = Decoder.new(.Gzip)
+    let dec = Decoder.new(.Gzip, false)
     let out: Vec<u8> = []
     assert (try dec.push(bad_crc[0..gz.len() - 8], mut out, OUT_PIECE)).is_ok()
     assert (try dec.push(bad_crc[gz.len() - 8..gz.len() - 4], mut out, OUT_PIECE)).is_err()
@@ -332,9 +332,10 @@ test "a code length table of one code is refused, as by zlib" {
 }
 
 test "the top level of a program opens nothing" {
-    assert call_shared("open", "compress", "gzip") == "0"
-    assert call_shared("open", "compress", "bogus").starts_with("{")
-    assert call_shared("push", "0", "").starts_with("{")
+    let shared = Table.new(1)
+    assert call_shared(mut shared, "open", "compress", "gzip", []) == "0"
+    assert call_shared(mut shared, "open", "compress", "bogus", []).starts_with("{")
+    assert call_shared(mut shared, "push", "0", "", []).starts_with("{")
 }
 
 test "seeded fuzz 1/4: 5000 round trips, chunkings and mutants" {
@@ -351,4 +352,89 @@ test "seeded fuzz 3/4: 5000 round trips, chunkings and mutants" {
 
 test "seeded fuzz 4/4: 5000 round trips, chunkings and mutants" {
     fuzz_range(5000, 0x72BE5D74D6F50B4F)?
+}
+
+/// All of `packed` through a decoder by the rules of `node:zlib`, `step` bytes at a time: the text and
+/// whether something was left over, or the message of the mistake.
+priv fn node_inflate(format: str, packed: [u8], step: u64) -> Result<(Vec<u8>, bool), str> {
+    let t = Table.new(1)
+    let h = try { t.open("inflate", format)? } catch { CodecError { message, .. } => return .Err(message) }
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < packed.len() {
+        let end = std.num.min(pos + step, packed.len())
+        let more = true
+        let piece = packed[pos..end].to_vec()
+        while more {
+            let (bytes, m) = try { t.push(h, piece)? } catch { CodecError { message, .. } => return .Err(message) }
+            out.append_move(bytes)
+            piece = []
+            more = m
+        }
+        pos = end
+    }
+    let surplus = t.has_surplus(h)
+    let more = true
+    while more {
+        let (bytes, m) = try { t.finish(h)? } catch { CodecError { message, .. } => return .Err(message) }
+        out.append_move(bytes)
+        more = m
+    }
+    .Ok((out, surplus))
+}
+
+test "a decoder for node:zlib goes on with the next file, ignores what follows, and says what is wrong" {
+    let gz = std.compress.gzip.compress(b"hello ")
+    let zl = std.compress.deflate.deflate_zlib(b"hello ")
+    let raw = std.compress.deflate.deflate(b"hello ")
+    for step in [1u64, 5, 64] {
+        let twice = gz.clone()
+        twice.append_move(std.compress.gzip.compress(b"world"))
+        assert node_inflate("gzip", twice, step) == .Ok((b"hello world".to_vec(), false))
+        let cut = twice[0..twice.len() - 3].to_vec()
+        assert node_inflate("gzip", cut, step) == .Err("unexpected end of file")
+        let padded = gz.clone()
+        padded.append_move([0u8, 0, 0, 7])
+        assert node_inflate("gzip", padded, step) == .Ok((b"hello ".to_vec(), true))
+        let junk = gz.clone()
+        junk.append_move([7u8, 7, 7])
+        assert node_inflate("gzip", junk, step) == .Err("incorrect header check")
+        for (format, packed) in [("deflate", zl.clone()), ("deflate-raw", raw.clone())] {
+            let more = packed.clone()
+            more.append_move([7u8, 7, 7])
+            assert node_inflate(format, more, step) == .Ok((b"hello ".to_vec(), true))
+            assert node_inflate(format, packed, step) == .Ok((b"hello ".to_vec(), false))
+        }
+        let wrong = gz.clone()
+        wrong[gz.len() - 8] = wrong[gz.len() - 8] ^ 0xff
+        assert node_inflate("gzip", wrong, step) == .Err("incorrect data check")
+        let short = gz.clone()
+        short[gz.len() - 4] = short[gz.len() - 4] ^ 0xff
+        assert node_inflate("gzip", short, step) == .Err("incorrect length check")
+        assert node_inflate("deflate", gz, step) == .Err("incorrect header check")
+        assert node_inflate("deflate-raw", [0x03u8, 0x02], step) == .Err("invalid distance too far back")
+    }
+    assert node_inflate("gzip", [], 1) == .Err("unexpected end of file")
+}
+
+test "after a flush everything so far can be read" {
+    let text = std.bytes.of_str("abcabcabc".repeat(500))
+    for (format, decode) in [("gzip", Format.Gzip), ("deflate", Format.Zlib), ("deflate-raw", Format.Raw)] {
+        let t = Table.new(1)
+        let h = t.open("deflate", format) ?? 0
+        let dec = Decoder.new(decode, true)
+        let out: Vec<u8> = []
+        for _ in 0..3 {
+            let (some, _) = t.push(h, text)?
+            assert !dec.push(some, mut out, 1_000_000)?
+            assert !dec.push(t.flush(h)?, mut out, 1_000_000)?
+            assert out.len() % text.len() == 0
+        }
+        assert out.len() == 3 * text.len()
+        let (rest, _) = t.finish(h)?
+        assert !dec.push(rest, mut out, 1_000_000)?
+        assert !dec.finish(mut out, 1_000_000)?
+        assert out.len() == 3 * text.len()
+        assert (try t.flush(h)).is_err()
+    }
 }
