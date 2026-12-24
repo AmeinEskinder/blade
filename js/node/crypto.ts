@@ -28,6 +28,7 @@ const _asBytes = (data: unknown, name: string): Uint8Array => {
 };
 
 const _asKey = (key: unknown, name: string): Uint8Array => {
+  if (key instanceof KeyObject && _secrets.has(key)) return _secrets.get(key) as Uint8Array;
   if (typeof key === "string") return new TextEncoder().encode(key);
   if (key instanceof ArrayBuffer) return new Uint8Array(key);
   if (ArrayBuffer.isView(key)) {
@@ -417,11 +418,11 @@ export const createDiffieHellmanGroup = (): never => {
 export const getDiffieHellman = (): never => {
   throw notImplemented("getDiffieHellman");
 };
-export const createSecretKey = (key: unknown): never => {
+export const createSecretKey = (key: unknown, encoding?: string): SecretKeyObject => {
   if (typeof key !== "string" && !(key instanceof ArrayBuffer) && !ArrayBuffer.isView(key)) {
     throw invalidArgType("key", "of type string or an instance of ArrayBuffer, TypedArray, or DataView", key);
   }
-  throw notImplemented("createSecretKey");
+  return new SecretKeyObject(_SECRET, typeof key === "string" ? new Uint8Array(Buffer.from(key, encoding)) : _asKey(key, "key").slice());
 };
 export const createPublicKey = (key: unknown): never => {
   if (typeof key !== "string" && !(key instanceof ArrayBuffer) && !ArrayBuffer.isView(key)) {
@@ -500,14 +501,33 @@ export const scryptSync = (password: unknown, _salt?: unknown, _keylen?: unknown
   throw notImplemented("scryptSync");
 };
 
+const _SECRET = Symbol("secret");
+// Beside the keys, so that printing or copying one does not show it.
+const _secrets = new WeakMap<KeyObject, Uint8Array>();
 export class KeyObject {
-  constructor() {
-    throw notImplemented("KeyObject");
+  constructor(from?: unknown) {
+    if (from !== _SECRET) throw notImplemented("KeyObject");
   }
 }
 export class PublicKeyObject extends KeyObject {}
 export class PrivateKeyObject extends KeyObject {}
-export class SecretKeyObject extends KeyObject {}
+export class SecretKeyObject extends KeyObject {
+  constructor(from: unknown, bytes: Uint8Array) {
+    super(from);
+    _secrets.set(this, bytes);
+  }
+  get type(): string { return "secret"; }
+  get symmetricKeySize(): number { return _asKey(this, "this").length; }
+  export(options?: { format?: string }): unknown {
+    const bytes = Buffer.from(_asKey(this, "this"));
+    return options?.format === "jwk" ? { kty: "oct", ext: true, k: bytes.toString("base64url") } : bytes;
+  }
+  equals(other: unknown): boolean {
+    if (!(other instanceof KeyObject)) throw invalidArgType("otherKeyObject", "an instance of KeyObject", other);
+    if (!(other instanceof SecretKeyObject) || other.symmetricKeySize !== this.symmetricKeySize) return false;
+    return timingSafeEqual(_asKey(other, "otherKeyObject"), _asKey(this, "this"));
+  }
+}
 export class X509Certificate {
   constructor() {
     throw notImplemented("X509Certificate");

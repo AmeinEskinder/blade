@@ -120,8 +120,9 @@ export class Probe extends DurableObject {
 
   escapeVm() {
     return [
-      equal("globals", [typeof process, typeof Bun, refused("require fs", () => { const r = require; r("fs"); }), typeof eval, typeof Proxy],
-        ["undefined", "undefined", null, "undefined", "function"]),
+      equal("globals", [typeof process, typeof Bun, refused("require fs", () => { const r = require; r("fs"); }), typeof Proxy],
+        ["undefined", "undefined", null, "function"]),
+      refused("eval()", () => eval("1")),
       refused("Function()", () => Function("return 1")()),
       refused("a function's constructor", () => (() => {}).constructor("return 1")()),
       refused("random overflow", () => __blade_random(1e9)),

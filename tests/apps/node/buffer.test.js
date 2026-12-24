@@ -175,6 +175,12 @@ export const checks = [
     assert(isAscii(Buffer.from("hi")) && !isAscii(Buffer.from([255])));
     assert(isUtf8(Buffer.from("hé")) && !isUtf8(Buffer.from([255])));
   }],
+  ["without new", async () => {
+    eq(Buffer("abc").toString(), "abc");
+    eq(Buffer(3).length, 3);
+    assert(Buffer.from("a").constructor === Buffer);
+    assert(Object.keys(Buffer).includes("from"));
+  }],
 ];
 
 export const meta = () => ({

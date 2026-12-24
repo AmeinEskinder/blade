@@ -1,5 +1,6 @@
 // Checks for `node:events`: order, once, errors, helpers and the async iterators.
 import eventsDefault, { EventEmitter, EventEmitterAsyncResource, errorMonitor, captureRejectionSymbol, defaultMaxListeners, getMaxListeners, setMaxListeners, listenerCount, getEventListeners, once, on, addAbortListener, usingDomains, captureRejections } from "node:events";
+import { inherits } from "node:util";
 import { assert, eq, same, throws, throwsCode } from "./helpers.js";
 
 export const checks = [
@@ -163,6 +164,34 @@ export const checks = [
     ee.emit("x");
     await new Promise((r) => setTimeout(r, 5));
     same(seen, ["async boom"]);
+  }],
+  ["listeners get the emitter as this", () => {
+    const ee = new EventEmitter();
+    const seen = [];
+    ee.on("x", function () { seen.push(this === ee); });
+    ee.once("x", function () { seen.push(this === ee); });
+    ee.emit("x");
+    same(seen, [true, true]);
+  }],
+  ["without new", () => {
+    function Old() { EventEmitter.call(this); }
+    inherits(Old, EventEmitter);
+    const ee = new Old();
+    let n = 0;
+    ee.on("x", (by) => (n += by));
+    ee.emit("x", 2);
+    eq(n, 2);
+    assert(ee instanceof EventEmitter);
+  }],
+  ["the constructor never ran", () => {
+    let n = 0;
+    const mixed = Object.assign({}, EventEmitter.prototype);
+    mixed.on("x", () => n++);
+    mixed.emit("x");
+    const bare = Object.create(EventEmitter.prototype);
+    bare.removeAllListeners();
+    bare.on("x", () => n++).emit("x");
+    eq(n, 2);
   }],
 ];
 

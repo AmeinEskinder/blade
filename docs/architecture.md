@@ -81,9 +81,10 @@ that came with the app, so it has a jail too: the project read-only and without 
 environment. It writes the bundle to a pipe, and `blade` to the file, so it cannot leave a link for `blade` to follow.
 
 With `nodejs_compat` the program also holds `node:buffer`, `node:process` and `node:timers`, which are behind that flag's
-globals, and every other `node:` module the app imports. They are JavaScript on top of the web APIs and get nothing
-from outside the VM that a program does not have. `AsyncLocalStorage` needs the engine: every promise reaction carries
-the context of the code that made it. An event starts without one.
+globals, and every other `node:` module the app imports or asks for with `require`. One that BLADE lacks loads too, and
+throws when it is used: packages import some that they rarely need. They are JavaScript on top of the web APIs and get
+nothing from outside the VM that a program does not have. `AsyncLocalStorage` needs the engine: every promise reaction
+carries the context of the code that made it. An event starts without one.
 
 A `CompressionStream` has its state outside the VM, in a table that belongs to it. A call decodes at most 64 KiB and the
 reader sets the pace, so what expands to gigabytes costs no more than what is read. The state does not hibernate: a

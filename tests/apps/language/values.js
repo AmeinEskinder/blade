@@ -1,0 +1,86 @@
+// What packages expect of plain values: names of the global object, promises, wrappers, typed arrays, dates, patterns.
+globalThis.fromGlobal = 1;
+
+// The way the OpenAI and Anthropic clients answer: a promise that starts its work when somebody waits for it.
+class Lazy extends Promise {
+  constructor(make) { super((resolve) => resolve(null)); this.make = make; }
+  static get [Symbol.species]() { return Promise; }
+  then(done, failed) { return Promise.resolve(this.make()).then(done, failed); }
+}
+const named = (name, act) => { try { act(); return false; } catch (e) { return e.name === name; } };
+const TypedArray = Object.getPrototypeOf(Uint8Array);
+
+export const checks = {
+  "a property of globalThis is a name": () => { globalThis.later = 5; const seen = later; delete globalThis.later; return seen === 5 && fromGlobal === 1 && typeof later === "undefined"; },
+  "a missing name throws": () => named("ReferenceError", () => missingName),
+  "a global can be replaced": () => {
+    const real = globalThis.fetch;
+    globalThis.fetch = () => "mine";
+    try { return fetch() === "mine"; } finally { globalThis.fetch = real; }
+  },
+  "a local name wins": () => { globalThis.near = 1; const seen = ((near) => near)(2); delete globalThis.near; return seen === 2; },
+  "globalThis is an object": () => globalThis.Array === Array && "fetch" in globalThis && globalThis.globalThis === globalThis,
+
+  "promise as an object": () => { const p = Promise.resolve(1); p.tag = "x"; return p.tag === "x" && Object.keys(p).join() === "tag" && JSON.stringify({ p: Promise.resolve(1) }) === '{"p":{}}'; },
+  "promise: missing property": () => Promise.resolve(1).value === undefined && !("value" in Promise.resolve(1)),
+  "await uses a subclass's then": async () => await new Lazy(() => 7) === 7,
+  "resolve uses a subclass's then": async () => await new Promise((resolve) => resolve(new Lazy(() => 8))) === 8,
+  "combinators use a subclass's then": async () => {
+    const lazy = () => new Lazy(() => 9);
+    const [all, [settled], any, race] = await Promise.all([Promise.all([lazy()]), Promise.allSettled([lazy()]), Promise.any([lazy()]), Promise.race([lazy()])]);
+    return all[0] === 9 && settled.value === 9 && any === 9 && race === 9;
+  },
+  "for await uses a subclass's then": async () => { for await (const value of [new Lazy(() => 3)]) return value === 3; },
+  "a plain promise's own then": async () => {
+    const p = Promise.resolve(1);
+    p.then = (done) => done(2);
+    return await p === 1 && await new Promise((resolve) => resolve(p)) === 2 && (await Promise.all([p]))[0] === 2;
+  },
+
+  "wrapper: a primitive is not itself": () => [1, "a", true, Symbol.iterator, 1n].every((v) => Object(v) !== v && typeof Object(v) === "object") && Object(checks) === checks,
+  "wrapper: text": () => { const s = Object("ab"); return s + "c" === "abc" && s.length === 2 && s[1] === "b" && [...s].join() === "a,b" && Object.hasOwn(s, "length") && Object.hasOwn(s, 0) && !Object.hasOwn(s, 2) && Object.keys(s).join() === "0,1"; },
+  "wrapper: number, boolean": () => new Number(4) + 1 === 5 && JSON.stringify([new Number(4), new String("a"), new Boolean(false)]) === '[4,"a",false]' && !!new Boolean(false),
+  "wrapper: tag and valueOf": () => Object.prototype.toString.call(Object("a")) === "[object String]" && Object(Symbol.iterator).valueOf() === Symbol.iterator && Object(5n) + 1n === 6n,
+
+  "typed arrays have one parent": () => TypedArray.name === "TypedArray" && Object.getPrototypeOf(Float64Array) === TypedArray && Uint8Array.prototype instanceof TypedArray,
+  "typed array: parent's methods": () => TypedArray.prototype.map.call(new Uint8Array([1, 2]), (v) => v * 2).join() === "2,4" && !Object.hasOwn(Uint8Array.prototype, "map"),
+  "typed array: parent refuses others": () => named("TypeError", () => TypedArray.prototype.map.call([1], (v) => v)) && named("TypeError", () => new TypedArray()),
+  "typed array: tag": () => Object.getOwnPropertyDescriptor(TypedArray.prototype, Symbol.toStringTag).get.call(new Int8Array()) === "Int8Array" && new Int8Array()[Symbol.toStringTag] === "Int8Array",
+  "typed array: subclass": () => { class Mine extends Uint8Array { sum() { return this.reduce((a, b) => a + b, 0); } } const m = Mine.from([1, 2]); return m instanceof Mine && m.sum() === 3 && Mine.of(5).sum() === 5; },
+
+  "date as text": () => new Date(0).toString() === "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)" && String(new Date(NaN)) === "Invalid Date" && typeof Date() === "string",
+  "date text can be read again": () => Date.parse(new Date(86400000).toString()) === 86400000,
+  "month first": () => ["Jan 2, 1970", "Fri Jan 02 1970", "January 2 1970 00:00 GMT", "Fri, 02 Jan 1970 01:00:00 +0100"].every((text) => Date.parse(text) === 86400000) && Number.isNaN(Date.parse("hello")),
+  "escape and unescape": () => escape("ä b€/x") === "%E4%20b%u20AC/x" && unescape("%E4%20b%u20AC%zz") === "ä b€%zz",
+  "code from text is refused": () => named("EvalError", () => eval("1")) && named("EvalError", () => new Function("return 1")) && named("EvalError", () => Function("a", "return a")()),
+  "a function's prototype can be replaced": () => { function Old() {} Old.prototype = { hi: () => 1 }; Object.setPrototypeOf(Old, class Base {}); Old.prototype = { hi: () => 2 }; return new Old().hi() === 2; },
+  "a function becomes text": () => (function plain() {}) + "" !== "" && typeof ({} + (() => 1)) === "string" && Number.isNaN(+function () {}),
+  "native functions have a name and length": () => Array.prototype.push.name === "push" && parseInt.length === 2 && Math.max.name === "max",
+
+  "pattern: class with a dash": () => /^[\w-\.]+$/.test("a-b.c") && !/^[\w-\.]+$/.test("a+b"),
+  "pattern: long list": () => { const words = Array.from({ length: 3000 }, (_, i) => "word" + i); const r = new RegExp("^(?:" + words.join("|") + ")$"); return r.test("word2999") && !r.test("word3000"); },
+  "pattern: a wrong one throws where it runs": () => named("SyntaxError", () => new RegExp("(")),
+};
+
+export const kept = {
+  "own names on globalThis": { make: () => { globalThis.keptName = { n: 1 }; return globalThis.keptName; }, test: (value) => keptName === value && ++keptName.n >= 2 },
+  "changed built-ins": {
+    make: () => {
+      const { last, twice } = { last() { return this[this.length - 1]; }, twice: (n) => n * 2 };
+      Object.defineProperty(Array.prototype, "last", { value: last, configurable: true });
+      Object.defineProperty(Object.prototype, "asList", { get() { return [this]; }, configurable: true });
+      Math.twice = twice;
+      Object.setPrototypeOf(Math, { inherited: 5 });
+      Object.freeze(Reflect);
+      const from = Uint8Array.prototype.at;
+      Uint8Array.prototype.at = function (i) { return from.call(this, i) + 100; };
+      delete Number.prototype.toExponential;
+      return Math;
+    },
+    test: (math) => math === Math && [1, 2].last() === 2 && ({ a: 1 }).asList[0].a === 1 && Math.twice(2) === 4 && Math.inherited === 5 &&
+      Object.isFrozen(Reflect) && new Uint8Array([7]).at(0) === 107 && (1).toExponential === undefined && Object.keys([]).length === 0,
+  },
+  "subclass of Promise": { make: () => [new Lazy(() => 7)], test: async ([value]) => value instanceof Lazy && await value === 7 },
+  "wrapper": { make: () => Object("ab"), test: (value) => value + "c" === "abc" && Object(value) === value },
+  "subclass of a typed array": { make: () => Uint8Array.of(1, 2).subarray(1), test: (value) => value[0] === 2 && Object.getPrototypeOf(value.constructor) === TypedArray },
+};

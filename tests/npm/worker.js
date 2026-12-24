@@ -1,5 +1,6 @@
 // npm packages as they come, bundled by the esbuild beside them. `/` checks itself.
 import { DurableObject } from "cloudflare:workers";
+import { createGzip } from "node:zlib";
 import { and, desc, eq, gt, relations, sql } from "drizzle-orm";
 import { drizzle as d1 } from "drizzle-orm/d1";
 import { drizzle } from "drizzle-orm/durable-sqlite";
@@ -7,7 +8,11 @@ import { alias, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
+import { buildSchema, graphql } from "graphql";
 import { AutoRouter, error } from "itty-router";
+import jwt from "jsonwebtoken";
+import { marked } from "marked";
+import xml2js from "xml2js";
 import { z } from "zod";
 
 // Hono
@@ -131,7 +136,29 @@ const CHECKS = {
   },
 };
 
+// Packages in the old style: `require`, `EventEmitter` without `new`, `util.inherits`, names on the global object.
+Object.assign(CHECKS, {
+  "jsonwebtoken": () => {
+    const token = jwt.sign({ sub: "123" }, "secret", { algorithm: "HS256", noTimestamp: true });
+    let wrong;
+    try { jwt.verify(token, "other"); } catch (e) { wrong = e.message; }
+    return [token, jwt.verify(token, "secret").sub, wrong];
+  },
+  "xml2js": async () => [(await xml2js.parseStringPromise("<a><b x='1'>t</b></a>")).a.b[0], new xml2js.Builder({ headless: true }).buildObject({ a: "1" })],
+  "marked": () => marked.parse("# hi &copy;\n\n- a\n- **b**\n"),
+  "graphql": async () => {
+    const schema = buildSchema("type Query { hello(name: String!): String, list: [Int] }");
+    return await graphql({ schema, source: '{ hello(name: "ada") list }', rootValue: { hello: async ({ name }) => "hi " + name, list: [1, 2] } });
+  },
+  "a node: module that is missing": () => { try { createGzip(); } catch (e) { return e.message; } },
+});
+
 const WANT = {
+  "jsonwebtoken": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.jROrizwXV3Yj14Ofaz1zAq07YgNrxjQNyL-0slLq5Tw", "123", "invalid signature"],
+  "xml2js": [{ _: "t", $: { x: "1" } }, "<a>1</a>"],
+  "marked": "<h1>hi &copy;</h1>\n<ul>\n<li>a</li>\n<li><strong>b</strong></li>\n</ul>\n",
+  "graphql": { data: { hello: "hi ada", list: [1, 2] } },
+  "a node: module that is missing": "node:zlib.createGzip is not supported by BLADE",
   "hono: route, query, middleware": [{ id: "7", q: "x", user: "ada" }, "1", "https://example.com"],
   "hono: body and status": [201, { got: [1] }],
   "hono: errors": [[418, "teapot"], [500, "handled broken"], [404, "nothing here"]],

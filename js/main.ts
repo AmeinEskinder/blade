@@ -35,60 +35,80 @@ interface NodeProcessModule {
 
 type ModuleFactory = (module: { exports: unknown }, exports: unknown, require: (name: string) => unknown) => void;
 type ModuleRequire = (name: string) => unknown;
-const _require = (modules: Record<string, ModuleFactory>): ModuleRequire => {
+// The modules of Node that BLADE does not have. Packages import some that they need for a few of their functions, or on
+// Node alone, so one loads: what it is asked for is there, and throws when it is used.
+const _NODE_MISSING = new Set((
+  "child_process cluster console dgram dns dns/promises domain fs fs/promises http http2 https inspector module net path/win32 perf_hooks " +
+  "readline readline/promises repl stream stream/consumers stream/promises stream/web sys tls tty util/types v8 vm worker_threads zlib"
+).split(" "));
+const _missing = (name: string) => function (): never { throw new Error(name + " is not supported by BLADE"); };
+const _missingModule = (name: string): unknown => {
+  const made: Record<string, unknown> = {};
+  const module: unknown = new Proxy(_missing(name), {
+    get(target, key, receiver) {
+      if (key === "default") return module;
+      if (typeof key === "symbol" || key === "then" || key === "__esModule" || key in target) return Reflect.get(target, key, receiver);
+      return made[key] ??= _missing(name + "." + key);
+    },
+  });
+  return module;
+};
+
+// `require` of a module of Node answers its default export, as Node does. Where that is a function, as for `events`, it
+// gets the other exports too, so that an `import` finds the same in it as in a namespace.
+const _nodeExports = (exports: Record<string, unknown>): unknown => {
+  const main = exports.default;
+  if (typeof main !== "function") return exports;
+  for (const name of Object.keys(exports)) {
+    if (!Object.hasOwn(main, name)) Object.defineProperty(main, name, { value: exports[name], writable: true, configurable: true });
+  }
+  return main;
+};
+
+const _require = (modules: Record<string, ModuleFactory>, node: boolean): ModuleRequire => {
   const loaded: Record<string, { exports: unknown }> = {
     "cloudflare:workers": { exports: _WORKERS_MODULE },
+    "cloudflare:sockets": { exports: { connect: _missing("cloudflare:sockets.connect") } },
     "node:async_hooks": { exports: _ASYNC_HOOKS_MODULE },
   };
   const require = (name: string): unknown => {
+    const known = (name: string): boolean => Object.hasOwn(loaded, name) || Object.hasOwn(modules, name);
     // A bare name reaches its `node:` module: `require("buffer")` loads "node:buffer".
-    if (!Object.hasOwn(loaded, name) && !Object.hasOwn(modules, name) && (Object.hasOwn(loaded, "node:" + name) || Object.hasOwn(modules, "node:" + name))) name = "node:" + name;
+    if (!known(name) && known("node:" + name)) name = "node:" + name;
     if (!Object.hasOwn(loaded, name)) {
-      if (!Object.hasOwn(modules, name)) throw new Error("Module not found: " + name);
+      if (!Object.hasOwn(modules, name)) {
+        const bare = name.replace(/^node:/, "");
+        if (!node || !_NODE_MISSING.has(bare)) throw new Error("Module not found: " + name);
+        return (loaded[name] = { exports: _missingModule("node:" + bare) }).exports;
+      }
       const module = (loaded[name] = { exports: {} });
       modules[name](module, module.exports, require);
+      if (name.startsWith("node:")) module.exports = _nodeExports(module.exports as Record<string, unknown>) as {};
     }
     return loaded[name].exports;
   };
   return require;
 };
 
-const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig): typeof _exports => {
-  for (const { type, name, value } of config.bindings) _env[name] = _BINDINGS[type](value as never);
-  const require = _require(modules);
-  _app = require(main) as Record<string, unknown>;
-  for (const { type, value } of config.bindings) if (type === "object") _exportedClass((value as { class_name: string }).class_name);
-  return _exports;
-};
-
-// The `require` of the running `node:` program, while its globals are declared: `startNode`
-// requires the core modules and answers their globals, the program declares them, and only then
-// `runMain` requires the app itself, so even its top level sees them.
-let _nodeRequire: ModuleRequire | null = null;
-
-const _startNode = (modules: Record<string, ModuleFactory>, config: AppConfig): Record<string, unknown> => {
-  for (const { type, name, value } of config.bindings) _env[name] = _BINDINGS[type](value as never);
-  const require = _require(modules);
-  _nodeRequire = require;
+// The globals that `nodejs_compat` adds.
+const _defineNodeGlobals = (require: ModuleRequire, node: NonNullable<AppConfig["node"]>): void => {
   const buffer = require("node:buffer") as { Buffer: unknown };
   const timers = require("node:timers") as { setImmediate: unknown; clearImmediate: unknown };
-  const process = require("node:process") as NodeProcessModule;
-  const globals = {
-    Buffer: buffer.Buffer,
-    process: process.default,
-    global: _globalThis,
-    setImmediate: timers.setImmediate,
-    clearImmediate: timers.clearImmediate,
-  };
-  _defineGlobals(globals);
+  const { default: process } = require("node:process") as NodeProcessModule;
+  _defineGlobals({
+    Buffer: buffer.Buffer, process, global: _globalThis,
+    setImmediate: timers.setImmediate, clearImmediate: timers.clearImmediate,
+  });
   // The `process.env` workerd populates for compatibility dates from 2025-04-01 on. Assign into
   // the object, never a new one: the named `env` import is the same reference.
-  if (config.node !== undefined && config.node.date >= "2025-04-01") Object.assign(process.default.env, config.node.env);
-  return globals;
+  if (node.date >= "2025-04-01") Object.assign(process.env, node.env);
 };
 
-const _runMain = (main: string, config: AppConfig): typeof _exports => {
-  _app = (_nodeRequire as ModuleRequire)(main) as Record<string, unknown>;
+const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig): typeof _exports => {
+  for (const { type, name, value } of config.bindings) _env[name] = _BINDINGS[type](value as never);
+  const require = _require(modules, config.node !== undefined);
+  if (config.node !== undefined) _defineNodeGlobals(require, config.node);
+  _app = require(main) as Record<string, unknown>;
   for (const { type, value } of config.bindings) if (type === "object") _exportedClass((value as { class_name: string }).class_name);
   return _exports;
 };

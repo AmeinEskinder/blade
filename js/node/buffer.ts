@@ -1,5 +1,6 @@
 // `node:buffer`, after Node's own: bytes with encodings, pooling-free. Every allocation is
 // exactly sized, so no test or program can observe a pool; slices share memory like Node's.
+import { callable } from "node:internal/callable";
 import { inspectCustom } from "node:internal/errors";
 import { invalidArgType, notImplemented, outOfRange, unknownEncoding } from "node:internal/errors";
 
@@ -129,7 +130,7 @@ const _checkSize = (size: unknown): number => {
   return size;
 };
 
-export class Buffer extends Uint8Array {
+class _Buffer extends Uint8Array {
   constructor(arg?: number | string | ArrayBuffer | SharedArrayBuffer | ArrayLike<number> | ArrayBufferView, encodingOrOffset?: string | number, length?: number) {
     if (typeof arg === "number") {
       super(_checkSize(arg));
@@ -156,30 +157,30 @@ export class Buffer extends Uint8Array {
   }
 
   static from(value: unknown, encodingOrOffset?: unknown, length?: number): Buffer {
-    if (typeof value === "string") return new Buffer(value, (encodingOrOffset as string) ?? "utf8");
+    if (typeof value === "string") return new _Buffer(value, (encodingOrOffset as string) ?? "utf8");
     if (typeof value === "number") throw invalidArgType("value", "not of type number", value);
     if (value instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer)) {
-      return new Buffer(value, encodingOrOffset as number | undefined, length);
+      return new _Buffer(value, encodingOrOffset as number | undefined, length);
     }
-    if (ArrayBuffer.isView(value)) return new Buffer(value);
+    if (ArrayBuffer.isView(value)) return new _Buffer(value);
     if (value !== null && value !== undefined && typeof (value as ArrayLike<number>).length === "number") {
-      return new Buffer(value as ArrayLike<number>);
+      return new _Buffer(value as ArrayLike<number>);
     }
     throw invalidArgType("value", "of type string, ArrayBuffer, Array, or Array-like", value);
   }
 
   static alloc(size: number, fill?: string | number | Uint8Array, encoding?: string): Buffer {
-    const out = new Buffer(_checkSize(size));
+    const out = new _Buffer(_checkSize(size));
     if (fill !== undefined) out.fill(fill as string, 0, out.length, encoding);
     return out;
   }
 
   static allocUnsafe(size: number): Buffer {
-    return new Buffer(_checkSize(size));
+    return new _Buffer(_checkSize(size));
   }
 
   static allocUnsafeSlow(size: number): Buffer {
-    return new Buffer(_checkSize(size));
+    return new _Buffer(_checkSize(size));
   }
 
   static byteLength(value: string | Uint8Array | ArrayBuffer | ArrayBufferView, encoding?: string): number {
@@ -217,7 +218,7 @@ export class Buffer extends Uint8Array {
     if (totalLength !== undefined && (typeof totalLength !== "number" || !Number.isInteger(totalLength) || totalLength < 0)) {
       throw outOfRange("totalLength", "a non-negative integer", totalLength);
     }
-    const out = new Buffer(total);
+    const out = new _Buffer(total);
     let at = 0;
     for (const item of list) {
       const bytes = item as Uint8Array;
@@ -468,7 +469,10 @@ export class Buffer extends Uint8Array {
   writeDoubleBE(value: number, offset = 0): number { this._writeView(offset, 8).setFloat64(0, value, false); return offset + 8; }
 }
 
-(Buffer as unknown as { poolSize: number }).poolSize = 0;
+export type Buffer = _Buffer;
+interface _Callable { (...args: unknown[]): Buffer; poolSize: number }
+export const Buffer = callable(_Buffer, "Buffer", (_self, args) => new _Buffer(...(args as [number]))) as typeof _Buffer & _Callable;
+Buffer.poolSize = 0;
 
 export class SlowBuffer extends Buffer {
   constructor(size: unknown) {

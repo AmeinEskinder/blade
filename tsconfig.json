@@ -14,6 +14,7 @@
       "node:events": ["./js/node/events.ts"],
       "node:internal/assert": ["./js/node/internal/assert.ts"],
       "node:internal/equal": ["./js/node/internal/equal.ts"],
+      "node:internal/callable": ["./js/node/internal/callable.ts"],
       "node:internal/errors": ["./js/node/internal/errors.ts"],
       "node:internal/path": ["./js/node/internal/path.ts"],
       "node:os": ["./js/node/os.ts"],

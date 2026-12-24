@@ -38,7 +38,8 @@ priv fn resolve_module(from_file: str, spec: str, node: config.Node) -> str fail
     }
     if spec.starts_with("node:") || holds(NODE_BUILTINS, node_short(spec).split("/")[0]) {
         let name = node_short(spec)
-        if !holds(NODE_SUPPORTED, name) { fail config.AppError { message: "${from_file} imports ${spec}, which is not supported" } }
+        // With `nodejs_compat` one that BLADE lacks loads all the same, see `_missingModule` in js/main.ts.
+        if !holds(NODE_SUPPORTED, name) && node != .All { fail config.AppError { message: "${from_file} imports ${spec}, which is not supported" } }
         if node == .None || (node == .AsyncContext && name != "async_hooks") {
             fail config.AppError { message: "${from_file} imports ${spec}, which needs \"nodejs_compat\" in compatibility_flags" }
         }
@@ -68,6 +69,7 @@ priv fn node_source(name: str) -> Option<str> {
     if name == "node:diagnostics_channel" { return .Some(NODE_DIAGNOSTICS_CHANNEL_JS.clone()) }
     if name == "node:events" { return .Some(NODE_EVENTS_JS.clone()) }
     if name == "node:internal/assert" { return .Some(NODE_INTERNAL_ASSERT_JS.clone()) }
+    if name == "node:internal/callable" { return .Some(NODE_INTERNAL_CALLABLE_JS.clone()) }
     if name == "node:internal/equal" { return .Some(NODE_INTERNAL_EQUAL_JS.clone()) }
     if name == "node:internal/errors" { return .Some(NODE_INTERNAL_ERRORS_JS.clone()) }
     if name == "node:internal/path" { return .Some(NODE_INTERNAL_PATH_JS.clone()) }
@@ -83,6 +85,18 @@ priv fn node_source(name: str) -> Option<str> {
     if name == "node:url" { return .Some(NODE_URL_JS.clone()) }
     if name == "node:util" { return .Some(NODE_UTIL_JS.clone()) }
     .None
+}
+
+/// The `node:` modules that `text` asks for with `require("...")`, as code from packages does. One in a comment
+/// counts too: it costs memory, nothing else. A module BLADE does not have throws when the program gets there.
+priv fn required(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for part in text.split("require(") {
+        if !part.starts_with("\"") && !part.starts_with("'") { continue }
+        let name = node_short(part.split(part[0..1])[1])
+        if holds(NODE_SUPPORTED, name) { found.push("node:${name}") }
+    }
+    found
 }
 
 /// Every module `main` reaches, as the JavaScript object `js/main.ts` loads them from.
@@ -109,11 +123,14 @@ priv fn link_modules(dir: str, main: str, node: config.Node) -> str needs { std.
         if !lowered.ok { fail config.AppError { message: "${file}: ${lowered.error}" } }
         out.push("${std.json.encode<str>(file)}: (module, exports, __outer) => {\nconst __names = {")
         for dep in lowered.deps {
-            if dep.specifier == "cloudflare:workers" { continue }
+            if dep.specifier == "cloudflare:workers" || dep.specifier == "cloudflare:sockets" { continue }
             let target = resolve_module(file, dep.specifier, node)?
             out.push("${std.json.encode<str>(dep.specifier)}: ${std.json.encode<str>(target)}, ")
-            // The runtime itself has that one: it needs the engine.
-            if target != "node:async_hooks" { queue.push(target) }
+            // The runtime itself has `async_hooks`, which needs the engine, and stands in for those it lacks.
+            if target != "node:async_hooks" && (!target.starts_with("node:") || node_source(target) is .Some) { queue.push(target) }
+        }
+        if node == .All && !file.starts_with("node:") {
+            for name in required(text) { if name != "node:async_hooks" { queue.push(name.clone()) } }
         }
         out.push("};\nconst require = (n) => __outer(Object.hasOwn(__names, n) ? __names[n] : n);\n")
         out.push(lowered.code)

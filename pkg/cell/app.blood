@@ -81,13 +81,7 @@ priv fn link_worker(dir: str, options: std.json.Value, json: str, runtime: str) 
     let main = config.main_of(options)
     let node = config.node_of(options)
     let modules = link_modules(dir, main, node)?
-    if node == .All {
-        // The flag's globals as names the program itself sees, declared before the app runs: even
-        // its top level may use them.
-        "${runtime}const __node = __runtime.startNode(${modules}, ${json});\nconst Buffer = __node.Buffer;\nconst process = __node.process;\nconst global = __node.global;\nconst setImmediate = __node.setImmediate;\nconst clearImmediate = __node.clearImmediate;\nreturn __runtime.runMain(${std.json.encode<str>(main)}, ${json});\n"
-    } else {
-        "${runtime}return __runtime.start(${modules}, ${std.json.encode<str>(main)}, ${json});\n"
-    }
+    "${runtime}return __runtime.start(${modules}, ${std.json.encode<str>(main)}, ${json});\n"
 }
 
 priv fn load_worker(dir: str, runtime: str) -> (WorkerProgram, config.Config) needs { std.sys.Fs } fails { config.AppError } {

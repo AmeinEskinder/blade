@@ -1,5 +1,5 @@
-// `globalThis`: the VM has names but no object that holds them. A name that a program adds here is
-// found only through this object.
+// `globalThis`: the VM looks here for every name it does not know, so a program can add names and replace these.
+declare const __ps_global: Record<string, unknown>;
 const _GLOBALS = {
   Object, Function, Array, Number, Boolean, String, Symbol, BigInt, Math, JSON, Reflect, Date, RegExp,
   Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Promise, Proxy,
@@ -12,10 +12,11 @@ const _GLOBALS = {
 };
 const _navigator = { userAgent: "Cloudflare-Workers", language: "en" };
 
-const _globalThis: Record<string, unknown> = {};
+const _globalThis = __ps_global;
 const _defineGlobals = (names: Record<string, unknown>): void => {
   for (const [name, value] of Object.entries(names)) {
-    Object.defineProperty(_globalThis, name, { value, writable: true, configurable: true, enumerable: false });
+    _globalThis[name] = value; // Also for a bare name that the VM has a value for.
+    Object.defineProperty(_globalThis, name, { enumerable: false });
   }
 };
 _defineGlobals(_GLOBALS);

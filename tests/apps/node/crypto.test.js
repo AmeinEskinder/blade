@@ -1,6 +1,6 @@
 // Checks for `node:crypto`: hashes, HMACs, derivation, randomness and refusals.
 import cryptoDefault from "node:crypto";
-const { createHash, createHmac, hash, randomBytes, pseudoRandomBytes, randomUUID, getRandomValues, randomInt, randomFill, randomFillSync, timingSafeEqual, pbkdf2, pbkdf2Sync, hkdf, hkdfSync, webcrypto, subtle, Hash, Hmac, getHashes, getCiphers, getCurves, getCipherInfo, fips, getFips, secureHeapUsed, constants: cryptoConstants, createCipher, createCipheriv, createSign, scrypt, scryptSync, sign, verify, Certificate, KeyObject, X509Certificate } = cryptoDefault;
+const { createHash, createHmac, hash, randomBytes, pseudoRandomBytes, randomUUID, getRandomValues, randomInt, randomFill, randomFillSync, timingSafeEqual, pbkdf2, pbkdf2Sync, hkdf, hkdfSync, webcrypto, subtle, Hash, Hmac, getHashes, getCiphers, getCurves, getCipherInfo, fips, getFips, secureHeapUsed, constants: cryptoConstants, createCipher, createCipheriv, createSign, scrypt, scryptSync, sign, verify, Certificate, KeyObject, X509Certificate, createSecretKey } = cryptoDefault;
 const crypto = cryptoDefault;
 import { Buffer } from "node:buffer";
 const { CryptoKey } = globalThis;
@@ -172,6 +172,15 @@ export const checks = [
         if (e && e.code === "ERR_METHOD_NOT_IMPLEMENTED") check(String(e && e.message).includes("Cipher"));
       }
     }
+  }],
+  ["secret keys", async () => {
+    const key = createSecretKey(Buffer.from("secret"));
+    check(key instanceof KeyObject && key.type === "secret" && key.symmetricKeySize === 6);
+    check(createHmac("sha256", key).update("a").digest("hex") === createHmac("sha256", "secret").update("a").digest("hex"));
+    check(key.export().toString() === "secret" && key.export({ format: "jwk" }).k === "c2VjcmV0");
+    check(key.equals(createSecretKey(Buffer.from("secret"))) && !key.equals(createSecretKey(Buffer.from("other!"))));
+    check(!JSON.stringify(key).includes("ecret\""), "the bytes do not show");
+    await throws(() => createSecretKey(5), TypeError);
   }],
 ];
 

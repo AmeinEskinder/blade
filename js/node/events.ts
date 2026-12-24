@@ -1,5 +1,6 @@
 // `node:events`, after Node's own: the emitter with `once`/`on` helpers, error monitoring and
 // the default listener cap. Async context propagation stays out: that is the interpreter's module.
+import { callable } from "node:internal/callable";
 import { abortError, invalidArgType, outOfRange, validateFunction } from "node:internal/errors";
 import { inspect } from "node:util";
 
@@ -24,25 +25,34 @@ interface Entry {
   once: boolean;
 }
 
+// An object may use the methods without the constructor having run for it.
+const _held = (emitter: EventEmitter): Map<string | symbol, Entry[]> => {
+  if (emitter._listeners === undefined) _begin(emitter);
+  return emitter._listeners;
+};
+
 const _entriesOf = (emitter: EventEmitter, event: string | symbol): Entry[] => {
-  let list = emitter._listeners.get(event);
+  let list = _held(emitter).get(event);
   if (list === undefined) {
     list = [];
-    emitter._listeners.set(event, list);
+    _held(emitter).set(event, list);
   }
   return list;
 };
 
+const _begin = (emitter: EventEmitter, options?: { captureRejections?: boolean }): void => {
+  emitter._listeners = new Map();
+  emitter._maxListeners = undefined;
+  emitter._captureRejections = options?.captureRejections === true ||
+    (emitter.constructor as typeof EventEmitter).captureRejections === true;
+};
 
-export class EventEmitter {
+class _EventEmitter {
   declare _listeners: Map<string | symbol, Entry[]>;
   declare _maxListeners: number | undefined;
   declare _captureRejections: boolean;
   constructor(options?: { captureRejections?: boolean }) {
-    this._listeners = new Map();
-    this._maxListeners = undefined;
-    this._captureRejections = options?.captureRejections === true ||
-      (this.constructor as typeof EventEmitter).captureRejections === true;
+    _begin(this, options);
   }
 
   static captureRejections = false;
@@ -50,10 +60,7 @@ export class EventEmitter {
   static usingDomains = false;
   /// Legacy initializer, kept for the shape of the default export.
   static init(target?: EventEmitter): void {
-    const self = target ?? (this as unknown as EventEmitter);
-    self._listeners = new Map();
-    self._maxListeners = defaultMaxListeners;
-    self._captureRejections = false;
+    _begin(target ?? (this as unknown as EventEmitter));
   }
 
   setMaxListeners(n: number): this {
@@ -108,12 +115,12 @@ export class EventEmitter {
 
   removeListener(eventName: string | symbol, listener: Listener): this {
     validateFunction(listener, "listener");
-    const list = this._listeners.get(eventName);
+    const list = _held(this).get(eventName);
     if (list !== undefined) {
       const at = list.findIndex((entry) => entry.fn === listener);
       if (at >= 0) {
         list.splice(at, 1);
-        if (list.length === 0) this._listeners.delete(eventName);
+        if (list.length === 0) _held(this).delete(eventName);
         this.emit("removeListener", eventName, listener);
       }
     }
@@ -126,26 +133,26 @@ export class EventEmitter {
 
   removeAllListeners(eventName?: string | symbol): this {
     if (eventName === undefined) {
-      const names = [...this._listeners.keys()];
+      const names = [..._held(this).keys()];
       for (const name of names) this.removeAllListeners(name);
       return this;
     }
-    const list = this._listeners.get(eventName);
+    const list = _held(this).get(eventName);
     if (list !== undefined) {
       const fns = list.map((entry) => entry.fn);
-      this._listeners.delete(eventName);
+      _held(this).delete(eventName);
       for (const fn of fns) this.emit("removeListener", eventName, fn);
     }
     return this;
   }
 
   listeners(eventName: string | symbol): Listener[] {
-    return [...(this._listeners.get(eventName) ?? [])].map((entry) => entry.fn);
+    return [...(_held(this).get(eventName) ?? [])].map((entry) => entry.fn);
   }
 
   rawListeners(eventName: string | symbol): Listener[] {
     const self = this;
-    return [...(this._listeners.get(eventName) ?? [])].map((entry) => {
+    return [...(_held(this).get(eventName) ?? [])].map((entry) => {
       if (!entry.once) return entry.fn;
       const once = (...args: unknown[]): unknown => {
         self.removeListener(eventName, once);
@@ -163,12 +170,12 @@ export class EventEmitter {
 
   emit(eventName: string | symbol, ...args: unknown[]): boolean {
     const self = this;
-    const list = this._listeners.get(eventName);
+    const list = _held(this).get(eventName);
     if (eventName === "error") {
       const error = args[0];
       if (list === undefined || list.length === 0) {
-        const monitors = this._listeners.get(errorMonitor);
-        if (monitors !== undefined) for (const entry of [...monitors]) entry.fn(...args);
+        const monitors = _held(this).get(errorMonitor);
+        if (monitors !== undefined) for (const entry of [...monitors]) entry.fn.apply(this, args);
         if (error instanceof Error) throw error;
         throw _unhandledError(error);
       }
@@ -177,7 +184,7 @@ export class EventEmitter {
     for (const entry of [...list]) {
       if (entry.once) this.removeListener(eventName, entry.fn);
       try {
-        const result = entry.fn(...args) as unknown;
+        const result = entry.fn.apply(this, args) as unknown;
         if (eventName !== captureRejectionSymbol && this._captureRejections && _isThenable(result)) {
           (result as Promise<unknown>).catch((error: unknown) => self._captureError(error, eventName, args));
         }
@@ -189,23 +196,25 @@ export class EventEmitter {
         throw error;
       }
     }
-    const monitors = this._listeners.get(errorMonitor);
+    const monitors = _held(this).get(errorMonitor);
     if (eventName !== errorMonitor && monitors !== undefined) {
-      for (const entry of [...monitors]) entry.fn(...args);
+      for (const entry of [...monitors]) entry.fn.apply(this, args);
     }
     return true;
   }
 
   listenerCount(eventName: string | symbol, listener?: Listener): number {
-    const list = this._listeners.get(eventName) ?? [];
+    const list = _held(this).get(eventName) ?? [];
     if (listener === undefined) return list.length;
     return list.filter((entry) => entry.fn === listener).length;
   }
 
   eventNames(): Array<string | symbol> {
-    return [...this._listeners.keys()].filter((name) => (this._listeners.get(name) ?? []).length > 0);
+    return [..._held(this).keys()].filter((name) => (_held(this).get(name) ?? []).length > 0);
   }
 }
+export type EventEmitter = _EventEmitter;
+export const EventEmitter = callable(_EventEmitter, "EventEmitter", (self, args) => _begin(self as EventEmitter, args[0] as undefined));
 
 export const captureRejections = false;
 export const usingDomains = false;

@@ -78,9 +78,10 @@ npm install hono
 npm install -D esbuild
 ```
 
-Hono, Zod, Drizzle ORM and itty-router run as they come and are part of the tests. A package that
-needs `node:` modules wants `"compatibility_flags": ["nodejs_compat"]`. `BLADE_ESBUILD` names an esbuild that is somewhere else. It runs in a jail of its own: it can only read the
-project, which is the directory with the lock file, and has no network.
+Hono, Zod, Drizzle ORM, itty-router, GraphQL, jsonwebtoken, Marked and xml2js run as they come and are part of the
+tests. A package that needs `node:` modules wants `"compatibility_flags": ["nodejs_compat"]`. `BLADE_ESBUILD` names an
+esbuild that is somewhere else. It runs in a jail of its own: it can only read the project, which is the directory with
+the lock file, and has no network.
 
 esbuild is not required. Any bundler will do that makes one ES module, for example
 [rolldown](https://rolldown.rs) with `transform: { target: "es2021" }` and `cloudflare:*` as external. Point `main` at
@@ -143,7 +144,7 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
 ## Works
 
 - **Packages from npm**, with esbuild. TypeScript without it too.
-- **`node:` modules** with `nodejs_compat`: `assert`, `buffer`, `crypto` (hashes, HMAC, PBKDF2, HKDF, random), `events`,
+- **`node:` modules** with `nodejs_compat`: `assert`, `buffer`, `crypto` (hashes, HMAC, PBKDF2, HKDF, random, secret keys), `events`,
   `os`, `path`, `process`, `querystring`, `string_decoder`, `timers`, `url`, `util` and a few smaller ones, with
   workerd's answers. `AsyncLocalStorage` with `nodejs_als` too.
 - **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
@@ -159,9 +160,11 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
 
 ## Doesn't
 
-- `node:stream`, `fs`, `net`, `http`, `zlib` and the other `node:` modules, so packages that need them, as
-  `jsonwebtoken` does. `Intl`, WebAssembly, top-level `await`, `eval`, and classes that extend `Function`. A
-  `FinalizationRegistry` never calls back.
+- `node:stream`, `fs`, `net`, `http`, `zlib` and the other `node:` modules, and `cloudflare:sockets`. A package may
+  import them, and gets an error when it uses one.
+- `Intl`, WebAssembly, top-level `await`, and classes that extend `Function`, `String` or `Number`. A
+  `FinalizationRegistry` never calls back. `eval` and `new Function` throw, as they do on Cloudflare, so template
+  engines that make code from text need their precompiled form.
 - SQL: `RIGHT`, `FULL` and `NATURAL JOIN`, and `ORDER BY` inside a `WITH RECURSIVE`.
 - Outbound `fetch`: IPv6, Brotli (it arrives compressed), request bodies over 8 MiB, a `User-Agent` of your own.
 - Inbound: TLS and HTTP/2. Put a proxy in front.

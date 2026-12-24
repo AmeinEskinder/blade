@@ -10,7 +10,7 @@ system=(system/classes system/queue system/schedule system/cron system/blobs sys
 # program holds only the modules it imports. Files under internal/ are shared pieces that no app
 # may import; their constants carry the INTERNAL_ mark.
 node=(buffer events util path posix assert strict url querystring string_decoder process timers promises os diagnostics_channel punycode constants crypto)
-nodeinternal=(errors path assert equal)
+nodeinternal=(errors path assert equal callable)
 nodeconst() {
     case $1 in
         strict) printf STRICT ;; posix) printf POSIX ;; promises) printf PROMISES ;;
