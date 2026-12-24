@@ -26,6 +26,8 @@ interface AppConfig {
   bindings: ConfigBinding[];
   consumers: ConsumerConfig[];
   crons: string[];
+  date?: string;
+  flags?: string[];
   node?: { date: string; env: Record<string, string> };
 }
 
@@ -107,6 +109,10 @@ const _defineNodeGlobals = (require: ModuleRequire, node: NonNullable<AppConfig[
 };
 
 const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig): typeof _exports => {
+  for (const flag of config.flags ?? []) _flags.add(flag);
+  _compatDate = config.date ?? "";
+  for (const flag of _flags) _compatibilityFlags[flag] = true;
+  _compatibilityFlags.rpc_dispose_cancels_call = _rpcDisposeCancels();
   for (const { type, name, value } of config.bindings) _env[name] = _BINDINGS[type](value as never);
   const require = _require(modules, config.node !== undefined);
   if (config.node !== undefined) _defineNodeGlobals(require, config.node);
@@ -125,22 +131,161 @@ const _exports = {
   },
 };
 
+const _BLOCK_CTX_KEY = {};
+const _MAX_BLOCK_DEPTH = 64;
+let _gateCount = 0;
+let _gateResolve: (() => void) | null = null;
+let _brokenReason: unknown = null;
+let _hibWsTimeout: number | null = null;
+
+interface BlockFrame {
+  depth: number;
+}
+const _currentBlock = (): BlockFrame | null => {
+  const ctx = __ps_async_ctx_get() as unknown[] | undefined;
+  if (ctx === undefined) return null;
+  for (let i = ctx.length - 2; i >= 0; i -= 2) {
+    if (ctx[i] === _BLOCK_CTX_KEY) return ctx[i + 1] as BlockFrame;
+  }
+  return null;
+};
+
+const _enterGate = (): void => {
+  if (_gateCount === 0) {
+    const { promise, resolve } = Promise.withResolvers();
+    _gate = promise;
+    _gateResolve = resolve as () => void;
+  }
+  _gateCount++;
+};
+const _leaveGate = (): void => {
+  _gateCount--;
+  if (_gateCount === 0) {
+    const done = _gateResolve;
+    _gate = null;
+    _gateResolve = null;
+    done?.();
+  }
+};
+
+const _stateIds = new WeakMap<DurableObjectState, DurableObjectId>();
+const _stateExports = new WeakMap<DurableObjectState, Record<string, unknown>>();
+
+const _abortObject = (reason?: unknown): never => {
+  const err = reason === undefined
+    ? new Error("Application called abort() to reset Durable Object.")
+    : new Error(String(reason));
+  _brokenReason = err;
+  _broken(err);
+  throw err;
+};
+
+const _runBlock = (fn: unknown): Promise<unknown> => {
+  if (typeof fn !== "function") {
+    return Promise.reject(new TypeError("Failed to execute 'blockConcurrencyWhile' on 'DurableObjectState': parameter 1 is not of type 'function'."));
+  }
+  const outer = _currentBlock();
+  if (outer !== null && outer.depth >= _MAX_BLOCK_DEPTH) {
+    return Promise.reject(new Error("blockConcurrencyWhile() calls are nested too deeply."));
+  }
+  const depth = outer === null ? 0 : outer.depth + 1;
+  if (outer !== null) {
+    // Nested block: hold the outer gate open and schedule the callback on a later turn so
+    // the enclosing body's microtasks and returned-promise reactions run first.
+    _enterGate();
+    return new Promise((resolve, reject) => {
+      setTimeout(() => {
+        if (_brokenReason !== null) { _leaveGate(); reject(_brokenReason); return; }
+        const cur = __ps_async_ctx_get() as unknown[] | undefined;
+        const prev = __ps_async_ctx_swap(cur === undefined ? [_BLOCK_CTX_KEY, { depth }] : [...cur, _BLOCK_CTX_KEY, { depth }]);
+        let outcome: Promise<unknown>;
+        try {
+          outcome = Promise.resolve((fn as () => unknown)());
+        } catch (e) {
+          outcome = Promise.reject(e);
+        } finally {
+          __ps_async_ctx_swap(prev);
+        }
+        outcome.then(
+          (v) => { _leaveGate(); resolve(v); },
+          (e) => {
+            _brokenReason = e;
+            _broken(e);
+            _leaveGate();
+            reject(e);
+          },
+        );
+      }, 0);
+    });
+  }
+  return (async (): Promise<unknown> => {
+    while (_gate !== null) await _gate;
+    _enterGate();
+    await Promise.resolve();
+    const cur = __ps_async_ctx_get() as unknown[] | undefined;
+    const prev = __ps_async_ctx_swap(cur === undefined ? [_BLOCK_CTX_KEY, { depth }] : [...cur, _BLOCK_CTX_KEY, { depth }]);
+    let result: unknown;
+    try {
+      const value = await (fn as () => unknown)();
+      result = value;
+    } catch (e) {
+      _brokenReason = e;
+      _broken(e);
+      throw e;
+    } finally {
+      __ps_async_ctx_swap(prev);
+      _leaveGate();
+    }
+    return result;
+  })();
+};
+
+class DurableObjectState {
+  declare facets: Record<string, unknown>;
+  declare container: undefined;
+  declare storage: DurableObjectStorage;
+  declare id: DurableObjectId;
+  declare props: Record<string, unknown>;
+  declare exports: Record<string, unknown>;
+  constructor(id: DurableObjectId) {
+    this.facets = {};
+    this.container = undefined;
+    this.storage = _storage;
+    this.id = id;
+    this.props = {};
+    this.exports = _buildExports();
+    _stateIds.set(this, id);
+    _stateExports.set(this, this.exports);
+  }
+  waitUntil(work: unknown): void { _waitUntil(work); }
+  blockConcurrencyWhile(run: unknown): Promise<unknown> { return _runBlock(run); }
+  abort(reason?: unknown): never { return _abortObject(reason); }
+  acceptWebSocket(socket: unknown, tags?: unknown): void { _socketContext.acceptWebSocket(socket, tags); }
+  getWebSockets(tag?: unknown): WebSocket[] { return _socketContext.getWebSockets(tag); }
+  getTags(socket: unknown): string[] { return _socketContext.getTags(socket); }
+  setWebSocketAutoResponse(pair: unknown): void { _socketContext.setWebSocketAutoResponse(pair); }
+  getWebSocketAutoResponse(): WebSocketRequestResponsePair | null { return _socketContext.getWebSocketAutoResponse(); }
+  getWebSocketAutoResponseTimestamp(socket: unknown): Date | null { return _socketContext.getWebSocketAutoResponseTimestamp(socket); }
+  setHibernatableWebSocketEventTimeout(timeoutMs?: unknown): void {
+    _hibWsTimeout = timeoutMs === undefined ? null : Number(timeoutMs);
+  }
+  getHibernatableWebSocketEventTimeout(): number | null { return _hibWsTimeout; }
+}
+Object.defineProperty(DurableObjectState.prototype, Symbol.toStringTag, { value: "DurableObjectState", writable: true, enumerable: false, configurable: true });
+for (const name of [
+  "abort", "acceptWebSocket", "blockConcurrencyWhile", "getHibernatableWebSocketEventTimeout",
+  "getTags", "getWebSocketAutoResponse", "getWebSocketAutoResponseTimestamp", "getWebSockets",
+  "setHibernatableWebSocketEventTimeout", "setWebSocketAutoResponse", "waitUntil",
+]) {
+  const desc = Object.getOwnPropertyDescriptor(DurableObjectState.prototype, name);
+  if (desc) Object.defineProperty(DurableObjectState.prototype, name, { ...desc, enumerable: true });
+}
+
 const _boot = async ({ cls, obj, name }: FrameHead): Promise<void> => {
   _self = (cls as string) + "/" + (obj as string);
   if ((cls as string).startsWith("@")) return;
   try {
-    const ctx = {
-      id: new DurableObjectId(obj as string, name as string | undefined ?? undefined),
-      storage: _storage,
-      waitUntil: _waitUntil,
-      async blockConcurrencyWhile(run: () => unknown): Promise<unknown> {
-        while (_gate !== null) await _gate;
-        const { promise, resolve } = Promise.withResolvers();
-        _gate = promise;
-        try { return await run(); } catch (e) { _broken(e); throw e; } finally { _gate = null; (resolve as () => void)(); }
-      },
-      ..._socketContext,
-    };
+    const ctx = new DurableObjectState(new DurableObjectId(obj as string, name as string | undefined ?? undefined));
     _object = new (_app as Record<string, ObjectClass>)[cls as string](ctx, _env);
     while (_gate !== null) await _gate;
   } catch (e) {
@@ -203,10 +348,11 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
         throw new Error(entrypointName !== "" ? `Entrypoint ${entrypointName} has no scheduled handler` : "The main module has no scheduled handler");
       }
       const [cron, scheduledTime] = args as [unknown, unknown];
+      let noRetry = false;
       await (target.scheduled as (controller: { cron: unknown; scheduledTime: unknown; type: string; noRetry: () => void }, env: Env, ctx: WorkerContext) => unknown)(
-        { cron, scheduledTime, type: "scheduled", noRetry() {} }, _env, _workerContext,
+        { cron, scheduledTime, type: "scheduled", noRetry() { noRetry = true; } }, _env, _workerContext,
       );
-      return _answer(head, undefined);
+      return _answer(head, _hasExtraHandlers() ? { outcome: "ok", noRetry } : undefined);
     }
     if (head.kind === "rpc" && _object === null) {
       if (!_entrypointRpcNames(rawExport).includes(head.method as string)) {
@@ -215,7 +361,7 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
       const instance = new (rawExport as new (ctx: WorkerContext, env: Env) => Record<string, ObjectMethod>)(_workerContext, _env);
       return _answer(head, await instance[head.method as string](...(args as unknown[])));
     }
-    if (head.kind !== "rpc" || _object === null || !_rpcNames(_object.constructor as unknown as ObjectClass).includes(head.method as string)) {
+    if (head.kind !== "rpc" || _object === null || !(_rpcNames(_object.constructor as unknown as ObjectClass) ?? []).includes(head.method as string)) {
       throw new TypeError("The Durable Object has no method " + (head.method as string));
     }
     _answer(head, await (_object as unknown as Record<string, ObjectMethod>)[head.method as string](...(args as unknown[])));

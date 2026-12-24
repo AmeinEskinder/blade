@@ -1,11 +1,42 @@
 // D1, kept by js/system/d1.js.
 
+const _d1Error = (prefix: string, message: string): Error => new Error(`${prefix}: ${message}`, { cause: new Error(message) });
+
 const _d1Param = (v: unknown): SqlParam => {
-  if (v === undefined) throw new TypeError("D1_TYPE_ERROR: undefined is not a value; use null");
-  return _sqlParam(v);
+  if (v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean") return _sqlParamD1(v);
+  if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) return _sqlParamD1(v);
+  if (Array.isArray(v) && v.every((n) => typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= 255)) {
+    return { b: new Uint8Array(v).toBase64() };
+  }
+  throw _d1Error("D1_TYPE_ERROR", `Type '${typeof v}' not supported for value '${String(v)}'`);
 };
 // Bytes come back as an array of numbers, as from Cloudflare.
 const _d1Cell = (v: unknown): unknown => v instanceof ArrayBuffer ? [...new Uint8Array(v)] : v;
+
+const _d1ExecLines = (sql: string): { text: string; count: number; firstLine: string } => {
+  const trimmed = sql.trim();
+  const lines = trimmed.split(/\r?\n/);
+  const firstLine = lines[0] ?? "";
+  let count = 0;
+  let inBlock = false;
+  for (const raw of lines) {
+    let line = raw.trim();
+    if (inBlock) {
+      const end = line.indexOf("*/");
+      if (end < 0) continue;
+      line = line.slice(end + 2).trim();
+      inBlock = false;
+    }
+    while (line.startsWith("/*")) {
+      const end = line.indexOf("*/");
+      if (end < 0) { inBlock = true; line = ""; break; }
+      line = line.slice(end + 2).trim();
+    }
+    const stripped = line.replace(/--.*$/, "").replaceAll(";", "").trim();
+    if (stripped.length > 0) count++;
+  }
+  return { text: trimmed, count, firstLine };
+};
 
 /// What a D1 query answers: the columns, the rows of cells, and the metadata.
 interface D1Result {
@@ -87,10 +118,17 @@ class D1DatabaseSession {
 
 _BINDINGS.d1 = ({ database_id }: { database_id: string }): unknown => {
   const stub = _systemStub("$D1", database_id, ["query", "script"]);
-  const reported = async (call: Promise<unknown>): Promise<unknown> => {
-    try { return await call; } catch (e) { throw new Error("D1_ERROR: " + (e as { message: unknown }).message as string); }
+  const reported = async (call: Promise<unknown>, prefix: string = "D1_ERROR", line?: string): Promise<unknown> => {
+    try { return await call; } catch (e) {
+      let msg = String((e as { message?: unknown }).message ?? e);
+      if (msg === "SQL code did not contain a statement.") msg = "No SQL statements detected.";
+      else if (msg === "Wrong number of parameter bindings for SQL query") msg = "Wrong number of parameter bindings for SQL query.";
+      if (line !== undefined) return Promise.reject(_d1Error("D1_EXEC_ERROR", `Error in line 1: ${line}: ${msg}`));
+      throw _d1Error(prefix, msg);
+    }
   };
   const query = async (statements: D1PreparedStatement[]): Promise<D1Answer[]> => {
+    if (statements.length === 0) throw _d1Error("D1_ERROR", "No SQL statements detected.");
     const answers = await reported(stub.query(statements.map(({ _sql, _params }) => [_sql, _params]))) as D1RawAnswer[];
     return answers.map(({ columns, rows, meta }) => ({
       columns,
@@ -103,7 +141,12 @@ _BINDINGS.d1 = ({ database_id }: { database_id: string }): unknown => {
   const database = {
     prepare: (sql: unknown): D1PreparedStatement => new D1PreparedStatement(query, sql, []),
     batch: async (statements: D1PreparedStatement[]): Promise<D1Result[]> => (await query(statements)).map((answer) => answer._result()),
-    exec: (sql: unknown): Promise<unknown> => reported(stub.script(String(sql))),
+    async exec(sql: unknown): Promise<unknown> {
+      const { text, count, firstLine } = _d1ExecLines(String(sql));
+      if (count === 0) throw _d1Error("D1_EXEC_ERROR", `Error in line 1: ${firstLine}: No SQL statements detected.`);
+      const result = await reported(stub.script(text), "D1_EXEC_ERROR", firstLine) as { duration: number };
+      return { count, duration: result.duration };
+    },
   };
   // There is one copy of the database, so every session sees the latest of it.
   return { ...database, withSession: (constraint?: unknown): unknown => new D1DatabaseSession(query, constraint) };

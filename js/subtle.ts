@@ -44,28 +44,49 @@ const _algorithm = (given: unknown): KeyAlgorithm =>
   ({ ...(given as KeyAlgorithm), name: _known(_ALGORITHMS, (given as KeyAlgorithm)?.name ?? given) });
 const _hash = ({ hash }: { hash?: unknown; name?: unknown }): string => _known(_BLOCK_BYTES, (hash as { name?: unknown })?.name ?? hash);
 
+const _keyMaterials = new WeakMap<CryptoKey, KeyMaterial>();
+let _makingKey = false;
+let _hasKeys = false;
 class CryptoKey {
   declare type: string;
   declare algorithm: KeyAlgorithm;
   declare extractable: boolean;
   declare usages: string[];
-  declare _material: KeyMaterial;
-  constructor(type: string, algorithm: KeyAlgorithm, extractable: unknown, usages: unknown, material: KeyMaterial) {
-    const allowed = _ALGORITHMS[algorithm.name][type];
-    if (!(usages as string[]).every((usage) => allowed.includes(usage))) _refuse("SyntaxError", "This key cannot be used for that");
-    if ((usages as string[]).length === 0 && type !== "public") _refuse("SyntaxError", "A key needs a use");
-    this.type = type;
-    this.algorithm = algorithm;
-    this.extractable = type === "public" || extractable === true;
-    this.usages = [...(usages as string[])];
-    this._material = material;
+  declare [Symbol.toStringTag]: string;
+  constructor() {
+    if (!_makingKey) throw new TypeError("Illegal constructor");
+    _makingKey = false;
   }
 }
+_setTag(CryptoKey.prototype, "CryptoKey");
+
+const _newKey = (type: string, algorithm: KeyAlgorithm, extractable: unknown, usages: unknown, material: KeyMaterial): CryptoKey => {
+  const allowed = _ALGORITHMS[algorithm.name][type];
+  if (!(usages as string[]).every((usage) => allowed.includes(usage))) _refuse("SyntaxError", "This key cannot be used for that");
+  if ((usages as string[]).length === 0 && type !== "public") _refuse("SyntaxError", "A key needs a use");
+  _makingKey = true;
+  _hasKeys = true;
+  const key = new CryptoKey();
+  key.type = type;
+  key.algorithm = algorithm;
+  key.extractable = type === "public" || extractable === true;
+  key.usages = [...(usages as string[])];
+  _keyMaterials.set(key, material);
+  return key;
+};
+
+const _keyMaterialOf = (key: unknown): KeyMaterial => {
+  if (!(key instanceof CryptoKey)) throw new TypeError("Expected a CryptoKey");
+  const material = _keyMaterials.get(key);
+  if (material === undefined) throw new TypeError("Expected a CryptoKey");
+  return material;
+};
 
 const _use = (key: unknown, { name }: { name: string }, usage: string): KeyMaterial => {
-  if (!(key instanceof CryptoKey)) throw new TypeError("Expected a CryptoKey");
-  if (key.algorithm.name !== name || !key.usages.includes(usage)) _refuse("InvalidAccessError", "The key cannot be used for that");
-  return key._material;
+  const material = _keyMaterialOf(key);
+  const ck = key as CryptoKey;
+  if (ck.algorithm.name !== name || !ck.usages.includes(usage)) _refuse("InvalidAccessError", "The key cannot be used for that");
+  return material;
 };
 
 const _secretKey = (params: KeyAlgorithm, secret: Uint8Array, extractable: unknown, usages: unknown): CryptoKey => {
@@ -80,7 +101,7 @@ const _secretKey = (params: KeyAlgorithm, secret: Uint8Array, extractable: unkno
     if (length !== 128 && length !== 256) _refuse("DataError", "An AES key has 128 or 256 bits");
     algorithm.length = length;
   }
-  return new CryptoKey("secret", algorithm, extractable, usages, { secret });
+  return _newKey("secret", algorithm, extractable, usages, { secret });
 };
 const _secretBits = (params: KeyAlgorithm): number => {
   if (params.name === "HMAC") return params.length as number ?? _BLOCK_BYTES[_hash(params)] * 8;
@@ -91,7 +112,7 @@ const _curve = (algorithm: { name: string; namedCurve?: unknown }): string =>
   algorithm.name === "Ed25519" ? "Ed25519" : _known(_COORDINATE_BYTES, algorithm.namedCurve);
 const _curveKey = (type: string, params: KeyAlgorithm, extractable: unknown, usages: unknown, material: KeyMaterial): CryptoKey => {
   const algorithm = params.name === "Ed25519" ? { name: "Ed25519" } : { name: "ECDSA", namedCurve: _curve(params) };
-  return new CryptoKey(type, algorithm, extractable, usages, material);
+  return _newKey(type, algorithm, extractable, usages, material);
 };
 
 // The contents of the DER values in `bytes`, one after another.
@@ -158,7 +179,7 @@ const _importKey = async (format: unknown, data: unknown, given: unknown, extrac
   if (algorithm.name === "RSASSA-PKCS1-v1_5") {
     if (secret) _refuse("NotSupportedError", "RSA private keys are not supported");
     const about = { name: algorithm.name, hash: { name: _hash(algorithm) }, modulusLength: (n as Uint8Array).length * 8, publicExponent: e };
-    return new CryptoKey("public", about, true, usages, { n, e });
+    return _newKey("public", about, true, usages, { n, e });
   }
   const curve = _curve(algorithm);
   if (secret) return _curveKey("private", algorithm, extractable, usages, { secret, open: _tryCrypto("public", _NOTHING, curve, secret) as Uint8Array ?? _refuse("DataError", "Not a private key") });
@@ -167,18 +188,18 @@ const _importKey = async (format: unknown, data: unknown, given: unknown, extrac
 };
 
 const _exportKey = async (format: unknown, key: unknown): Promise<unknown> => {
-  if (!(key instanceof CryptoKey)) throw new TypeError("Expected a CryptoKey");
-  if (!key.extractable) _refuse("InvalidAccessError", "The key is not extractable");
-  const { secret, open, n, e } = key._material;
-  if (format === "raw" && key.type === "secret") return (secret as Uint8Array).slice().buffer;
-  if (format === "raw" && key.type === "public" && open) return open.slice().buffer;
+  const { secret, open, n, e } = _keyMaterialOf(key);
+  const ck = key as CryptoKey;
+  if (!ck.extractable) _refuse("InvalidAccessError", "The key is not extractable");
+  if (format === "raw" && ck.type === "secret") return (secret as Uint8Array).slice().buffer;
+  if (format === "raw" && ck.type === "public" && open) return open.slice().buffer;
   if (format !== "jwk") _refuse("NotSupportedError", "The key cannot be exported in that format");
-  const jwk: { ext: boolean; key_ops: string[]; [key: string]: unknown } = { ext: key.extractable, key_ops: [...key.usages] };
+  const jwk: { ext: boolean; key_ops: string[]; [key: string]: unknown } = { ext: ck.extractable, key_ops: [...ck.usages] };
   const add = (fields: Record<string, Uint8Array>): void => { for (const name in fields) jwk[name] = fields[name].toBase64(_base64url); };
-  if (key.type === "secret") { jwk.kty = "oct"; add({ k: secret as Uint8Array }); return jwk; }
+  if (ck.type === "secret") { jwk.kty = "oct"; add({ k: secret as Uint8Array }); return jwk; }
   if (n) { jwk.kty = "RSA"; add({ n, e } as Record<string, Uint8Array>); return jwk; }
-  if (key.type === "private") add({ d: secret as Uint8Array });
-  jwk.crv = _curve(key.algorithm);
+  if (ck.type === "private") add({ d: secret as Uint8Array });
+  jwk.crv = _curve(ck.algorithm);
   jwk.kty = jwk.crv === "Ed25519" ? "OKP" : "EC";
   const half = _COORDINATE_BYTES[jwk.crv as string];
   add(half ? { x: (open as Uint8Array).subarray(1, 1 + half), y: (open as Uint8Array).subarray(1 + half) } : { x: open as Uint8Array });
@@ -218,38 +239,36 @@ const _aes = (operation: string, given: unknown, key: unknown, data: ArrayBuffer
   const algorithm = _algorithm(given);
   const { secret } = _use(key, algorithm, usage);
   if ((algorithm.tagLength ?? 128) !== 128) _refuse("NotSupportedError", "Only 128-bit tags are supported");
-  return (_crypto(operation, _view(data), secret as Uint8Array, _view(algorithm.iv as ArrayBuffer | ArrayBufferView), _view(algorithm.additionalData as ArrayBuffer | ArrayBufferView ?? _NOTHING)) as Uint8Array).buffer;
+  const iv = _view(algorithm.iv as ArrayBuffer | ArrayBufferView);
+  if (iv.byteLength === 0) _refuse("OperationError", "AES-GCM IV must not be empty.");
+  return (_crypto(operation, _view(data), secret as Uint8Array, iv, _view(algorithm.additionalData as ArrayBuffer | ArrayBufferView ?? _NOTHING)) as Uint8Array).buffer;
 };
 
-/// What `crypto.subtle` holds: the key and cipher operations of Workers.
-interface SubtleCrypto {
-  importKey: (format: unknown, data: unknown, algorithm: unknown, extractable?: unknown, usages?: unknown) => Promise<CryptoKey>;
-  exportKey: (format: unknown, key: unknown) => Promise<unknown>;
-  generateKey: (algorithm: unknown, extractable?: unknown, usages?: unknown) => Promise<unknown>;
-  digest: (algorithm: unknown, data: ArrayBuffer | ArrayBufferView) => Promise<ArrayBufferLike>;
-  sign: (algorithm: unknown, key: unknown, data: ArrayBuffer | ArrayBufferView) => Promise<ArrayBufferLike>;
-  verify: (algorithm: unknown, key: unknown, signature: ArrayBuffer | ArrayBufferView, data: ArrayBuffer | ArrayBufferView) => Promise<unknown>;
-  encrypt: (algorithm: unknown, key: unknown, data: ArrayBuffer | ArrayBufferView) => Promise<ArrayBufferLike>;
-  decrypt: (algorithm: unknown, key: unknown, data: ArrayBuffer | ArrayBufferView) => Promise<ArrayBufferLike>;
-  deriveBits: (algorithm: unknown, key: unknown, length: unknown) => Promise<ArrayBufferLike>;
-  deriveKey: (algorithm: unknown, key: unknown, derived: unknown, extractable?: unknown, usages?: unknown) => Promise<CryptoKey>;
-  timingSafeEqual: (a: ArrayBuffer | ArrayBufferView, b: ArrayBuffer | ArrayBufferView) => unknown;
-}
-crypto.subtle = {
-  importKey: _importKey,
-  exportKey: _exportKey,
-  generateKey: _generateKey,
+class SubtleCrypto {
+  declare [Symbol.toStringTag]: string;
+  constructor() {
+    throw new TypeError("Illegal constructor");
+  }
+  importKey(format: unknown, data: unknown, algorithm: unknown, extractable?: unknown, usages?: unknown): Promise<CryptoKey> {
+    return _importKey(format, data, algorithm, extractable, usages);
+  }
+  exportKey(format: unknown, key: unknown): Promise<unknown> {
+    return _exportKey(format, key);
+  }
+  generateKey(algorithm: unknown, extractable?: unknown, usages?: unknown): Promise<unknown> {
+    return _generateKey(algorithm, extractable, usages);
+  }
   async digest(given: unknown, data: ArrayBuffer | ArrayBufferView): Promise<ArrayBufferLike> {
     const name = String((given as KeyAlgorithm)?.name ?? given);
     return (_crypto("digest", _view(data), name.toUpperCase() === "MD5" ? "MD5" : _hash({ hash: name })) as Uint8Array).buffer;
-  },
+  }
   async sign(given: unknown, key: unknown, data: ArrayBuffer | ArrayBufferView): Promise<ArrayBufferLike> {
     const algorithm = _algorithm(given);
     const { secret } = _use(key, algorithm, "sign");
     if (algorithm.name === "HMAC") return (_crypto("hmac", _view(data), ((key as CryptoKey).algorithm.hash as { name: string }).name, secret as Uint8Array) as Uint8Array).buffer;
     const curve = _curve((key as CryptoKey).algorithm);
     return (_crypto("sign", _view(data), curve, secret as Uint8Array, curve === "Ed25519" ? "" : _hash(algorithm)) as Uint8Array).buffer;
-  },
+  }
   async verify(given: unknown, key: unknown, signature: ArrayBuffer | ArrayBufferView, data: ArrayBuffer | ArrayBufferView): Promise<unknown> {
     const algorithm = _algorithm(given);
     const { secret, open, n, e } = _use(key, algorithm, "verify");
@@ -258,21 +277,23 @@ crypto.subtle = {
     if (n) return _crypto("verifyRsa", _view(data), n, e, ((key as CryptoKey).algorithm.hash as { name: string }).name, signed);
     const curve = _curve((key as CryptoKey).algorithm);
     return _crypto("verify", _view(data), curve, open, curve === "Ed25519" ? "" : _hash(algorithm), signed);
-  },
-  async encrypt(algorithm: unknown, key: unknown, data: ArrayBuffer | ArrayBufferView): Promise<ArrayBufferLike> { return _aes("seal", algorithm, key, data, "encrypt") as ArrayBufferLike; },
-  async decrypt(algorithm: unknown, key: unknown, data: ArrayBuffer | ArrayBufferView): Promise<ArrayBufferLike> { return _aes("open", algorithm, key, data, "decrypt") as ArrayBufferLike; },
+  }
+  async encrypt(algorithm: unknown, key: unknown, data: ArrayBuffer | ArrayBufferView): Promise<ArrayBufferLike> { return _aes("seal", algorithm, key, data, "encrypt") as ArrayBufferLike; }
+  async decrypt(algorithm: unknown, key: unknown, data: ArrayBuffer | ArrayBufferView): Promise<ArrayBufferLike> { return _aes("open", algorithm, key, data, "decrypt") as ArrayBufferLike; }
   async deriveBits(given: unknown, key: unknown, length: unknown): Promise<ArrayBufferLike> {
     const algorithm = _algorithm(given);
     return (_derive(algorithm, _use(key, algorithm, "deriveBits").secret as Uint8Array, length) as Uint8Array).buffer;
-  },
+  }
   async deriveKey(given: unknown, key: unknown, wanted: unknown, extractable: unknown, usages: unknown): Promise<CryptoKey> {
     const algorithm = _algorithm(given);
     const params = _algorithm(wanted);
     return _secretKey(params, _derive(algorithm, _use(key, algorithm, "deriveKey").secret as Uint8Array, _secretBits(params)) as Uint8Array, extractable, usages);
-  },
+  }
   // Not a standard one: Workers have it too.
   timingSafeEqual(a: ArrayBuffer | ArrayBufferView, b: ArrayBuffer | ArrayBufferView): unknown {
     if (a.byteLength !== b.byteLength) throw new TypeError("Both must have the same length");
     return _crypto("equal", _view(a), _view(b));
-  },
-};
+  }
+}
+_setTag(SubtleCrypto.prototype, "SubtleCrypto");
+crypto.subtle = Object.create(SubtleCrypto.prototype) as SubtleCrypto;

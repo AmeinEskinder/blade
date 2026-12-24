@@ -344,6 +344,8 @@ function startHelper() {
       }
     });
     socket.on("error", () => {});
+    // Sockets of an HTTP server stay half open, and then the server never closes.
+    socket.on("end", () => socket.end());
     if (received.length) drain();
   });
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server)));

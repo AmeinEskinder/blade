@@ -38,7 +38,7 @@ const _resolveRange = (range: R2Range | null, size: number): { offset: number; l
   if (range === null) return { offset: 0, length: size };
   const length = range.suffix !== undefined ? Math.min(range.suffix as number, size) : (range.length as number | undefined) ?? size;
   const offset = range.suffix !== undefined ? size - length : (range.offset as number | undefined) ?? 0;
-  if (!(offset >= 0 && offset < size && length > 0)) throw new RangeError("The object does not have the requested range");
+  if (!(offset >= 0 && offset < size && length > 0)) throw new Error("get: The requested range is not satisfiable (10039)");
   return { offset, length: Math.min(length, size - offset) };
 };
 
@@ -66,19 +66,37 @@ _SYSTEM.$R2 = class $R2 extends _BlobStore {
     return { result: object, body: this._read(JSON.parse(row.blobs as string), (object.range as { offset: number }).offset, (object.range as { length: number }).length) };
   }
 
-  async write(key: string, http: string, custom: string, condition: unknown, body: BlobBody): Promise<{ result: R2ObjectData } | null> {
-    if (!_meets(condition, this._find(key))) return null;
-    const blob = await this._write(body);
-    // Another upload may have finished in the meantime.
-    if (!_meets(condition, this._find(key))) return null;
-    return { result: await this._put(key, [blob], _encode(http), _encode(custom)) };
+  // Writes a body while hashing its bytes incrementally in the host's bounded MD5 table.
+  async _writeWithMd5(body: BlobBody): Promise<{ blob: BlobRef; etag: string }> {
+    const slot = __blade_crypto(_NOTHING, "md5New") as unknown as number | null;
+    if (slot === null) throw new Error("Too many concurrent uploads");
+    let finished = false;
+    try {
+      const blob = await this._write(body, Infinity, (chunk) => {
+        if (!__blade_crypto(chunk, "md5Update", slot)) throw new Error("Digest state was lost");
+      });
+      const encoded = __blade_crypto(_NOTHING, "md5Final", slot) as unknown as string | null;
+      finished = true;
+      if (typeof encoded !== "string") throw new Error("Digest state was lost");
+      return { blob, etag: Uint8Array.fromBase64(encoded).toHex() };
+    } finally {
+      if (!finished) __blade_crypto(_NOTHING, "md5Drop", slot);
+    }
   }
 
-  async _put(key: string, blobs: BlobRef[], http: string, custom: string): Promise<R2ObjectData> {
+  async write(key: string, http: string, custom: string, condition: unknown, body: BlobBody): Promise<{ result: R2ObjectData } | null> {
+    if (!_meets(condition, this._find(key))) return null;
+    const { blob, etag } = await this._writeWithMd5(body);
+    // Another upload may have finished in the meantime.
+    if (!_meets(condition, this._find(key))) return null;
+    return { result: await this._put(key, [blob], _encode(http), _encode(custom), etag) };
+  }
+
+  async _put(key: string, blobs: BlobRef[], http: string, custom: string, etag: string): Promise<R2ObjectData> {
     this._drop(key);
     const row = {
       key, version: crypto.randomUUID(), blobs: JSON.stringify(blobs), size: blobs.reduce((sum, { size }) => sum + size, 0),
-      etag: _newEtag(), uploaded: Date.now(), http, custom,
+      etag, uploaded: Date.now(), http, custom,
     };
     this._sql("INSERT INTO objects VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ...Object.values(row));
     for (const blob of blobs) this._use(blob);
@@ -94,23 +112,33 @@ _SYSTEM.$R2 = class $R2 extends _BlobStore {
     await this._schedule();
   }
 
-  async list(prefix: string, delimiter: string | null, limit: number, cursor: string | null): Promise<{
+  async list(prefix: string, delimiter: string | null, limit: number, cursor: string | null, startAfter: string | null): Promise<{
     objects: R2ObjectData[]; truncated: boolean; cursor?: string | null; delimitedPrefixes: string[];
   }> {
+    let after: string | null = startAfter;
+    if (cursor !== null) {
+      try {
+        const decoded = _fromCursor(cursor);
+        if (after === null || decoded > after) after = decoded;
+      } catch {
+        return { objects: [], truncated: false, delimitedPrefixes: [] };
+      }
+    }
     const objects: R2ObjectData[] = [];
     const delimitedPrefixes: string[] = [];
     for (;;) {
-      const [row] = this._sql("SELECT * FROM objects WHERE " + _KEY_RANGE + " ORDER BY key LIMIT 1", ..._keyRange(prefix, cursor));
+      const bound = after === null ? "" : after;
+      const [row] = this._sql("SELECT * FROM objects WHERE key >= ? AND key > ? AND key < ? || char(1114111) ORDER BY key LIMIT 1", prefix, bound, prefix);
       if (!row) return { objects, truncated: false, delimitedPrefixes };
-      if (objects.length + delimitedPrefixes.length === limit) return { objects, truncated: true, cursor, delimitedPrefixes };
+      if (objects.length + delimitedPrefixes.length === limit) return { objects, truncated: true, cursor: after === null ? null : _toCursor(after), delimitedPrefixes };
       const end = delimiter ? (row.key as string).indexOf(delimiter, prefix.length) : -1;
       if (end < 0) {
         objects.push(_objectOf(row));
-        cursor = _toCursor(row.key as string);
+        after = row.key as string;
       } else {
         const group = (row.key as string).slice(0, end + (delimiter as string).length);
         delimitedPrefixes.push(group);
-        cursor = _toCursor(group + "\u{10ffff}");
+        after = group + "\u{10ffff}";
       }
     }
   }
@@ -129,10 +157,9 @@ _SYSTEM.$R2 = class $R2 extends _BlobStore {
 
   async part(key: string, id: unknown, number: unknown, body: BlobBody): Promise<{ result: { partNumber: unknown; etag: string } }> {
     this._upload(key, id);
-    const blob = await this._write(body);
+    const { blob, etag } = await this._writeWithMd5(body);
     this._upload(key, id);
     this._dropParts("upload = ? AND number = ?", id, number);
-    const etag = _newEtag();
     this._sql("INSERT INTO parts VALUES (?, ?, ?, ?, ?)", id, number, blob.id, blob.size, etag);
     this._use(blob);
     await this._schedule();
@@ -143,17 +170,19 @@ _SYSTEM.$R2 = class $R2 extends _BlobStore {
   async complete(key: string, id: unknown, uploaded: { partNumber: number; etag: string }[]): Promise<R2ObjectData> {
     const { http, custom } = this._upload(key, id);
     const numbers = uploaded.map((part) => part.partNumber);
-    const blobs = uploaded.map(({ partNumber, etag }, i): { number: number; id: unknown; size: number } => {
+    const blobs = uploaded.map(({ partNumber, etag }, i): { number: number; id: unknown; size: number; etag: string } => {
       const [part] = this._sql("SELECT blob AS id, size FROM parts WHERE upload = ? AND number = ? AND etag = ?", id, partNumber, etag) as unknown as {
         id: unknown; size: number;
       }[];
       if (!part || numbers.indexOf(partNumber) !== i) throw new Error("Part " + partNumber + " was not uploaded, or is not the latest");
-      return { number: partNumber, id: part.id, size: part.size };
+      return { number: partNumber, id: part.id, size: part.size, etag };
     }).sort((a, b) => a.number - b.number);
     if (blobs.length === 0) throw new Error("A multipart upload needs a part");
     if (blobs.slice(0, -1).some(({ size }) => size < _MIN_PART)) throw new Error("Every part but the last must have at least 5 MiB");
+    const combined = _join(blobs.map(({ etag }) => _hexToBytes(etag)));
+    const etag = `${(_crypto("digest", combined, "MD5") as Uint8Array).toHex()}-${blobs.length}`;
     this._dropUpload(id);
-    return await this._put(key, blobs.map(({ id, size }) => ({ id, size })), http as string, custom as string);
+    return await this._put(key, blobs.map(({ id, size }) => ({ id, size })), http as string, custom as string, etag);
   }
   _dropUpload(id: unknown): void {
     this._dropParts("upload = ?", id);

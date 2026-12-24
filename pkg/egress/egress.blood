@@ -2,8 +2,8 @@
 /// `cloudflare:sockets`. It is the only process with both a network and something a program chose,
 /// so it holds neither data nor secrets.
 ///
-/// One thread reads the link and dispatches requests. One thread runs the TCP/TLS socket reactor.
-/// The rest take HTTP requests and DNS lookups off a queue.
+/// One thread reads the link, and one serves all sockets. The rest take requests, names to look up and
+/// WebSockets off a queue, and keep a WebSocket until it closes.
 namespace egress
 
 priv const WORKERS: u64 = 64
@@ -24,6 +24,13 @@ priv struct Unsent { fetch: Fetch, pieces: Vec<Vec<u8>>, size: u64 }
 priv enum Job {
     Http { fetch: Fetch },
     Dial { id: u64, host: str, port: u16 },
+    Ws(WsDial),
+}
+
+/// The outgoing WebSockets by name, each with its place in `Egress.ws_out`, and the places that none has.
+pub struct WsState {
+    active: Map<str, u64>
+    free: Vec<u64>
 }
 
 /// What the threads share.
@@ -45,6 +52,9 @@ pub struct Egress {
     /// Active TCP stream IDs owned by the reactor (guarded by mutex).
     tcp_tx: std.sync.Mutex<Set<u64>>
     tcp_rx: std.sync.Mutex<Set<u64>>
+    /// What each outgoing WebSocket still has to send.
+    pub ws_state: std.sync.Mutex<WsState>
+    pub ws_out: Vec<std.sync.Channel<WsOut>>
 }
 
 /// A failure means `front` is gone, which ends `Egress.read_link`.
@@ -78,6 +88,11 @@ priv fn Egress.push_tcp(e: Egress, move cmd: TcpCmd) {
 priv fn Egress.enqueue(e: Egress, move fetch: Fetch) needs { std.sys.Net } {
     let id = fetch.id
     if e.jobs.try_send(.Http { fetch: move fetch }).is_err() { e.refuse(id, "too many requests are waiting") }
+}
+
+priv fn Egress.enqueue_ws(e: Egress, move dial: WsDial) needs { std.sys.Net } {
+    let id = dial.id
+    if e.jobs.try_send(.Ws(move dial)).is_err() { e.ws_refuse(id, "Error", "too many requests are waiting") }
 }
 
 priv fn Egress.tell(e: Egress, move note: Note) {
@@ -127,7 +142,13 @@ priv fn Egress.receive(e: Egress, f: wire.Frame, mut uploads: Map<u64, Unsent>) 
         e.send("{\"t\":\"pong\"}", [])
     } else if t == "req" {
         let id = f.number("id") ?? 0
-        if f.text("kind") == .Some("tcp") { return e.open_tcp(f, id) }
+        let kind = f.text("kind") ?? "http"
+        if kind == "tcp" { return e.open_tcp(f, id) }
+        if kind == "ws" || is_ws_upgrade(f) {
+            let .Some(dial) = WsDial.parse(f, id, kind == "ws") else { return e.ws_refuse(id, "TypeError", "the request is malformed") }
+            if f.number("body") is .Some(stream) { e.send("{\"t\":\"cancel\",\"sid\":${stream}}", []) }
+            return e.enqueue_ws(move dial)
+        }
         let .Some(fetch) = Fetch.parse(f, id) else { return e.refuse(id, "the request is malformed") }
         if f.number("body") is .Some(stream) {
             uploads.insert(stream, Unsent { fetch, pieces: [], size: 0 })
@@ -164,6 +185,11 @@ priv fn Egress.receive(e: Egress, f: wire.Frame, mut uploads: Map<u64, Unsent>) 
     } else if t == "cancel" {
         if e.is_tcp_rx(sid) { return e.push_tcp(.RxCancel { rx_sid: sid }) }
         e.tell(Note { id: sid, credit: 0, cancelled: true })
+    } else if t == "ws-msg" {
+        let is_text = match f.head.get_view("text") { .Some(v) => v.as_bool() == .Some(true), .None => false }
+        e.ws_tell(f.text("ws") ?? "", .Msg { text: is_text, data: f.payload.clone() })
+    } else if t == "ws-close" {
+        e.ws_tell(f.text("ws") ?? "", .Close { code: (f.number("code") ?? 1000).to_u16(), reason: f.text("reason") ?? "" })
     }
 }
 
@@ -193,6 +219,7 @@ priv fn Egress.work(e: Egress, me: u64) needs { http.HostLookup, std.sys.Clock, 
                     let addrs = resolve_connect(host, port, e.connect_rules)
                     e.push_tcp(.Resolved { id, addrs })
                 },
+                .Ws(dial) => e.ws_run(dial),
             }
         }
     }
@@ -255,12 +282,19 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>) -> u8 needs { std.sys.Clock, std.s
     send_frame(link, "{\"t\":\"ready\"}", [])
     let notes: Vec<std.sync.Channel<Note>> = Vec.new_linear<std.sync.Channel<Note>>()
     for _ in 0..WORKERS { notes.push_linear(std.sync.Channel.unbounded<Note>()) }
+    let ws_out: Vec<std.sync.Channel<WsOut>> = Vec.new_linear<std.sync.Channel<WsOut>>()
+    let free: Vec<u64> = []
+    for i in 0..MAX_WS_CONNS {
+        ws_out.push_linear(std.sync.Channel.new<WsOut>(MAX_WS_OUT))
+        free.push(i)
+    }
     let e = Egress {
         link: move link, sending: std.sync.Mutex.new<()>(()), rules: fetch_rules.clone(), connect_rules, jobs: std.sync.Channel.new<Job>(MAX_WAITING),
         serving: std.sync.Mutex.new<Map<u64, u64>>(Map.new<u64, u64>()), notes: move notes,
         tcp_cmds: std.sync.Channel.unbounded<TcpCmd>(), tcp_waker: move waker,
         tcp_poller: std.sync.Mutex.new<Option<std.sys.Poller>>(.Some(move poller)),
         tcp_tx: std.sync.Mutex.new<Set<u64>>(Set.new<u64>()), tcp_rx: std.sync.Mutex.new<Set<u64>>(Set.new<u64>()),
+        ws_state: std.sync.Mutex.new<WsState>(WsState { active: Map.new<str, u64>(), free }), ws_out: move ws_out,
     }
     let shared = std.sync.Shared.new_mutex<Vec<str>>(fetch_rules.clone())
     provide { PublicLookup(shared) } {
@@ -276,7 +310,7 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>) -> u8 needs { std.sys.Clock, std.s
         }
     }
     // Only for the compiler: `read_link` has ended the process.
-    let Egress { link, sending, rules: _, connect_rules: _, jobs, serving, notes, tcp_cmds, tcp_waker, tcp_poller, tcp_tx, tcp_rx } = move e
+    let Egress { link, sending, rules: _, connect_rules: _, jobs, serving, notes, tcp_cmds, tcp_waker, tcp_poller, tcp_tx, tcp_rx, ws_state, ws_out } = move e
     tcp_waker.release()
     let left_poller = std.sync.Mutex.into_inner(move tcp_poller)
     if move left_poller is .Some(p) { let _ = try std.sys.Poll.close(mut p) }
@@ -284,10 +318,12 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>) -> u8 needs { std.sys.Clock, std.s
     let _ = std.sync.Mutex.into_inner(move serving)
     let _ = std.sync.Mutex.into_inner(move tcp_tx)
     let _ = std.sync.Mutex.into_inner(move tcp_rx)
+    let _ = std.sync.Mutex.into_inner(move ws_state)
     std.sys.Net.close_quiet(move link)
     jobs.release()
     tcp_cmds.release()
     Vec.drain_with(move notes) { move n => n.release() }
+    Vec.drain_with(move ws_out) { move n => n.release() }
     std.sync.Shared.release_mutex(move shared)
     0
 }

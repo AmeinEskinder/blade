@@ -277,7 +277,7 @@ const _rsCancel = (s: ReadableState, reason?: unknown): Promise<unknown> => {
     _rsSettleReader(s, false);
     return Promise.reject(e);
   }
-  return Promise.resolve(out).then(undefined, (e) => {
+  return Promise.resolve(out).then(() => undefined, (e) => {
     s.state = "errored";
     s.stored = e;
     _rsSettleReader(s, false);
@@ -362,8 +362,6 @@ class ReadableStream {
     const src = this.getReader();
     let c1 = false;
     let c2 = false;
-    let r1: unknown;
-    let r2: unknown;
     let reading = false;
     let b1: ReadableStream;
     let b2: ReadableStream;
@@ -443,17 +441,15 @@ class ReadableStream {
     };
     const cancel1 = (reason: unknown): unknown => {
       c1 = true;
-      r1 = reason;
       wake(b1);
-      if (c2) return src.cancel([r1, r2]);
+      if (c2) return src.cancel(reason);
       pump();
       return undefined;
     };
     const cancel2 = (reason: unknown): unknown => {
       c2 = true;
-      r2 = reason;
       wake(b2);
-      if (c1) return src.cancel([r1, r2]);
+      if (c1) return src.cancel(reason);
       pump();
       return undefined;
     };
@@ -484,8 +480,8 @@ class ReadableStream {
       }
     }
     if (signal !== null && signal.aborted) return Promise.reject(signal.reason);
-    if (s.reader !== null) throw new TypeError("Source stream is locked");
-    if (d.writer !== null) throw new TypeError("Destination stream is locked");
+    if (s.reader !== null) return Promise.reject(new TypeError("This ReadableStream is currently locked to a reader."));
+    if (d.writer !== null) return Promise.reject(new TypeError("This WritableStream is currently locked to a writer"));
     const reader = this.getReader();
     const writer = dest.getWriter();
     let over = false;
@@ -501,11 +497,44 @@ class ReadableStream {
         // Releasing a writer never throws.
       }
     };
+    const backward = _compatDate >= "2026-11-17";
+    if (d.state === "closed") {
+      const reason = new TypeError("This destination writable stream is closed.");
+      return new Promise<void>((resolve, reject) => {
+        if (preventCancel) {
+          release();
+          reject(reason);
+        } else {
+          reader.cancel(reason).then(() => { release(); reject(reason); }, (e) => { release(); reject(e); });
+        }
+      });
+    }
+    if (d.closeReq && s.head >= s.queue.length) {
+      const reason = new TypeError("This destination writable stream is closed.");
+      return new Promise<void>((resolve, reject) => {
+        const finish = (ok: boolean, err?: unknown) => {
+          if (over) return;
+          over = true;
+          release();
+          if (ok) resolve(undefined);
+          else reject(err);
+        };
+        if (preventCancel) {
+          finish(!backward, reason);
+        } else {
+          reader.cancel(reason).then(() => finish(!backward, reason), (e) => finish(false, e));
+        }
+      });
+    }
     return new Promise<void>((resolve, reject) => {
       const fail = (e: unknown): void => {
         if (over) return;
         over = true;
         if (signal !== null) signal.removeEventListener("abort", onSignal);
+        if (s.reads.length > 0) {
+          for (const r of s.reads) r.res({ value: undefined, done: true });
+          s.reads = [];
+        }
         release();
         reject(e);
       };
@@ -513,6 +542,10 @@ class ReadableStream {
         if (over) return;
         over = true;
         if (signal !== null) signal.removeEventListener("abort", onSignal);
+        if (s.reads.length > 0) {
+          for (const r of s.reads) r.res({ value: undefined, done: true });
+          s.reads = [];
+        }
         release();
         resolve(undefined);
       };
@@ -525,7 +558,9 @@ class ReadableStream {
         Promise.all(ps).then(() => fail(reason), () => fail(reason));
       };
       const step = () => {
+        if (over || shuttingDown) return;
         reader.read().then((r) => {
+          if (over || shuttingDown) return;
           if (r.done) {
             if (preventClose) {
               pass();
@@ -535,14 +570,26 @@ class ReadableStream {
             return;
           }
           writer.write(r.value).then(step, (e) => {
-            if (!preventCancel) reader.cancel(e).then(undefined, () => {});
-            fail(e);
+            if (over || shuttingDown) return;
+            shuttingDown = true;
+            if (!preventCancel) reader.cancel(e).then(() => fail(e), (ce) => fail(ce));
+            else fail(e);
           });
         }, (e) => {
+          if (over || shuttingDown) return;
+          shuttingDown = true;
           if (!preventAbort) writer.abort(e).then(undefined, () => {});
           fail(e);
         });
       };
+      let shuttingDown = false;
+      writer.closed.then(undefined, (e) => {
+        if (over || shuttingDown) return;
+        shuttingDown = true;
+        const done = () => (backward ? fail(e) : pass());
+        if (!preventCancel) reader.cancel(e).then(done, (ce) => fail(ce));
+        else done();
+      });
       if (signal !== null) signal.addEventListener("abort", onSignal, { once: true });
       step();
     });
@@ -643,7 +690,7 @@ class ReadableStream {
   }
 }
 ReadableStream.prototype[Symbol.asyncIterator] = function () { return (this as ReadableStream).values(); };
-ReadableStream.prototype[Symbol.toStringTag] = "ReadableStream";
+_setTag(ReadableStream.prototype, "ReadableStream");
 
 /// The states readers belong to. A WeakMap holds the back edge because the VM refuses the
 /// same link as a property cycle; the stream settles a reader through this table.
@@ -672,7 +719,7 @@ class ReadableStreamDefaultReader {
       throw new TypeError("ReadableStreamDefaultReader requires a ReadableStream");
     }
     const s = stream._rs;
-    if (s.reader !== null) throw new TypeError("Stream is already locked");
+    if (s.reader !== null) throw new TypeError("This ReadableStream is currently locked to a reader.");
     const d = _defer();
     _readerStates.set(this, { s, closed: d.promise, closedRes: d.resolve, closedRej: d.reject });
     s.reader = this;
@@ -681,18 +728,18 @@ class ReadableStreamDefaultReader {
   }
   get closed(): Promise<unknown> {
     const r = _readerStates.get(this);
-    if (r === undefined || r.s === null) return Promise.reject(new TypeError("Reader has been released"));
+    if (r === undefined || r.s === null) return Promise.reject(new TypeError("This ReadableStream reader has been released."));
     return r.closed;
   }
   read(): Promise<ReadResult> {
     const r = _readerStates.get(this);
-    if (r === undefined || r.s === null) return Promise.reject(new TypeError("Reader has been released"));
+    if (r === undefined || r.s === null) return Promise.reject(new TypeError("This ReadableStream reader has been released."));
     r.s.pullCtx = __ps_async_ctx_get();
     return _rsRead(r.s);
   }
   cancel(reason?: unknown): Promise<unknown> {
     const r = _readerStates.get(this);
-    if (r === undefined || r.s === null) return Promise.reject(new TypeError("Reader has been released"));
+    if (r === undefined || r.s === null) return Promise.reject(new TypeError("This ReadableStream reader has been released."));
     r.s.pullCtx = __ps_async_ctx_get();
     return _rsCancel(r.s, reason);
   }
@@ -704,7 +751,7 @@ class ReadableStreamDefaultReader {
     r.s = null;
   }
 }
-ReadableStreamDefaultReader.prototype[Symbol.toStringTag] = "ReadableStreamDefaultReader";
+_setTag(ReadableStreamDefaultReader.prototype, "ReadableStreamDefaultReader");
 /// The controller a writable stream hands its sink: erroring the stream.
 interface WritableController {
   error: (reason: unknown) => void;
@@ -730,6 +777,9 @@ interface WritableState {
   closeCtx: unknown;
   closeReq: boolean;
   closeWait: { res: (value?: unknown) => void; rej: (reason?: unknown) => void } | null;
+  aborting: boolean;
+  hasAbortErr: boolean;
+  abortErr: unknown;
   hwm: number;
   sizeFn: (chunk: unknown) => number;
   sinkWrite: ((chunk: unknown, controller: WritableController) => unknown) | null;
@@ -761,14 +811,36 @@ const _wsSize = (s: WritableState, chunk: unknown): number => {
   return size;
 };
 
-const _wsError = (s: WritableState, e: unknown): void => {
-  if (s.state === "errored" || s.state === "closed") return;
+const _finishErroring = (s: WritableState): void => {
+  const e = s.stored;
   s.state = "errored";
-  s.stored = e;
   for (const q of s.queue) q.rej(e);
   s.queue = [];
   s.total = 0;
-  // A write in flight settles with the error too, even if its sink never settles.
+  if (s.closeWait !== null) {
+    s.closeWait.rej(e);
+    s.closeWait = null;
+  }
+  s.closedD.reject(e);
+};
+
+const _wsFinishOrError = (s: WritableState, e: unknown): void => {
+  if (s.state === "erroring") _finishErroring(s);
+  else _wsError(s, e);
+};
+
+const _wsError = (s: WritableState, e: unknown): void => {
+  if (s.state === "errored" || s.state === "closed" || s.state === "erroring") return;
+  s.stored = e;
+  if (s.writing) {
+    s.state = "erroring";
+    s.readyD.reject(e);
+    return;
+  }
+  s.state = "errored";
+  for (const q of s.queue) q.rej(e);
+  s.queue = [];
+  s.total = 0;
   if (s.inflight !== null) {
     s.inflight.rej(e);
     s.inflight = null;
@@ -789,7 +861,7 @@ const _wsReadyUpdate = (s: WritableState): void => {
       s.readyD = _defer();
       s.readyPending = true;
     }
-  } else if (s.readyPending) {
+  } else if (s.readyPending && !s.closeReq) {
     s.readyD.resolve();
     s.readyPending = false;
   }
@@ -807,11 +879,15 @@ const _wsPump = (s: WritableState): void => {
       out = s.sinkClose !== null ? _streamIn(s.closeCtx, () => (s.sinkClose as (controller: WritableController) => unknown)(s.ctrl)) : undefined;
       } catch (e) {
         s.writing = false;
-        _wsError(s, e);
+        _wsFinishOrError(s, e);
         return;
       }
       Promise.resolve(out).then(() => {
         s.writing = false;
+        if (s.state === "erroring") {
+          _finishErroring(s);
+          return;
+        }
         if (s.state !== "writable") return;
         s.state = "closed";
         s.closedD.resolve();
@@ -825,7 +901,8 @@ const _wsPump = (s: WritableState): void => {
         }
       }, (e) => {
         s.writing = false;
-        _wsError(s, e);
+        if (s.state === "erroring") _finishErroring(s);
+        else _wsError(s, e);
       });
     }
     return;
@@ -840,15 +917,27 @@ const _wsPump = (s: WritableState): void => {
     s.inflight = null;
     s.total -= item.size;
     item.rej(e);
-    _wsError(s, e);
+    _wsFinishOrError(s, e);
     return;
   }
   Promise.resolve(out).then(() => {
     s.writing = false;
     s.inflight = null;
     if (s.state !== "writable") {
-      // Aborted while the write was in flight; its promise follows the stream.
-      item.rej(s.stored);
+      if (s.aborting) {
+        s.total -= item.size;
+        item.rej(s.stored);
+        _finishErroring(s);
+      } else if (s.state === "erroring") {
+        s.total -= item.size;
+        item.res();
+        _finishErroring(s);
+      } else if (s.internal && s.stored === null) {
+        item.res();
+      } else {
+        // Aborted while the write was in flight; its promise follows the stream.
+        item.rej(s.stored);
+      }
       return;
     }
     s.total -= item.size;
@@ -860,14 +949,23 @@ const _wsPump = (s: WritableState): void => {
     s.inflight = null;
     s.total -= item.size;
     item.rej(e);
-    _wsError(s, e);
+    if (s.state === "erroring") _finishErroring(s);
+    else _wsError(s, e);
   });
 };
 
 const _wsWrite = (s: WritableState, chunk: unknown, ctx: unknown): Promise<unknown> => {
-  if (s.state === "errored") return Promise.reject(s.stored);
-  if (s.state === "closed" || s.closeReq) {
-    return Promise.reject(new TypeError(s.internal ? "This WritableStream has been closed." : "Cannot write after close"));
+  if (s.state !== "writable") {
+    if (s.state === "closed") {
+      if (s.internal && s.stored === null && !s.closeReq && s.validate !== null) {
+        try { s.validate(chunk); } catch (e) { return Promise.reject(e); }
+      }
+      return Promise.reject(new TypeError("This WritableStream has been closed."));
+    }
+    return Promise.reject(s.stored);
+  }
+  if (s.closeReq) {
+    return Promise.reject(new TypeError(s.internal ? "This WritableStream has been closed." : "This ReadableStream is closed."));
   }
   if (s.validate !== null) {
     try {
@@ -891,12 +989,11 @@ const _wsWrite = (s: WritableState, chunk: unknown, ctx: unknown): Promise<unkno
 };
 
 const _wsClose = (s: WritableState, ctx: unknown): Promise<unknown> => {
-  if (s.state === "errored") return Promise.reject(s.stored);
-  if (s.internal && (s.state === "closed" || s.closeReq)) {
-    return Promise.reject(new TypeError("This WritableStream has been closed."));
+  if (s.state === "errored" || s.state === "erroring") return Promise.reject(s.stored);
+  if (s.state === "closed") return Promise.reject(new TypeError("This WritableStream has been closed."));
+  if (s.closeReq) {
+    return Promise.reject(new TypeError(s.internal ? "This WritableStream has been closed." : "Cannot close a writer that is already being closed"));
   }
-  if (s.state === "closed") return Promise.reject(new TypeError("Stream is already closed"));
-  if (s.closeReq) return Promise.reject(new TypeError("Close already requested"));
   s.closeReq = true;
   s.closeCtx = ctx;
   const d = _defer();
@@ -907,8 +1004,10 @@ const _wsClose = (s: WritableState, ctx: unknown): Promise<unknown> => {
 
 const _wsAbort = (s: WritableState, reason: unknown, ctx: unknown): Promise<unknown> => {
   if (s.customAbort !== null) return s.customAbort(reason);
-  if (s.state === "closed") return Promise.resolve(undefined);
-  if (s.state === "errored") return Promise.reject(s.stored);
+  if (s.hasAbortErr) return Promise.reject(s.abortErr);
+  if (s.state === "closed" || s.state === "errored") return Promise.resolve(undefined);
+  if (s.state === "erroring") return Promise.reject(s.stored);
+  s.aborting = true;
   for (const q of s.queue) q.rej(reason);
   s.queue = [];
   s.total = 0;
@@ -925,20 +1024,36 @@ const _wsAbort = (s: WritableState, reason: unknown, ctx: unknown): Promise<unkn
   try {
     out = s.sinkAbort !== null ? _streamIn(ctx, () => (s.sinkAbort as (reason: unknown) => unknown)(reason)) : undefined;
   } catch (e) {
-    _wsError(s, e);
+    s.hasAbortErr = true;
+    s.abortErr = e;
+    s.state = "errored";
+    s.stored = reason;
+    const closedD = s.closedD;
+    const readyD = s.readyD;
+    _later(() => { closedD.reject(reason); readyD.reject(reason); });
     return Promise.reject(e);
   }
   return Promise.resolve(out).then(() => {
     _wsError(s, reason);
+    if (s.state === "erroring") _later(() => { if (s.state === "erroring") _finishErroring(s); });
+    return undefined;
   }, (e) => {
-    _wsError(s, e);
+    s.hasAbortErr = true;
+    s.abortErr = e;
+    _wsError(s, reason);
+    if (s.state === "erroring") _later(() => { if (s.state === "erroring") _finishErroring(s); });
     throw e;
   });
 };
 
 /// The writers a stream hands out. The stream holds the writer; the writer reaches back
 /// through the table, the same one-way link the readers use.
-const _writerStates = new WeakMap<object, { s: WritableState | null }>();
+interface WriterState {
+  s: WritableState | null;
+  releasedClosed: Promise<unknown> | null;
+  pendingClosed: Deferred[];
+}
+const _writerStates = new WeakMap<object, WriterState>();
 
 /// A sink for chunks: writes queue in order, close resolves once they are all through.
 class WritableStream {
@@ -955,7 +1070,7 @@ class WritableStream {
     const { hwm, size } = _qs(strategy);
     const s: WritableState = {
       state: "writable", queue: [], total: 0, writer: null, writing: false, started: false,
-      stored: undefined, closeCtx: undefined, closeReq: false, closeWait: null, hwm, sizeFn: size,
+      stored: undefined, closeCtx: undefined, closeReq: false, closeWait: null, aborting: false, hasAbortErr: false, abortErr: undefined, hwm, sizeFn: size,
       sinkWrite: typeof sink.write === "function" ? sink.write : null,
       sinkClose: typeof sink.close === "function" ? sink.close : null,
       sinkAbort: typeof sink.abort === "function" ? sink.abort : null,
@@ -1000,12 +1115,12 @@ class WritableStream {
   getWriter(): WritableStreamDefaultWriter {
     const s = this._ws;
     if (s.writer !== null) {
-      throw new TypeError(s.internal ? "This WritableStream is currently locked to a writer." : "Stream is already locked");
+      throw new TypeError("This WritableStream is currently locked to a writer.");
     }
     return new WritableStreamDefaultWriter(this);
   }
 }
-WritableStream.prototype[Symbol.toStringTag] = "WritableStream";
+_setTag(WritableStream.prototype, "WritableStream");
 
 class WritableStreamDefaultWriter {
   declare [Symbol.toStringTag]: string;
@@ -1015,14 +1130,14 @@ class WritableStreamDefaultWriter {
     }
     const s = stream._ws;
     if (s.writer !== null) {
-      throw new TypeError(s.internal ? "This WritableStream is currently locked to a writer." : "Stream is already locked");
+      throw new TypeError("This WritableStream is currently locked to a writer.");
     }
-    _writerStates.set(this, { s });
+    _writerStates.set(this, { s, releasedClosed: null, pendingClosed: [] });
     s.writer = this;
   }
   get desiredSize(): number | null {
     const w = _writerStates.get(this);
-    if (w === undefined || w.s === null) throw new TypeError("Writer has been released");
+    if (w === undefined || w.s === null) throw new TypeError("This WritableStream writer has been released.");
     const s = w.s;
     if (s.state === "errored") return null;
     if (s.state === "closed") return 0;
@@ -1030,38 +1145,65 @@ class WritableStreamDefaultWriter {
   }
   get ready(): Promise<unknown> {
     const w = _writerStates.get(this);
-    if (w === undefined || w.s === null) return Promise.reject(new TypeError("Writer has been released"));
+    if (w === undefined || w.s === null) return Promise.reject(new TypeError("This WritableStream writer has been released."));
     return w.s.readyD.promise;
   }
   get closed(): Promise<unknown> {
     const w = _writerStates.get(this);
-    if (w === undefined || w.s === null) return Promise.reject(new TypeError("Writer has been released"));
-    return w.s.closedD.promise;
+    if (w === undefined) return Promise.reject(new TypeError("This WritableStream writer has been released."));
+    if (w.s === null) return w.releasedClosed ?? Promise.reject(new TypeError("This WritableStream writer has been released."));
+    if (w.s.state === "closed" || w.s.state === "errored") return w.s.closedD.promise;
+    const d = _defer();
+    w.pendingClosed.push(d);
+    const s = w.s;
+    s.closedD.promise.then((v) => {
+      if (w.s === s) d.resolve(v);
+    }, (e) => {
+      if (w.s === s) d.reject(e);
+    });
+    return d.promise;
   }
   write(chunk: unknown): Promise<unknown> {
     const w = _writerStates.get(this);
-    if (w === undefined || w.s === null) return Promise.reject(new TypeError("Writer has been released"));
+    if (w === undefined || w.s === null) return Promise.reject(new TypeError("This WritableStream writer has been released."));
     return _wsWrite(w.s, chunk, __ps_async_ctx_get());
   }
   close(): Promise<unknown> {
     const w = _writerStates.get(this);
-    if (w === undefined || w.s === null) return Promise.reject(new TypeError("Writer has been released"));
+    if (w === undefined || w.s === null) return Promise.reject(new TypeError("This WritableStream writer has been released."));
     return _wsClose(w.s, __ps_async_ctx_get());
   }
   abort(reason?: unknown): Promise<unknown> {
     const w = _writerStates.get(this);
-    if (w === undefined || w.s === null) return Promise.reject(new TypeError("Writer has been released"));
+    if (w === undefined || w.s === null) return Promise.reject(new TypeError("This WritableStream writer has been released."));
     return _wsAbort(w.s, reason, __ps_async_ctx_get());
   }
   releaseLock(): void {
     const w = _writerStates.get(this);
     if (w === undefined || w.s === null) return;
     if (w.s.internal && w.s.state === "closed") return;
-    w.s.writer = null;
+    const s = w.s;
+    if (s.state === "closed" || s.state === "errored") {
+      w.releasedClosed = s.closedD.promise;
+    } else {
+      const err = new TypeError("This WritableStream writer has been released.");
+      if (s.readyPending) {
+        s.readyD.reject(err);
+        s.readyD = _defer();
+      }
+      for (const d of w.pendingClosed) d.reject(err);
+      w.pendingClosed = [];
+      w.releasedClosed = Promise.reject(err);
+      w.releasedClosed.then(undefined, () => {});
+    }
+    s.writer = null;
     w.s = null;
   }
 }
-WritableStreamDefaultWriter.prototype[Symbol.toStringTag] = "WritableStreamDefaultWriter";
+_setTag(WritableStreamDefaultWriter.prototype, "WritableStreamDefaultWriter");
+
+// For the constructors of subclasses that make their two streams themselves.
+const _BARE = {};
 
 /// What `new TransformStream` takes: how it starts, transforms, and flushes.
 interface Transformer {
@@ -1083,6 +1225,7 @@ class TransformStream {
   declare writable: WritableStream;
   declare [Symbol.toStringTag]: string;
   constructor(transformer?: Transformer | null, writableStrategy?: QueuingStrategy | null, readableStrategy?: QueuingStrategy | null) {
+    if (transformer === _BARE) return;
     if (transformer === null || transformer === undefined) transformer = {};
     for (const k of ["start", "transform", "flush"]) {
       if ((transformer as Record<string, unknown>)[k] !== undefined && typeof (transformer as Record<string, unknown>)[k] !== "function") {
@@ -1178,7 +1321,7 @@ class TransformStream {
     }, wq);
   }
 }
-TransformStream.prototype[Symbol.toStringTag] = "TransformStream";
+_setTag(TransformStream.prototype, "TransformStream");
 
 /// What a queuing strategy's constructor takes: its high-water mark.
 interface QueuingStrategyInit {
@@ -1269,41 +1412,169 @@ class TextDecoderStream {
   }
 }
 
-/// A pair whose writable side takes exactly `expectedLength` bytes: more is an error,
-/// and closing early errors the readable side.
-class FixedLengthStream {
-  declare readable: ReadableStream;
-  declare writable: WritableStream;
-  constructor(expectedLength: unknown, queuingStrategy?: QueuingStrategy | null) {
-    const n = Number(expectedLength);
-    if (!(n >= 0) || Math.floor(n) !== n) throw new RangeError("expectedLength must be a non-negative integer");
-    let left = n;
-    const t = new TransformStream({
-      transform(chunk, c) {
-        const len = chunk instanceof ArrayBuffer ? chunk.byteLength
-          : ArrayBuffer.isView(chunk) ? chunk.byteLength
-          : null;
-        if (len === null) throw new TypeError("FixedLengthStream takes bytes");
-        if (len > left) throw new RangeError("Too many bytes for this FixedLengthStream");
-        left -= len;
-        c.enqueue(chunk);
-        if (left === 0) c.terminate();
-      },
-      flush(c) {
-        if (left > 0) throw new RangeError("Not enough bytes for this FixedLengthStream");
-      },
-    }, queuingStrategy, queuingStrategy);
-    this.readable = t.readable;
-    this.writable = t.writable;
-  }
-}
+const _makeInternalBytePair = (expectedLength: number | null, writableStrategy?: QueuingStrategy | null, readableStrategy?: QueuingStrategy | null): { readable: ReadableStream; writable: WritableStream } => {
+  let left = expectedLength;
+  let overflowed = false;
+  let overflowErr: unknown = null;
+  let cancelled = false;
+  let aborting = false;
+  let abortReason: unknown = undefined;
+  let abortDone: Deferred | null = null;
+  let rCtrl: ReadableController | null = null;
+  let rs: ReadableState | null = null;
+  let ws: WritableState | null = null;
+
+  const closeWritableWithReason = (reason: unknown): void => {
+    if (ws === null || ws.state !== "writable") return;
+    ws.state = "closed";
+    ws.closeReq = false;
+    ws.total = 0;
+    ws.closedD.reject(reason);
+    if (ws.readyPending) {
+      ws.readyD.resolve();
+      ws.readyPending = false;
+    }
+  };
+
+  const finishAbort = (): void => {
+    if (!cancelled && rCtrl !== null && rs !== null && rs.state === "readable") {
+      rCtrl.error(_asError(abortReason));
+    }
+    if (ws !== null && ws.state === "writable") {
+      if (ws.closeWait !== null) {
+        ws.closeWait.rej(abortReason);
+        ws.closeWait = null;
+      }
+      closeWritableWithReason(abortReason);
+    }
+    if (abortDone !== null) abortDone.resolve(undefined);
+  };
+
+  // A write ends once its bytes have been read, so a fast writer waits for a slow reader.
+  const consumed = (): Promise<void> | undefined => {
+    const s = rs as ReadableState;
+    const isTaken = (): boolean => cancelled || aborting || s.state !== "readable" || s.head >= s.queue.length;
+    if (isTaken()) return undefined;
+    return new Promise<void>((resolve) => {
+      const check = (): void => { if (isTaken()) resolve(); else s.drain.push(check); };
+      check();
+    });
+  };
+
+  const readable = new ReadableStream({
+    start(c: ReadableController) { rCtrl = c; },
+    cancel() {
+      cancelled = true;
+      if (rs !== null) _rsDrainWaiters(rs);
+    },
+  }, readableStrategy);
+  rs = readable._rs;
+  rs.internal = true;
+
+  const writable = new WritableStream({
+    start() {},
+    write(chunk: unknown) {
+      const bytes = chunk as Uint8Array;
+      if (overflowed) return Promise.reject(overflowErr);
+      if (aborting) {
+        finishAbort();
+        return Promise.reject(new TypeError("This WritableStream has been closed."));
+      }
+      if (left !== null) {
+        if (bytes.byteLength > left) {
+          overflowed = true;
+          overflowErr = new TypeError("Attempt to write too many bytes through a FixedLengthStream.");
+          if (!cancelled && rCtrl !== null && rs !== null && rs.state === "readable") {
+            rCtrl.error(overflowErr);
+          }
+          if (ws !== null) ws.stored = null;
+          _later(() => {
+            if (ws !== null && ws.closeWait !== null) {
+              ws.closeWait.rej(overflowErr);
+              ws.closeWait = null;
+            }
+            closeWritableWithReason(overflowErr);
+          });
+          return undefined;
+        }
+        left -= bytes.byteLength;
+      }
+      if (!cancelled && bytes.byteLength > 0 && rCtrl !== null && rs !== null && rs.state === "readable" && !rs.closeReq) {
+        rCtrl.enqueue(bytes);
+      }
+      if (left === 0 && !cancelled && rCtrl !== null && rs !== null && rs.state === "readable" && !rs.closeReq) {
+        rCtrl.close();
+      }
+      return consumed();
+    },
+    close() {
+      if (aborting) {
+        finishAbort();
+        return;
+      }
+      if (left !== null && left > 0) {
+        const err = new TypeError("Not enough bytes for this FixedLengthStream");
+        if (!cancelled && rCtrl !== null && rs !== null && rs.state === "readable") rCtrl.error(err);
+        if (ws !== null && ws.closeWait !== null) {
+          ws.closeWait.rej(err);
+          ws.closeWait = null;
+        }
+        closeWritableWithReason(err);
+        return;
+      }
+      if (!cancelled && rCtrl !== null && rs !== null && rs.state === "readable" && !rs.closeReq) {
+        rCtrl.close();
+      }
+    },
+  }, writableStrategy);
+  ws = writable._ws;
+  ws.internal = true;
+  ws.validate = (chunk: unknown): Uint8Array => {
+    if (overflowed && !ws!.closeReq) throw overflowErr;
+    return _compressChunk(chunk);
+  };
+  ws.customAbort = (reason: unknown): Promise<unknown> => {
+    if (ws === null || ws.state === "closed") return Promise.resolve(undefined);
+    if (aborting) return (abortDone as Deferred).promise.then(() => undefined);
+    aborting = true;
+    abortReason = reason;
+    abortDone = _defer();
+    const hadCloseReq = ws.closeReq;
+    ws.closeReq = true;
+    if (rs !== null) _rsDrainWaiters(rs);
+    if (!ws.writing && ws.queue.length === 0 && (!hadCloseReq || !ws.started)) {
+      finishAbort();
+    }
+    return abortDone.promise.then(() => undefined);
+  };
+  return { readable, writable };
+};
 
 /// A TransformStream with no transformer: bytes in, the same bytes out.
 class IdentityTransformStream extends TransformStream {
   constructor(writableStrategy?: QueuingStrategy | null, readableStrategy?: QueuingStrategy | null) {
-    super(undefined, writableStrategy, readableStrategy);
+    super(_BARE);
+    if (writableStrategy === _BARE) return;
+    const pair = _makeInternalBytePair(null, writableStrategy, readableStrategy);
+    this.readable = pair.readable;
+    this.writable = pair.writable;
   }
 }
+_setTag(IdentityTransformStream.prototype, "IdentityTransformStream");
+
+/// A pair whose writable side takes exactly `expectedLength` bytes: more is an error,
+/// and closing early errors the readable side.
+class FixedLengthStream extends IdentityTransformStream {
+  constructor(expectedLength: unknown, queuingStrategy?: QueuingStrategy | null) {
+    const n = Number(expectedLength);
+    if (!(n >= 0) || Math.floor(n) !== n) throw new RangeError("expectedLength must be a non-negative integer");
+    super(_BARE);
+    const pair = _makeInternalBytePair(n, queuingStrategy, queuingStrategy);
+    this.readable = pair.readable;
+    this.writable = pair.writable;
+  }
+}
+_setTag(FixedLengthStream.prototype, "FixedLengthStream");
 
 const _EMPTY_COMPRESS = new Uint8Array(0);
 const _COMPRESS_ENCODER = new TextEncoder();
@@ -1616,7 +1887,7 @@ class CompressionStream {
     this.writable = pair.writable;
   }
 }
-CompressionStream.prototype[Symbol.toStringTag] = "CompressionStream";
+_setTag(CompressionStream.prototype, "CompressionStream");
 
 class DecompressionStream {
   declare readable: ReadableStream;
@@ -1628,4 +1899,4 @@ class DecompressionStream {
     this.writable = pair.writable;
   }
 }
-DecompressionStream.prototype[Symbol.toStringTag] = "DecompressionStream";
+_setTag(DecompressionStream.prototype, "DecompressionStream");

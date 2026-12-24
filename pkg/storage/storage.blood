@@ -205,6 +205,8 @@ priv const READS: [str; 2] = ["SELECT", "VALUES"]
 priv const WRITES: [str; 9] = ["INSERT", "UPDATE", "DELETE", "REPLACE", "WITH", "CREATE", "DROP", "ALTER", "REINDEX"]
 /// The writes that a full object still takes. After `WITH` usually comes `SELECT`.
 priv const SHRINKING: [str; 3] = ["DELETE", "DROP", "WITH"]
+/// Keywords that are valid SQLite statements but forbidden here, kept distinct from syntax typos.
+priv const FORBIDDEN: [str; 9] = ["ATTACH", "DETACH", "VACUUM", "BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"]
 /// Pragmas that only describe the schema.
 priv const PRAGMAS: [str; 5] = ["TABLE_INFO", "TABLE_XINFO", "INDEX_LIST", "INDEX_INFO", "FOREIGN_KEY_LIST"]
 
@@ -215,22 +217,114 @@ priv fn holds(words: [str], word: str) -> bool {
     false
 }
 
+/// Scans `sql` for an unclosed single-quoted literal and returns its offset and text.
+priv fn unclosed_quote(sql: str) -> Option<(u64, str)> {
+    let i: u64 = 0
+    while i < sql.len() {
+        if sql.byte(i) == '\'' {
+            let start = i
+            i += 1
+            let closed = false
+            while i < sql.len() {
+                if sql.byte(i) == '\'' {
+                    if i + 1 < sql.len() && sql.byte(i + 1) == '\'' { i += 2; continue }
+                    i += 1
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed { return .Some((start, sql[start..sql.len()].clone())) }
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Whether `sql` has more opening parentheses than closing ones outside single quotes.
+priv fn has_open_paren(sql: str) -> bool {
+    let depth: i64 = 0
+    let in_str = false
+    let i: u64 = 0
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if in_str {
+            if b == '\'' {
+                if i + 1 < sql.len() && sql.byte(i + 1) == '\'' { i += 2; continue }
+                in_str = false
+            }
+        } else if b == '\'' {
+            in_str = true
+        } else if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            depth -= 1
+        }
+        i += 1
+    }
+    depth > 0
+}
+
+/// Extracts an unambiguous table identifier following `FROM`, `INTO`, or `UPDATE` when reporting
+/// `Error.NotFound`, or `None` if the statement shape is unclear.
+priv fn missing_table(sql: str) -> Option<str> {
+    let tokens = (try bsqlite.internal.tokenize(sql)).ok()?
+    for i in 0..tokens.len() {
+        let w = std.text.ascii_upper_str(sql[tokens[i].off..tokens[i].off + tokens[i].len].clone())
+        if (w == "FROM" || w == "INTO" || w == "UPDATE") && i + 1 < tokens.len() {
+            let name = sql[tokens[i + 1].off..tokens[i + 1].off + tokens[i + 1].len].clone()
+            if !name.is_empty() && name != "(" && name != ";" { return .Some(name) }
+        }
+    }
+    .None
+}
+
+priv fn stmt_fail(mut db: bsqlite.Database, sql: str, e: bsqlite.Error) -> Error {
+    match e {
+        .NotFound => match missing_table(sql) {
+            .Some(t) => Error { message: "no such table: ${t}: SQLITE_ERROR" },
+            .None => store_fail("SQL error", e),
+        },
+        .Sql { .. } => if has_open_paren(sql) {
+            Error { message: "incomplete input: SQLITE_ERROR" }
+        } else {
+            store_fail("SQL error", e)
+        },
+        .Constraint => match db.last_constraint_kind() {
+            .Some(.PrimaryKey) => Error { message: "UNIQUE constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)" },
+            .Some(.Unique) => Error { message: "UNIQUE constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_UNIQUE)" },
+            _ => store_fail("SQL error", e),
+        },
+        _ => store_fail("SQL error", e),
+    }
+}
+
 /// The statements in `sql`, or a refusal of all of them.
 priv fn split_sql(sql: str) -> Vec<SqlStatement> fails { Error } {
     if std.text.ascii_lower_str(sql).contains(RESERVED) {
         fail Error { message: "SQL must not mention names starting with _blade_" }
     }
-    let tokens = try { bsqlite.internal.tokenize(sql)? } catch { _ => fail Error { message: "SQL error: cannot read the statement" } }
+    let tokens = try { bsqlite.internal.tokenize(sql)? } catch {
+        _ => {
+            if unclosed_quote(sql) is .Some((off, tok)) {
+                fail Error { message: "unrecognized token: \"${tok}\" at offset ${off}: SQLITE_ERROR" }
+            }
+            fail Error { message: "SQL error: cannot read the statement" }
+        }
+    }
     let out: Vec<SqlStatement> = []
     let words: Vec<str> = []
+    let raw_first = ""
     let from: u64 = 0
     let depth: u64 = 0
     for i in 0..=tokens.len() {
         let at_end = i == tokens.len()
-        let word = if at_end { ";" } else { std.text.ascii_upper_str(sql[tokens[i].off..tokens[i].off + tokens[i].len].clone()) }
+        let raw = if at_end { ";" } else { sql[tokens[i].off..tokens[i].off + tokens[i].len].clone() }
+        let word = if at_end { ";" } else { std.text.ascii_upper_str(raw) }
         if word != ";" || depth > 0 {
             if at_end { fail Error { message: "SQL error: the statement is incomplete" } }
-            if words.is_empty() { from = tokens[i].off }
+            if words.is_empty() { from = tokens[i].off; raw_first = raw }
             // A trigger holds statements of its own, up to its END.
             let trigger = words.len() > 1 && words[0] == "CREATE" && (words[1] == "TRIGGER" || (words.len() > 2 && words[2] == "TRIGGER"))
             if trigger && (word == "BEGIN" || word == "CASE") { depth += 1 }
@@ -241,6 +335,9 @@ priv fn split_sql(sql: str) -> Vec<SqlStatement> fails { Error } {
         if words.is_empty() { continue }
         let writes = holds(WRITES, words[0])
         if !writes && !holds(READS, words[0]) && !(words.len() > 1 && words[0] == "PRAGMA" && holds(PRAGMAS, words[1])) {
+            if !holds(FORBIDDEN, words[0]) && words[0] != "PRAGMA" {
+                fail Error { message: "near \"${raw_first}\": syntax error at offset 0: SQLITE_ERROR" }
+            }
             fail Error { message: "SQL statements must start with SELECT, VALUES, WITH, INSERT, UPDATE, DELETE, REPLACE, CREATE, DROP, ALTER or REINDEX, or be a PRAGMA that describes the schema" }
         }
         let to = if at_end { sql.len() } else { tokens[i].off }
@@ -326,10 +423,10 @@ priv fn drop_orphan(move st: bsqlite.Statement) {
 priv fn trap_disowned(disowned: bool) requires !disowned { () }
 
 /// Reads every row; the statement stays open for the caller to finish.
-priv fn collect(mut st: bsqlite.Statement, mut db: bsqlite.Database, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+priv fn collect(mut st: bsqlite.Statement, mut db: bsqlite.Database, sql: str, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     try { read_rows(mut st, mut db, params)? } catch {
         Error { message } => fail Error { message },
-        e => fail store_fail("SQL error", e),
+        e => fail stmt_fail(mut db, sql, e),
     }
 }
 
@@ -360,8 +457,8 @@ priv fn Store.run_statement(mut s: Store, statement: SqlStatement, params: [std.
     if statement.grows && s.is_full() { fail store_fail("SQL error", .Full) }
     let before_changes = s.db.total_changes()
     let before_schema = if statement.writes { s.schema_version() } else { 0 }
-    let st = try { s.db.prepare(statement.text)? } catch { e => fail store_fail("SQL error", e) }
-    let rows = try collect(mut st, mut s.db, params)
+    let st = try { s.db.prepare(statement.text)? } catch { e => fail stmt_fail(mut s.db, statement.text, e) }
+    let rows = try collect(mut st, mut s.db, statement.text, params)
     let end: Option<bsqlite.Error> = match bsqlite.Statement.finish(move st, mut s.db) {
         .Failed(e) => .Some(e),
         .WrongOwner(orphan) => {

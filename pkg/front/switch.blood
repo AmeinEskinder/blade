@@ -257,7 +257,11 @@ priv fn Switch.answer(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64)
     let _ = s.requests.remove(number)
     // On its way through another VM a socket's name is only text.
     let .Some(name) = ws else { return s.pass(port, r.from, r.from_id, move f, now_ms) }
-    if r.from < FIRST_CLIENT { return s.pass(port, r.from, r.from_id, move f, now_ms) }
+    if r.from < FIRST_CLIENT {
+        // An outbound WebSocket opened by a cell through egress: remember which cell owns it.
+        if name.starts_with("net/") { s.sockets.insert(name.clone(), r.from) }
+        return s.pass(port, r.from, r.from_id, move f, now_ms)
+    }
     // One name is one connection: a program could return the same one twice.
     let owner: Option<u64> = if s.sockets.contains(name) { .None } else { s.owner(name) }
     let .Some(owner_port) = owner else {
@@ -341,6 +345,9 @@ priv fn Switch.reader(mut s: Switch, port: u64, move f: wire.Frame, cancel: bool
 /// The link that leads to the VM that owns the socket, by its name: `class/id/n`, or `@/shard/n`
 /// for a worker's.
 priv fn Switch.owner(s: Switch, ws: str) -> Option<u64> {
+    if ws.starts_with("net/") {
+        return if s.egress { .Some(wire.egress_port(s.cells)) } else { .None }
+    }
     let parts = ws.split("/")
     if parts.len() != 3 { return .None }
     if parts[0].starts_with(wire.WORKER_CLASS) {
@@ -373,6 +380,6 @@ priv fn Switch.socket(mut s: Switch, port: u64, move f: wire.Frame, close: bool,
     let .Some(client) = s.sockets.lookup(ws) else { return }
     let .Some(owner) = s.owner(ws) else { return }
     if port != client && port != owner { fail Violation {} }
-    if close { let _ = s.sockets.remove(ws) }
+    if close && (!ws.starts_with("net/") || port == owner) { let _ = s.sockets.remove(ws) }
     s.send(if port == client { owner } else { client }, move f, now_ms)
 }

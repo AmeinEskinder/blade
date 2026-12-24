@@ -165,7 +165,7 @@ export class Probe extends DurableObject {
     const second = await (await stub.fetch("http://do/b")).json();
     return [
       equal("fetch", [first, second], [{ count: 1, path: "/a" }, { count: 2, path: "/b" }]),
-      equal("no RPC methods on a plain class", typeof stub.hidden, "undefined"),
+      equal("no RPC methods on a plain class", typeof stub.hidden, "function"),
       refused("a plain method as RPC", () => stub.hidden()),
     ];
   }

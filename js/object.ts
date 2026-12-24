@@ -36,9 +36,9 @@ class DurableObjectId {
 const _HANDLERS = ["constructor", "fetch", "alarm", "webSocketMessage", "webSocketClose", "webSocketError"];
 
 // The methods a caller may use: those of the program's classes, not of Object or DurableObject.
-// A class that does not extend DurableObject has none, only its handlers.
-const _rpcNames = (Class: ObjectClass): string[] => {
-  if (!(Class.prototype instanceof DurableObject)) return [];
+// A class that does not extend DurableObject answers null so stubs report RPC is unsupported.
+const _rpcNames = (Class: ObjectClass): string[] | null => {
+  if (!(Class.prototype instanceof DurableObject)) return null;
   const names = new Set<string>();
   for (let p = Class.prototype; p && p !== DurableObject.prototype && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
     for (const name of Object.getOwnPropertyNames(p)) {
@@ -48,17 +48,80 @@ const _rpcNames = (Class: ObjectClass): string[] => {
   return [...names];
 };
 
-const _rpc = async (to: RpcTarget, method: string, args: unknown[]): Promise<unknown> => {
+interface DisposablePromise extends Promise<unknown> {
+  [Symbol.dispose]?: () => void;
+}
+
+const _compatibilityFlags: Record<string, boolean> = {};
+const _Cloudflare = { compatibilityFlags: _compatibilityFlags };
+const _globalEvents = new EventTarget();
+const _addEventListener = (type: string, callback: unknown, options?: boolean | AddEventListenerOptions): void => {
+  _globalEvents.addEventListener(type, callback, options);
+};
+const _removeEventListener = (type: string, callback: unknown, options?: boolean | { capture?: unknown }): void => {
+  _globalEvents.removeEventListener(type, callback, options);
+};
+
+const _rpcDisposeCancels = (): boolean =>
+  _flags.has("rpc_dispose_cancels_call") && !_flags.has("no_rpc_dispose_cancels_call");
+const _hasExtraHandlers = (): boolean => _flags.has("service_binding_extra_handlers");
+
+// Defers sending by a microtask when disposal cancels calls so a synchronous dispose() or
+// `using` block prevents the callee from ever running.
+const _disposableCall = (run: () => Promise<unknown>, cancelMessage: string, allowDispose: boolean = true): Promise<unknown> => {
+  if (!allowDispose) return run();
+  const cancels = _rpcDisposeCancels();
+  let disposed = false;
+  let settled = false;
+  let rejectFn: ((reason: unknown) => void) | null = null;
+  const promise: DisposablePromise = new Promise((resolve, reject) => {
+    rejectFn = reject;
+    if (!cancels) {
+      run().then(
+        (v) => { settled = true; resolve(v); },
+        (e) => { settled = true; reject(e); },
+      );
+      return;
+    }
+    queueMicrotask(() => {
+      if (disposed) return;
+      run().then(
+        (v) => { settled = true; if (!disposed) resolve(v); },
+        (e) => { settled = true; if (!disposed) reject(e); },
+      );
+    });
+  });
+  Object.defineProperty(promise, Symbol.dispose, {
+    value: () => {
+      if (!cancels || settled || disposed) return;
+      disposed = true;
+      settled = true;
+      // Suppress unhandledrejection if a `using` block disposes without awaiting.
+      promise.catch(() => {});
+      rejectFn?.(new DOMException(cancelMessage, "AbortError"));
+    },
+    configurable: true,
+  });
+  return promise;
+};
+
+const _rpcSend = async (to: RpcTarget, method: string, args: unknown[]): Promise<unknown> => {
   const { head, payload } = await _call((id) => { _sendText({ t: "req", id, to, kind: "rpc", method }, _encode(args)); });
   return _decode(await _textOf(head, payload));
 };
+const _rpc = (to: RpcTarget, method: string, args: unknown[]): Promise<unknown> =>
+  _disposableCall(() => _rpcSend(to, method, args), "The RPC call was canceled because its promise was disposed.");
 
 interface RpcStub {
   id: DurableObjectId;
   name: string | undefined;
   fetch: (input: string | Request, init?: RequestInit) => Promise<Response>;
 }
-const _makeStub = (cls: string, id: DurableObjectId, names: string[]): RpcStub => {
+const _NO_DO_RPC =
+  "The receiving Durable Object does not support RPC, because its class was not declared with `extends DurableObject`. " +
+  "In order to enable RPC, make sure your class extends the special class `DurableObject`, which can be imported from the module \"cloudflare:workers\".";
+
+const _makeStub = (cls: string, id: DurableObjectId, names: string[] | null): RpcStub => {
   const to: RpcTarget = { cls, obj: id._hex, name: id.name ?? null };
   const stub: RpcStub = {
     id,
@@ -66,6 +129,15 @@ const _makeStub = (cls: string, id: DurableObjectId, names: string[]): RpcStub =
     fetch: async (input: string | Request, init?: RequestInit): Promise<Response> =>
       _fetch(to, input instanceof Request && init === undefined ? input : new Request(input, init)),
   };
+  if (names === null) {
+    return new Proxy(stub, {
+      get(target, prop, receiver) {
+        if (typeof prop === "symbol" || Object.hasOwn(target, prop)) return Reflect.get(target, prop, receiver);
+        if (prop === "then" || prop === "toJSON") return undefined;
+        return (): never => { throw new TypeError(_NO_DO_RPC); };
+      },
+    });
+  }
   // One method per method of the class it points at: a Proxy would run a trap for every call.
   for (const name of names) (stub as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>)[name] = (...args: unknown[]): Promise<unknown> => _rpc(to, name, args);
   return stub;
@@ -77,25 +149,30 @@ interface DurableObjectNamespace {
   idFromName: (name: string) => DurableObjectId;
   idFromString: (hex: string) => DurableObjectId;
   newUniqueId: () => DurableObjectId;
-  get: (id: DurableObjectId) => RpcStub;
-  getByName: (name: string) => RpcStub;
+  get: (id: DurableObjectId, options?: unknown) => RpcStub;
+  getByName: (name: string, options?: unknown) => RpcStub;
 }
 // `rpcNames` is asked once, when the first stub is made: by then the program has loaded.
-const _makeNamespace = (cls: string, rpcNames: () => string[]): DurableObjectNamespace => {
-  let names: string[] | null = null;
-  const get = (id: DurableObjectId): RpcStub => {
+const _makeNamespace = (cls: string, rpcNames: () => string[] | null): DurableObjectNamespace => {
+  let names: string[] | null | undefined = undefined;
+  const get = (id: DurableObjectId, rawOptions?: unknown): RpcStub => {
     if (!(id instanceof DurableObjectId)) throw new TypeError("get() takes a DurableObjectId");
-    return _makeStub(cls, id, names ??= rpcNames());
+    const options = _checkDict(rawOptions, "get", "DurableObjectNamespace", 2, "GetDurableObjectOptions");
+    if (options.locationHint === "offpeak" && !_flags.has("offpeak_location_hint")) {
+      throw new TypeError("get called with an unsupported locationHint: \"offpeak\"");
+    }
+    if (names === undefined) names = rpcNames();
+    return _makeStub(cls, id, names);
   };
   return {
     idFromName: (name: unknown): DurableObjectId => _idFromName(cls, String(name)),
     idFromString(hex: string): DurableObjectId {
-      if (!/^[0-9a-f]{64}$/.test(hex)) throw new TypeError("Invalid Durable Object id");
+      if (!/^[0-9a-f]{64}$/.test(hex)) throw new TypeError("Invalid Durable Object ID: must be 64 hex digits");
       return new DurableObjectId(hex, undefined);
     },
     newUniqueId: (): DurableObjectId => new DurableObjectId(crypto.getRandomValues(new Uint8Array(32)).toHex(), undefined),
     get,
-    getByName: (name: unknown): RpcStub => get(_idFromName(cls, String(name))),
+    getByName: (name: unknown, options?: unknown): RpcStub => get(_idFromName(cls, String(name)), options),
   };
 };
 

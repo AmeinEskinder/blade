@@ -28,6 +28,25 @@ pub fn call(operation: str, args: [std.json.Value], message: [u8]) -> str {
     }
 }
 
+/// Handles incremental MD5 operations backed by a VM's bounded `Md5Table`.
+/// Returns `None` when `operation` is not an incremental MD5 call.
+pub fn call_md5(mut table: Md5Table, operation: str, args: [std.json.Value], message: [u8]) -> Option<str> {
+    let a = Args { args }
+    match operation {
+        "md5New" => .Some(match table.open() { .Some(id) => "${id}", .None => "null" }),
+        "md5Update" => .Some(if table.update(a.number(0).to_u32(), message) { "true" } else { "false" }),
+        "md5Final" => .Some(match table.finish(a.number(0).to_u32()) {
+            .Some(d) => "\"${std.enc.base64_str(std.slice.to_vec(d), .Standard)}\"",
+            .None => "null",
+        }),
+        "md5Drop" => {
+            table.drop(a.number(0).to_u32())
+            .Some("true")
+        },
+        _ => .None,
+    }
+}
+
 priv fn answer(operation: str, a: Args, message: [u8]) -> Option<Computed> {
     match operation {
         "digest" => .Some(.Bytes(digest(a.text(0), message)?)),

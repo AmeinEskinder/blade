@@ -80,10 +80,11 @@ pub linear struct Host {
 @derive(Copy)
 pub struct Disk { pub max_object_bytes: u64, pub max_bytes: u64, pub used: u64 }
 
-/// One VM's streaming codec states, found by its serial.
+/// One VM's streaming codec and incremental digest states, found by its serial.
 priv struct CodecTable {
     serial: u64,
     table: compress.Table,
+    md5: crypto.Md5Table,
 }
 
 pub fn Host.new(move alarms: Vec<bsqlite.Database>, cells: u64, disk: Disk) -> Host {
@@ -107,7 +108,7 @@ priv fn Host.codecs_for(mut h: Host, serial: u64) -> u64 needs { std.sys.Random 
     let first: u32 = 0
     // The top level of a program has to come to the same bytes in every process.
     if !h.global { for byte in std.sys.Random.bytes(4) ?? [] { first = (first << 8) | byte.to_u32() } }
-    h.codecs.push_linear(CodecTable { serial, table: compress.Table.new(first) })
+    h.codecs.push_linear(CodecTable { serial, table: compress.Table.new(first), md5: crypto.Md5Table.new() })
     h.codecs.len() - 1
 }
 
@@ -208,7 +209,14 @@ priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec
     } else if op == FN_CRYPTO {
         // The first two are the lent message and the operation.
         if args.len() < 2 { fail HostError { message: "Bad host call" } }
-        crypto.call(arg_text(args, 1) ?? "", args[2..args.len()], lent ?? [])
+        let name = arg_text(args, 1) ?? ""
+        let rest = args[2..args.len()]
+        if name.starts_with("md5") {
+            let at = h.codecs_for(h.vm_serial)
+            crypto.call_md5(mut h.codecs[at].md5, name, rest, lent ?? []) ?? "null"
+        } else {
+            crypto.call(name, rest, lent ?? [])
+        }
     } else if op == FN_COMPRESS {
         if args.len() < 2 { fail HostError { message: "Bad host call" } }
         let op = arg_text(args, 1) ?? ""

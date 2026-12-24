@@ -1,1 +1,1 @@
-{ "main": "worker.js", "vars": { "SERVER": "http://localhost:8790" } }
+{ "main": "worker.js", "compatibility_flags": ["fetch_redirect_error"], "vars": { "SERVER": "http://localhost:8790" } }

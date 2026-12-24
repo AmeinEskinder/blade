@@ -99,7 +99,7 @@ priv fn open(f: Fetch, rules: [str]) -> (http.HttpStream, str) from {} needs { h
     let url = f.url.clone()
     let method = parse_method(f.method) ?? fail FetchFailed { why: "the method ${f.method} is not supported" }
     // The HTTP client writes these itself, whatever it is given.
-    let headers = without(f.headers, ["host", "content-length", "user-agent"])
+    let headers = without(f.headers, ["host", "content-length"])
     let send_body = !f.body.is_empty()
     for _ in 0..=MAX_REDIRECTS {
         let at = try { http.parse_url(url)? } catch { _ => fail FetchFailed { why: "the URL is invalid" } }
@@ -114,6 +114,10 @@ priv fn open(f: Fetch, rules: [str]) -> (http.HttpStream, str) from {} needs { h
         let s = try { http.HttpStream.open(r, config)? } catch { e => fail failure(e) }
         let status = s.status()
         let location = s.header("location")
+        if f.redirect == "error" && http.is_redirect(status) {
+            s.close()
+            fail FetchFailed { why: "Received a redirect response with redirect mode set to \"error\"." }
+        }
         if f.redirect == "manual" || !http.is_redirect(status) || location is .None { return (move s, url) }
         s.close()
         if f.redirect != "follow" { fail FetchFailed { why: "the response is a redirect" } }

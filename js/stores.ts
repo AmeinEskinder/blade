@@ -25,6 +25,27 @@ const _storable = (value: unknown, limit: number): Uint8Array | ArrayBuffer | Ar
   return bytes;
 };
 
+const _checkDict = (value: unknown, method: string, iface: string, param: number, type: string): Record<string, unknown> => {
+  if (value === undefined || value === null) return {};
+  if (typeof value !== "object" && typeof value !== "function") {
+    throw new TypeError(`Failed to execute '${method}' on '${iface}': parameter ${param} is not of type '${type}'.`);
+  }
+  return value as Record<string, unknown>;
+};
+
+// Turns a large typed array into a chunked stream so `new Request()` does not copy the whole buffer.
+const _asStream = (bytes: Uint8Array): ReadableStream => {
+  let at = 0;
+  return new ReadableStream({
+    pull(controller) {
+      if (at >= bytes.length) return controller.close();
+      const end = Math.min(at + _PIECE, bytes.length);
+      controller.enqueue(bytes.subarray(at, end));
+      at = end;
+    },
+  });
+};
+
 const _checkStoreKey = (key: unknown, limit: number): string => {
   if (typeof key !== "string" || key === "") throw new TypeError("A key must be a string that is not empty");
   if (new TextEncoder().encode(key).length > limit) throw new RangeError("A key holds at most " + limit + " bytes");

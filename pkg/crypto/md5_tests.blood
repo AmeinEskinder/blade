@@ -1,0 +1,47 @@
+namespace crypto
+
+test "incremental md5 matches std.crypto.md5 across chunk boundaries" {
+    let t = Md5Table.new()
+    let inputs: Vec<str> = [
+        "",
+        "a",
+        "abc",
+        "message digest",
+        "a".repeat(55),
+        "a".repeat(56),
+        "a".repeat(63),
+        "a".repeat(64),
+        "a".repeat(65),
+        "a".repeat(200),
+    ]
+    for s in inputs {
+        let bytes = std.bytes.of_str(s)
+        let id = t.open() ?? 0u32
+        assert id != 0u32
+        // Feed in odd-sized chunks to hit every buffer boundary.
+        let at: u64 = 0
+        while at < bytes.len() {
+            let end = if at + 17 < bytes.len() { at + 17 } else { bytes.len() }
+            assert t.update(id, bytes[at..end])
+            at = end
+        }
+        let got = t.finish(id) ?? [0; 16]
+        assert got == std.crypto.md5(bytes)
+    }
+}
+
+test "md5 table bounds open slots and reuses freed slots" {
+    let t = Md5Table.new()
+    let ids: Vec<u32> = []
+    for _ in 0..MAX_MD5_SLOTS {
+        let id = t.open() ?? 0u32
+        assert id != 0u32
+        ids.push(id)
+    }
+    assert t.open() is .None
+    t.drop(ids[0])
+    let reused = t.open() ?? 0u32
+    assert reused != 0u32
+    for i in 1..ids.len() { t.drop(ids[i]) }
+    t.drop(reused)
+}

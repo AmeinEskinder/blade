@@ -189,13 +189,53 @@ interface EventListenerEntry {
   once: boolean;
   signal: AbortSignal | null;
   removed: boolean;
+  handler?: boolean;
 }
+const _eventHandlers = new WeakMap<EventTarget, Map<string, unknown>>();
+const _getHandler = (target: EventTarget, type: string): unknown =>
+  _eventHandlers.get(target)?.get(type) ?? null;
+const _setHandler = (target: EventTarget, type: string, value: unknown): void => {
+  let map = _eventHandlers.get(target);
+  if (map === undefined) {
+    map = new Map();
+    _eventHandlers.set(target, map);
+  }
+  const retained = (typeof value === "object" && value !== null) || typeof value === "function" ? value : null;
+  const prev = map.get(type) ?? null;
+  map.set(type, retained);
+  const listeners = _etMap(target);
+  const list = listeners.get(type);
+  if (retained === null) {
+    if (list !== undefined) {
+      for (let i = list.length - 1; i >= 0; i--) {
+        if (list[i].handler) {
+          list[i].removed = true;
+          list.splice(i, 1);
+        }
+      }
+    }
+    return;
+  }
+  if (prev === null || !list?.some((e) => e.handler && !e.removed)) {
+    const next = list ?? [];
+    if (list === undefined) listeners.set(type, next);
+    next.push({ fn: null as unknown as EventListener, capture: false, once: false, signal: null, removed: false, handler: true });
+  }
+};
 /// Listeners by type; each entry is {fn, capture, once, signal, removed}.
+const _etListeners = new WeakMap<EventTarget, Map<string, EventListenerEntry[]>>();
+const _etMap = (target: EventTarget): Map<string, EventListenerEntry[]> => {
+  let map = _etListeners.get(target);
+  if (map === undefined) {
+    map = new Map();
+    _etListeners.set(target, map);
+  }
+  return map;
+};
 class EventTarget {
-  declare _listeners: Map<string, EventListenerEntry[]>;
   declare [Symbol.toStringTag]: string;
   constructor() {
-    this._listeners = new Map();
+    _etListeners.set(this, new Map());
   }
   addEventListener(type: string, callback: unknown, options?: boolean | AddEventListenerOptions): void {
     type = String(type);
@@ -216,10 +256,11 @@ class EventTarget {
       if (!(signal instanceof AbortSignal)) throw new TypeError("The signal must be an AbortSignal");
       if (signal.aborted) return;
     }
-    let list = this._listeners.get(type);
+    const listeners = _etMap(this);
+    let list = listeners.get(type);
     if (list === undefined) {
       list = [];
-      this._listeners.set(type, list);
+      listeners.set(type, list);
     }
     for (const e of list) if (e.fn === callback && e.capture === capture) return;
     const entry: EventListenerEntry = { fn: callback as EventListener, capture, once, signal, removed: false };
@@ -238,7 +279,7 @@ class EventTarget {
     let capture = false;
     if (typeof options === "boolean") capture = options;
     else if (options !== null && typeof options === "object") capture = Boolean(options.capture);
-    const list = this._listeners.get(type);
+    const list = _etMap(this).get(type);
     if (list === undefined) return;
     for (let i = 0; i < list.length; i++) {
       if (list[i].fn === callback && list[i].capture === capture) {
@@ -252,7 +293,8 @@ class EventTarget {
   /// reported but never stops the rest; the return says whether the event was prevented.
   dispatchEvent(event: Event): boolean {
     if (!(event instanceof Event)) throw new TypeError("dispatchEvent requires an Event");
-    const list = (this._listeners.get(event.type) ?? []).slice();
+    const listeners = _etMap(this);
+    const list = (listeners.get(event.type) ?? []).slice();
     // A dispatch while dispatching saves what it found; the outer one resumes after.
     const outer = event._dispatching;
     const prevTarget = event._target;
@@ -265,12 +307,23 @@ class EventTarget {
     event._stopProp = false;
     event._stopImm = false;
     const errors: unknown[] = [];
+    const ownDesc = Object.getOwnPropertyDescriptor(this, "on" + event.type);
+    if (ownDesc !== undefined && "value" in ownDesc && typeof ownDesc.value === "function") {
+      try { (ownDesc.value as EventListenerFn).call(globalThis, event); } catch (err) { errors.push(err); }
+    }
     for (const e of list) {
       if (e.removed) continue;
       if (event._stopImm) break;
+      if (e.handler) {
+        const handler = _getHandler(this, event.type);
+        if (typeof handler === "function") {
+          try { (handler as EventListenerFn).call(globalThis, event); } catch (err) { errors.push(err); }
+        }
+        continue;
+      }
       if (e.once) {
         e.removed = true;
-        const live = this._listeners.get(event.type);
+        const live = listeners.get(event.type);
         if (live !== undefined) {
           const at = live.indexOf(e);
           if (at >= 0) live.splice(at, 1);
@@ -433,33 +486,36 @@ DOMException.prototype.INVALID_NODE_TYPE_ERR = 24;
 DOMException.prototype.DATA_CLONE_ERR = 25;
 
 /// A cancellation: aborted once, with a reason, telling its listeners through "abort".
+interface AbortState {
+  aborted: boolean;
+  reason: unknown;
+}
+const _abortStates = new WeakMap<AbortSignal, AbortState>();
+const _abortStateOf = (signal: AbortSignal): AbortState => {
+  const s = _abortStates.get(signal);
+  if (s === undefined) throw new TypeError("Illegal invocation");
+  return s;
+};
 class AbortSignal extends EventTarget {
-  declare _aborted: boolean;
-  declare _reason: unknown;
-  declare _onabort: EventListenerFn | null;
   constructor() {
     super();
-    this._aborted = false;
-    this._reason = undefined;
-    this._onabort = null;
+    _abortStates.set(this, { aborted: false, reason: undefined });
   }
-  get aborted(): boolean { return this._aborted; }
-  get reason(): unknown { return this._reason; }
-  get onabort(): EventListenerFn | null { return this._onabort; }
-  set onabort(fn: unknown) {
-    if (this._onabort !== null) this.removeEventListener("abort", this._onabort);
-    this._onabort = typeof fn === "function" ? fn as EventListenerFn : null;
-    if (this._onabort !== null) this.addEventListener("abort", this._onabort);
-  }
+  get aborted(): boolean { return _abortStateOf(this).aborted; }
+  get reason(): unknown { return _abortStateOf(this).reason; }
+  get onabort(): unknown { return _getHandler(this, "abort"); }
+  set onabort(fn: unknown) { _setHandler(this, "abort", fn); }
   /// Throws the reason when aborted, for the `signal.throwIfAborted()` guard pattern.
   throwIfAborted(): void {
-    if (this._aborted) throw this._reason;
+    const s = _abortStateOf(this);
+    if (s.aborted) throw s.reason;
   }
   /// Aborts once; later calls change nothing. Only the runtime calls this.
   _fire(reason?: unknown): boolean {
-    if (this._aborted) return false;
-    this._aborted = true;
-    this._reason = reason === undefined ? new DOMException("signal is aborted without reason", "AbortError") : reason;
+    const s = _abortStateOf(this);
+    if (s.aborted) return false;
+    s.aborted = true;
+    s.reason = reason === undefined ? new DOMException("The operation was aborted", "AbortError") : reason;
     this.dispatchEvent(new Event("abort"));
     return true;
   }
@@ -473,7 +529,7 @@ class AbortSignal extends EventTarget {
   static timeout(ms: number): AbortSignal {
     const signal = new AbortSignal();
     setTimeout(() => {
-      signal._fire(new DOMException("signal timed out", "TimeoutError"));
+      signal._fire(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
     }, ms);
     return signal;
   }
@@ -481,8 +537,11 @@ class AbortSignal extends EventTarget {
   static any(signals: Iterable<unknown>): AbortSignal {
     const list = [...signals];
     const out = new AbortSignal();
-    for (const s of list) {
-      if (!(s instanceof AbortSignal)) throw new TypeError("AbortSignal.any takes AbortSignals");
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      if (!(s instanceof AbortSignal)) {
+        throw new TypeError(`Incorrect type for array element ${i}: the provided value is not of type 'AbortSignal'.`);
+      }
       if (s.aborted) {
         out._fire(s.reason);
         return out;
@@ -494,19 +553,33 @@ class AbortSignal extends EventTarget {
 }
 
 /// The other end of an AbortSignal: `abort` fires it.
+const _ctrlSignals = new WeakMap<AbortController, AbortSignal>();
 class AbortController {
-  declare signal: AbortSignal;
+  declare [Symbol.toStringTag]: string;
   constructor() {
-    this.signal = new AbortSignal();
+    _ctrlSignals.set(this, new AbortSignal());
+  }
+  get signal(): AbortSignal {
+    const s = _ctrlSignals.get(this);
+    if (s === undefined) throw new TypeError("Illegal invocation");
+    return s;
   }
   abort(reason?: unknown): void {
-    this.signal._fire(reason === undefined ? new DOMException("This operation was aborted", "AbortError") : reason);
+    this.signal._fire(reason === undefined ? new DOMException("The operation was aborted", "AbortError") : reason);
   }
 }
-AbortSignal.prototype[Symbol.toStringTag] = "AbortSignal";
-Event.prototype[Symbol.toStringTag] = "Event";
-EventTarget.prototype[Symbol.toStringTag] = "EventTarget";
-DOMException.prototype[Symbol.toStringTag] = "DOMException";
+const _setTag = (proto: object, tag: string): void => {
+  Object.defineProperty(proto, Symbol.toStringTag, { value: tag, enumerable: false, writable: true, configurable: true });
+};
+_setTag(AbortController.prototype, "AbortController");
+_setTag(AbortSignal.prototype, "AbortSignal");
+_setTag(Event.prototype, "Event");
+_setTag(CustomEvent.prototype, "CustomEvent");
+_setTag(MessageEvent.prototype, "MessageEvent");
+_setTag(CloseEvent.prototype, "CloseEvent");
+_setTag(ErrorEvent.prototype, "ErrorEvent");
+_setTag(EventTarget.prototype, "EventTarget");
+_setTag(DOMException.prototype, "DOMException");
 
 // As on Cloudflare, where nothing tells how long a program has been in memory.
 const performance = {

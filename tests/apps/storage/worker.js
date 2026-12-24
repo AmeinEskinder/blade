@@ -95,7 +95,7 @@ const kv = {
     ];
     const failed = [];
     for (const call of calls) failed.push((await failure(call)).split(":")[0]);
-    return equal([failed, await KV.get("k")], [["TypeError", "RangeError", "TypeError", "RangeError", "RangeError", "RangeError", "TypeError"], null]);
+    return equal([failed, await KV.get("k")], [["TypeError", "Error", "TypeError", "Error", "Error", "Error", "TypeError"], null]);
   },
 };
 
@@ -115,7 +115,7 @@ const r2 = {
     return equal([await read({ offset: 2, length: 3 }), await read({ offset: 7 }), await read({ suffix: 2 }), await read({ offset: 8, length: 100 }), await read(new Headers({ range: "bytes=1-2" }))],
       [["234", 2, 3], ["789", 7, 3], ["89", 8, 2], ["89", 8, 2], ["12", 1, 2]]);
   },
-  async "a range past the end"({ R2 }) { return equal((await failure(() => R2.get("range", { range: { offset: 10 } }))).startsWith("RangeError"), true); },
+  async "a range past the end"({ R2 }) { return equal((await failure(() => R2.get("range", { range: { offset: 10 } }))).startsWith("Error: get: The requested range is not satisfiable"), true); },
   async "conditions"({ R2 }) {
     const { etag } = await R2.put("cond", "1");
     const same = await R2.get("cond", { onlyIf: { etagDoesNotMatch: etag } });

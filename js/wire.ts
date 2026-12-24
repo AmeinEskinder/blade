@@ -66,7 +66,7 @@ const _pump = async (sid: number, stream: ReadableStream): Promise<void> => {
       const { done, value } = await reader.read();
       if (out.cancelled) return;
       if (done) return _send({ t: "end", sid });
-      if (!ArrayBuffer.isView(value)) throw new TypeError("A body stream must produce bytes");
+      if (!ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer)) throw new TypeError("This ReadableStream did not return bytes.");
       const bytes = _view(value);
       for (let at = 0; at < bytes.length;) {
         const n = Math.min(_PIECE, bytes.length - at);
@@ -163,15 +163,17 @@ const _textOf = async (head: FrameHead, payload: string): Promise<string> => {
 };
 
 // Reads a body to its end: null, bytes, or a stream of bytes.
-const _collect = async (body: Uint8Array | ReadableStream | Iterable<unknown> | null, limit: number): Promise<Uint8Array> => {
+const _collect = async (body: Uint8Array | ArrayBuffer | ArrayBufferView | ReadableStream | Iterable<unknown> | null, limit: number): Promise<Uint8Array> => {
   if (body === null) return new Uint8Array(0);
   if (body instanceof Uint8Array) return body;
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return _view(body);
   const pieces: Uint8Array[] = [];
   let length = 0;
   for await (const piece of body) {
-    if (!(piece instanceof Uint8Array)) throw new TypeError("A body stream must produce bytes");
-    pieces.push(piece);
-    length += piece.length;
+    if (!(piece instanceof ArrayBuffer) && !ArrayBuffer.isView(piece)) throw new TypeError("This ReadableStream did not return bytes.");
+    const view = _view(piece).slice();
+    pieces.push(view);
+    length += view.length;
     if (length > limit) throw new RangeError("The body is too large");
   }
   return pieces.length === 1 ? pieces[0] : _join(pieces);

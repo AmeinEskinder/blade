@@ -138,7 +138,7 @@ that nothing names, old ones and unfinished ones, are deleted ten minutes later.
 
 ## Outbound fetch and sockets
 
-A cell has no network, so `fetch` and `cloudflare:sockets`, with `node:net` and `node:tls` on top of it, go to `egress`, a
+A cell has no network, so `fetch`, `new WebSocket` and `cloudflare:sockets`, with `node:net` and `node:tls` on top of it, go to `egress`, a
 process with neither the app nor its data. It connects only to the hosts that `--allow-fetch` and the hosts and ports that
 `--allow-connect` name, and checks every address it resolved: `*` never covers private, loopback or link-local ones. It
 checks redirects the same way. TLS is always verified, against the system's certificates or those in `SSL_CERT_FILE`.
@@ -147,6 +147,10 @@ A socket is a `req` of the kind `tcp` with a stream to the server, and its answe
 thread of `egress` serves all sockets, at most 128, and each waits for no more than the credits of its streams. The frame
 `starttls` stands between the last byte in the clear and the first for TLS; `egress` answers with the same frame in the
 other stream. An object with an open socket stays in memory.
+
+An outgoing WebSocket is dialled under the rules of `fetch`. After that `egress` is to the cell what `front` is for an
+incoming one: messages are `ws-msg` and `ws-close` frames, for a socket with the name `net/ID`. There are at most 32, each
+with its own thread, and one that does not take 256 messages in time is closed.
 
 ## Alarms
 

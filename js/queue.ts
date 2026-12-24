@@ -73,20 +73,41 @@ interface QueueMessage {
   type: unknown;
   body: string;
 }
-interface QueueBatchMessage {
-  id: unknown;
-  timestamp: Date;
-  attempts: unknown;
-  body: unknown;
-  ack: () => void;
-  retry: (options?: QueueSendOptions) => void;
+const _queueDecide = new WeakMap<object, (outcome: unknown) => void>();
+const _queueDecideAll = new WeakMap<object, (outcome: unknown) => void>();
+const _queueDelayOf = (options?: QueueSendOptions): number => options?.delaySeconds === undefined ? -1 : _delaySeconds(options.delaySeconds);
+
+class _QueueMessage {
+  declare id: unknown;
+  declare timestamp: Date;
+  declare attempts: unknown;
+  declare body: unknown;
+  constructor(message: QueueMessage, decide: (outcome: unknown) => void) {
+    this.id = message.id;
+    this.timestamp = new Date(message.sent);
+    this.attempts = message.attempts;
+    this.body = _unpackMessage(message);
+    _queueDecide.set(this, decide);
+  }
+  ack(): void { _queueDecide.get(this)?.(null); }
+  retry(options?: QueueSendOptions): void { _queueDecide.get(this)?.(_queueDelayOf(options)); }
 }
-interface QueueBatch {
-  queue: unknown;
-  messages: QueueBatchMessage[];
-  ackAll: () => void;
-  retryAll: (options?: QueueSendOptions) => void;
+
+class _QueueBatch {
+  declare queue: unknown;
+  declare messages: _QueueMessage[];
+  declare metadata: { metrics: { backlogCount: number; backlogBytes: number; oldestMessageTimestamp: Date } };
+  constructor(queue: unknown, messages: _QueueMessage[], decideAll: (outcome: unknown) => void) {
+    this.queue = queue;
+    this.messages = messages;
+    const oldest = messages.length > 0 ? messages[0].timestamp : new Date(0);
+    this.metadata = { metrics: { backlogCount: 0, backlogBytes: 0, oldestMessageTimestamp: oldest } };
+    _queueDecideAll.set(this, decideAll);
+  }
+  ackAll(): void { _queueDecideAll.get(this)?.(null); }
+  retryAll(options?: QueueSendOptions): void { _queueDecideAll.get(this)?.(_queueDelayOf(options)); }
 }
+
 // Answers with what to do about each message, in order: null when it is done with, or the delay
 // before the next attempt, -1 for the consumer's own.
 _WORKER_EVENTS.queue = async (target?: unknown, queue?: unknown, sent?: unknown): Promise<unknown> => {
@@ -94,25 +115,15 @@ _WORKER_EVENTS.queue = async (target?: unknown, queue?: unknown, sent?: unknown)
   // The first decision about a message stands; one with none follows the handler's outcome.
   const outcomes: unknown[] = (sent as QueueMessage[]).map(() => undefined);
   const decide = (i: number, outcome: unknown): void => { if (outcomes[i] === undefined) outcomes[i] = outcome; };
-  const delayOf = (options?: QueueSendOptions): number => options?.delaySeconds === undefined ? -1 : _delaySeconds(options.delaySeconds);
-  const batch: QueueBatch = {
-    queue,
-    messages: (sent as QueueMessage[]).map((message, i) => ({
-      id: message.id,
-      timestamp: new Date(message.sent),
-      attempts: message.attempts,
-      body: _unpackMessage(message),
-      ack() { decide(i, null); },
-      retry(options?: QueueSendOptions) { decide(i, delayOf(options)); },
-    })),
-    ackAll() { (sent as QueueMessage[]).forEach((_, i) => { decide(i, null); }); },
-    retryAll(options?: QueueSendOptions) { const delay = delayOf(options); (sent as QueueMessage[]).forEach((_, i) => { decide(i, delay); }); },
-  };
+  const messages = (sent as QueueMessage[]).map((message, i) => new _QueueMessage(message, (outcome) => { decide(i, outcome); }));
+  const batch = new _QueueBatch(queue, messages, (outcome) => {
+    for (let i = 0; i < outcomes.length; i++) decide(i, outcome);
+  });
   const waiting: unknown[] = [];
   const ctx = { ..._workerContext, waitUntil(work: unknown): void { waiting.push(work); } };
   let outcome: number | null = null;
   try {
-    await (target as { queue: (batch: QueueBatch, env: Env, ctx: WorkerContext) => unknown }).queue(batch, _env, ctx);
+    await (target as { queue: (batch: _QueueBatch, env: Env, ctx: WorkerContext) => unknown }).queue(batch, _env, ctx);
     await Promise.all(waiting);
   } catch (e) {
     console.error("Uncaught in queue", e);

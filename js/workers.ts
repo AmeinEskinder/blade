@@ -8,8 +8,31 @@ const _waitUntil = (work: unknown): void => { Promise.resolve(work).catch((e) =>
 interface WorkerContext {
   waitUntil: (work: unknown) => void;
   passThroughOnException: () => void;
+  readonly exports: Record<string, unknown>;
 }
-const _workerContext: WorkerContext = { waitUntil: _waitUntil, passThroughOnException() {} };
+let _cachedExports: Record<string, unknown> | null = null;
+const _buildExports = (): Record<string, unknown> => {
+  if (_cachedExports !== null) return _cachedExports;
+  const out: Record<string, unknown> = {};
+  if (_app !== null) {
+    for (const [name, value] of Object.entries(_app)) {
+      if (typeof value === "function" && value.prototype instanceof WorkerEntrypoint) {
+        out[name] = _makeServiceStub("", name);
+      } else if (typeof value === "function" && value.prototype instanceof DurableObject) {
+        out[name] = _makeNamespace(name, () => _rpcNames(value as ObjectClass));
+      } else if (value !== null && typeof value === "object") {
+        out[name] = _makeServiceStub("", name === "default" ? "" : name);
+      }
+    }
+  }
+  _cachedExports = out;
+  return out;
+};
+const _workerContext: WorkerContext = {
+  waitUntil: _waitUntil,
+  passThroughOnException() {},
+  get exports(): Record<string, unknown> { return _buildExports(); },
+};
 
 /// What a worker's default export may answer to.
 type WorkerHandler = (...args: unknown[]) => unknown;

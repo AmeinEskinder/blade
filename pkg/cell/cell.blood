@@ -352,8 +352,8 @@ pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) 
         c.send(head.encode(), [])
     } else if t == "ws-msg" || t == "ws-close" {
         let ws = head_text(head, "ws")
-        if !ws.starts_with("${c.vms[at].name()}/") { return }
-        if t == "ws-close" { c.vms[at].sockets.remove(ws) }
+        if !ws.starts_with("${c.vms[at].name()}/") && !c.vms[at].sockets.contains(ws) { return }
+        if t == "ws-close" && !ws.starts_with("net/") { c.vms[at].sockets.remove(ws) }
         c.send(head.encode(), payload)
     }
 }
@@ -415,6 +415,7 @@ priv fn Cell.handle(mut c: Cell, f: wire.Frame) needs { CellServices } {
         let .Some(at) = c.by_serial(serial_of(id)) else { return }
         c.vms[at].calls.remove(own_number(id))
         if f.number("body") is .Some(sid) { c.receiving.insert(sid, serial_of(id)) }
+        if f.text("ws") is .Some(ws) && ws.starts_with("net/") { c.vms[at].sockets.insert(ws) }
         c.deliver_frame(at, wire.Frame { head: wire.renumber(f.head, "id", own_number(id)), payload: f.payload.clone() })
     } else if t == "data" || t == "end" || t == "starttls" {
         let sid = f.number("sid") ?? 0
@@ -472,6 +473,16 @@ priv fn Cell.handle_request(mut c: Cell, f: wire.Frame) needs { CellServices } {
 /// A WebSocket's name starts with that of the VM that owns it, which may have to be loaded.
 priv fn Cell.handle_socket(mut c: Cell, f: wire.Frame, t: str) needs { CellServices } {
     let ws = f.text("ws") ?? ""
+    if ws.starts_with("net/") {
+        for i in 0..c.vms.len() {
+            if c.vms[i].dead is .None && c.vms[i].sockets.contains(ws) {
+                if t == "ws-close" { c.vms[i].sockets.remove(ws) }
+                c.deliver_frame(i, f)
+                return
+            }
+        }
+        return
+    }
     let parts = ws.split("/")
     if parts.len() != 3 { return }
     let opened = match worker_index_of_cls(parts[0]) {

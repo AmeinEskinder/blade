@@ -1,3 +1,7 @@
+// Compatibility flags and date enabled for this app (`pkg/config` populates these via `_start`).
+const _flags = new Set<string>();
+let _compatDate = "";
+
 // Console, randomness and timers: the globals that need the cell process.
 
 const _show = (v: unknown): string => {
@@ -6,9 +10,55 @@ const _show = (v: unknown): string => {
   try { return JSON.stringify(v) ?? String(v); } catch { return String(v); }
 };
 const _print = (level: string) => (...args: unknown[]): void => { __blade_log(level, args.map(_show).join(" ")); };
+const _consoleCounts = new Map<string, number>();
+const _consoleTimers = new Map<string, number>();
+const _noop = (): void => {};
 const console = {
-  log: _print("log"), info: _print("info"), debug: _print("debug"), warn: _print("warn"), error: _print("error"),
+  log: _print("log"),
+  info: _print("info"),
+  debug: _print("debug"),
+  warn: _print("warn"),
+  error: _print("error"),
+  assert(condition?: unknown, ...args: unknown[]): void {
+    if (!condition) _print("error")("Assertion failed:", ...args);
+  },
+  clear: _noop,
+  count(label?: unknown): void {
+    const k = label === undefined ? "default" : String(label);
+    const n = (_consoleCounts.get(k) ?? 0) + 1;
+    _consoleCounts.set(k, n);
+    _print("log")(`${k}: ${n}`);
+  },
+  countReset(label?: unknown): void {
+    const k = label === undefined ? "default" : String(label);
+    _consoleCounts.delete(k);
+  },
+  dir: _print("log"),
+  dirxml: _print("log"),
+  group: _print("log"),
+  groupCollapsed: _print("log"),
+  groupEnd: _noop,
+  table: _print("log"),
+  time(label?: unknown): void {
+    const k = label === undefined ? "default" : String(label);
+    _consoleTimers.set(k, Date.now());
+  },
+  timeEnd(label?: unknown): void {
+    const k = label === undefined ? "default" : String(label);
+    const start = _consoleTimers.get(k);
+    if (start !== undefined) {
+      _consoleTimers.delete(k);
+      _print("log")(`${k}: ${Date.now() - start}ms`);
+    }
+  },
+  timeLog(label?: unknown, ...args: unknown[]): void {
+    const k = label === undefined ? "default" : String(label);
+    const start = _consoleTimers.get(k);
+    if (start !== undefined) _print("log")(`${k}: ${Date.now() - start}ms`, ...args);
+  },
+  trace: _print("log"),
 };
+const reportError = (error: unknown): void => { console.error(error); };
 
 const _utf8 = (data: string | Uint8Array): Uint8Array => typeof data === "string" ? new TextEncoder().encode(data) : data;
 // The bytes of an ArrayBuffer or of a view of one. They are shared, not copied.

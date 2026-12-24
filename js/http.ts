@@ -1,14 +1,31 @@
-// Request, Response and fetch.
+// Request, Response, Body and fetch.
 
 const _NULL_BODY: number[] = [101, 204, 205, 304];
+const _REDIRECT_STATUSES: number[] = [301, 302, 303, 307, 308];
+const _ALLOWED_METHODS = new Set([
+  "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE",
+  "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK",
+  "CHECKOUT", "MERGE", "REPORT", "SUBSCRIBE", "UNSUBSCRIBE", "NOTIFY",
+  "PURGE", "MKACTIVITY", "MKCALENDAR", "SEARCH", "BIND", "REBIND", "UNBIND",
+  "ACL", "SOURCE",
+]);
+const _BODY_USED_MSG = "Body has already been used. It can only be used once. Use tee() first if you need to read it twice.";
+const _STREAM_LOCKED_MSG = "This ReadableStream is currently locked to a reader,";
+const _REDIRECT_ERR_MSG = 'Invalid redirect value. Use "follow" or "manual". To use "error", enable the fetch_redirect_error compatibility flag.';
+const _INTEGRITY_ERR_MSG = "Subrequest integrity checking is not implemented. The integrity option must be either undefined or an empty string.";
+const _IMMUTABLE_HEADERS_MSG = "Can't modify immutable headers.";
 
 /// What `new Request` and `new Response` take besides the body.
 interface RequestInit {
   body?: unknown;
   headers?: HeadersInit | null;
   method?: unknown;
-  redirect?: string;
-  signal?: AbortSignal;
+  redirect?: unknown;
+  signal?: unknown;
+  cache?: unknown;
+  integrity?: unknown;
+  keepalive?: unknown;
+  cf?: unknown;
 }
 interface ResponseInit {
   status?: number;
@@ -19,147 +36,400 @@ interface ResponseInit {
 }
 
 type BodyData = string | Uint8Array | ReadableStream | null;
-class _Body {
-  declare _used: boolean;
-  declare _data: BodyData;
-  constructor(body: unknown, headers: Headers) {
-    let type: string | null = null;
-    this._used = false;
-    this._data = null;
-    if (body === null || body === undefined) return;
-    if (typeof body === "string") { this._data = body; type = "text/plain;charset=UTF-8"; }
-    else if (body instanceof ReadableStream) {
-      if (body.locked) throw new TypeError("The body stream is locked");
-      this._data = body;
+interface BodyState {
+  used: boolean;
+  data: BodyData;
+  forceStream: boolean;
+}
+const _bodyStates = new WeakMap<Body, BodyState>();
+
+const _isIterableBody = (v: unknown): boolean =>
+  v !== null && typeof v === "object" && (
+    typeof (v as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] === "function" ||
+    typeof (v as { [Symbol.iterator]?: unknown })[Symbol.iterator] === "function"
+  );
+
+const _isZeroLengthBody = (body: unknown): boolean => {
+  if (typeof body === "string") return body.length === 0;
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return body.byteLength === 0;
+  if (body instanceof Blob) return body.size === 0;
+  if (body instanceof URLSearchParams) return body.toString().length === 0;
+  return false;
+};
+
+const _freezeHeaders = (headers: Headers): Headers => {
+  const refuse = (): never => { throw new TypeError(_IMMUTABLE_HEADERS_MSG); };
+  Object.defineProperties(headers, {
+    set: { value: refuse, configurable: true, enumerable: false, writable: true },
+    append: { value: refuse, configurable: true, enumerable: false, writable: true },
+    delete: { value: refuse, configurable: true, enumerable: false, writable: true },
+  });
+  return headers;
+};
+
+const _blobContentType = (raw: string): string => {
+  if (raw === "") return "";
+  const parts = raw.split(";");
+  let out = parts[0].trim().toLowerCase();
+  for (let i = 1; i < parts.length; i++) {
+    const part = parts[i].trim();
+    if (part === "") continue;
+    const eq = part.indexOf("=");
+    const name = eq === -1 ? part.toLowerCase() : part.slice(0, eq).trim().toLowerCase();
+    const rest = eq === -1 ? "" : "=" + part.slice(eq + 1);
+    out += (i === 1 || name === "charset" ? ";" : "; ") + name + rest;
+  }
+  return out;
+};
+
+const _initBody = (target: Body, body: unknown, headers: Headers, forceStream: boolean): BodyState => {
+  const state: BodyState = { used: false, data: null, forceStream };
+  _bodyStates.set(target, state);
+  if (body === null || body === undefined) return state;
+  let type: string | null = null;
+  if (typeof body === "string") { state.data = body; type = "text/plain;charset=UTF-8"; }
+  else if (body instanceof ReadableStream) {
+    if (body._rs.disturbed) throw new TypeError("This ReadableStream is disturbed (has already been read from), and cannot be used as a body.");
+    if (body.locked) throw new TypeError(_STREAM_LOCKED_MSG);
+    state.data = body;
+  }
+  else if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) state.data = _view(body).slice();
+  else if (body instanceof Blob) { state.data = body._bytes; type = body.type || null; }
+  else if (body instanceof FormData) [state.data, type] = _encodeForm(body);
+  else if (body instanceof URLSearchParams) { state.data = body.toString(); type = "application/x-www-form-urlencoded;charset=UTF-8"; }
+  else if (_isIterableBody(body)) { state.data = ReadableStream.from(body); }
+  else { state.data = String(body); type = "text/plain;charset=UTF-8"; }
+  if (type !== null && !headers.has("content-type")) headers.set("content-type", type);
+  return state;
+};
+
+const _bodyStateOf = (target: Body): BodyState => {
+  const state = _bodyStates.get(target);
+  if (state === undefined) throw new TypeError("Illegal invocation");
+  return state;
+};
+
+const _takeBody = (target: Body): BodyData => {
+  const state = _bodyStateOf(target);
+  if (state.used || (state.data instanceof ReadableStream && state.data._rs.disturbed)) {
+    throw new TypeError(_BODY_USED_MSG);
+  }
+  if (state.data instanceof ReadableStream && state.data.locked) {
+    throw new TypeError(_STREAM_LOCKED_MSG);
+  }
+  state.used = state.data !== null || state.forceStream;
+  return state.data;
+};
+
+const _splitBody = (target: Body): BodyData => {
+  const state = _bodyStateOf(target);
+  if (state.used || (state.data instanceof ReadableStream && (state.data._rs.disturbed || state.data.locked))) {
+    throw new TypeError(_STREAM_LOCKED_MSG);
+  }
+  if (!(state.data instanceof ReadableStream)) return state.data;
+  const [mine, copy] = state.data.tee();
+  state.data = mine;
+  return copy;
+};
+
+class Body {
+  declare [Symbol.toStringTag]: string;
+  constructor() {
+    if (new.target === Body) throw new TypeError("Illegal constructor");
+  }
+  get bodyUsed(): boolean {
+    const state = _bodyStateOf(this);
+    return state.used || (state.data instanceof ReadableStream && state.data._rs.disturbed);
+  }
+  get body(): ReadableStream | null {
+    const state = _bodyStateOf(this);
+    if (state.data instanceof ReadableStream) return state.data;
+    if (state.data === null) {
+      if (!state.forceStream) return null;
+      state.data = ReadableStream.from([]);
+      return state.data;
     }
-    else if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) this._data = _view(body).slice();
-    else if (body instanceof Blob) { this._data = body._bytes; type = body.type || null; }
-    else if (body instanceof FormData) [this._data, type] = _encodeForm(body);
-    else if (body instanceof URLSearchParams) { this._data = body.toString(); type = "application/x-www-form-urlencoded;charset=UTF-8"; }
-    else { this._data = String(body); type = "text/plain;charset=UTF-8"; }
-    if (type !== null && !headers.has("content-type")) headers.set("content-type", type);
-  }
-  get bodyUsed(): boolean { return this._used || (this._data instanceof ReadableStream && this._data.locked); }
-  get body(): BodyData {
-    if (this._data === null || this._data instanceof ReadableStream) return this._data;
-    const bytes = _utf8(this._data);
-    this._data = ReadableStream.from(bytes.length > 0 ? [bytes] : []);
-    return this._data;
-  }
-  // Hands the body over: null, a string, bytes, or a stream.
-  _take(): BodyData {
-    if (this.bodyUsed) throw new TypeError("The body has already been used");
-    this._used = this._data !== null;
-    return this._data;
-  }
-  _split(): BodyData {
-    if (this.bodyUsed) throw new TypeError("The body has already been used");
-    if (!(this._data instanceof ReadableStream)) return this._data;
-    const [mine, copy] = this._data.tee();
-    this._data = mine;
-    return copy;
+    const bytes = _utf8(state.data);
+    state.data = ReadableStream.from(bytes.length > 0 ? [bytes] : []);
+    return state.data;
   }
   async bytes(): Promise<Uint8Array> {
-    const data = this._take();
+    const data = _takeBody(this);
     return typeof data === "string" ? _utf8(data) : _collect(data, Infinity);
   }
   async arrayBuffer(): Promise<ArrayBuffer> { return (await this.bytes()).slice().buffer; }
   async text(): Promise<string> {
-    if (typeof this._data === "string") return this._take() as string;
+    const state = _bodyStateOf(this);
+    if (!state.used && typeof state.data === "string") return _takeBody(this) as string;
     return new TextDecoder().decode(await this.bytes());
   }
   async json(): Promise<unknown> { return JSON.parse(await this.text()); }
-  async blob(): Promise<Blob> { return new Blob([await this.bytes()], { type: (this as unknown as Request).headers.get("content-type") ?? "" }); }
-  async formData(): Promise<FormData> { return _parseForm((this as unknown as Request).headers.get("content-type") ?? "", await this.bytes()); }
+  async blob(): Promise<Blob> {
+    const bytes = await this.bytes();
+    const raw = (this as unknown as Request).headers.get("content-type") ?? "";
+    const blob = new Blob([bytes]);
+    _blobTypes.set(blob, _blobContentType(raw));
+    return blob;
+  }
+  async formData(): Promise<FormData> {
+    return _parseForm((this as unknown as Request).headers.get("content-type") ?? "", await this.bytes());
+  }
 }
 
-class Request extends _Body {
-  declare url: string;
-  declare method: string;
-  declare headers: Headers;
-  declare redirect: string;
-  declare signal: AbortSignal;
+interface RequestState {
+  url: string;
+  method: string;
+  headers: Headers;
+  redirect: string;
+  signal: AbortSignal;
+  integrity: string;
+  keepalive: boolean;
+  fetcher: null;
+  cf: unknown;
+  cache: string | undefined;
+}
+const _reqStates = new WeakMap<Request, RequestState>();
+const _reqStateOf = (req: Request): RequestState => {
+  const s = _reqStates.get(req);
+  if (s === undefined) throw new TypeError("Illegal invocation");
+  return s;
+};
+
+const _validateMethod = (raw: unknown): string => {
+  const rawStr = String(raw);
+  const upper = rawStr.toUpperCase();
+  if (!_ALLOWED_METHODS.has(upper)) throw new TypeError("Invalid HTTP method string: " + rawStr);
+  return upper;
+};
+
+const _validateRedirect = (raw: unknown): string => {
+  const s = String(raw);
+  const lower = s.toLowerCase();
+  if (lower === "follow" || lower === "manual") return lower;
+  if (_flags.has("fetch_redirect_error")) {
+    if (s === "error") return s;
+    throw new TypeError('Invalid redirect value, must be one of "follow", "manual", or "error".');
+  }
+  throw new TypeError(_REDIRECT_ERR_MSG);
+};
+
+// Marker for constructing an incoming Request without exposing options to user code.
+let _incomingMarker: "none" | "bare" | "framed" = "none";
+
+class Request extends Body {
+  declare [Symbol.toStringTag]: string;
   constructor(input: string | Request, init?: RequestInit) {
+    const incomingKind = _incomingMarker;
+    const incoming = incomingKind !== "none";
+    const incomingFramed = incomingKind === "framed";
+    _incomingMarker = "none";
     const from = input instanceof Request ? input : null;
-    const o: RequestInit = init ?? {};
-    const headers = new Headers(o.headers ?? from?.headers);
-    super(o.body !== undefined ? o.body : from ? from._take() : null, headers);
-    this.url = from ? from.url : new URL(String(input)).href;
-    this.method = String(o.method ?? from?.method ?? "GET").toUpperCase();
-    this.headers = headers;
-    this.redirect = o.redirect ?? from?.redirect ?? "follow";
-    this.signal = o.signal ?? from?.signal ?? new AbortController().signal;
-    if (!/^[!#$%&'*+.^_`|~0-9A-Z-]+$/.test(this.method)) throw new TypeError("Invalid request method");
-    if (!["follow", "manual", "error"].includes(this.redirect)) throw new TypeError("Invalid redirect mode");
-    if (this._data !== null && (this.method === "GET" || this.method === "HEAD")) {
-      throw new TypeError("A GET or HEAD request cannot have a body");
+    const initReq = init instanceof Request ? init : null;
+    const hasInit = init !== undefined && init !== null;
+    const o: RequestInit = hasInit ? init : {};
+    const urlStr = from ? from.url : (() => {
+      const raw = String(input);
+      try { return new URL(raw).href; }
+      catch { throw new TypeError("Invalid URL: " + raw); }
+    })();
+    // Read init fields once: an init object may be a Request or carry getters.
+    const rawMethod = hasInit ? o.method : undefined;
+    const rawHeaders = hasInit ? o.headers : undefined;
+    const rawBody = hasInit ? (initReq !== null ? undefined : o.body) : undefined;
+    const rawRedirect = hasInit ? o.redirect : undefined;
+    const rawSignal = hasInit ? o.signal : undefined;
+    const rawCache = hasInit ? o.cache : undefined;
+    const rawIntegrity = hasInit ? o.integrity : undefined;
+    const rawKeepalive = hasInit ? o.keepalive : undefined;
+    const rawCf = hasInit ? o.cf : undefined;
+
+    const method = _validateMethod(rawMethod !== undefined ? rawMethod : from ? from.method : "GET");
+    const redirect = _validateRedirect(rawRedirect !== undefined ? rawRedirect : from ? from.redirect : incoming ? "manual" : "follow");
+
+    let cache: string | undefined = from ? _reqStateOf(from).cache : undefined;
+    if (rawCache !== undefined) {
+      const c = String(rawCache);
+      if (c !== "no-store" && c !== "no-cache") throw new TypeError("Unsupported cache mode: " + c);
+      cache = c;
     }
+
+    if (rawIntegrity !== undefined && String(rawIntegrity) !== "") {
+      throw new TypeError(_INTEGRITY_ERR_MSG);
+    }
+    const integrity = "";
+
+    let signal: AbortSignal;
+    if (rawSignal !== undefined && rawSignal !== null) {
+      if (!(rawSignal instanceof AbortSignal)) {
+        throw new TypeError("Incorrect type for the 'signal' field on 'RequestInitializerDict': the provided value is not of type 'AbortSignal'.");
+      }
+      signal = rawSignal;
+    } else {
+      signal = from ? from.signal : new AbortController().signal;
+    }
+
+    const keepalive = rawKeepalive !== undefined ? Boolean(rawKeepalive) : from ? _reqStateOf(from).keepalive : false;
+    const cf = rawCf !== undefined ? rawCf : from ? _reqStateOf(from).cf : incoming ? {} : undefined;
+
+    const bodySource = initReq !== null ? initReq : rawBody === undefined ? from : null;
+    const hasOwnBody = initReq === null && rawBody !== undefined;
+    if (hasOwnBody && rawBody !== null && (method === "GET" || method === "HEAD")) {
+      throw new TypeError("Request with a GET or HEAD method cannot have a body.");
+    }
+    if (!hasOwnBody && bodySource !== null) {
+      const fs = _bodyStateOf(bodySource);
+      if (fs.used || (fs.data instanceof ReadableStream && fs.data._rs.disturbed)) {
+        throw new TypeError("Cannot reconstruct a Request with a used body.");
+      }
+      if (fs.data instanceof ReadableStream && fs.data.locked) {
+        throw new TypeError("The ReadableStream has been locked to a reader.");
+      }
+      if (fs.data !== null && !fs.forceStream && (method === "GET" || method === "HEAD")) {
+        throw new TypeError("Request with a GET or HEAD method cannot have a body.");
+      }
+    }
+
+    const headers = new Headers(rawHeaders !== undefined ? rawHeaders ?? undefined : from?.headers);
+    super();
+    const bodyData = hasOwnBody ? rawBody : bodySource !== null ? _takeBody(bodySource) : null;
+    const forceStream = incomingFramed || (!hasOwnBody && bodySource !== null && _bodyStateOf(bodySource).forceStream);
+    _initBody(this, bodyData, headers, forceStream);
+    if (incoming) _freezeHeaders(headers);
+    _reqStates.set(this, { url: urlStr, method, headers, redirect, signal, integrity, keepalive, fetcher: null, cf, cache });
   }
+  get url(): string { return _reqStateOf(this).url; }
+  get method(): string { return _reqStateOf(this).method; }
+  get headers(): Headers { return _reqStateOf(this).headers; }
+  get redirect(): string { return _reqStateOf(this).redirect; }
+  get signal(): AbortSignal { return _reqStateOf(this).signal; }
+  get integrity(): string { return _reqStateOf(this).integrity; }
+  get keepalive(): boolean { return _reqStateOf(this).keepalive; }
+  get fetcher(): null { return _reqStateOf(this).fetcher; }
+  get cf(): unknown { return _reqStateOf(this).cf; }
+  get cache(): string | undefined { return _reqStateOf(this).cache; }
   clone(): Request {
-    const { method, headers, redirect, signal } = this;
-    return new Request(this.url, { method, headers, redirect, signal, body: this._split() ?? undefined });
+    const s = _reqStateOf(this);
+    const bs = _bodyStateOf(this);
+    const split = _splitBody(this);
+    const req = new Request(s.url, {
+      method: s.method, headers: s.headers, redirect: s.redirect, signal: s.signal,
+      cache: s.cache, keepalive: s.keepalive, cf: s.cf,
+      body: bs.forceStream ? undefined : split ?? undefined,
+    });
+    if (bs.forceStream) {
+      const rbs = _bodyStateOf(req);
+      rbs.data = split;
+      rbs.forceStream = true;
+    }
+    return req;
   }
 }
+_setTag(Request.prototype, "Request");
 
-// Responses whose body already is what `content-encoding` says. The others hold it decoded.
-const _encoded = new WeakSet<Response>();
-class Response extends _Body {
-  declare status: number;
-  declare statusText: string;
-  declare headers: Headers;
-  declare webSocket: unknown;
-  declare url: string;
-  declare redirected: boolean;
-  declare type: string;
+interface ResponseState {
+  status: number;
+  statusText: string;
+  headers: Headers;
+  webSocket: unknown;
+  url: string;
+  redirected: boolean;
+  type: string;
+  encoded: boolean;
+}
+const _resStates = new WeakMap<Response, ResponseState>();
+const _resStateOf = (res: Response): ResponseState => {
+  const s = _resStates.get(res);
+  if (s === undefined) throw new TypeError("Illegal invocation");
+  return s;
+};
+
+class Response extends Body {
+  declare [Symbol.toStringTag]: string;
   constructor(body?: unknown, init?: ResponseInit) {
     const o: ResponseInit = init ?? {};
-    const headers = new Headers(o.headers as HeadersInit);
-    super(body, headers);
-    this.status = o.status ?? 200;
-    this.statusText = o.statusText ?? "";
-    this.headers = headers;
-    this.webSocket = o.webSocket ?? null;
-    this.url = "";
-    this.redirected = false;
-    this.type = "default";
-    const encode = init instanceof Response ? (_encoded.has(init) ? "manual" : "automatic") : o.encodeBody ?? "automatic";
-    if (encode !== "automatic" && encode !== "manual") throw new TypeError(`encodeBody: unexpected value: ${encode}`);
-    if (encode === "manual") _encoded.add(this);
-    const upgrade = this.status === 101 && this.webSocket !== null;
-    if (!upgrade && !(Number.isInteger(this.status) && this.status >= 200 && this.status <= 599)) {
-      throw new RangeError("Invalid response status");
+    const status = o.status === undefined ? 200 : Math.trunc(Number(o.status));
+    const statusText = o.statusText === undefined ? "" : String(o.statusText);
+    const webSocket = o.webSocket ?? null;
+    const upgrade = status === 101 && webSocket !== null;
+    if (!upgrade && !(Number.isFinite(status) && status >= 200 && status <= 599)) {
+      throw new RangeError("Responses may only be constructed with status codes in the range 200 to 599, inclusive.");
     }
-    if (this._data !== null && _NULL_BODY.includes(this.status)) throw new TypeError("This response status cannot have a body");
+    if (/[\r\n]/.test(statusText)) throw new TypeError("Invalid statusText");
+    const encode = init instanceof Response ? (_resStateOf(init).encoded ? "manual" : "automatic") : o.encodeBody ?? "automatic";
+    if (encode !== "automatic" && encode !== "manual") throw new TypeError(`encodeBody: unexpected value: ${encode}`);
+    const nullStatus = _NULL_BODY.includes(status);
+    let actualBody = body;
+    if (nullStatus && body !== null && body !== undefined) {
+      if (_isZeroLengthBody(body)) actualBody = null;
+      else throw new TypeError("Response with null body status (101, 204, 205, or 304) cannot have a body.");
+    }
+    const headers = new Headers(o.headers as HeadersInit);
+    super();
+    _initBody(this, actualBody, headers, false);
+    _resStates.set(this, {
+      status, statusText, headers, webSocket,
+      url: "", redirected: false, type: "default", encoded: encode === "manual",
+    });
   }
-  get ok(): boolean { return this.status >= 200 && this.status < 300; }
+  get status(): number { return _resStateOf(this).status; }
+  get statusText(): string { return _resStateOf(this).statusText; }
+  get headers(): Headers { return _resStateOf(this).headers; }
+  get webSocket(): unknown { return _resStateOf(this).webSocket; }
+  get url(): string { return _resStateOf(this).url; }
+  get redirected(): boolean { return _resStateOf(this).redirected; }
+  get type(): string { return _resStateOf(this).type; }
+  get ok(): boolean { const st = _resStateOf(this).status; return st >= 200 && st < 300; }
   clone(): Response {
-    const { status, statusText, headers } = this;
-    return new Response(this._split(), { status, statusText, headers, encodeBody: _encoded.has(this) ? "manual" : "automatic" });
+    const s = _resStateOf(this);
+    return new Response(_splitBody(this), {
+      status: s.status, statusText: s.statusText, headers: s.headers,
+      encodeBody: s.encoded ? "manual" : "automatic",
+    });
   }
   static json(data: unknown, init?: ResponseInit): Response {
     const headers = new Headers(init?.headers as HeadersInit);
     if (!headers.has("content-type")) headers.set("content-type", "application/json");
-    return new Response(JSON.stringify(data), { ...init, headers });
+    const serialized = JSON.stringify(data);
+    return new Response(serialized === undefined ? null : serialized, { ...init, headers });
   }
   static redirect(url: unknown, status?: unknown): Response {
-    return new Response(null, { status: status as number ?? 302, headers: { location: new URL(String(url)).href } });
+    const rawUrl = String(url);
+    let parsed: string;
+    try { parsed = new URL(rawUrl).href; }
+    catch { throw new TypeError("Unable to parse URL: " + rawUrl); }
+    const st = status === undefined ? 302 : Math.trunc(Number(status));
+    if (!_REDIRECT_STATUSES.includes(st)) {
+      throw new RangeError(`${status} is not a redirect status code. It must be one of: 301, 302, 303, 307, or 308.`);
+    }
+    const headers = new Headers({ location: parsed });
+    const response = new Response(null, { status: st, headers });
+    _freezeHeaders(response.headers);
+    return response;
   }
   static error(): Response {
     const response = new Response(null);
-    response.status = 0;
-    response.type = "error";
+    const s = _resStateOf(response);
+    s.status = 0;
+    s.type = "error";
     return response;
   }
 }
+_setTag(Response.prototype, "Response");
 
 // Sends `request` and resolves to the Response. `to` is where the frame goes.
 const _fetch = async (to: RpcTarget | string, request: Request, entrypoint?: string): Promise<Response> => {
-  const { url, method, redirect, signal } = request;
+  const s = _reqStateOf(request);
+  const { url, method, redirect, signal } = s;
+  const bs = _bodyStateOf(request);
+  if (bs.used || (bs.data instanceof ReadableStream && bs.data._rs.disturbed)) {
+    throw new TypeError("Cannot reconstruct a Request with a used body.");
+  }
+  const body = _takeBody(request);
   signal.throwIfAborted();
   const sent = _call((id) => {
-    const head: FrameHead = { t: "req", id, to, kind: "http", url, method, redirect, headers: [...request.headers] };
+    const head: FrameHead = { t: "req", id, to, kind: "http", url, method, redirect, headers: [...s.headers] };
     if (entrypoint) head.entrypoint = entrypoint;
-    _sendBody(head, request._take());
+    _sendBody(head, body);
   });
   const aborted = Promise.withResolvers();
   const onAbort = () => aborted.reject(signal.reason);
@@ -170,18 +440,25 @@ const _fetch = async (to: RpcTarget | string, request: Request, entrypoint?: str
   } catch (e) {
     // An answer after the abort has nobody to read its body.
     if (signal.aborted) sent.then(({ head, payload }) => (_bodyOf(head, payload) as ReadableStream | null)?.cancel?.(), () => {});
+    if (e instanceof Error && e.message === 'fetch failed: Received a redirect response with redirect mode set to "error".') {
+      throw new TypeError('Received a redirect response with redirect mode set to "error".');
+    }
     throw e;
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
 };
 const _responseOf = (head: FrameHead, payload: string): Response => {
+  const ws = typeof head.ws === "string"
+    ? (head.ws.startsWith("net/") ? _outboundSocket(head.ws, head.url as string ?? "", head.protocol as string ?? "") : new _RemoteSocket(head.ws))
+    : null;
   const response = new Response(_bodyOf(head, payload), {
-    status: head.status as number, headers: head.headers as HeadersInit, webSocket: head.ws ? new _RemoteSocket(head.ws as string) : null,
+    status: head.status as number, headers: head.headers as HeadersInit, webSocket: ws,
     encodeBody: head.encoded ? "manual" : "automatic",
   });
-  response.url = head.url as string ?? "";
-  response.redirected = head.redirected === true;
+  const s = _resStateOf(response);
+  s.url = head.url as string ?? "";
+  s.redirected = head.redirected === true;
   return response;
 };
 const fetch = async (input: string | Request, init?: RequestInit): Promise<Response> => {
@@ -198,17 +475,21 @@ const _serveHttp = async (head: FrameHead, payload: string, handle: (request: Re
   const body = _bodyOf(head, payload);
   // A GET with a body is legal on the wire but not in a Request; it is dropped, as Workers does.
   if (bare) (body as ReadableStream | null)?.cancel?.();
-  const request = new Request(head.url as string, { method: head.method, headers: head.headers as HeadersInit, body: bare ? undefined : body ?? undefined });
+  const reqHeaders = new Headers(head.headers as HeadersInit);
+  const framed = body !== null || reqHeaders.has("content-length") || reqHeaders.has("transfer-encoding");
+  _incomingMarker = framed ? "framed" : "bare";
+  const request = new Request(head.url as string, { method: head.method, headers: reqHeaders, body: bare ? undefined : body ?? undefined });
   try {
     const response = await handle(request);
     if (!(response instanceof Response)) throw new TypeError("The handler did not return a Response");
-    const encoded = _encoded.has(response);
-    let headers: [string, string][] = [...response.headers];
+    const rs = _resStateOf(response);
+    const bs = _bodyStateOf(response);
+    let headers: [string, string][] = [...rs.headers];
     // workerd compresses such a body here. Without the header it is as right, and nothing is compressed.
-    if (_object === null && !encoded && response._data !== null && _isGzip(response.headers)) headers = headers.filter(([name]) => name !== "content-encoding");
-    const answer: { t: string; id: unknown; status: number; headers: [string, string][]; encoded: boolean; ws?: unknown } = { t: "res", id: head.id, status: response.status, headers, encoded };
-    if (response.webSocket !== null) answer.ws = _handOver(response.webSocket);
-    _sendBody(answer, response._take());
+    if (_object === null && !rs.encoded && bs.data !== null && _isGzip(rs.headers)) headers = headers.filter(([name]) => name !== "content-encoding");
+    const answer: { t: string; id: unknown; status: number; headers: [string, string][]; encoded: boolean; ws?: unknown } = { t: "res", id: head.id, status: rs.status, headers, encoded: rs.encoded };
+    if (rs.webSocket !== null) answer.ws = _handOver(rs.webSocket);
+    _sendBody(answer, _takeBody(response));
   } finally {
     // Nobody will read the rest of a body the handler left alone.
     if (body instanceof ReadableStream && !body.locked) body.cancel().catch(() => {});

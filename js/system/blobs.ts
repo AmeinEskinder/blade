@@ -32,7 +32,7 @@ class _BlobStore extends DurableObject {
   }
 
   // Stores a body and returns `{ id, size }`. The blob is unused until `_use`.
-  async _write(body: BlobBody, limit: number = Infinity): Promise<{ id: unknown; size: number }> {
+  async _write(body: BlobBody, limit: number = Infinity, onChunk?: (bytes: Uint8Array) => void): Promise<{ id: unknown; size: number }> {
     const [{ id }] = this._sql("INSERT INTO blobs(unused) VALUES (?) RETURNING id", Date.now());
     await this._schedule();
     // Small pieces are kept together, or a slow sender would make a row for every few bytes.
@@ -46,9 +46,11 @@ class _BlobStore extends DurableObject {
       heldSize = 0;
     };
     for await (const piece of body ?? []) {
-      held.push(piece);
-      heldSize += (piece as Uint8Array).length;
-      size += (piece as Uint8Array).length;
+      const bytes = piece as Uint8Array;
+      if (onChunk !== undefined) onChunk(bytes);
+      held.push(bytes);
+      heldSize += bytes.length;
+      size += bytes.length;
       if (size > limit) throw new RangeError("The value is larger than " + limit + " bytes");
       if (heldSize >= _PIECE) await store();
     }

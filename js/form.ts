@@ -8,21 +8,45 @@ interface BlobOptions {
 interface FileOptions extends BlobOptions {
   lastModified?: unknown;
 }
+const _blobType = (type: unknown): string => {
+  const s = String(type ?? "");
+  return /[^\x20-\x7e]/.test(s) ? "" : s.toLowerCase();
+};
+const _clampLongLong = (v: unknown): number => {
+  const n = Number(v);
+  if (Number.isNaN(n) || n === 0) return 0;
+  if (n <= -9007199254740991) return -9007199254740991;
+  if (n >= 9007199254740991) return 9007199254740991;
+  const f = Math.floor(n);
+  const diff = n - f;
+  if (diff < 0.5) return f;
+  if (diff > 0.5) return f + 1;
+  return f % 2 === 0 ? f : f + 1;
+};
+const _blobBytes = new WeakMap<Blob, Uint8Array>();
+const _blobTypes = new WeakMap<Blob, string>();
 class Blob {
-  declare _bytes: Uint8Array;
-  declare type: string;
+  declare [Symbol.toStringTag]: string;
   constructor(parts?: BlobPart[] | null, options?: BlobOptions) {
-    this._bytes = _join(Array.from(parts ?? [], (part) => {
+    _blobBytes.set(this, _join(Array.from(parts ?? [], (part) => {
       if (part instanceof Blob) return part._bytes;
       return part instanceof ArrayBuffer || ArrayBuffer.isView(part) ? _view(part) : _utf8(String(part));
-    }));
-    this.type = String(options?.type ?? "").toLowerCase();
+    })));
+    _blobTypes.set(this, _blobType(options?.type));
   }
+  get _bytes(): Uint8Array { return _blobBytes.get(this) as Uint8Array; }
+  set _bytes(bytes: Uint8Array) { _blobBytes.set(this, bytes); }
+  get type(): string { return _blobTypes.get(this) as string; }
   get size(): number { return this._bytes.length; }
   slice(from?: number, to?: number, type?: string): Blob {
+    const size = this._bytes.length;
+    const relStart = from === undefined ? 0 : _clampLongLong(from);
+    const relEnd = to === undefined ? size : _clampLongLong(to);
+    const spanStart = relStart < 0 ? Math.max(size + relStart, 0) : Math.min(relStart, size);
+    const spanEnd = relEnd < 0 ? Math.max(size + relEnd, 0) : Math.min(relEnd, size);
     const part = new Blob([], { type });
     // Nobody can write to either, so they may share the bytes.
-    part._bytes = this._bytes.subarray(from, to);
+    part._bytes = this._bytes.subarray(spanStart, Math.max(spanStart, spanEnd));
     return part;
   }
   stream(): ReadableStream { return ReadableStream.from(this.size > 0 ? [this._bytes.slice()] : []); }
@@ -30,48 +54,64 @@ class Blob {
   async arrayBuffer(): Promise<ArrayBuffer> { return this._bytes.slice().buffer; }
   async text(): Promise<string> { return new TextDecoder().decode(this._bytes); }
 }
+_setTag(Blob.prototype, "Blob");
 
+const _fileNames = new WeakMap<File, string>();
+const _fileLastModified = new WeakMap<File, number>();
 class File extends Blob {
-  declare name: string;
-  declare lastModified: number;
   constructor(parts?: BlobPart[] | null, name?: unknown, options?: FileOptions) {
     super(parts, options);
-    this.name = String(name);
-    this.lastModified = Math.trunc(Number(options?.lastModified ?? Date.now()));
+    _fileNames.set(this, String(name));
+    const lm = Number(options?.lastModified ?? Date.now());
+    _fileLastModified.set(this, Number.isNaN(lm) ? 0 : lm);
   }
+  get name(): string { return _fileNames.get(this) as string; }
+  get lastModified(): number { return _fileLastModified.get(this) as number; }
 }
+_setTag(File.prototype, "File");
 
 /// One entry of a form: its name, and its value or file.
 type FormEntry = [string, string | File];
+const _formEntries = new WeakMap<FormData, FormEntry[]>();
 class FormData {
-  declare _entries: FormEntry[];
-  constructor() { this._entries = []; }
+  declare [Symbol.toStringTag]: string;
+  constructor() { _formEntries.set(this, []); }
   _entry(name: unknown, value: unknown, filename?: unknown): FormEntry {
-    if (!(value instanceof Blob)) return [String(name), String(value)];
-    if (value instanceof File && filename === undefined) return [String(name), value];
-    return [String(name), new File([value], filename ?? "blob", { type: value.type })];
+    const key = String(name);
+    if (!(value instanceof Blob)) return [key, String(value)];
+    if (value instanceof File && filename === undefined) return [key, value];
+    return [key, new File([value], filename === undefined ? key : filename, { type: value.type })];
   }
-  append(...entry: [unknown, unknown, unknown?]): void { this._entries.push(this._entry(...entry)); }
+  append(...entry: [unknown, unknown, unknown?]): void { (_formEntries.get(this) as FormEntry[]).push(this._entry(...entry)); }
   // Takes the place of the first entry of that name.
   set(...entry: [unknown, unknown, unknown?]): void {
     const made = this._entry(...entry);
-    const at = this._entries.findIndex(([name]) => name === made[0]);
-    if (at === -1) return void this._entries.push(made);
-    this._entries = this._entries.filter(([name], i) => i <= at || name !== made[0]);
-    this._entries[at] = made;
+    const list = _formEntries.get(this) as FormEntry[];
+    const at = list.findIndex(([name]) => name === made[0]);
+    if (at === -1) return void list.push(made);
+    const next = list.filter(([name], i) => i <= at || name !== made[0]);
+    next[at] = made;
+    _formEntries.set(this, next);
   }
-  delete(name: unknown): void { this._entries = this._entries.filter((entry) => entry[0] !== String(name)); }
-  getAll(name: unknown): (string | File)[] { return this._entries.filter((entry) => entry[0] === String(name)).map(([, value]) => value); }
+  delete(name: unknown): void {
+    const key = String(name);
+    _formEntries.set(this, (_formEntries.get(this) as FormEntry[]).filter((entry) => entry[0] !== key));
+  }
+  getAll(name: unknown): (string | File)[] {
+    const key = String(name);
+    return (_formEntries.get(this) as FormEntry[]).filter((entry) => entry[0] === key).map(([, value]) => value);
+  }
   get(name: unknown): string | File | null { return this.getAll(name)[0] ?? null; }
   has(name: unknown): boolean { return this.getAll(name).length > 0; }
   forEach(visit: (value: string | File, name: string, form: FormData) => void, self?: unknown): void {
     for (const [name, value] of this) visit.call(self, value, name, this);
   }
-  *entries(): Generator<FormEntry> { for (const [name, value] of this._entries) yield [name, value]; }
-  *keys(): Generator<string> { for (const [name] of this._entries) yield name; }
-  *values(): Generator<string | File> { for (const [, value] of this._entries) yield value; }
+  *entries(): Generator<FormEntry> { for (const [name, value] of _formEntries.get(this) as FormEntry[]) yield [name, value]; }
+  *keys(): Generator<string> { for (const [name] of _formEntries.get(this) as FormEntry[]) yield name; }
+  *values(): Generator<string | File> { for (const [, value] of _formEntries.get(this) as FormEntry[]) yield value; }
   [Symbol.iterator](): Generator<FormEntry> { return this.entries(); }
 }
+_setTag(FormData.prototype, "FormData");
 
 // What a browser writes for the characters that would end a name.
 const _escapes: Record<string, string> = { '"': "%22", "\r": "%0D", "\n": "%0A" };

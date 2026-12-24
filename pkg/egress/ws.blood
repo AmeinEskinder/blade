@@ -1,0 +1,195 @@
+/// Outgoing WebSockets, from `new WebSocket(url)` and from a `fetch` that asks for an upgrade, under the
+/// rules of `fetch`. Each has a worker of its own until it closes.
+namespace egress
+
+/// Half of `WORKERS`, so that `fetch` always has some.
+priv const MAX_WS_CONNS: u64 = 32
+/// What may wait for a server that does not read. Then the connection is given up.
+priv const MAX_WS_OUT: u64 = 256
+priv const MAX_WS_PAYLOAD: u64 = 1_048_576
+/// How long a worker listens to the server before it looks at what the program sends: less while the
+/// two are talking.
+priv const WS_POLL_NS: u64 = 25_000_000
+priv const WS_BUSY_POLL_NS: u64 = 1_000_000
+priv const WS_BUSY_NS: u64 = 200_000_000
+priv const WS_WRITE_TIMEOUT_MS: u64 = 5_000
+priv const WS_CONNECT_TIMEOUT_MS: u64 = 10_000
+
+/// What the program sends.
+pub enum WsOut {
+    Msg { text: bool, data: Vec<u8> },
+    Close { code: u16, reason: str },
+}
+
+pub struct WsDial {
+    pub id: u64
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub protocol: Option<str>
+}
+
+/// Whether `f` is an HTTP `Upgrade: websocket` request.
+pub fn is_ws_upgrade(f: wire.Frame) -> bool {
+    let .Some(list) = f.head.get_view("headers") else { return false }
+    for i in 0..list.len() {
+        let .Some(pair) = list.at_view(i) else { continue }
+        let name = match pair.at_view(0) { .Some(v) => v.as_str() ?? "", .None => continue }
+        let value = match pair.at_view(1) { .Some(v) => v.as_str() ?? "", .None => continue }
+        if std.text.eq_ignore_ascii_case(name, "upgrade") && std.text.eq_ignore_ascii_case(std.text.trim(value), "websocket") {
+            return true
+        }
+    }
+    false
+}
+
+/// `direct` is for `new WebSocket(url)`, which names its protocols beside the headers.
+pub fn WsDial.parse(f: wire.Frame, id: u64, direct: bool) -> Option<WsDial> {
+    let url = f.text("url")?
+    let headers: Vec<(str, str)> = []
+    let protocol: Option<str> = .None
+    if f.head.get_view("headers") is .Some(list) {
+        for i in 0..list.len() {
+            let pair = list.at_view(i)?
+            let name = pair.at_view(0)?.as_str()?
+            let value = pair.at_view(1)?.as_str()?
+            if std.text.eq_ignore_ascii_case(name, "sec-websocket-protocol") {
+                protocol = .Some(value.clone())
+                continue
+            }
+            if is_connection_header(name)
+                || std.text.eq_ignore_ascii_case(name, "host")
+                || std.text.eq_ignore_ascii_case(name, "sec-websocket-key")
+                || std.text.eq_ignore_ascii_case(name, "sec-websocket-version")
+                || std.text.eq_ignore_ascii_case(name, "content-length")
+            {
+                continue
+            }
+            headers.push((name.clone(), value.clone()))
+        }
+    }
+    if direct && f.text("protocol") is .Some(p) && !p.is_empty() {
+        protocol = .Some(p)
+    }
+    .Some(WsDial { id, url: to_ws_url(url), headers, protocol })
+}
+
+priv fn to_ws_url(url: str) -> str {
+    if url.starts_with("http://") { return "ws://${url[7..url.len()]}" }
+    if url.starts_with("https://") { return "wss://${url[8..url.len()]}" }
+    url.clone()
+}
+
+priv fn ws_error_message(err: http.WsConnError) -> (str, str) {
+    match err {
+        .Protocol(pe) => match pe {
+            .BadUpgrade { status, .. } => (
+                "TypeError",
+                "Failed to establish the WebSocket connection: expected server to reply with HTTP status code 101 (switching protocols), but received ${status} instead.",
+            ),
+            .BadUrl { .. } => ("SyntaxError", "Invalid WebSocket URL."),
+            _ => ("Error", "Network connection lost."),
+        },
+        .Transport(_) => ("Error", "Network connection lost."),
+    }
+}
+
+priv fn Egress.ws_acquire(e: Egress, name: str) -> Option<u64> {
+    e.ws_state.with(|mut st: WsState| -> Option<u64> {
+        let slot = (try st.free.pop()).ok()?
+        st.active.insert(name.clone(), slot)
+        .Some(slot)
+    })
+}
+
+priv fn Egress.ws_release(e: Egress, name: str, slot: u64) {
+    e.ws_state.with(|mut st: WsState| { let _ = st.active.remove(name) })
+    // Nothing is added any more. The next one to get this place finds it empty.
+    loop { if e.ws_out[slot].try_recv().is_err() { break } }
+    e.ws_state.with(|mut st: WsState| { st.free.push(slot) })
+}
+
+/// Passes on what the program sends. If it is too much, the connection loses its name, and so ends.
+pub fn Egress.ws_tell(e: Egress, name: str, move msg: WsOut) {
+    let is_small = match msg { .Msg { data, .. } => data.len() <= MAX_WS_PAYLOAD, .Close { .. } => true }
+    e.ws_state.with(|mut st: WsState| {
+        let .Some(slot) = st.active.lookup(name) else { return }
+        if !is_small || e.ws_out[slot].try_send(move msg).is_err() { let _ = st.active.remove(name) }
+    })
+}
+
+priv fn Egress.ws_is_wanted(e: Egress, name: str) -> bool {
+    e.ws_state.with(|mut st: WsState| -> bool { st.active.contains(name) })
+}
+
+pub fn Egress.ws_refuse(e: Egress, id: u64, err_name: str, message: str) needs { std.sys.Net } {
+    e.send("{\"t\":\"res\",\"id\":${id},\"error\":{\"name\":${std.json.encode<str>(err_name)},\"message\":${std.json.encode<str>(message)}}}", [])
+}
+
+/// Opens the WebSocket and serves it until either side ends it.
+pub fn Egress.ws_run(e: Egress, d: WsDial) needs { http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(parsed) = (try http.ws_parse_url(d.url)).ok() else { return e.ws_refuse(d.id, "SyntaxError", "Invalid WebSocket URL.") }
+    if !host_allowed(parsed.host, e.rules) {
+        return e.ws_refuse(d.id, "TypeError", "fetch failed: ${parsed.host} is not allowed; start blade with --allow-fetch ${parsed.host}")
+    }
+    let name = "net/${d.id}"
+    let .Some(slot) = e.ws_acquire(name) else { return e.ws_refuse(d.id, "Error", "too many WebSockets are open") }
+    defer { e.ws_release(name, slot) }
+    let config = http.WsDialConfig {
+        allow_insecure: true, allow_private_ips: true, connect_timeout_ms: WS_CONNECT_TIMEOUT_MS,
+        client: http.WsClientConfig { max_frame_bytes: MAX_WS_PAYLOAD, max_message_bytes: MAX_WS_PAYLOAD, ..http.WsClientConfig {} },
+    }
+    let conn = match try { http.WsConn.connect(d.url, d.headers, d.protocol, config)? } {
+        .Ok(c) => c,
+        .Err(err) => {
+            let (kind, message) = ws_error_message(err)
+            return e.ws_refuse(d.id, kind, message)
+        },
+    }
+    let ws = std.json.encode<str>(name)
+    let protocol = match conn.protocol_cloned() { .Some(p) => std.json.encode<str>(p), .None => "null" }
+    let headers = if protocol == "null" { "" } else { "[\"sec-websocket-protocol\",${protocol}]" }
+    e.send("{\"t\":\"res\",\"id\":${d.id},\"status\":101,\"headers\":[${headers}],\"ws\":${ws},\"protocol\":${protocol}}", [])
+    let (code, reason) = e.ws_talk(mut conn, name, slot)
+    // Fails for the codes that only say that there was none.
+    let bye = (try http.WsClose.try_new(code, reason)).ok()
+    http.WsConn.close(move conn, bye ?? http.WsClose.normal(), WS_WRITE_TIMEOUT_MS)
+    e.send("{\"t\":\"ws-close\",\"ws\":${ws},\"code\":${code},\"reason\":${std.json.encode<str>(reason)}}", [])
+}
+
+/// Passes messages both ways. Returns with what the connection closes.
+priv fn Egress.ws_talk(e: Egress, mut conn: http.WsConn, name: str, slot: u64) -> (u16, str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let ws = std.json.encode<str>(name)
+    let busy_until: u64 = 0
+    loop {
+        loop {
+            let item = match e.ws_out[slot].try_recv() { .Ok(m) => m, .Err(_) => break }
+            let now = std.sys.Clock.now()
+            busy_until = now + WS_BUSY_NS
+            let deadline = http.read_deadline(now, WS_WRITE_TIMEOUT_MS)
+            match move item {
+                .Msg { text, data } => {
+                    let sent = if text { try conn.send_text(std.text.from_utf8_lossy(data), deadline) } else { try conn.send_binary(data, deadline) }
+                    if sent.is_err() { return (1006, "") }
+                },
+                .Close { code, reason } => return (code, reason),
+            }
+        }
+        if !e.ws_is_wanted(name) { return (1006, "") }
+        let now = std.sys.Clock.now()
+        match try conn.next_event(now + if now < busy_until { WS_BUSY_POLL_NS } else { WS_POLL_NS }) {
+            .Ok(.Some(event)) => {
+                busy_until = now + WS_BUSY_NS
+                match move event {
+                    .Message(.Text(s)) => e.send("{\"t\":\"ws-msg\",\"ws\":${ws},\"text\":true}", std.bytes.of_str(s)),
+                    .Message(.Binary(b)) => e.send("{\"t\":\"ws-msg\",\"ws\":${ws},\"text\":false}", b),
+                    .Closed(.Clean(.Status { code, reason })) => return (code, reason),
+                    .Closed(.Clean(.NoStatus)) => return (1005, ""),
+                    .Closed(.Abnormal) => return (1006, ""),
+                    _ => (),
+                }
+            },
+            .Err(.Transport(.Timeout {})) => (),
+            _ => return (1006, ""),
+        }
+    }
+}

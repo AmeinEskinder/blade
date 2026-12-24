@@ -15,14 +15,22 @@ _SYSTEM.$KV = class $KV extends _BlobStore {
     return this._sql("SELECT blob AS id, size, metadata FROM entries WHERE key = ? AND (expires IS NULL OR expires > ?)", key, Date.now() / 1000)[0] as unknown as KvEntry ?? null;
   }
 
-  async read(key: string): Promise<{ result: { metadata: unknown }; body: ReadableStream } | null> {
+  async read(key: string): Promise<{ result: { metadata: unknown; size: number }; body: ReadableStream } | null> {
     const entry = this._find(key);
     if (entry === null) return null;
-    return { result: { metadata: JSON.parse(entry.metadata) }, body: this._read([entry], 0, entry.size) };
+    return { result: { metadata: JSON.parse(entry.metadata), size: entry.size }, body: this._read([entry], 0, entry.size) };
   }
 
   async write(key: string, metadata: unknown, expires: unknown, limit: number, body: BlobBody): Promise<void> {
-    const blob = await this._write(body, limit);
+    let blob: BlobRef;
+    try {
+      blob = await this._write(body, limit);
+    } catch (e) {
+      if (e instanceof RangeError && e.message.startsWith("The value is larger than ")) {
+        throw new Error(`KV PUT failed: 413 Value length exceeds limit of ${limit}.`);
+      }
+      throw e;
+    }
     this._drop(key);
     this._sql("INSERT INTO entries VALUES (?, ?, ?, ?, ?)", key, blob.id, blob.size, JSON.stringify(metadata), expires);
     this._use(blob);
@@ -36,8 +44,14 @@ _SYSTEM.$KV = class $KV extends _BlobStore {
   _drop(key: string): void { for (const blob of this._sql("DELETE FROM entries WHERE key = ? RETURNING blob AS id", key)) this._release(blob as unknown as BlobRef); }
 
   async list(prefix: string, limit: number, cursor: string | null): Promise<{ keys: unknown[]; list_complete: boolean; cursor?: string; cacheStatus: null }> {
+    let range: unknown[];
+    try {
+      range = _keyRange(prefix, cursor);
+    } catch {
+      throw new Error("KV GET failed: 400 Invalid cursor.");
+    }
     const rows = this._sql("SELECT key, metadata, expires FROM entries WHERE " + _KEY_RANGE + " AND (expires IS NULL OR expires > ?) ORDER BY key LIMIT ?",
-      ..._keyRange(prefix, cursor), Date.now() / 1000, limit + 1);
+      ...range, Date.now() / 1000, limit + 1);
     const keys = rows.slice(0, limit).map(({ key, metadata, expires }) => {
       const entry: { name: string; expiration?: unknown; metadata?: unknown } = { name: key as string };
       if (expires !== null) entry.expiration = expires;

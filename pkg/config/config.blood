@@ -24,10 +24,17 @@ priv const HARMLESS: [str; 25] = [
     "observability", "send_metrics", "dependencies_instrumentation", "dev", "upload_source_maps", "minify", "keep_names",
     "keep_vars", "no_bundle", "base_dir", "find_additional_modules", "preserve_file_names", "tsconfig", "jsx_factory", "jsx_fragment",
 ]
-/// Flags for what BLADE does anyway, or has none of. `node:` modules are refused where they are imported.
-priv const FLAGS: [str; 8] = [
+/// Flags for what BLADE does anyway, does when it is set, or has none of. `node:` modules are refused where they are imported.
+priv const FLAGS: [str; 14] = [
     "nodejs_compat", "nodejs_compat_v2", "no_nodejs_compat", "no_nodejs_compat_v2", "nodejs_als",
-    "formdata_parser_supports_files", "streams_enable_constructors", "offpeak_location_hint",
+    "formdata_parser_supports_files", "streams_enable_constructors", "offpeak_location_hint", "fetch_redirect_error",
+    "rpc_dispose_cancels_call", "no_rpc_dispose_cancels_call", "service_binding_extra_handlers",
+    "websocket_standard_url_and_extensions", "websocket_legacy_url_and_extensions",
+]
+/// Those that js/ looks at.
+priv const RUNTIME_FLAGS: [str; 7] = [
+    "offpeak_location_hint", "fetch_redirect_error", "rpc_dispose_cancels_call", "no_rpc_dispose_cancels_call",
+    "service_binding_extra_handlers", "websocket_standard_url_and_extensions", "websocket_legacy_url_and_extensions",
 ]
 priv const CONSUMER: [str; 7] = ["queue", "type", "max_batch_size", "max_batch_timeout", "max_retries", "retry_delay", "dead_letter_queue"]
 /// Without effect if the list is empty. Else BLADE would keep or lose data that the author did not mean to.
@@ -346,7 +353,17 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
     if !consumers.is_empty() && !classes.contains(QUEUE_CLASS) { classes.push(QUEUE_CLASS.clone()) }
     let crons = list_of(config, "triggers", "crons")?
     if !crons.is_empty() { classes.push(CRON_CLASS.clone()) }
-    let json = "{\"bindings\":[${std.text.join(bindings, ",")}],\"consumers\":${json_list(consumers)},\"crons\":${json_list(crons)}${node_json(config)}}"
+    let enabled_flags: Vec<str> = []
+    for flag in list_of(config, "", "compatibility_flags")? {
+        let name = flag.as_str() ?? ""
+        if holds(RUNTIME_FLAGS, name) && !enabled_flags.contains(name) { enabled_flags.push(name.clone()) }
+    }
+    let flags_json = if enabled_flags.is_empty() { "" } else {
+        ",\"flags\":[${std.text.join([std.json.encode<str>(f) for f in enabled_flags], ",")}]"
+    }
+    let date_val = text_of(config, "compatibility_date")
+    let date_json = if date_val.is_empty() { "" } else { ",\"date\":${std.json.encode<str>(date_val)}" }
+    let json = "{\"bindings\":[${std.text.join(bindings, ",")}],\"consumers\":${json_list(consumers)},\"crons\":${json_list(crons)}${flags_json}${date_json}${node_json(config)}}"
     Config { json, classes, services: service_names, events: !consumers.is_empty() || !crons.is_empty() }
 }
 

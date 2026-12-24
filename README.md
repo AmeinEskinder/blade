@@ -155,12 +155,14 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
   `zlib` (gzip and deflate)
   and a few smaller ones, with workerd's answers. `AsyncLocalStorage` with `nodejs_als` too.
 - **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
-  `fetch` and RPC, to itself and to other Workers; `waitUntil`, also after the answer; streamed bodies both ways;
-  `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`); WebSockets; timers; `fetch` and `cloudflare:sockets`, each with an allowlist; `crypto.subtle` (digests, HMAC, AES-GCM, HKDF, PBKDF2,
-  ECDSA, Ed25519, verifying RSA signatures); `FormData` and `Blob`; `structuredClone`.
+  `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`; `waitUntil`, also after the answer;
+  streamed bodies both ways; `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`); WebSockets,
+  incoming, in pairs, and outgoing under the same allowlist as `fetch`; timers; `fetch` and `cloudflare:sockets`, each
+  with an allowlist; `crypto.subtle` (digests, HMAC, AES-GCM, HKDF, PBKDF2, ECDSA, Ed25519, verifying RSA signatures);
+  `FormData` and `Blob`; `structuredClone`; `reportError`; the whole `console`; `caches`, in the memory of one VM.
 - **Durable Objects:** RPC with everything a structured clone can carry; `sql.exec`, `kv` and async storage,
-  `transactionSync`; alarms; hibernating WebSockets with tags, attachments and automatic answers.
-- **KV:** metadata, expiry, listing by prefix. **R2:** ranges, conditions, multipart uploads. **D1:** `batch`, `exec`,
+  `transaction` and `transactionSync`; alarms; hibernating WebSockets with tags, attachments and automatic answers.
+- **KV:** metadata, expiry, listing by prefix. **R2:** ranges, conditions, multipart uploads, MD5. **D1:** `batch`, `exec`,
   sessions.
 - **Queues:** batches, delays, retries, dead letter queues. At least once.
 - **Cron triggers:** a run that was due while BLADE was down happens once, at the next start.
@@ -175,13 +177,13 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
   `FinalizationRegistry` never calls back. `eval` and `new Function` throw, as they do on Cloudflare, so template
   engines that make code from text need their precompiled form.
 - SQL: `RIGHT`, `FULL` and `NATURAL JOIN`, and `ORDER BY` inside a `WITH RECURSIVE`.
-- Outbound `fetch`: IPv6, Brotli (it arrives compressed), request bodies over 8 MiB, a `User-Agent` of your own.
+- Outbound `fetch`: IPv6, Brotli (it arrives compressed), request bodies over 8 MiB.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - RPC with functions, stubs or streams as arguments.
 - Config for anything else: assets, AI, `rules`, `define`, environments, limits, Durable Objects of
   another Worker (`script_name`), `props` and cron triggers of a bound service, most compatibility flags.
-- `crypto.subtle`: AES-CBC, 192-bit keys, ECDH, signing with RSA.
-- R2's checksums; an `etag` is random, not the MD5 of the object.
+- `crypto.subtle`: AES-CBC, 192-bit keys, an AES-GCM `iv` that does not have 12 bytes, ECDH, signing with RSA.
+- R2's SHA checksums and `ssecKey`. `ignoreSearch` and `ignoreVary` of `caches`.
 
 ## Build
 

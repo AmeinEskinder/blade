@@ -399,7 +399,8 @@ export const checks = [
     await a.cancel("no-a");
     eq(cancelled, null);
     await b.cancel("no-b");
-    assert(Array.isArray(cancelled) && cancelled[0] === "no-a" && cancelled[1] === "no-b", "composite reason");
+    // workerd passes the last branch's cancel reason rather than a composite array.
+    eq(cancelled, "no-b");
   }],
 
   ["tee errors reach both branches", async () => {
@@ -605,7 +606,8 @@ export const checks = [
     wr.releaseLock();
     const over = new FixedLengthStream(1);
     const wo = over.writable.getWriter();
-    await throws(() => wo.write(new Uint8Array([1, 2])), RangeError);
+    await wo.write(new Uint8Array([1, 2]));
+    await throws(() => wo.write(new Uint8Array([3])), TypeError);
     wo.releaseLock();
     const under = new FixedLengthStream(2);
     const wu = under.writable.getWriter();
@@ -613,7 +615,7 @@ export const checks = [
     const pu = wu.write(new Uint8Array([1]));
     same([...(await ru.read()).value], [1]);
     await pu;
-    await throws(() => wu.close(), RangeError);
+    await throws(() => wu.close(), TypeError);
     wu.releaseLock();
     ru.releaseLock();
   }],
@@ -673,5 +675,5 @@ export const checks = [
 // engine, so an oracle only runs the identity check where the name coincides.
 if (typeof IdentityTransformStream !== "undefined") checks.push(["identity passes bytes through", async () => {
   const t = new IdentityTransformStream();
-  same(await collect(ReadableStream.from([1]).pipeThrough(t)), [1]);
+  same((await collect(ReadableStream.from([new Uint8Array([1, 2])]).pipeThrough(t))).map((c) => [...c]), [[1, 2]]);
 }]);

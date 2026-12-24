@@ -75,7 +75,7 @@ const checks = {
     const r = await fetch(server + "/redirect/302//x", { redirect: "manual" });
     return equal([r.status, r.headers.get("location")], [302, "/x"]);
   },
-  "redirect: error": (server) => fails("the response is a redirect", server + "/redirect/302//x", { redirect: "error" }),
+  "redirect: error": async (server) => equal(await failure(server + "/redirect/302//x", { redirect: "error" }), 'TypeError: Received a redirect response with redirect mode set to "error".'),
   "a loop of redirects ends": (server) => fails("there are more than 20 redirects", server + "/loop"),
   async "abort"(server) {
     const start = performance.now();

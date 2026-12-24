@@ -67,3 +67,8 @@ test "the flags say which node modules there are, and process.env holds the vars
     assert reading("{\"compatibility_flags\": [\"nodejs_als\"]}") == EMPTY
     assert reading("{\"compatibility_date\": \"2026-01-01\", \"compatibility_flags\": [\"nodejs_compat\"], \"vars\": {\"A\": 1, \"B\": \"x\", \"C\": {}}}").ends_with(",\"node\":{\"date\":\"2026-01-01\",\"env\":{\"A\":\"1\",\"B\":\"x\"}}}")
 }
+
+test "the program learns its flags, each once" {
+    let out = reading("{\"compatibility_flags\": [\"fetch_redirect_error\", \"nodejs_als\", \"fetch_redirect_error\"]}")
+    assert out.contains(",\"flags\":[\"fetch_redirect_error\"]")
+}
