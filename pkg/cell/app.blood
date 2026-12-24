@@ -2,9 +2,9 @@
 /// `pkg/config` reads and checks `wrangler.json`; what the VMs start with is here.
 namespace cell
 
-/// Changes with anything that changes snapshots: the PsychoScript pin or the host functions. The
-/// runtime in js/ is part of the program itself.
-priv const ENGINE_BUILD: str = "blade 0.5.0, psychoscript 430022e57b26 with patches/"
+/// Changes when the host functions do, which a snapshot names by number. One of another build is not read. The engine
+/// is in `ENGINE_PIN`, and the runtime in js/ is part of the program itself.
+priv const HOST_BUILD: str = "blade 0.6.0"
 
 /// The largest program, runtime included.
 priv const MAX_SOURCE_BYTES: u64 = 4_194_304
@@ -127,7 +127,7 @@ priv fn load_app(dir: str, service_dirs: [str]) -> App needs { std.sys.Fs } fail
         let found = for p in programs { if p.name == name { break true } } else { false }
         if !found { fail config.AppError { message: "wrangler.json binds the service \"${name}\": give its directory with --service" } }
     }
-    for p in mut programs { p.build = std.enc.hex_32(std.crypto.sha256("${ENGINE_BUILD}\n${p.source}${system}")) }
-    let system_build = std.enc.hex_32(std.crypto.sha256("${ENGINE_BUILD}\n${system}"))
+    for p in mut programs { p.build = std.enc.hex_32(std.crypto.sha256("${HOST_BUILD}\n${ENGINE_PIN}\n${p.source}${system}")) }
+    let system_build = std.enc.hex_32(std.crypto.sha256("${HOST_BUILD}\n${ENGINE_PIN}\n${system}"))
     App { programs, system, classes, system_build }
 }

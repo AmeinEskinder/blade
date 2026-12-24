@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Embeds js/ in the binary: Blood has no way to include a file, so this writes js.blood.
+# Embeds js/ in the binary: Blood has no way to include a file, so this writes js.blood. After scripts/deps.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -33,6 +33,9 @@ constant() {
 {
     echo '/// Written by scripts/js.sh from js/. Do not edit.'
     echo 'namespace cell'
+    echo
+    echo '/// Which PsychoScript this is, with our patches.'
+    echo "priv const ENGINE_PIN: str = \"$(sha256sum <vendor/.pin | cut -c1-16)\""
     echo
     echo '/// What every VM of an app starts with, before the modules of the program.'
     constant RUNTIME_JS open "${runtime[@]}" global close
