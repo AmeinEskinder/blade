@@ -42,7 +42,7 @@ constant() {
     echo "priv const ENGINE_PIN: str = \"$(sha256sum <vendor/.pin | cut -c1-16)\""
     echo
     echo '/// What every VM of an app starts with, before the modules of the program.'
-    constant RUNTIME_JS open "${runtime[@]}" global close
+    constant RUNTIME_JS open "${runtime[@]}" language global close
     echo
     echo '/// The program of the built-in objects, up to the call that starts it.'
     constant SYSTEM_JS "${runtime[@]}" "${system[@]}"

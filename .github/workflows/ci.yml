@@ -62,6 +62,7 @@ jobs:
           node tests/workerd/run.mjs
           node tests/intl/compare.mjs
       - run: ./tests/wasm/run.sh
+      - run: ./tests/test262/run.sh
       - run: ./tests/e2e.sh
       - name: System calls that a jail refused
         if: failure()

@@ -425,6 +425,36 @@ export default {
         stop_clean(p)
 
 
+def test_endless_iterable(work):
+    """A built-in that walks an iterable stays inside the memory limit, also when it never comes to an end."""
+    app, log = os.path.join(work, "endless-app"), os.path.join(work, "endless.log")
+    os.makedirs(app)
+    with open(os.path.join(app, "wrangler.json"), "w") as f:
+        json.dump({"main": "worker.js"}, f)
+    with open(os.path.join(app, "worker.js"), "w") as f:
+        f.write("""export default {
+  fetch(req) {
+    if (new URL(req.url).pathname === "/") return new Response("up");
+    const next = () => ({ value: { kept: [1, 2, 3, 4, 5, 6, 7, 8] }, done: false });
+    return new Response("made " + new Set({ [Symbol.iterator]: () => ({ next }) }).size);
+  },
+};
+""")
+    with open(log, "w") as f:
+        p = subprocess.Popen(
+            [BLADE, "serve", app, "--port", str(PORT), "--data", os.path.join(work, "endless-data"), "--cells", "1"],
+            stdout=subprocess.DEVNULL, stderr=f,
+        )
+    try:
+        assert wait_up(p, f"http://127.0.0.1:{PORT}/")
+        code, _ = get("/endless")
+        with open(log) as f:
+            said = f.read()
+        check("an endless iterable stops at the memory limit", code == 500 and "memory limit" in said, said)
+    finally:
+        stop_clean(p)
+
+
 def test_alarm_on_a_full_disk(work):
     """An alarm that moves later in a turn that cannot be saved still runs when it was due."""
     app, disk = os.path.join(work, "alarm-app"), os.path.join(work, "small")
@@ -468,6 +498,7 @@ def main():
         test_signals_and_die_with_parent(work)
         test_disk_limits(work)
         test_long_sql_and_regex(work)
+        test_endless_iterable(work)
         test_alarm_on_a_full_disk(work)
     raise SystemExit(bad != 0)
 

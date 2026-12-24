@@ -1,0 +1,7 @@
+/// Evaluates one program after another in the interpreter, for `run.mjs`.
+Package {
+    name: "test262"
+    entry: "test262.main"
+    caps: [.Stdio, .Clock]
+    deps: [Dep { name: "psychoscript", source: .Path { path: "../../vendor/psychoscript" } }]
+}

@@ -1,5 +1,5 @@
 Workspace {
-    members: ["pkg/*", "vendor/*", "tests/wasm"]
+    members: ["pkg/*", "vendor/*", "tests/wasm", "tests/test262"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
     ]

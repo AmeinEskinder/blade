@@ -9,7 +9,7 @@ _defineGlobals({
   CompressionStream, DecompressionStream,
   navigator: _navigator, Cloudflare: _Cloudflare,
   addEventListener: _addEventListener, removeEventListener: _removeEventListener,
-  globalThis: _globalThis, self: _globalThis,
+  self: _globalThis,
 });
 return { start: _start, load: _load };
 })();

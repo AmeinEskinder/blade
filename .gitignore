@@ -9,3 +9,4 @@ dist/
 node_modules/
 tests/sql/.sqlite/
 tests/wasm/.suite/
+tests/test262/.suite

@@ -210,7 +210,8 @@ npm --prefix tests/workerd ci --ignore-scripts && node tests/workerd/run.mjs    
 `tests/workerd/` runs the same programs on BLADE and on Cloudflare's workerd. The cases in `passing.txt` must give the
 same answers, and after a fix `run.mjs --update` adds those that now do. `node tests/node/check.mjs` does it for the
 `node:` modules, with Node as the third, `tests/sql/run.py PORT SEED SEEDS` compares random queries
-with SQLite, and `tests/wasm/run.sh` runs the tests of the WebAssembly specification.
+with SQLite, and `tests/wasm/run.sh` runs the tests of the WebAssembly specification. `tests/test262/run.sh` runs the
+official tests of the language (test262): what still fails is in `failing.txt`, which may only get shorter.
 
 `js/` is the part of the runtime that is not Blood: TypeScript that PsychoScript strips the types from when a cell
 starts. `npm ci && npm run check` checks them. `js/conform.ts` lists what does not have Cloudflare's types yet.
