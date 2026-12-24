@@ -8,6 +8,7 @@ pub struct ModuleCtx {
     pub tables: Vec<TableType>
     pub memories: Vec<MemType>
     pub globals: Vec<GlobalType>
+    pub global_slots: Vec<u32>
     pub declared_funcs: Vec<bool>
     pub data_count: Option<u32>
     pub elem_types: Vec<ValType>
@@ -17,6 +18,14 @@ pub struct ModuleCtx {
 priv enum StackVal {
     Unknown
     Val(ValType)
+}
+
+@derive(Copy)
+priv struct LocalRun {
+    start: u32
+    end: u32
+    base_slot: u32
+    ty: ValType
 }
 
 @derive(Copy, Eq)
@@ -33,6 +42,7 @@ priv struct CtrlFrame {
     params: Vec<ValType>
     results: Vec<ValType>
     height: u64
+    slot_height: u64
     unreachable: bool
     loop_pc: u32
     patch_pcs: Vec<u32>
@@ -43,16 +53,71 @@ priv struct CtrlFrame {
 priv const NO_PATCH: u32 = 0xffff_ffff
 
 priv struct FuncBuilder {
-    locals: Vec<ValType>
+    local_runs: Vec<LocalRun>
+    total_locals: u32
     vals: Vec<StackVal>
+    /// What `vals` takes, in dead code too: a block in it starts as if it were live.
+    slots: u64
     ctrls: Vec<CtrlFrame>
     max_operands: u64
     code_start: u32
 }
 
+priv fn push_local_run(mut runs: Vec<LocalRun>, mut total_locals: u32, mut total_slots: u32, count: u64, ty: ValType) fails { Invalid } {
+    if total_locals.to_u64() + count > MAX_LOCALS {
+        fail Invalid { why: "too many locals" }
+    }
+    if count == 0 { return }
+    let c32 = count.to_u32()
+    if !runs.is_empty() {
+        let last = runs.len() - 1
+        if runs[last].ty == ty {
+            runs[last].end += c32
+            total_locals += c32
+            total_slots += c32 * ty.slots()
+            return
+        }
+    }
+    runs.push(LocalRun { start: total_locals, end: total_locals + c32, base_slot: total_slots, ty })
+    total_locals += c32
+    total_slots += c32 * ty.slots()
+}
+
+priv fn lookup_local(fb: FuncBuilder, idx: u32) -> (ValType, u32) fails { Invalid } {
+    if idx >= fb.total_locals {
+        fail Invalid { why: "unknown local" }
+    }
+    let n = fb.local_runs.len()
+    if n <= 8 {
+        for i in 0..n {
+            let run = fb.local_runs[i]
+            if idx < run.end {
+                return (run.ty, run.base_slot + (idx - run.start) * run.ty.slots())
+            }
+        }
+    } else {
+        let lo: u64 = 0
+        let hi: u64 = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if fb.local_runs[mid].end <= idx {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo < n {
+            let run = fb.local_runs[lo]
+            return (run.ty, run.base_slot + (idx - run.start) * run.ty.slots())
+        }
+    }
+    fail Invalid { why: "unknown local" }
+}
+
 /// Validates and lowers one defined function body into `code` (starting at offset 0) and `br_targets`.
 /// `base_inst_count` is the number of instructions already emitted for earlier functions,
 /// used to enforce `MAX_CODE_INSTS` across the whole module.
+/// `br_table_budget` caps the cumulative `br_table` target count by the code section size.
 pub fn validate_and_lower_func(
     bytes: [u8],
     body_start: u64,
@@ -62,30 +127,30 @@ pub fn validate_and_lower_func(
     base_inst_count: u64,
     mut code: Vec<Inst>,
     mut br_targets: Vec<BrTarget>,
+    mut br_table_budget: u64,
+    mut simd_consts: Vec<u64>,
 ) -> FuncCode fails { Invalid } {
     let r = reader_new(body_start, body_end)
     let ft = ctx.types[type_idx.to_u64()]
     let params_len = ft.params.len()
     let results_len = ft.results.len()
 
-    let locals: Vec<ValType> = Vec.with_capacity(params_len)
+    let local_runs: Vec<LocalRun> = []
+    let total_locals: u32 = 0
+    let total_local_slots: u32 = 0
     for i in 0..params_len {
-        locals.push(ft.params[i])
+        push_local_run(mut local_runs, mut total_locals, mut total_local_slots, 1, ft.params[i])?
     }
+    let param_slots = total_local_slots
 
     let num_decl = read_leb_u32(bytes, mut r)?.to_u64()
     for _i in 0..num_decl {
         let count = read_leb_u32(bytes, mut r)?.to_u64()
-        if locals.len() + count > MAX_LOCALS {
-            fail Invalid { why: "too many locals" }
-        }
         let vt = decode_valtype(read_u8(bytes, mut r)?)?
-        for _j in 0..count {
-            locals.push(vt)
-        }
+        push_local_run(mut local_runs, mut total_locals, mut total_local_slots, count, vt)?
     }
 
-    let non_param_locals = locals.len() - params_len
+    let non_param_locals = total_local_slots - param_slots
     let code_start: u32 = 0
     let _ = base_inst_count
 
@@ -94,15 +159,19 @@ pub fn validate_and_lower_func(
     for i in 0..results_len {
         func_results.push(ft.results[i])
     }
+    let result_slots = val_types_slots(func_results).to_u32()
 
     let fb = FuncBuilder {
-        locals,
+        local_runs,
+        total_locals,
         vals: [],
+        slots: 0,
         ctrls: [CtrlFrame {
             kind: .Func,
             params: func_params,
             results: func_results,
             height: 0,
+            slot_height: 0,
             unreachable: false,
             loop_pc: code_start,
             patch_pcs: [],
@@ -133,16 +202,18 @@ pub fn validate_and_lower_func(
                 let (bp, br) = decode_blocktype(bytes, mut r, ctx.types)?
                 pop_expected_types(mut fb, bp)?
                 let height = fb.vals.len()
+                let slot_height = fb.slots
                 push_types(mut fb, bp)
-                push_ctrl(mut fb, BlockKind.Block, move bp, move br, height, code.len().to_u32(), NO_PATCH)?
+                push_ctrl(mut fb, BlockKind.Block, move bp, move br, height, slot_height, code.len().to_u32(), NO_PATCH)?
             },
             0x03 => {
                 // loop
                 let (bp, br) = decode_blocktype(bytes, mut r, ctx.types)?
                 pop_expected_types(mut fb, bp)?
                 let height = fb.vals.len()
+                let slot_height = fb.slots
                 push_types(mut fb, bp)
-                push_ctrl(mut fb, BlockKind.Loop, move bp, move br, height, code.len().to_u32(), NO_PATCH)?
+                push_ctrl(mut fb, BlockKind.Loop, move bp, move br, height, slot_height, code.len().to_u32(), NO_PATCH)?
             },
             0x04 => {
                 // if
@@ -150,6 +221,7 @@ pub fn validate_and_lower_func(
                 pop_expect(mut fb, .I32)?
                 pop_expected_types(mut fb, bp)?
                 let height = fb.vals.len()
+                let slot_height = fb.slots
                 let if_pc: u32 = if !top_unreachable(fb) {
                     emit_inst(mut code, Inst { op: OP_I32_EQZ, aux: 0, imm: 0 })?
                     let pc = code.len().to_u32()
@@ -159,7 +231,7 @@ pub fn validate_and_lower_func(
                     NO_PATCH
                 }
                 push_types(mut fb, bp)
-                push_ctrl(mut fb, BlockKind.If, move bp, move br, height, code.len().to_u32(), if_pc)?
+                push_ctrl(mut fb, BlockKind.If, move bp, move br, height, slot_height, code.len().to_u32(), if_pc)?
             },
             0x05 => {
                 // else
@@ -191,12 +263,14 @@ pub fn validate_and_lower_func(
                 }
                 // Restore block params for the else body.
                 fb.vals.truncate(frame.height)
+                fb.slots = frame.slot_height
                 push_types(mut fb, frame.params)
                 fb.ctrls.push(CtrlFrame {
                     kind: .Else,
                     params: frame.params,
                     results: frame.results,
                     height: frame.height,
+                    slot_height: frame.slot_height,
                     unreachable: false,
                     loop_pc: else_pc,
                     patch_pcs,
@@ -221,6 +295,7 @@ pub fn validate_and_lower_func(
                 pop_expected_types_exact(mut fb, res_copy, f_height)?
                 let frame = pop_ctrl(mut fb)?
                 fb.vals.truncate(frame.height)
+                fb.slots = frame.slot_height
                 let is_func = frame.kind is .Func
                 let end_pc = code.len().to_u32()
                 if frame.if_branch_pc != NO_PATCH {
@@ -255,12 +330,12 @@ pub fn validate_and_lower_func(
                 let t_idx = target_ctrl_idx(fb, depth)?
                 let is_loop = fb.ctrls[t_idx].kind is .Loop
                 let label_types = if is_loop { fb.ctrls[t_idx].params } else { fb.ctrls[t_idx].results }
-                let keep = label_types.len()
-                let t_height = fb.ctrls[t_idx].height
+                let keep = val_types_slots(label_types)
+                let t_slot_height = fb.ctrls[t_idx].slot_height
                 let live = !top_unreachable(fb)
                 pop_expected_types(mut fb, label_types)?
                 if live {
-                    let drop = fb.vals.len() - t_height
+                    let drop = fb.slots - t_slot_height
                     let pc = emit_branch(mut code, mut br_targets, keep, drop, false, is_loop, fb.ctrls[t_idx].loop_pc)?
                     if !is_loop {
                         fb.ctrls[t_idx].patch_pcs.push(pc)
@@ -274,14 +349,14 @@ pub fn validate_and_lower_func(
                 let t_idx = target_ctrl_idx(fb, depth)?
                 let is_loop = fb.ctrls[t_idx].kind is .Loop
                 let label_types = if is_loop { fb.ctrls[t_idx].params } else { fb.ctrls[t_idx].results }
-                let keep = label_types.len()
-                let t_height = fb.ctrls[t_idx].height
+                let keep = val_types_slots(label_types)
+                let t_slot_height = fb.ctrls[t_idx].slot_height
                 pop_expect(mut fb, .I32)?
                 let live = !top_unreachable(fb)
                 let lt_copy = clone_valtypes(label_types)
                 pop_expected_types(mut fb, label_types)?
                 if live {
-                    let drop = fb.vals.len() - t_height
+                    let drop = fb.slots - t_slot_height
                     let pc = emit_branch(mut code, mut br_targets, keep, drop, true, is_loop, fb.ctrls[t_idx].loop_pc)?
                     if !is_loop {
                         fb.ctrls[t_idx].patch_pcs.push(pc)
@@ -295,6 +370,13 @@ pub fn validate_and_lower_func(
                 if count > MAX_BR_TABLE_TARGETS {
                     fail Invalid { why: "br_table exceeds maximum target limit" }
                 }
+                if count >= reader_remaining(r) {
+                    fail Invalid { why: "unexpected end" }
+                }
+                if count > br_table_budget {
+                    fail Invalid { why: "br_table targets exceed code section size" }
+                }
+                br_table_budget -= count
                 let targets: Vec<u64> = Vec.with_capacity(count + 1)
                 for _i in 0..count {
                     targets.push(read_leb_u32(bytes, mut r)?.to_u64())
@@ -306,7 +388,9 @@ pub fn validate_and_lower_func(
                 let live = !top_unreachable(fb)
                 let def_idx = target_ctrl_idx(fb, def)?
                 let def_is_loop = fb.ctrls[def_idx].kind is .Loop
-                let arity = if def_is_loop { fb.ctrls[def_idx].params.len() } else { fb.ctrls[def_idx].results.len() }
+                let def_lt = if def_is_loop { fb.ctrls[def_idx].params } else { fb.ctrls[def_idx].results }
+                let arity = def_lt.len()
+                let keep_slots = val_types_slots(def_lt)
 
                 // Per spec, validate every target label against top-of-stack with matching arity.
                 for i in 0..count {
@@ -319,24 +403,23 @@ pub fn validate_and_lower_func(
                     let saved = pop_expected_types_save(mut fb, lt)?
                     push_stack_vals(mut fb, saved)
                 }
-                let def_lt = if def_is_loop { fb.ctrls[def_idx].params } else { fb.ctrls[def_idx].results }
                 pop_expected_types(mut fb, def_lt)?
+                let base_slots = fb.slots
 
                 if live {
-                    let base_h = fb.vals.len()
                     let table_start = br_targets.len()
                     for i in 0..(count + 1) {
                         let ti = target_ctrl_idx(fb, targets[i])?
                         let is_loop = fb.ctrls[ti].kind is .Loop
-                        let drop = base_h - fb.ctrls[ti].height
+                        let drop = base_slots - fb.ctrls[ti].slot_height
                         let pc_target: u32 = if is_loop { fb.ctrls[ti].loop_pc } else { 0 }
                         br_targets.push(BrTarget {
                             pc: pc_target,
-                            keep: arity.to_u32(),
+                            keep: keep_slots.to_u32(),
                             drop: drop.to_u32(),
                         })
                         if !is_loop {
-    // Keep the validated `br_table` target indices inside this function's `br_targets` entries.
+                            // Keep the validated `br_table` target indices inside this function's `br_targets` entries.
                             patch_br_table_target(mut fb, ti, (table_start + i).to_u32())
                         }
                     }
@@ -433,11 +516,15 @@ pub fn validate_and_lower_func(
             // --- Parametric ---
             0x1a => {
                 // drop
-                let _v = pop_any(mut fb)?
-                emit_if_live(mut fb, mut code, Inst { op: OP_DROP, aux: 0, imm: 0 })?
+                let v = pop_any(mut fb)?
+                if v is .Val(.V128) {
+                    emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: 0, imm: SIMD_DROP.to_u64() })?
+                } else {
+                    emit_if_live(mut fb, mut code, Inst { op: OP_DROP, aux: 0, imm: 0 })?
+                }
             },
             0x1b => {
-                // select (untyped: numeric only)
+                // select (untyped: numeric/vector only)
                 pop_expect(mut fb, .I32)?
                 let t1 = pop_any(mut fb)?
                 let t2 = pop_any(mut fb)?
@@ -458,7 +545,11 @@ pub fn validate_and_lower_func(
                     },
                 }
                 push_sv(mut fb, out)
-                emit_if_live(mut fb, mut code, Inst { op: OP_SELECT, aux: 0, imm: 0 })?
+                if out is .Val(.V128) {
+                    emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: 0, imm: SIMD_SELECT.to_u64() })?
+                } else {
+                    emit_if_live(mut fb, mut code, Inst { op: OP_SELECT, aux: 0, imm: 0 })?
+                }
             },
             0x1c => {
                 // select t (typed)
@@ -471,39 +562,60 @@ pub fn validate_and_lower_func(
                 pop_expect(mut fb, vt)?
                 pop_expect(mut fb, vt)?
                 push_sv(mut fb, .Val(vt))
-                emit_if_live(mut fb, mut code, Inst { op: OP_SELECT, aux: 0, imm: 0 })?
+                if vt is .V128 {
+                    emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: 0, imm: SIMD_SELECT.to_u64() })?
+                } else {
+                    emit_if_live(mut fb, mut code, Inst { op: OP_SELECT, aux: 0, imm: 0 })?
+                }
             },
 
             // --- Variable instructions ---
             0x20 => {
                 // local.get
                 let li = read_leb_u32(bytes, mut r)?
-                if li.to_u64() >= fb.locals.len() { fail Invalid { why: "unknown local" } }
-                push_sv(mut fb, .Val(fb.locals[li.to_u64()]))
-                emit_if_live(mut fb, mut code, Inst { op: OP_LOCAL_GET, aux: li, imm: 0 })?
+                let (lt, slot) = lookup_local(fb, li)?
+                push_sv(mut fb, .Val(lt))
+                if lt is .V128 {
+                    emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: slot, imm: SIMD_LOCAL_GET.to_u64() })?
+                } else {
+                    emit_if_live(mut fb, mut code, Inst { op: OP_LOCAL_GET, aux: slot, imm: 0 })?
+                }
             },
             0x21 => {
                 // local.set
                 let li = read_leb_u32(bytes, mut r)?
-                if li.to_u64() >= fb.locals.len() { fail Invalid { why: "unknown local" } }
-                pop_expect(mut fb, fb.locals[li.to_u64()])?
-                emit_if_live(mut fb, mut code, Inst { op: OP_LOCAL_SET, aux: li, imm: 0 })?
+                let (lt, slot) = lookup_local(fb, li)?
+                pop_expect(mut fb, lt)?
+                if lt is .V128 {
+                    emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: slot, imm: SIMD_LOCAL_SET.to_u64() })?
+                } else {
+                    emit_if_live(mut fb, mut code, Inst { op: OP_LOCAL_SET, aux: slot, imm: 0 })?
+                }
             },
             0x22 => {
                 // local.tee
                 let li = read_leb_u32(bytes, mut r)?
-                if li.to_u64() >= fb.locals.len() { fail Invalid { why: "unknown local" } }
-                let lt = fb.locals[li.to_u64()]
+                let (lt, slot) = lookup_local(fb, li)?
                 pop_expect(mut fb, lt)?
                 push_sv(mut fb, .Val(lt))
-                emit_if_live(mut fb, mut code, Inst { op: OP_LOCAL_TEE, aux: li, imm: 0 })?
+                if lt is .V128 {
+                    emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: slot, imm: SIMD_LOCAL_TEE.to_u64() })?
+                } else {
+                    emit_if_live(mut fb, mut code, Inst { op: OP_LOCAL_TEE, aux: slot, imm: 0 })?
+                }
             },
             0x23 => {
                 // global.get
                 let gi = read_leb_u32(bytes, mut r)?
                 if gi.to_u64() >= ctx.globals.len() { fail Invalid { why: "unknown global" } }
-                push_sv(mut fb, .Val(ctx.globals[gi.to_u64()].val))
-                emit_if_live(mut fb, mut code, Inst { op: OP_GLOBAL_GET, aux: gi, imm: 0 })?
+                let gt = ctx.globals[gi.to_u64()]
+                let slot = ctx.global_slots[gi.to_u64()]
+                push_sv(mut fb, .Val(gt.val))
+                if gt.val is .V128 {
+                    emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: slot, imm: SIMD_GLOBAL_GET.to_u64() })?
+                } else {
+                    emit_if_live(mut fb, mut code, Inst { op: OP_GLOBAL_GET, aux: slot, imm: 0 })?
+                }
             },
             0x24 => {
                 // global.set
@@ -511,8 +623,13 @@ pub fn validate_and_lower_func(
                 if gi.to_u64() >= ctx.globals.len() { fail Invalid { why: "unknown global" } }
                 let gt = ctx.globals[gi.to_u64()]
                 if !gt.mutable { fail Invalid { why: "global is immutable" } }
+                let slot = ctx.global_slots[gi.to_u64()]
                 pop_expect(mut fb, gt.val)?
-                emit_if_live(mut fb, mut code, Inst { op: OP_GLOBAL_SET, aux: gi, imm: 0 })?
+                if gt.val is .V128 {
+                    emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: slot, imm: SIMD_GLOBAL_SET.to_u64() })?
+                } else {
+                    emit_if_live(mut fb, mut code, Inst { op: OP_GLOBAL_SET, aux: slot, imm: 0 })?
+                }
             },
 
             // --- Table instructions ---
@@ -783,7 +900,10 @@ pub fn validate_and_lower_func(
             0xd5 => fail Invalid { why: "GC proposal is not supported" },
             0xd6 => fail Invalid { why: "GC proposal is not supported" },
             0xfb => fail Invalid { why: "GC proposal is not supported" },
-            0xfd => fail Invalid { why: "SIMD proposal is not yet supported" },
+            0xfd => {
+                let sub = read_leb_u32(bytes, mut r)?
+                validate_simd_inst(bytes, mut r, sub, ctx, mut fb, mut code, mut simd_consts)?
+            },
             0xfe => fail Invalid { why: "threads proposal is not supported" },
 
             // --- 0xFC prefix: saturating trunc, bulk memory, table ops ---
@@ -918,9 +1038,9 @@ pub fn validate_and_lower_func(
     let code_len = code.len().to_u32() - code_start
     FuncCode {
         type_idx,
-        params: params_len.to_u32(),
-        non_param_locals: non_param_locals.to_u32(),
-        results: results_len.to_u32(),
+        params: param_slots,
+        non_param_locals,
+        results: result_slots,
         max_operands: fb.max_operands.to_u32(),
         code_start,
         code_len,
@@ -933,12 +1053,9 @@ priv fn decode_blocktype(bytes: [u8], mut r: Reader, types: [FuncType]) -> (Vec<
         let _ = read_u8(bytes, mut r)?
         return ([], [])
     }
-    if first == 0x7f || first == 0x7e || first == 0x7d || first == 0x7c || first == 0x70 || first == 0x6f {
+    if first == 0x7f || first == 0x7e || first == 0x7d || first == 0x7c || first == 0x7b || first == 0x70 || first == 0x6f {
         let vt = decode_valtype(read_u8(bytes, mut r)?)?
         return ([], [vt])
-    }
-    if first == 0x7b {
-        fail Invalid { why: "SIMD proposal is not yet supported" }
     }
     if first == 0x63 || first == 0x64 {
         fail Invalid { why: "GC proposal is not supported" }
@@ -1081,14 +1198,14 @@ priv fn mark_unreachable(mut fb: FuncBuilder) {
     let idx = fb.ctrls.len() - 1
     let h = fb.ctrls[idx].height
     fb.vals.truncate(h)
+    fb.slots = fb.ctrls[idx].slot_height
     fb.ctrls[idx].unreachable = true
 }
 
 priv fn push_sv(mut fb: FuncBuilder, sv: StackVal) {
     fb.vals.push(sv)
-    if !top_unreachable(fb) && fb.vals.len() > fb.max_operands {
-        fb.max_operands = fb.vals.len()
-    }
+    if sv is .Val(vt) { fb.slots += vt.slots().to_u64() }
+    if !top_unreachable(fb) && fb.slots > fb.max_operands { fb.max_operands = fb.slots }
 }
 
 priv fn push_types(mut fb: FuncBuilder, types: [ValType]) {
@@ -1106,7 +1223,9 @@ priv fn pop_any(mut fb: FuncBuilder) -> StackVal fails { Invalid } {
         }
         fail Invalid { why: "type mismatch" }
     }
-    fb.vals.pop() ?? .Unknown
+    let sv = fb.vals.pop() ?? .Unknown
+    if sv is .Val(vt) { fb.slots -= vt.slots().to_u64() }
+    sv
 }
 
 priv fn pop_expect(mut fb: FuncBuilder, expected: ValType) fails { Invalid } {
@@ -1173,6 +1292,7 @@ priv fn push_ctrl(
     move params: Vec<ValType>,
     move results: Vec<ValType>,
     height: u64,
+    slot_height: u64,
     loop_pc: u32,
     if_branch_pc: u32,
 ) fails { Invalid } {
@@ -1184,6 +1304,7 @@ priv fn push_ctrl(
         params,
         results,
         height,
+        slot_height,
         unreachable: false,
         loop_pc,
         patch_pcs: [],

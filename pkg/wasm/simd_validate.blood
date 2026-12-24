@@ -1,0 +1,329 @@
+/// Validator and lowerer for WebAssembly 2.0 fixed-width SIMD and relaxed SIMD (`0xFD` prefix).
+namespace wasm
+
+priv fn simd_load(
+    bytes: [u8],
+    mut r: Reader,
+    ctx: ModuleCtx,
+    mut fb: FuncBuilder,
+    mut code: Vec<Inst>,
+    max_align: u32,
+    sub: u32,
+) fails { Invalid } {
+    let offset = read_memarg(bytes, mut r, ctx, max_align)?
+    pop_expect(mut fb, .I32)?
+    push_sv(mut fb, .Val(.V128))
+    emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: offset, imm: sub.to_u64() })?
+}
+
+priv fn simd_load_lane(
+    bytes: [u8],
+    mut r: Reader,
+    ctx: ModuleCtx,
+    mut fb: FuncBuilder,
+    mut code: Vec<Inst>,
+    max_align: u32,
+    max_lane: u8,
+    sub: u32,
+) fails { Invalid } {
+    let offset = read_memarg(bytes, mut r, ctx, max_align)?
+    let lane = read_u8(bytes, mut r)?
+    if lane >= max_lane {
+        fail Invalid { why: "invalid lane index" }
+    }
+    pop_expect(mut fb, .V128)?
+    pop_expect(mut fb, .I32)?
+    push_sv(mut fb, .Val(.V128))
+    emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: offset, imm: sub.to_u64() | (lane.to_u64() << 16) })?
+}
+
+priv fn simd_store_lane(
+    bytes: [u8],
+    mut r: Reader,
+    ctx: ModuleCtx,
+    mut fb: FuncBuilder,
+    mut code: Vec<Inst>,
+    max_align: u32,
+    max_lane: u8,
+    sub: u32,
+) fails { Invalid } {
+    let offset = read_memarg(bytes, mut r, ctx, max_align)?
+    let lane = read_u8(bytes, mut r)?
+    if lane >= max_lane {
+        fail Invalid { why: "invalid lane index" }
+    }
+    pop_expect(mut fb, .V128)?
+    pop_expect(mut fb, .I32)?
+    emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: offset, imm: sub.to_u64() | (lane.to_u64() << 16) })?
+}
+
+priv fn simd_extract(
+    bytes: [u8],
+    mut r: Reader,
+    mut fb: FuncBuilder,
+    mut code: Vec<Inst>,
+    max_lane: u8,
+    out_ty: ValType,
+    sub: u32,
+) fails { Invalid } {
+    let lane = read_u8(bytes, mut r)?
+    if lane >= max_lane {
+        fail Invalid { why: "invalid lane index" }
+    }
+    pop_expect(mut fb, .V128)?
+    push_sv(mut fb, .Val(out_ty))
+    emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: 0, imm: sub.to_u64() | (lane.to_u64() << 16) })?
+}
+
+priv fn simd_replace(
+    bytes: [u8],
+    mut r: Reader,
+    mut fb: FuncBuilder,
+    mut code: Vec<Inst>,
+    max_lane: u8,
+    in_ty: ValType,
+    sub: u32,
+) fails { Invalid } {
+    let lane = read_u8(bytes, mut r)?
+    if lane >= max_lane {
+        fail Invalid { why: "invalid lane index" }
+    }
+    pop_expect(mut fb, in_ty)?
+    pop_expect(mut fb, .V128)?
+    push_sv(mut fb, .Val(.V128))
+    emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: 0, imm: sub.to_u64() | (lane.to_u64() << 16) })?
+}
+
+priv fn simd_unop(mut fb: FuncBuilder, mut code: Vec<Inst>, in_ty: ValType, out_ty: ValType, sub: u32) fails { Invalid } {
+    pop_expect(mut fb, in_ty)?
+    push_sv(mut fb, .Val(out_ty))
+    emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: 0, imm: sub.to_u64() })?
+}
+
+priv fn simd_binop(mut fb: FuncBuilder, mut code: Vec<Inst>, sub: u32) fails { Invalid } {
+    pop_expect(mut fb, .V128)?
+    pop_expect(mut fb, .V128)?
+    push_sv(mut fb, .Val(.V128))
+    emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: 0, imm: sub.to_u64() })?
+}
+
+priv fn simd_shift(mut fb: FuncBuilder, mut code: Vec<Inst>, sub: u32) fails { Invalid } {
+    pop_expect(mut fb, .I32)?
+    pop_expect(mut fb, .V128)?
+    push_sv(mut fb, .Val(.V128))
+    emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: 0, imm: sub.to_u64() })?
+}
+
+priv fn simd_ternop(mut fb: FuncBuilder, mut code: Vec<Inst>, sub: u32) fails { Invalid } {
+    pop_expect(mut fb, .V128)?
+    pop_expect(mut fb, .V128)?
+    pop_expect(mut fb, .V128)?
+    push_sv(mut fb, .Val(.V128))
+    emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: 0, imm: sub.to_u64() })?
+}
+
+/// Validates and lowers one `0xFD`-prefixed SIMD or relaxed SIMD instruction.
+pub fn validate_simd_inst(
+    bytes: [u8],
+    mut r: Reader,
+    sub: u32,
+    ctx: ModuleCtx,
+    mut fb: FuncBuilder,
+    mut code: Vec<Inst>,
+    mut simd_consts: Vec<u64>,
+) fails { Invalid } {
+    match sub {
+        // Loads
+        SIMD_V128_LOAD => simd_load(bytes, mut r, ctx, mut fb, mut code, 4, sub)?,
+        SIMD_V128_LOAD8X8_S | SIMD_V128_LOAD8X8_U |
+        SIMD_V128_LOAD16X4_S | SIMD_V128_LOAD16X4_U |
+        SIMD_V128_LOAD32X2_S | SIMD_V128_LOAD32X2_U |
+        SIMD_V128_LOAD64_SPLAT | SIMD_V128_LOAD64_ZERO => {
+            simd_load(bytes, mut r, ctx, mut fb, mut code, 3, sub)?
+        },
+        SIMD_V128_LOAD8_SPLAT => simd_load(bytes, mut r, ctx, mut fb, mut code, 0, sub)?,
+        SIMD_V128_LOAD16_SPLAT => simd_load(bytes, mut r, ctx, mut fb, mut code, 1, sub)?,
+        SIMD_V128_LOAD32_SPLAT | SIMD_V128_LOAD32_ZERO => {
+            simd_load(bytes, mut r, ctx, mut fb, mut code, 2, sub)?
+        },
+        SIMD_V128_STORE => {
+            let offset = read_memarg(bytes, mut r, ctx, 4)?
+            pop_expect(mut fb, .V128)?
+            pop_expect(mut fb, .I32)?
+            emit_if_live(mut fb, mut code, Inst { op: OP_SIMD, aux: offset, imm: sub.to_u64() })?
+        },
+
+        // Load/store lane
+        SIMD_V128_LOAD8_LANE => simd_load_lane(bytes, mut r, ctx, mut fb, mut code, 0, 16, sub)?,
+        SIMD_V128_LOAD16_LANE => simd_load_lane(bytes, mut r, ctx, mut fb, mut code, 1, 8, sub)?,
+        SIMD_V128_LOAD32_LANE => simd_load_lane(bytes, mut r, ctx, mut fb, mut code, 2, 4, sub)?,
+        SIMD_V128_LOAD64_LANE => simd_load_lane(bytes, mut r, ctx, mut fb, mut code, 3, 2, sub)?,
+        SIMD_V128_STORE8_LANE => simd_store_lane(bytes, mut r, ctx, mut fb, mut code, 0, 16, sub)?,
+        SIMD_V128_STORE16_LANE => simd_store_lane(bytes, mut r, ctx, mut fb, mut code, 1, 8, sub)?,
+        SIMD_V128_STORE32_LANE => simd_store_lane(bytes, mut r, ctx, mut fb, mut code, 2, 4, sub)?,
+        SIMD_V128_STORE64_LANE => simd_store_lane(bytes, mut r, ctx, mut fb, mut code, 3, 2, sub)?,
+
+        // Constant & shuffle
+        SIMD_V128_CONST => {
+            let lo = read_u64_le(bytes, mut r)?
+            let hi = read_u64_le(bytes, mut r)?
+            push_sv(mut fb, .Val(.V128))
+            if !top_unreachable(fb) {
+                let ci = (simd_consts.len() / 2).to_u32()
+                simd_consts.push(lo)
+                simd_consts.push(hi)
+                emit_inst(mut code, Inst { op: OP_SIMD, aux: ci, imm: sub.to_u64() })?
+            }
+        },
+        SIMD_I8X16_SHUFFLE => {
+            let (start, _end) = read_bytes_range(bytes, mut r, 16)?
+            for i in 0..16u64 {
+                if bytes[start + i] >= 32 {
+                    fail Invalid { why: "invalid lane index" }
+                }
+            }
+            pop_expect(mut fb, .V128)?
+            pop_expect(mut fb, .V128)?
+            push_sv(mut fb, .Val(.V128))
+            if !top_unreachable(fb) {
+                let lo = std.bytes.load_u64_le(bytes, start)
+                let hi = std.bytes.load_u64_le(bytes, start + 8)
+                let ci = (simd_consts.len() / 2).to_u32()
+                simd_consts.push(lo)
+                simd_consts.push(hi)
+                emit_inst(mut code, Inst { op: OP_SIMD, aux: ci, imm: sub.to_u64() })?
+            }
+        },
+
+        // Splat
+        SIMD_I8X16_SPLAT | SIMD_I16X8_SPLAT | SIMD_I32X4_SPLAT => {
+            simd_unop(mut fb, mut code, .I32, .V128, sub)?
+        },
+        SIMD_I64X2_SPLAT => simd_unop(mut fb, mut code, .I64, .V128, sub)?,
+        SIMD_F32X4_SPLAT => simd_unop(mut fb, mut code, .F32, .V128, sub)?,
+        SIMD_F64X2_SPLAT => simd_unop(mut fb, mut code, .F64, .V128, sub)?,
+
+        // Extract & replace lane
+        SIMD_I8X16_EXTRACT_LANE_S | SIMD_I8X16_EXTRACT_LANE_U => {
+            simd_extract(bytes, mut r, mut fb, mut code, 16, .I32, sub)?
+        },
+        SIMD_I8X16_REPLACE_LANE => simd_replace(bytes, mut r, mut fb, mut code, 16, .I32, sub)?,
+        SIMD_I16X8_EXTRACT_LANE_S | SIMD_I16X8_EXTRACT_LANE_U => {
+            simd_extract(bytes, mut r, mut fb, mut code, 8, .I32, sub)?
+        },
+        SIMD_I16X8_REPLACE_LANE => simd_replace(bytes, mut r, mut fb, mut code, 8, .I32, sub)?,
+        SIMD_I32X4_EXTRACT_LANE => simd_extract(bytes, mut r, mut fb, mut code, 4, .I32, sub)?,
+        SIMD_I32X4_REPLACE_LANE => simd_replace(bytes, mut r, mut fb, mut code, 4, .I32, sub)?,
+        SIMD_I64X2_EXTRACT_LANE => simd_extract(bytes, mut r, mut fb, mut code, 2, .I64, sub)?,
+        SIMD_I64X2_REPLACE_LANE => simd_replace(bytes, mut r, mut fb, mut code, 2, .I64, sub)?,
+        SIMD_F32X4_EXTRACT_LANE => simd_extract(bytes, mut r, mut fb, mut code, 4, .F32, sub)?,
+        SIMD_F32X4_REPLACE_LANE => simd_replace(bytes, mut r, mut fb, mut code, 4, .F32, sub)?,
+        SIMD_F64X2_EXTRACT_LANE => simd_extract(bytes, mut r, mut fb, mut code, 2, .F64, sub)?,
+        SIMD_F64X2_REPLACE_LANE => simd_replace(bytes, mut r, mut fb, mut code, 2, .F64, sub)?,
+
+        // v128 -> i32 reductions & bitmasks
+        SIMD_V128_ANY_TRUE |
+        SIMD_I8X16_ALL_TRUE | SIMD_I8X16_BITMASK |
+        SIMD_I16X8_ALL_TRUE | SIMD_I16X8_BITMASK |
+        SIMD_I32X4_ALL_TRUE | SIMD_I32X4_BITMASK |
+        SIMD_I64X2_ALL_TRUE | SIMD_I64X2_BITMASK => {
+            simd_unop(mut fb, mut code, .V128, .I32, sub)?
+        },
+
+        // v128, i32 -> v128 shifts
+        SIMD_I8X16_SHL | SIMD_I8X16_SHR_S | SIMD_I8X16_SHR_U |
+        SIMD_I16X8_SHL | SIMD_I16X8_SHR_S | SIMD_I16X8_SHR_U |
+        SIMD_I32X4_SHL | SIMD_I32X4_SHR_S | SIMD_I32X4_SHR_U |
+        SIMD_I64X2_SHL | SIMD_I64X2_SHR_S | SIMD_I64X2_SHR_U => {
+            simd_shift(mut fb, mut code, sub)?
+        },
+
+        // Ternary v128 ops
+        SIMD_V128_BITSELECT |
+        SIMD_F32X4_RELAXED_MADD | SIMD_F32X4_RELAXED_NMADD |
+        SIMD_F64X2_RELAXED_MADD | SIMD_F64X2_RELAXED_NMADD |
+        SIMD_I8X16_RELAXED_LANESELECT | SIMD_I16X8_RELAXED_LANESELECT |
+        SIMD_I32X4_RELAXED_LANESELECT | SIMD_I64X2_RELAXED_LANESELECT |
+        SIMD_I32X4_RELAXED_DOT_I8X16_I7X16_ADD_S => {
+            simd_ternop(mut fb, mut code, sub)?
+        },
+
+        // Unary v128 -> v128
+        SIMD_V128_NOT |
+        SIMD_F32X4_DEMOTE_F64X2_ZERO | SIMD_F64X2_PROMOTE_LOW_F32X4 |
+        SIMD_I8X16_ABS | SIMD_I8X16_NEG | SIMD_I8X16_POPCNT |
+        SIMD_F32X4_CEIL | SIMD_F32X4_FLOOR | SIMD_F32X4_TRUNC | SIMD_F32X4_NEAREST |
+        SIMD_F64X2_CEIL | SIMD_F64X2_FLOOR | SIMD_F64X2_TRUNC | SIMD_F64X2_NEAREST |
+        SIMD_I16X8_EXTADD_PAIRWISE_I8X16_S | SIMD_I16X8_EXTADD_PAIRWISE_I8X16_U |
+        SIMD_I32X4_EXTADD_PAIRWISE_I16X8_S | SIMD_I32X4_EXTADD_PAIRWISE_I16X8_U |
+        SIMD_I16X8_ABS | SIMD_I16X8_NEG |
+        SIMD_I16X8_EXTEND_LOW_I8X16_S | SIMD_I16X8_EXTEND_HIGH_I8X16_S |
+        SIMD_I16X8_EXTEND_LOW_I8X16_U | SIMD_I16X8_EXTEND_HIGH_I8X16_U |
+        SIMD_I32X4_ABS | SIMD_I32X4_NEG |
+        SIMD_I32X4_EXTEND_LOW_I16X8_S | SIMD_I32X4_EXTEND_HIGH_I16X8_S |
+        SIMD_I32X4_EXTEND_LOW_I16X8_U | SIMD_I32X4_EXTEND_HIGH_I16X8_U |
+        SIMD_I64X2_ABS | SIMD_I64X2_NEG |
+        SIMD_I64X2_EXTEND_LOW_I32X4_S | SIMD_I64X2_EXTEND_HIGH_I32X4_S |
+        SIMD_I64X2_EXTEND_LOW_I32X4_U | SIMD_I64X2_EXTEND_HIGH_I32X4_U |
+        SIMD_F32X4_ABS | SIMD_F32X4_NEG | SIMD_F32X4_SQRT |
+        SIMD_F64X2_ABS | SIMD_F64X2_NEG | SIMD_F64X2_SQRT |
+        SIMD_I32X4_TRUNC_SAT_F32X4_S | SIMD_I32X4_TRUNC_SAT_F32X4_U |
+        SIMD_F32X4_CONVERT_I32X4_S | SIMD_F32X4_CONVERT_I32X4_U |
+        SIMD_I32X4_TRUNC_SAT_F64X2_S_ZERO | SIMD_I32X4_TRUNC_SAT_F64X2_U_ZERO |
+        SIMD_F64X2_CONVERT_LOW_I32X4_S | SIMD_F64X2_CONVERT_LOW_I32X4_U |
+        SIMD_I32X4_RELAXED_TRUNC_F32X4_S | SIMD_I32X4_RELAXED_TRUNC_F32X4_U |
+        SIMD_I32X4_RELAXED_TRUNC_F64X2_S_ZERO | SIMD_I32X4_RELAXED_TRUNC_F64X2_U_ZERO => {
+            simd_unop(mut fb, mut code, .V128, .V128, sub)?
+        },
+
+        // Binary v128, v128 -> v128
+        SIMD_I8X16_SWIZZLE |
+        SIMD_I8X16_EQ | SIMD_I8X16_NE | SIMD_I8X16_LT_S | SIMD_I8X16_LT_U |
+        SIMD_I8X16_GT_S | SIMD_I8X16_GT_U | SIMD_I8X16_LE_S | SIMD_I8X16_LE_U |
+        SIMD_I8X16_GE_S | SIMD_I8X16_GE_U |
+        SIMD_I16X8_EQ | SIMD_I16X8_NE | SIMD_I16X8_LT_S | SIMD_I16X8_LT_U |
+        SIMD_I16X8_GT_S | SIMD_I16X8_GT_U | SIMD_I16X8_LE_S | SIMD_I16X8_LE_U |
+        SIMD_I16X8_GE_S | SIMD_I16X8_GE_U |
+        SIMD_I32X4_EQ | SIMD_I32X4_NE | SIMD_I32X4_LT_S | SIMD_I32X4_LT_U |
+        SIMD_I32X4_GT_S | SIMD_I32X4_GT_U | SIMD_I32X4_LE_S | SIMD_I32X4_LE_U |
+        SIMD_I32X4_GE_S | SIMD_I32X4_GE_U |
+        SIMD_F32X4_EQ | SIMD_F32X4_NE | SIMD_F32X4_LT | SIMD_F32X4_GT | SIMD_F32X4_LE | SIMD_F32X4_GE |
+        SIMD_F64X2_EQ | SIMD_F64X2_NE | SIMD_F64X2_LT | SIMD_F64X2_GT | SIMD_F64X2_LE | SIMD_F64X2_GE |
+        SIMD_V128_AND | SIMD_V128_ANDNOT | SIMD_V128_OR | SIMD_V128_XOR |
+        SIMD_I8X16_NARROW_I16X8_S | SIMD_I8X16_NARROW_I16X8_U |
+        SIMD_I8X16_ADD | SIMD_I8X16_ADD_SAT_S | SIMD_I8X16_ADD_SAT_U |
+        SIMD_I8X16_SUB | SIMD_I8X16_SUB_SAT_S | SIMD_I8X16_SUB_SAT_U |
+        SIMD_I8X16_MIN_S | SIMD_I8X16_MIN_U | SIMD_I8X16_MAX_S | SIMD_I8X16_MAX_U |
+        SIMD_I8X16_AVGR_U |
+        SIMD_I16X8_Q15MULR_SAT_S |
+        SIMD_I16X8_NARROW_I32X4_S | SIMD_I16X8_NARROW_I32X4_U |
+        SIMD_I16X8_ADD | SIMD_I16X8_ADD_SAT_S | SIMD_I16X8_ADD_SAT_U |
+        SIMD_I16X8_SUB | SIMD_I16X8_SUB_SAT_S | SIMD_I16X8_SUB_SAT_U |
+        SIMD_I16X8_MUL | SIMD_I16X8_MIN_S | SIMD_I16X8_MIN_U | SIMD_I16X8_MAX_S | SIMD_I16X8_MAX_U |
+        SIMD_I16X8_AVGR_U |
+        SIMD_I16X8_EXTMUL_LOW_I8X16_S | SIMD_I16X8_EXTMUL_HIGH_I8X16_S |
+        SIMD_I16X8_EXTMUL_LOW_I8X16_U | SIMD_I16X8_EXTMUL_HIGH_I8X16_U |
+        SIMD_I32X4_ADD | SIMD_I32X4_SUB | SIMD_I32X4_MUL |
+        SIMD_I32X4_MIN_S | SIMD_I32X4_MIN_U | SIMD_I32X4_MAX_S | SIMD_I32X4_MAX_U |
+        SIMD_I32X4_DOT_I16X8_S |
+        SIMD_I32X4_EXTMUL_LOW_I16X8_S | SIMD_I32X4_EXTMUL_HIGH_I16X8_S |
+        SIMD_I32X4_EXTMUL_LOW_I16X8_U | SIMD_I32X4_EXTMUL_HIGH_I16X8_U |
+        SIMD_I64X2_ADD | SIMD_I64X2_SUB | SIMD_I64X2_MUL |
+        SIMD_I64X2_EQ | SIMD_I64X2_NE | SIMD_I64X2_LT_S | SIMD_I64X2_GT_S | SIMD_I64X2_LE_S | SIMD_I64X2_GE_S |
+        SIMD_I64X2_EXTMUL_LOW_I32X4_S | SIMD_I64X2_EXTMUL_HIGH_I32X4_S |
+        SIMD_I64X2_EXTMUL_LOW_I32X4_U | SIMD_I64X2_EXTMUL_HIGH_I32X4_U |
+        SIMD_F32X4_ADD | SIMD_F32X4_SUB | SIMD_F32X4_MUL | SIMD_F32X4_DIV |
+        SIMD_F32X4_MIN | SIMD_F32X4_MAX | SIMD_F32X4_PMIN | SIMD_F32X4_PMAX |
+        SIMD_F64X2_ADD | SIMD_F64X2_SUB | SIMD_F64X2_MUL | SIMD_F64X2_DIV |
+        SIMD_F64X2_MIN | SIMD_F64X2_MAX | SIMD_F64X2_PMIN | SIMD_F64X2_PMAX |
+        SIMD_I8X16_RELAXED_SWIZZLE |
+        SIMD_F32X4_RELAXED_MIN | SIMD_F32X4_RELAXED_MAX |
+        SIMD_F64X2_RELAXED_MIN | SIMD_F64X2_RELAXED_MAX |
+        SIMD_I16X8_RELAXED_Q15MULR_S |
+        SIMD_I16X8_RELAXED_DOT_I8X16_I7X16_S => {
+            simd_binop(mut fb, mut code, sub)?
+        },
+
+        _ => fail Invalid { why: "illegal opcode" },
+    }
+}

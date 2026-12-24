@@ -1,0 +1,235 @@
+/// Unit tests for `pkg/wasm` fixed-width SIMD, relaxed SIMD, local runs, and `br_table` budgeting.
+namespace wasm
+
+priv fn simd_run_fn(m: Module, mut s: State, func: u32, args: [u64]) -> Vec<u64> {
+    let run = Run.start(m, func, args) catch {
+        CallError { why } => { assert_msg(false, "start failed: ${why}"); return [] }
+    }
+    let fuel: u64 = 1_000_000
+    match run.go(m, mut s, mut fuel) {
+        .Done(vals) => vals,
+        .Trap(msg) => { assert_msg(false, "unexpected trap: ${msg}"); [] },
+        _ => { assert_msg(false, "unexpected outcome"); [] },
+    }
+}
+
+test "SIMD rejects reserved opcodes, bad lane indices, bad shuffle, and bad alignment" {
+    // Reserved 0xFD opcode 154
+    assert_invalid_contains(
+        make_module([
+            (1u8, [1, 0x60, 0, 0]),
+            (3u8, [1, 0]),
+            (10u8, [1, 5, 0, 0xfd, 0x9a, 0x01, 0x0b]),
+        ]).view_of(),
+        "illegal opcode",
+    )
+    // i8x16.extract_lane_s with lane 16 (out of range)
+    let bad_lane: Vec<u8> = [0, 0xfd, 12]
+    for _i in 0..16 { bad_lane.push(0) }
+    bad_lane.push(0xfd); bad_lane.push(21); bad_lane.push(16); bad_lane.push(0x1a); bad_lane.push(0x0b)
+    let cs1: Vec<u8> = [1]; push_leb_u32(mut cs1, bad_lane.len().to_u32())
+    for i in 0..bad_lane.len() { cs1.push(bad_lane[i]) }
+    assert_invalid_contains(
+        make_module([(1u8, [1, 0x60, 0, 0]), (3u8, [1, 0]), (10u8, cs1)]).view_of(),
+        "invalid lane index",
+    )
+    // i8x16.shuffle with lane index 32 (out of range)
+    let bad_shuf: Vec<u8> = [0, 0xfd, 12]
+    for _i in 0..16 { bad_shuf.push(0) }
+    bad_shuf.push(0xfd); bad_shuf.push(12)
+    for _i in 0..16 { bad_shuf.push(0) }
+    bad_shuf.push(0xfd); bad_shuf.push(13)
+    for _i in 0..15 { bad_shuf.push(0) }
+    bad_shuf.push(32)
+    bad_shuf.push(0x1a); bad_shuf.push(0x0b)
+    let cs2: Vec<u8> = [1]; push_leb_u32(mut cs2, bad_shuf.len().to_u32())
+    for i in 0..bad_shuf.len() { cs2.push(bad_shuf[i]) }
+    assert_invalid_contains(
+        make_module([(1u8, [1, 0x60, 0, 0]), (3u8, [1, 0]), (10u8, cs2)]).view_of(),
+        "invalid lane index",
+    )
+    // v128.load with align=5 (> natural align 4)
+    assert_invalid_contains(
+        make_module([
+            (1u8, [1, 0x60, 0, 0]),
+            (3u8, [1, 0]),
+            (5u8, [1, 0x00, 1]),
+            (10u8, [1, 9, 0, 0x41, 0, 0xfd, 0, 5, 0, 0x1a, 0x0b]),
+        ]).view_of(),
+        "alignment",
+    )
+}
+
+test "v128 params, results, locals, globals, blocks, branches, and select" {
+    // g0: i32 (slot 0) = 11
+    // g1: mut v128 (slots 1..2) = [1, 2, 3, 4]
+    // g2: i32 (slot 3) = 99
+    // f0(v128, i32) -> (v128, i32):
+    //   local 2: v128 (slots 3..4)
+    //   stores param0 + g1 into g1, picks between param0 and g1 via select, returns (res, g2)
+    let g_sec: Vec<u8> = [
+        3,
+        0x7f, 0, 0x41, 11, 0x0b,
+        0x7b, 1, 0xfd, 12, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 0x0b,
+        0x7f, 0, 0x41, 0xe3, 0x00, 0x0b,
+    ]
+    let f0: Vec<u8> = [
+        1, 1, 0x7b, // 1 local of v128
+        0x20, 0,    // local.get 0 (v128)
+        0x23, 1,    // global.get 1 (v128)
+        0xfd, 0xae, 0x01, // i32x4.add (174)
+        0x22, 2,    // local.tee 2
+        0x24, 1,    // global.set 1
+        // block (result v128)
+        0x02, 0x7b,
+        0x20, 0,    // local.get 0
+        0x20, 2,    // local.get 2
+        0x20, 1,    // local.get 1 (cond)
+        0x1b,       // untyped select on v128
+        0x0c, 0,    // br 0 keeping 2 slots
+        0x0b,       // end block
+        0x23, 2,    // global.get 2 (slot 3 -> 99)
+        0x0b,
+    ]
+    let cs: Vec<u8> = [1]
+    push_leb_u32(mut cs, f0.len().to_u32())
+    for i in 0..f0.len() { cs.push(f0[i]) }
+    let m_bytes = make_module([
+        (1u8, [1, 0x60, 2, 0x7b, 0x7f, 2, 0x7b, 0x7f]),
+        (3u8, [1, 0]),
+        (6u8, g_sec),
+        (10u8, cs),
+    ])
+    let m = parse(m_bytes.view_of()) catch {
+        Invalid { why } => { assert_msg(false, "parse failed: ${why}"); return }
+    }
+    assert(m.global_slots.len() == 4)
+    assert(m.global_slots[0] == 0 && m.global_slots[1] == 1 && m.global_slots[2] == 3 && m.global_slots[3] == 4)
+    assert(m.funcs[0].params == 3 && m.funcs[0].non_param_locals == 2 && m.funcs[0].results == 3)
+
+    let s = instantiate(m, 0, [], [], [], .None, DEFAULT_MAX_MEM_PAGES, DEFAULT_MAX_TABLE_ELEMS) catch {
+        InitError { why } => { assert_msg(false, "init failed: ${why}"); return }
+    }
+    let arg_lo: u64 = 10u64 | (20u64 << 32)
+    let arg_hi: u64 = 30u64 | (40u64 << 32)
+    // cond=0 selects local 2 = param0 + [1,2,3,4] = [11, 22, 33, 44]
+    let r0 = simd_run_fn(m, mut s, 0, [arg_lo, arg_hi, 0])
+    assert(r0.len() == 3)
+    assert(r0[0] == (11u64 | (22u64 << 32)))
+    assert(r0[1] == (33u64 | (44u64 << 32)))
+    assert(r0[2] == 99)
+    // cond=1 selects param0 = [10, 20, 30, 40], and g1 is now [21, 42, 63, 84]
+    let r1 = simd_run_fn(m, mut s, 0, [arg_lo, arg_hi, 1])
+    assert(r1[0] == arg_lo && r1[1] == arg_hi && r1[2] == 99)
+    assert(s.globals[1] == (21u64 | (42u64 << 32)))
+    assert(s.globals[2] == (63u64 | (84u64 << 32)))
+}
+
+test "local runs compress large declarations without expanding" {
+    // Function with 50,000 locals declared as two runs (30,000 i32 + 20,000 i32) + accessing last local.
+    let body: Vec<u8> = [
+        2,
+        0xb0, 0xea, 0x01, 0x7f, // 30,000 i32
+        0xa0, 0x9c, 0x01, 0x7f, // 20,000 i32
+        0x20, 0xcf, 0x86, 0x03, // local.get 49,999
+        0x0b,
+    ]
+    let cs: Vec<u8> = [1]
+    push_leb_u32(mut cs, body.len().to_u32())
+    for i in 0..body.len() { cs.push(body[i]) }
+    let m_bytes = make_module([
+        (1u8, [1, 0x60, 0, 1, 0x7f]),
+        (3u8, [1, 0]),
+        (10u8, cs),
+    ])
+    let m = parse(m_bytes.view_of()) catch {
+        Invalid { why } => { assert_msg(false, "parse failed: ${why}"); return }
+    }
+    assert(m.funcs[0].non_param_locals == 50_000)
+    let s = instantiate(m, 0, [], [], [], .None, DEFAULT_MAX_MEM_PAGES, DEFAULT_MAX_TABLE_ELEMS) catch {
+        InitError { why } => { assert_msg(false, "init failed: ${why}"); return }
+    }
+    let out = simd_run_fn(m, mut s, 0, [])
+    assert(out.len() == 1 && out[0] == 0)
+}
+
+test "SWAR i8x16.bitmask preserves lane bit order" {
+    // Byte lane 0 = 0x80 (bit 0), byte lane 2 = 0x80 (bit 2), byte lane 15 = 0xff (bit 15) -> 0x8005
+    let body: Vec<u8> = [
+        0,
+        0xfd, 12,
+        0x80, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff,
+        0xfd, 100, // i8x16.bitmask
+        0x0b,
+    ]
+    let cs: Vec<u8> = [1]
+    push_leb_u32(mut cs, body.len().to_u32())
+    for i in 0..body.len() { cs.push(body[i]) }
+    let m_bytes = make_module([
+        (1u8, [1, 0x60, 0, 1, 0x7f]),
+        (3u8, [1, 0]),
+        (10u8, cs),
+    ])
+    let m = parse(m_bytes.view_of()) catch {
+        Invalid { why } => { assert_msg(false, "parse failed: ${why}"); return }
+    }
+    let s = instantiate(m, 0, [], [], [], .None, DEFAULT_MAX_MEM_PAGES, DEFAULT_MAX_TABLE_ELEMS) catch {
+        InitError { why } => { assert_msg(false, "init failed: ${why}"); return }
+    }
+    let out = simd_run_fn(m, mut s, 0, [])
+    assert(out.len() == 1 && out[0] == 0x8005)
+}
+
+test "br_table rejects counts beyond remaining body bytes without huge allocation" {
+    // count = 1000 in an 8-byte function body (within MAX_BR_TABLE_TARGETS, but beyond body/code section size).
+    let m_bytes = make_module([
+        (1u8, [1, 0x60, 0, 0]),
+        (3u8, [1, 0]),
+        (10u8, [1, 8, 0, 0x41, 0, 0x0e, 0xe8, 0x07, 0x00, 0x0b]),
+    ])
+    assert_invalid_contains(m_bytes.view_of(), "unexpected end")
+}
+
+test "relaxed SIMD deterministic choices execute cleanly" {
+    // f32x4.relaxed_madd(a, b, c) and i16x8.relaxed_dot_i8x16_i7x16_s(x, y)
+    let body: Vec<u8> = [
+        0,
+        0xfd, 12, 0, 0, 0x00, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // a = [2.0, 0, 0, 0]
+        0xfd, 12, 0, 0, 0x40, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // b = [3.0, 0, 0, 0]
+        0xfd, 12, 0, 0, 0x80, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // c = [4.0, 0, 0, 0]
+        0xfd, 0x85, 0x02, // f32x4.relaxed_madd (261) -> 2*3+4 = 10.0
+        0xfd, 31, 0,      // f32x4.extract_lane 0
+        0x0b,
+    ]
+    let cs: Vec<u8> = [1]
+    push_leb_u32(mut cs, body.len().to_u32())
+    for i in 0..body.len() { cs.push(body[i]) }
+    let m_bytes = make_module([
+        (1u8, [1, 0x60, 0, 1, 0x7d]),
+        (3u8, [1, 0]),
+        (10u8, cs),
+    ])
+    let m = parse(m_bytes.view_of()) catch {
+        Invalid { why } => { assert_msg(false, "parse failed: ${why}"); return }
+    }
+    let s = instantiate(m, 0, [], [], [], .None, DEFAULT_MAX_MEM_PAGES, DEFAULT_MAX_TABLE_ELEMS) catch {
+        InitError { why } => { assert_msg(false, "init failed: ${why}"); return }
+    }
+    let out = simd_run_fn(m, mut s, 0, [])
+    // 10.0f32 = 0x41200000
+    assert(out.len() == 1 && out[0] == 0x4120_0000)
+}
+
+test "a block that takes a v128 in dead code" {
+    let bytes = make_module([
+        (1u8, [2, 0x60, 0, 0, 0x60, 1, 0x7b, 0]),
+        (3u8, [1, 0]),
+        // unreachable, block (param v128), drop, end, end
+        (10u8, [1, 7, 0, 0x00, 0x02, 1, 0x1a, 0x0b, 0x0b]),
+    ])
+    let m = parse(bytes.view_of()) catch {
+        Invalid { why } => { assert_msg(false, "parse failed: ${why}"); return }
+    }
+    assert_msg(m.funcs.len() == 1, "one function")
+}

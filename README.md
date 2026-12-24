@@ -150,8 +150,8 @@ per object in memory, or 1.4 MB with `nodejs_compat`.
 ## Works
 
 - **Packages from npm**, with esbuild. TypeScript without it too.
-- **WebAssembly:** `.wasm` files that the app or a package imports, also as `x.wasm?module`; everything of WebAssembly
-  2.0 but SIMD; memory, tables and globals survive hibernation. `@resvg/resvg-wasm`, `yoga-wasm-web`, `sql.js` and
+- **WebAssembly:** `.wasm` files that the app or a package imports, also as `x.wasm?module`; all of WebAssembly 2.0,
+  and relaxed SIMD; memory, tables and globals survive hibernation. `@resvg/resvg-wasm`, `yoga-wasm-web`, `sql.js` and
   `@silvia-odwyer/photon` run as they are. It is interpreted: 3 to 7 times slower than workerd.
 - **`node:` modules**, with `nodejs_compat` or a compatibility date from 2026-08-04 on: `assert`, `buffer`, `crypto`
   (hashes, HMAC, PBKDF2, HKDF, random, secret keys), `events`, `net` and `tls` (clients), `os`, `path`, `process`,
@@ -179,7 +179,7 @@ per object in memory, or 1.4 MB with `nodejs_compat`.
 - TLS older than 1.3 for sockets.
 - `Intl`, top-level `await`, and classes that extend `Function`. A `FinalizationRegistry` never calls back. `eval` and `new Function` throw, as they do on Cloudflare, so template
   engines that make code from text need their precompiled form.
-- WebAssembly: SIMD, threads, exceptions, `promising` and `Suspending`. Of `rules` only `CompiledWasm`. Compiling from
+- WebAssembly: threads, exceptions, `promising` and `Suspending`. Of `rules` only `CompiledWasm`. Compiling from
   bytes throws, as on Cloudflare.
 - SQL: `RIGHT`, `FULL` and `NATURAL JOIN`, and `ORDER BY` inside a `WITH RECURSIVE`.
 - Outbound `fetch`: IPv6, Brotli (it arrives compressed), request bodies over 8 MiB.

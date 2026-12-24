@@ -69,7 +69,7 @@ diff -r a/psychoscript/src/builtin/typed.blood b/psychoscript/src/builtin/typed.
 diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.blood
 --- a/psychoscript/src/builtin/wasm.blood
 +++ b/psychoscript/src/builtin/wasm.blood
-@@ -0,0 +1,1398 @@
+@@ -0,0 +1,1455 @@
 +/// WebAssembly host glue over `pkg/wasm` (native ids 900..=925).
 +namespace ps
 +
@@ -174,6 +174,7 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +        .F64 => 3u8,
 +        .FuncRef => 4u8,
 +        .ExternRef => 5u8,
++        .V128 => 6u8,
 +    }
 +}
 +
@@ -184,6 +185,7 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +        2u8 => "f32",
 +        3u8 => "f64",
 +        4u8 => "anyfunc",
++        6u8 => "v128",
 +        _ => "externref",
 +    }
 +}
@@ -199,7 +201,15 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +    if s == "f64" { return .Some(3u8) }
 +    if s == "anyfunc" || s == "funcref" { return .Some(4u8) }
 +    if s == "externref" { return .Some(5u8) }
++    if s == "v128" { return .Some(6u8) }
 +    .None
++}
++
++priv fn wasm_sig_has_v128(ts: [wasm.ValType]) -> bool {
++    for i in 0..ts.len() {
++        if ts[i] is .V128 { return true }
++    }
++    false
 +}
 +
 +priv fn wasm_export_kind_name(k: wasm.ExportKind) -> str {
@@ -288,6 +298,10 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +            return .Some(wasm.ref_func(inst_oid, func_idx))
 +        }
 +        vm_throw_type(mut vm, "Argument must be null or a WebAssembly function")
++        return .None
++    }
++    if vt == 6u8 {
++        vm_throw_type(mut vm, "type incompatibility when transforming from/to JS")
 +        return .None
 +    }
 +    // externref: any JS value
@@ -741,6 +755,7 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +        val_type: vt,
 +        mutable,
 +        val,
++        val_hi: 0u64,
 +    })
 +    val_obj(heap_alloc_obj(mut vm.heap, KIND_WASM_GLOBAL, proto, p))
 +}
@@ -753,6 +768,10 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +    }
 +    let gp: u64 = vm.heap.objs[val_as_id(s).to_u64()].payload.to_u64()
 +    let g: WasmGlobalObj = vm.heap.wasm_globals[gp]
++    if g.val_type == 6u8 {
++        vm_throw_type(mut vm, "get WebAssembly.Global.value): Can't get the value of s128 WebAssembly.Global")
++        return SLOT_UNDEF
++    }
 +    wasm_val_to_js(mut vm, g.val, g.val_type)
 +}
 +
@@ -763,11 +782,15 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +        return SLOT_UNDEF
 +    }
 +    let gp: u64 = vm.heap.objs[val_as_id(s).to_u64()].payload.to_u64()
++    let vt: u8 = vm.heap.wasm_globals[gp].val_type
 +    if !vm.heap.wasm_globals[gp].mutable {
 +        vm_throw_type(mut vm, "set WebAssembly.Global.value): Can't set the value of an immutable global.")
 +        return SLOT_UNDEF
 +    }
-+    let vt: u8 = vm.heap.wasm_globals[gp].val_type
++    if vt == 6u8 {
++        vm_throw_type(mut vm, "set WebAssembly.Global.value): Can't set the value of s128 WebAssembly.Global")
++        return SLOT_UNDEF
++    }
 +    let v: u64 = match wasm_js_to_val(mut vm, bi_wasm_arg(args, 1u64), vt) { .Some(x) => x, .None => return SLOT_UNDEF }
 +    vm.heap.wasm_globals[gp].val = v
 +    SLOT_UNDEF
@@ -833,10 +856,15 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +    let room: u64 = wasm_mem_page_limit(vm).to_u64() * wasm.PAGE_SIZE / 8u64
 +    st.table_limit = (elems + room).to_u32()
 +    if vm.heap.wasm_instances[ip].has_sync_globals {
++        let mi: u64 = vm.heap.wasm_instances[ip].mod_idx.to_u64()
 +        for gi in 0..vm.heap.wasm_instances[ip].sync_globals.len() {
 +            let pair = vm.heap.wasm_instances[ip].sync_globals[gi]
 +            let gp: u64 = vm.heap.objs[pair.obj_id.to_u64()].payload.to_u64()
-+            st.globals[pair.idx.to_u64()] = vm.heap.wasm_globals[gp].val
++            let slot: u64 = vm.wasm_modules[mi].global_slots[pair.idx.to_u64()].to_u64()
++            st.globals[slot] = vm.heap.wasm_globals[gp].val
++            if vm.heap.wasm_globals[gp].val_type == 6u8 {
++                st.globals[slot + 1u64] = vm.heap.wasm_globals[gp].val_hi
++            }
 +        }
 +    }
 +    (move st, WasmTaken { mem: mem_len, elems })
@@ -845,10 +873,15 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +priv fn wasm_sync_out(mut vm: Vm, inst_oid: u32, move st: wasm.State, taken: WasmTaken) {
 +    let ip: u64 = vm.heap.objs[inst_oid.to_u64()].payload.to_u64()
 +    if vm.heap.wasm_instances[ip].has_sync_globals {
++        let mi: u64 = vm.heap.wasm_instances[ip].mod_idx.to_u64()
 +        for gi in 0..vm.heap.wasm_instances[ip].sync_globals.len() {
 +            let pair = vm.heap.wasm_instances[ip].sync_globals[gi]
 +            let gp: u64 = vm.heap.objs[pair.obj_id.to_u64()].payload.to_u64()
-+            vm.heap.wasm_globals[gp].val = st.globals[pair.idx.to_u64()]
++            let slot: u64 = vm.wasm_modules[mi].global_slots[pair.idx.to_u64()].to_u64()
++            vm.heap.wasm_globals[gp].val = st.globals[slot]
++            if vm.heap.wasm_globals[gp].val_type == 6u8 {
++                vm.heap.wasm_globals[gp].val_hi = st.globals[slot + 1u64]
++            }
 +        }
 +    }
 +    let nt: u64 = vm.heap.wasm_instances[ip].table_objs.len()
@@ -1014,6 +1047,10 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +        return wasm_exec_func(mut vm, target_oid, target_fidx, cargs)
 +    }
 +    let ft = wasm.func_type(vm.wasm_modules[caller_mi], import_idx)
++    if wasm_sig_has_v128(ft.params) || wasm_sig_has_v128(ft.results) {
++        vm_throw_type(mut vm, "type incompatibility when transforming from/to JS")
++        return .None
++    }
 +    let js_args: Vec<Slot> = Vec.with_capacity(cargs.len())
 +    for i in 0..cargs.len() {
 +        let vt = wasm_vt_code(ft.params[i])
@@ -1077,6 +1114,10 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +    let ip: u64 = vm.heap.objs[inst_oid.to_u64()].payload.to_u64()
 +    let mi: u64 = vm.heap.wasm_instances[ip].mod_idx.to_u64()
 +    let ft = wasm.func_type(vm.wasm_modules[mi], func_idx)
++    if wasm_sig_has_v128(ft.params) || wasm_sig_has_v128(ft.results) {
++        vm_throw_type(mut vm, "type incompatibility when transforming from/to JS")
++        return SLOT_UNDEF
++    }
 +    let pcount: u64 = ft.params.len()
 +    let raw_args: Vec<u64> = Vec.with_capacity(pcount)
 +    for i in 0..pcount {
@@ -1140,6 +1181,7 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +    let imported_mem_obj: i32 = -1i32
 +    let imported_global_objs: Vec<WasmGlobalSync> = []
 +    let imported_global_vals: Vec<u64> = []
++    let imported_global_count: u32 = 0u32
 +    let sync_globals: Vec<WasmGlobalSync> = []
 +
 +    // 1. Resolve and validate all imports in order.
@@ -1227,7 +1269,8 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +                imported_table_objs.push(toid)
 +            },
 +            .Global(gt) => {
-+                let gidx: u32 = imported_global_vals.len().to_u32()
++                let gidx: u32 = imported_global_count
++                imported_global_count += 1u32
 +                let expect_vt: u8 = wasm_vt_code(gt.val)
 +                if val_is_obj(val) && vm.heap.objs[val_as_id(val).to_u64()].kind == KIND_WASM_GLOBAL {
 +                    let goid: u32 = val_as_id(val)
@@ -1243,9 +1286,16 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +                    imported_global_objs.push(WasmGlobalSync { idx: gidx, obj_id: goid })
 +                    if gt.mutable { sync_globals.push(WasmGlobalSync { idx: gidx, obj_id: goid }) }
 +                    imported_global_vals.push(vm.heap.wasm_globals[gp].val)
++                    if expect_vt == 6u8 {
++                        imported_global_vals.push(vm.heap.wasm_globals[gp].val_hi)
++                    }
 +                } else {
 +                    if gt.mutable {
 +                        wasm_throw_link(mut vm, "WebAssembly.Instance(): Import #${i} \"${imp.module}\" \"${imp.name}\": imported mutable global must be a WebAssembly.Global object")
++                        return SLOT_UNDEF
++                    }
++                    if expect_vt == 6u8 {
++                        wasm_throw_link(mut vm, "WebAssembly.Instance(): Import #${i} \"${imp.module}\" \"${imp.name}\": global import of type v128 must be a WebAssembly.Global")
 +                        return SLOT_UNDEF
 +                    }
 +                    let cv = match wasm_js_to_val(mut vm, val, expect_vt) { .Some(x) => x, .None => return SLOT_UNDEF }
@@ -1351,16 +1401,16 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +    st.memory = []
 +    vm.heap.wasm_instances[inst_payload.to_u64()].state = move st
 +
-+    // Build ref_global metadata.
++    // Build ref_global metadata storing slot indices in `state.globals`.
 +    let rg_idxs: Vec<u32> = []
 +    let rg_ext: Vec<bool> = []
 +    for gi in 0..m.globals.len() {
 +        let vt = m.globals[gi].val
 +        if vt is .FuncRef {
-+            rg_idxs.push(gi.to_u32())
++            rg_idxs.push(m.global_slots[gi])
 +            rg_ext.push(false)
 +        } else if vt is .ExternRef {
-+            rg_idxs.push(gi.to_u32())
++            rg_idxs.push(m.global_slots[gi])
 +            rg_ext.push(true)
 +        }
 +    }
@@ -1395,11 +1445,18 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +                    .Some(id) => id,
 +                    .None => {
 +                        let gt = m.globals[gidx.to_u64()]
-+                        let gv: u64 = vm.heap.wasm_instances[inst_payload.to_u64()].state.globals[gidx.to_u64()]
++                        let slot: u64 = m.global_slots[gidx.to_u64()].to_u64()
++                        let gv: u64 = vm.heap.wasm_instances[inst_payload.to_u64()].state.globals[slot]
++                        let gv_hi: u64 = if gt.val is .V128 {
++                            vm.heap.wasm_instances[inst_payload.to_u64()].state.globals[slot + 1u64]
++                        } else {
++                            0u64
++                        }
 +                        let gp: u32 = heap_place(mut vm.heap.wasm_globals, mut vm.heap.free_slots, KIND_WASM_GLOBAL, WasmGlobalObj {
 +                            val_type: wasm_vt_code(gt.val),
 +                            mutable: gt.mutable,
 +                            val: gv,
++                            val_hi: gv_hi,
 +                        })
 +                        let id: u32 = heap_alloc_obj(mut vm.heap, KIND_WASM_GLOBAL, glb_proto, gp)
 +                        vm.heap.wasm_instances[inst_payload.to_u64()].global_objs.push(WasmGlobalSync { idx: gidx, obj_id: id })
@@ -1776,7 +1833,7 @@ diff -r a/psychoscript/src/snapshot/decode.blood b/psychoscript/src/snapshot/dec
          if !snap_r_key(mut r, "detached") {
              return
          }
-@@ -2272,6 +2408,128 @@
+@@ -2272,6 +2408,130 @@
      }
      // `KIND_WEAKREF` carries no extra key: the header payload already names the target, and
      // `snap_obj_payload_ok` checks it.
@@ -1820,8 +1877,10 @@ diff -r a/psychoscript/src/snapshot/decode.blood b/psychoscript/src/snapshot/dec
 +        let mutable: bool = snap_r_bool(mut r)
 +        snap_r_comma(mut r)
 +        let val: u64 = snap_r_uint(mut r)
++        snap_r_comma(mut r)
++        let val_hi: u64 = snap_r_uint(mut r)
 +        if !snap_r_close_arr(mut r) { return }
-+        if !snap_place_wasm_global(mut vm.heap, at, cap, WasmGlobalObj { val_type, mutable, val }) { r.ok = false }
++        if !snap_place_wasm_global(mut vm.heap, at, cap, WasmGlobalObj { val_type, mutable, val, val_hi }) { r.ok = false }
 +        return
 +    }
 +    if kind == KIND_WASM_INSTANCE {
@@ -1839,7 +1898,7 @@ diff -r a/psychoscript/src/snapshot/decode.blood b/psychoscript/src/snapshot/dec
 +        if !snap_r_key(mut r, "tl") { return }
 +        let table_limit: u32 = snap_r_uint(mut r).to_u32()
 +        if !snap_r_key(mut r, "g") { return }
-+        let globals: Vec<u64> = snap_r_u64s(mut r, wasm.MAX_GLOBALS)
++        let globals: Vec<u64> = snap_r_u64s(mut r, wasm.MAX_GLOBALS * 2u64)
 +        if !snap_r_key(mut r, "dd") { return }
 +        let dropped_datas: Vec<bool> = snap_r_bools(mut r, wasm.MAX_DATAS)
 +        if !snap_r_key(mut r, "de") { return }
@@ -1905,14 +1964,14 @@ diff -r a/psychoscript/src/snapshot/decode.blood b/psychoscript/src/snapshot/dec
  }
  
  /// Restores one `FinalizationRegistry` entry list at arena index `idx`. Every target must name an
-@@ -3084,9 +3342,235 @@
+@@ -3084,9 +3344,237 @@
          }
          return true
      }
 +    if kind == KIND_WASM_MODULE { return p < vm.heap.wasm_modules.len() }
 +    if kind == KIND_WASM_MEMORY { return p < vm.heap.wasm_memories.len() && vm.heap.wasm_memories[p].buffer_obj.to_u64() < vm.heap.objs.len() }
 +    if kind == KIND_WASM_TABLE { return p < vm.heap.wasm_tables.len() && vm.heap.wasm_tables[p].elem <= 1u8 }
-+    if kind == KIND_WASM_GLOBAL { return p < vm.heap.wasm_globals.len() && vm.heap.wasm_globals[p].val_type <= 5u8 }
++    if kind == KIND_WASM_GLOBAL { return p < vm.heap.wasm_globals.len() && vm.heap.wasm_globals[p].val_type <= 6u8 }
 +    if kind == KIND_WASM_INSTANCE { return p < vm.heap.wasm_instances.len() }
      true
  }
@@ -1940,7 +1999,7 @@ diff -r a/psychoscript/src/snapshot/decode.blood b/psychoscript/src/snapshot/dec
 +
 +priv fn snap_place_wasm_global(mut heap: Heap, idx: u64, cap: u64, val: WasmGlobalObj) -> bool {
 +    if idx > cap { return false }
-+    while heap.wasm_globals.len() <= idx { heap.wasm_globals.push(WasmGlobalObj { val_type: 0u8, mutable: false, val: 0u64 }) }
++    while heap.wasm_globals.len() <= idx { heap.wasm_globals.push(WasmGlobalObj { val_type: 0u8, mutable: false, val: 0u64, val_hi: 0u64 }) }
 +    heap.wasm_globals[idx] = val
 +    true
 +}
@@ -1984,6 +2043,7 @@ diff -r a/psychoscript/src/snapshot/decode.blood b/psychoscript/src/snapshot/dec
 +        .F64 => 3u8,
 +        .FuncRef => 4u8,
 +        .ExternRef => 5u8,
++        .V128 => 6u8,
 +    }
 +}
 +
@@ -2043,7 +2103,7 @@ diff -r a/psychoscript/src/snapshot/decode.blood b/psychoscript/src/snapshot/dec
 +        } else if kind == KIND_WASM_GLOBAL {
 +            if p >= vm.heap.wasm_globals.len() { return .Some("invalid wasm global payload") }
 +            let g: WasmGlobalObj = vm.heap.wasm_globals[p]
-+            if g.val_type > 5u8 { return .Some("invalid wasm global type") }
++            if g.val_type > 6u8 { return .Some("invalid wasm global type") }
 +            if g.val_type == 4u8 && !snap_wasm_funcref_ok(vm, g.val) { return .Some("invalid wasm global funcref") }
 +            if g.val_type == 5u8 && g.val != 0u64 && !snap_slot_ok(vm, Slot { raw: g.val ^ SLOT_NULL.raw }) { return .Some("invalid wasm global externref") }
 +        } else if kind == KIND_WASM_INSTANCE {
@@ -2052,7 +2112,7 @@ diff -r a/psychoscript/src/snapshot/decode.blood b/psychoscript/src/snapshot/dec
 +            if mi >= vm.wasm_modules.len() { return .Some("invalid wasm instance module") }
 +            let m = vm.wasm_modules[mi]
 +            if vm.heap.wasm_instances[p].state.instance.to_u64() != oid { return .Some("wasm instance id mismatch") }
-+            if vm.heap.wasm_instances[p].state.globals.len() != m.globals.len() { return .Some("wasm instance global count mismatch") }
++            if vm.heap.wasm_instances[p].state.globals.len() != m.global_slots[m.globals.len()].to_u64() { return .Some("wasm instance global count mismatch") }
 +            if vm.heap.wasm_instances[p].state.dropped_datas.len() != m.datas.len() { return .Some("wasm instance data flags mismatch") }
 +            if vm.heap.wasm_instances[p].state.dropped_elems.len() != m.elems.len() { return .Some("wasm instance elem flags mismatch") }
 +            if !vm.heap.wasm_instances[p].state.memory.is_empty() || !vm.heap.wasm_instances[p].state.tables.is_empty() {
@@ -2120,14 +2180,15 @@ diff -r a/psychoscript/src/snapshot/decode.blood b/psychoscript/src/snapshot/dec
 +            let rebuilt_re: Vec<bool> = []
 +            for j in 0..m.globals.len() {
 +                let vt: wasm.ValType = m.globals[j].val
-+                let gv: u64 = vm.heap.wasm_instances[p].state.globals[j]
++                let slot: u32 = m.global_slots[j]
++                let gv: u64 = vm.heap.wasm_instances[p].state.globals[slot.to_u64()]
 +                if vt is .FuncRef {
 +                    if !snap_wasm_funcref_ok(vm, gv) { return .Some("invalid wasm state funcref") }
-+                    rebuilt_rg.push(j.to_u32())
++                    rebuilt_rg.push(slot)
 +                    rebuilt_re.push(false)
 +                } else if vt is .ExternRef {
 +                    if gv != 0u64 && !snap_slot_ok(vm, Slot { raw: gv ^ SLOT_NULL.raw }) { return .Some("invalid wasm state externref") }
-+                    rebuilt_rg.push(j.to_u32())
++                    rebuilt_rg.push(slot)
 +                    rebuilt_re.push(true)
 +                }
 +            }
@@ -2141,7 +2202,7 @@ diff -r a/psychoscript/src/snapshot/decode.blood b/psychoscript/src/snapshot/dec
  /// Whether every live object's prototype chain ends at `-1` instead of looping.
  ///
  /// The walk is iterative and stamps each object it passes: `0` unvisited, `1` on the current chain,
-@@ -3280,6 +3764,9 @@
+@@ -3280,6 +3768,9 @@
      if !snap_slot_ok(vm, vm.session_exports) {
          return .Some(snap_bad_slot())
      }
@@ -2262,7 +2323,7 @@ diff -r a/psychoscript/src/snapshot/encode.blood b/psychoscript/src/snapshot/enc
          b.push_str(",\"detached\":")
          snap_w_bool(mut b, vm.heap.storages[at].detached)
          b.push_str(",\"buffer\":")
-@@ -1020,6 +1105,111 @@
+@@ -1020,6 +1105,113 @@
      }
      // `KIND_WEAKREF` needs no extra key: the common header already carries the target id, and the
      // decoder validates it as an object id (or the cleared sentinel) in `snap_obj_payload_ok`.
@@ -2306,6 +2367,8 @@ diff -r a/psychoscript/src/snapshot/encode.blood b/psychoscript/src/snapshot/enc
 +        snap_w_bool(mut b, g.mutable)
 +        b.push_byte(0x2cu8)
 +        b.push_u64(g.val)
++        b.push_byte(0x2cu8)
++        b.push_u64(g.val_hi)
 +        b.push_byte(0x5du8)
 +        return
 +    }
@@ -2580,7 +2643,7 @@ diff -r a/psychoscript/src/vm/heap.blood b/psychoscript/src/vm/heap.blood
  
  // -- TypedArray / Buffer / DataView element kinds -----------------------------------------
  
-@@ -149,6 +154,65 @@
+@@ -149,6 +154,66 @@
  /// (every object with `<= OBJ_PROP_LINEAR_MAX` properties uses linear scan and pays zero Map overhead).
  priv const OBJ_NO_PROP_IDX: u32 = 0xffff_ffffu32
  
@@ -2606,12 +2669,13 @@ diff -r a/psychoscript/src/vm/heap.blood b/psychoscript/src/vm/heap.blood
 +    entries: Vec<u64>,
 +}
 +
-+/// One `WebAssembly.Global` object. `val_type`: 0=i32, 1=i64, 2=f32, 3=f64, 4=funcref, 5=externref.
++/// One `WebAssembly.Global` object. `val_type`: 0=i32, 1=i64, 2=f32, 3=f64, 4=funcref, 5=externref, 6=v128.
 +@derive(Copy)
 +priv struct WasmGlobalObj {
 +    val_type: u8,
 +    mutable: bool,
 +    val: u64,
++    val_hi: u64,
 +}
 +
 +/// One `(global_idx, global_obj_id)` pair for mutable imported/exported globals synced around calls.
@@ -2646,7 +2710,7 @@ diff -r a/psychoscript/src/vm/heap.blood b/psychoscript/src/vm/heap.blood
  /// A heap object: what every value of `TAG_OBJ` shares. `proto` is `-1` for a null prototype.
  priv struct Obj {
      proto: i32,
-@@ -470,6 +534,11 @@
+@@ -470,6 +535,11 @@
      /// raw object id, never traced, so a registry never keeps its targets alive; the held value
      /// and the unregister token are ordinary slots the collector does trace.
      finregs: Vec<Vec<FinRegRec>>,
@@ -2658,7 +2722,7 @@ diff -r a/psychoscript/src/vm/heap.blood b/psychoscript/src/vm/heap.blood
      /// The ids of every live `KIND_WEAKREF` object, so the sweeper can clear the ones whose
      /// target died without scanning the whole arena. Rebuilt after every collection and every
      /// snapshot restore, and appended to by the allocator in between.
-@@ -545,6 +614,11 @@
+@@ -545,6 +615,11 @@
          host_items: [],
          proxies: [],
          finregs: [],
@@ -2670,7 +2734,7 @@ diff -r a/psychoscript/src/vm/heap.blood b/psychoscript/src/vm/heap.blood
          weak_ids: [],
          builtin_watermark: 0u32,
          builtin_prints: [],
-@@ -612,7 +686,7 @@
+@@ -612,7 +687,7 @@
  // -- side arenas ---------------------------------------------------------------------------
  
  /// One past the largest object kind.
@@ -2679,7 +2743,7 @@ diff -r a/psychoscript/src/vm/heap.blood b/psychoscript/src/vm/heap.blood
  
  /// The kind that stands for the side arena `kind` keeps its payload in, or `KIND_ORDINARY` for a
  /// kind whose arena is not recycled here: a promise's is, on its own list; the others are used by
-@@ -623,6 +697,7 @@
+@@ -623,6 +698,7 @@
      if kind == KIND_ASYNC_GENERATOR { return KIND_GENERATOR }
      if kind == KIND_PROMISE || kind == KIND_COMBINATOR || kind == KIND_NAMESPACE || kind == KIND_LABELED || kind == KIND_HOST_ITEMS { return KIND_ORDINARY }
      if kind == KIND_FINREG { return KIND_FINREG }
@@ -2687,7 +2751,7 @@ diff -r a/psychoscript/src/vm/heap.blood b/psychoscript/src/vm/heap.blood
      kind
  }
  
-@@ -647,6 +722,11 @@
+@@ -647,6 +723,11 @@
          KIND_PROXY => heap.proxies.len()
          KIND_BOXED_PRIM => heap.boxed_prims.len()
          KIND_FINREG => heap.finregs.len()

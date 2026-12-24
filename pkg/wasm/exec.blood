@@ -40,7 +40,7 @@ pub fn Run.start(m: Module, func_idx: u32, args: [u64]) -> Run fails { CallError
         fail CallError { why: "unknown function" }
     }
     let ft = m.types[m.func_types[func_idx.to_u64()].to_u64()]
-    if args.len() != ft.params.len() {
+    if args.len() != val_types_slots(ft.params) {
         fail CallError { why: "argument count mismatch" }
     }
     if func_idx < m.func_imports {
@@ -55,7 +55,7 @@ pub fn Run.start(m: Module, func_idx: u32, args: [u64]) -> Run fails { CallError
             done: false,
             pending_call: false,
             pending_tail: true,
-            pending_results: ft.results.len().to_u32(),
+            pending_results: val_types_slots(ft.results).to_u32(),
             initial_import: .Some((func_idx, copy_args)),
             pending_done: .None,
         }
@@ -116,7 +116,7 @@ pub fn Run.reset_start(mut run: Run, m: Module, func_idx: u32, args: [u64]) fail
         fail CallError { why: "unknown function" }
     }
     let ft = m.types[m.func_types[func_idx.to_u64()].to_u64()]
-    if args.len() != ft.params.len() {
+    if args.len() != val_types_slots(ft.params) {
         fail CallError { why: "argument count mismatch" }
     }
     run.frames.clear()
@@ -130,7 +130,7 @@ pub fn Run.reset_start(mut run: Run, m: Module, func_idx: u32, args: [u64]) fail
         run.bp = 0
         run.pc = 0
         run.pending_tail = true
-        run.pending_results = ft.results.len().to_u32()
+        run.pending_results = val_types_slots(ft.results).to_u32()
         run.initial_import = .Some((func_idx, copy_args))
         return
     }
@@ -280,7 +280,7 @@ pub fn Run.go(mut run: Run, m: Module, mut state: State, mut fuel: u64) -> Outco
     outcome
 }
 
-priv enum LoopExit { Done(Outcome), Grow(u64) }
+priv enum LoopExit { Done(Outcome), Grow(u64), Simd(u64, u64, u64) }
 priv fn run_loop(mut run: Run, m: Module, mut state: State, mut stack: Vec<u64>, mut fuel: u64) -> Outcome {
     loop {
         let sl = stack.len()
@@ -288,6 +288,22 @@ priv fn run_loop(mut run: Run, m: Module, mut state: State, mut stack: Vec<u64>,
         match run_slice(mut run, m, mut state, mut st, mut fuel) {
             .Done(o) => return o,
             .Grow(needed) => { ensure_stack(mut stack, needed) },
+            .Simd(sp0, bp0, pc0) => {
+                // Keep the `exec_simd` call outside `run_slice` so scalar opcodes keep all loop
+                // pointers in registers; drain consecutive `OP_SIMD` instructions in one burst.
+                let sp = sp0
+                let pc = pc0
+                let code = m.code.view_of()
+                while pc < code.len() && code[pc].op == OP_SIMD {
+                    match exec_simd(m, mut state, mut st, sp, bp0, code[pc]) {
+                        .Ok(nsp) => { sp = nsp; pc += 1 },
+                        .Err(msg) => { run.done = true; return .Trap(msg) },
+                    }
+                }
+                run.sp = sp
+                run.bp = bp0
+                run.pc = pc
+            },
         }
     }
 }
@@ -503,7 +519,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 let callee_idx = ins.imm.to_u32()
                 if callee_idx < m.func_imports {
                     let ft = m.types[m.func_types[callee_idx.to_u64()].to_u64()]
-                    let p = ft.params.len()
+                    let p = val_types_slots(ft.params)
                     if !charge_fuel(mut fuel, 1 + p / 8) {
                         run.sp = sp
                         run.bp = bp
@@ -518,7 +534,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     run.pc = pc + 1
                     run.pending_call = true
                     run.pending_tail = false
-                    run.pending_results = ft.results.len().to_u32()
+                    run.pending_results = val_types_slots(ft.results).to_u32()
                     return .Done(.Call { import: callee_idx, args })
                 }
                 if run.frames.len() >= MAX_CALL_DEPTH {
@@ -577,7 +593,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 }
                 if ref_instance(r) != state.instance {
                     let ft = m.types[expect_ti]
-                    let p = ft.params.len()
+                    let p = val_types_slots(ft.params)
                     if !charge_fuel(mut fuel, 1 + p / 8) {
                         run.sp = sp
                         run.bp = bp
@@ -593,7 +609,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     run.pc = pc + 1
                     run.pending_call = true
                     run.pending_tail = false
-                    run.pending_results = ft.results.len().to_u32()
+                    run.pending_results = val_types_slots(ft.results).to_u32()
                     return .Done(.CallForeign { entry: r, type_idx: expect_ti.to_u32(), args })
                 }
                 let callee_idx = ref_func_idx(r)
@@ -608,7 +624,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 }
                 if callee_idx < m.func_imports {
                     let ft = m.types[actual_ti]
-                    let p = ft.params.len()
+                    let p = val_types_slots(ft.params)
                     if !charge_fuel(mut fuel, 1 + p / 8) {
                         run.sp = sp
                         run.bp = bp
@@ -624,7 +640,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     run.pc = pc + 1
                     run.pending_call = true
                     run.pending_tail = false
-                    run.pending_results = ft.results.len().to_u32()
+                    run.pending_results = val_types_slots(ft.results).to_u32()
                     return .Done(.Call { import: callee_idx, args })
                 }
                 if run.frames.len() >= MAX_CALL_DEPTH {
@@ -669,7 +685,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 let callee_idx = ins.imm.to_u32()
                 if callee_idx < m.func_imports {
                     let ft = m.types[m.func_types[callee_idx.to_u64()].to_u64()]
-                    let p = ft.params.len()
+                    let p = val_types_slots(ft.params)
                     if !charge_fuel(mut fuel, 1 + p / 8) {
                         run.sp = sp
                         run.bp = bp
@@ -684,7 +700,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     run.pc = pc
                     run.pending_call = true
                     run.pending_tail = true
-                    run.pending_results = ft.results.len().to_u32()
+                    run.pending_results = val_types_slots(ft.results).to_u32()
                     return .Done(.Call { import: callee_idx, args })
                 }
                 let fc = m.funcs[(callee_idx - m.func_imports).to_u64()]
@@ -737,7 +753,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 }
                 if ref_instance(r) != state.instance {
                     let ft = m.types[expect_ti]
-                    let p = ft.params.len()
+                    let p = val_types_slots(ft.params)
                     if !charge_fuel(mut fuel, 1 + p / 8) {
                         run.sp = sp
                         run.bp = bp
@@ -753,7 +769,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     run.pc = pc
                     run.pending_call = true
                     run.pending_tail = true
-                    run.pending_results = ft.results.len().to_u32()
+                    run.pending_results = val_types_slots(ft.results).to_u32()
                     return .Done(.CallForeign { entry: r, type_idx: expect_ti.to_u32(), args })
                 }
                 let callee_idx = ref_func_idx(r)
@@ -768,7 +784,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 }
                 if callee_idx < m.func_imports {
                     let ft = m.types[actual_ti]
-                    let p = ft.params.len()
+                    let p = val_types_slots(ft.params)
                     if !charge_fuel(mut fuel, 1 + p / 8) {
                         run.sp = sp
                         run.bp = bp
@@ -784,7 +800,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     run.pc = pc
                     run.pending_call = true
                     run.pending_tail = true
-                    run.pending_results = ft.results.len().to_u32()
+                    run.pending_results = val_types_slots(ft.results).to_u32()
                     return .Done(.Call { import: callee_idx, args })
                 }
                 let fc = m.funcs[(callee_idx - m.func_imports).to_u64()]
@@ -1614,6 +1630,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
+            OP_SIMD => return .Simd(sp, bp, pc),
 
             _ => {
                 run.done = true

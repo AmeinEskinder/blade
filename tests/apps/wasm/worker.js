@@ -3,6 +3,8 @@ import mathQuery from "./math.wasm?module";
 import peerMod from "./peer.wasm";
 import stateMod from "./state.wasm";
 import hostileMod from "./hostile.wasm";
+import simdMod from "./simd.wasm";
+import simdPeerMod from "./simd_peer.wasm";
 
 const ok = (cond, msg = "assertion failed") => (cond ? "ok" : msg);
 const eq = (a, b) => (Object.is(a, b) ? "ok" : `got ${String(a)}, want ${String(b)}`);
@@ -19,6 +21,8 @@ export class WasmState {
     this.inst.exports.write(16, 123456);
     this.view[100] = 42;
     this.inst.exports.inc();
+    this.simd = new WebAssembly.Instance(simdMod);
+    this.simd.exports.bump();
   }
   async fetch(request) {
     const url = new URL(request.url);
@@ -30,6 +34,9 @@ export class WasmState {
         memByte: eq(mem[100], 42),
         closure: eq(this.inc(), 3),
         table: eq(this.inst.exports.call0(), 4),
+        simdLane0: eq(this.simd.exports.lane(0), 11),
+        simdLane3: eq(this.simd.exports.lane(3), 10004),
+        simdAfter: eq(this.simd.exports.after(), 99),
       });
     }
     return Response.json({ created: "ok" });
@@ -213,6 +220,32 @@ const runChecks = async (env) => {
       [ex.g_exp[Symbol.toStringTag], "WebAssembly.Global"],
     ];
     for (const [got, w] of want) if (got !== w) return `${got} != ${w}`;
+    return "ok";
+  });
+  out.simd = check(() => {
+    const s = new WebAssembly.Instance(simdMod);
+    if (s.exports.bump() !== 10004) return "bump failed";
+    if (s.exports.lane(0) !== 11 || s.exports.lane(2) !== 1003 || s.exports.after() !== 99) return "lanes/after failed";
+    const expectTypeErr = (fn, label) => {
+      try { fn(); return `${label} did not throw`; } catch (e) {
+        if (!(e instanceof TypeError)) return `${label} threw ${e?.name}`;
+      }
+      return null;
+    };
+    let err = expectTypeErr(() => new WebAssembly.Global({ value: "v128" }), "Global(v128)")
+      || expectTypeErr(() => s.exports.g_imm.value, "g_imm.value")
+      || expectTypeErr(() => { s.exports.g_mut.value = 0; }, "g_mut.value=")
+      || expectTypeErr(() => s.exports.g_imm.valueOf(), "g_imm.valueOf")
+      || expectTypeErr(() => s.exports.take_v128(), "take_v128")
+      || expectTypeErr(() => s.exports.ret_v128(), "ret_v128");
+    if (err) return err;
+    try { new WebAssembly.Instance(simdPeerMod, { e: { f: () => 0, g: 123 } }); return "bad v128 global import did not throw"; } catch (e) {
+      if (!(e instanceof WebAssembly.LinkError)) return `bad v128 global import threw ${e?.name}`;
+    }
+    const peer = new WebAssembly.Instance(simdPeerMod, { e: { f: () => 0, g: s.exports.g_mut } });
+    if (peer.exports.lane3() !== 10004) return `peer lane3=${peer.exports.lane3()}`;
+    err = expectTypeErr(() => peer.exports.call_f(), "call_f");
+    if (err) return err;
     return "ok";
   });
   return out;

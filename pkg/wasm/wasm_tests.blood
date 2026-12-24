@@ -155,8 +155,6 @@ test "decoder refuses unsupported proposals with clear messages" {
     assert_invalid_contains(make_module([(5u8, [2, 0x00, 1, 0x00, 1])]).view_of(), "multi-memory")
     // GC struct type form
     assert_invalid_contains(make_module([(1u8, [1, 0x5f, 0])]).view_of(), "GC")
-    // SIMD v128 valtype
-    assert_invalid_contains(make_module([(1u8, [1, 0x60, 1, 0x7b, 0])]).view_of(), "SIMD")
     // Threads 0xFE prefix opcode
     assert_invalid_contains(
         make_module([(1u8, [1, 0x60, 0, 0]), (3u8, [1, 0]), (10u8, [1, 4, 0, 0xfe, 0x00, 0x0b])]).view_of(),

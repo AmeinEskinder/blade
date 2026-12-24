@@ -1,0 +1,1349 @@
+/// Interpreter execution for all WebAssembly 2.0 fixed-width SIMD, relaxed SIMD,
+/// and 2-slot `v128` value operations.
+namespace wasm
+
+@overflow(wrap)
+pub fn exec_simd(m: Module, mut state: State, mut st: [u64], sp_in: u64, bp: u64, ins: Inst) -> Result<u64, str> {
+    let sp = sp_in
+    let sub = (ins.imm & 0xffff).to_u32()
+
+    // --- Fast path: 2-slot v128 value ops ---
+    if sub >= 512 {
+        match sub {
+            SIMD_DROP => { sp -= 2 },
+            SIMD_SELECT => {
+                let cond = st[sp - 1].to_u32()
+                let b_lo = st[sp - 3]
+                let b_hi = st[sp - 2]
+                sp -= 3
+                if cond == 0 {
+                    st[sp - 2] = b_lo
+                    st[sp - 1] = b_hi
+                }
+            },
+            SIMD_LOCAL_GET => {
+                let s = bp + ins.aux.to_u64()
+                st[sp] = st[s]
+                st[sp + 1] = st[s + 1]
+                sp += 2
+            },
+            SIMD_LOCAL_SET => {
+                let s = bp + ins.aux.to_u64()
+                sp -= 2
+                st[s] = st[sp]
+                st[s + 1] = st[sp + 1]
+            },
+            SIMD_LOCAL_TEE => {
+                let s = bp + ins.aux.to_u64()
+                st[s] = st[sp - 2]
+                st[s + 1] = st[sp - 1]
+            },
+            SIMD_GLOBAL_GET => {
+                let s = ins.aux.to_u64()
+                st[sp] = state.globals[s]
+                st[sp + 1] = state.globals[s + 1]
+                sp += 2
+            },
+            SIMD_GLOBAL_SET => {
+                let s = ins.aux.to_u64()
+                sp -= 2
+                state.globals[s] = st[sp]
+                state.globals[s + 1] = st[sp + 1]
+            },
+            _ => return .Err("illegal internal opcode"),
+        }
+        return .Ok(sp)
+    }
+
+    match sub {
+        // --- Memory loads ---
+        SIMD_V128_LOAD => {
+            let ea = mem_addr(state.memory.len(), st[sp - 1], ins.aux, 16)?
+            let lo = std.bytes.load_u64_le(state.memory.view_of(), ea)
+            let hi = std.bytes.load_u64_le(state.memory.view_of(), ea + 8)
+            st[sp - 1] = lo
+            st[sp] = hi
+            sp += 1
+        },
+        SIMD_V128_LOAD8X8_S => {
+            let ea = mem_addr(state.memory.len(), st[sp - 1], ins.aux, 8)?
+            let lo: u64 = 0
+            let hi: u64 = 0
+            for i in 0..4u64 {
+                let a = state.memory[ea + i].to_i8().to_i16().to_u16().to_u64()
+                let b = state.memory[ea + i + 4].to_i8().to_i16().to_u16().to_u64()
+                lo |= a << (i * 16)
+                hi |= b << (i * 16)
+            }
+            st[sp - 1] = lo; st[sp] = hi; sp += 1
+        },
+        SIMD_V128_LOAD8X8_U => {
+            let ea = mem_addr(state.memory.len(), st[sp - 1], ins.aux, 8)?
+            let lo: u64 = 0
+            let hi: u64 = 0
+            for i in 0..4u64 {
+                lo |= state.memory[ea + i].to_u64() << (i * 16)
+                hi |= state.memory[ea + i + 4].to_u64() << (i * 16)
+            }
+            st[sp - 1] = lo; st[sp] = hi; sp += 1
+        },
+        SIMD_V128_LOAD16X4_S => {
+            let ea = mem_addr(state.memory.len(), st[sp - 1], ins.aux, 8)?
+            let mv = state.memory.view_of()
+            let a0 = std.bytes.load_u16_le(mv, ea).to_i16().to_i32().to_u32().to_u64()
+            let a1 = std.bytes.load_u16_le(mv, ea + 2).to_i16().to_i32().to_u32().to_u64()
+            let a2 = std.bytes.load_u16_le(mv, ea + 4).to_i16().to_i32().to_u32().to_u64()
+            let a3 = std.bytes.load_u16_le(mv, ea + 6).to_i16().to_i32().to_u32().to_u64()
+            st[sp - 1] = a0 | (a1 << 32)
+            st[sp] = a2 | (a3 << 32)
+            sp += 1
+        },
+        SIMD_V128_LOAD16X4_U => {
+            let ea = mem_addr(state.memory.len(), st[sp - 1], ins.aux, 8)?
+            let mv = state.memory.view_of()
+            let a0 = std.bytes.load_u16_le(mv, ea).to_u64()
+            let a1 = std.bytes.load_u16_le(mv, ea + 2).to_u64()
+            let a2 = std.bytes.load_u16_le(mv, ea + 4).to_u64()
+            let a3 = std.bytes.load_u16_le(mv, ea + 6).to_u64()
+            st[sp - 1] = a0 | (a1 << 32)
+            st[sp] = a2 | (a3 << 32)
+            sp += 1
+        },
+        SIMD_V128_LOAD32X2_S => {
+            let ea = mem_addr(state.memory.len(), st[sp - 1], ins.aux, 8)?
+            let mv = state.memory.view_of()
+            st[sp - 1] = std.bytes.load_u32_le(mv, ea).to_i32().to_i64().to_u64()
+            st[sp] = std.bytes.load_u32_le(mv, ea + 4).to_i32().to_i64().to_u64()
+            sp += 1
+        },
+        SIMD_V128_LOAD32X2_U => {
+            let ea = mem_addr(state.memory.len(), st[sp - 1], ins.aux, 8)?
+            let mv = state.memory.view_of()
+            st[sp - 1] = std.bytes.load_u32_le(mv, ea).to_u64()
+            st[sp] = std.bytes.load_u32_le(mv, ea + 4).to_u64()
+            sp += 1
+        },
+        SIMD_V128_LOAD8_SPLAT => {
+            let ea = mem_addr(state.memory.len(), st[sp - 1], ins.aux, 1)?
+            let b = state.memory[ea].to_u64() * 0x0101_0101_0101_0101
+            st[sp - 1] = b; st[sp] = b; sp += 1
+        },
+        SIMD_V128_LOAD16_SPLAT => {
+            let ea = mem_addr(state.memory.len(), st[sp - 1], ins.aux, 2)?
+            let h = std.bytes.load_u16_le(state.memory.view_of(), ea).to_u64() * 0x0001_0001_0001_0001
+            st[sp - 1] = h; st[sp] = h; sp += 1
+        },
+        SIMD_V128_LOAD32_SPLAT => {
+            let ea = mem_addr(state.memory.len(), st[sp - 1], ins.aux, 4)?
+            let w = std.bytes.load_u32_le(state.memory.view_of(), ea).to_u64()
+            let ww = w | (w << 32)
+            st[sp - 1] = ww; st[sp] = ww; sp += 1
+        },
+        SIMD_V128_LOAD64_SPLAT => {
+            let ea = mem_addr(state.memory.len(), st[sp - 1], ins.aux, 8)?
+            let w = std.bytes.load_u64_le(state.memory.view_of(), ea)
+            st[sp - 1] = w; st[sp] = w; sp += 1
+        },
+        SIMD_V128_LOAD32_ZERO => {
+            let ea = mem_addr(state.memory.len(), st[sp - 1], ins.aux, 4)?
+            st[sp - 1] = std.bytes.load_u32_le(state.memory.view_of(), ea).to_u64()
+            st[sp] = 0
+            sp += 1
+        },
+        SIMD_V128_LOAD64_ZERO => {
+            let ea = mem_addr(state.memory.len(), st[sp - 1], ins.aux, 8)?
+            st[sp - 1] = std.bytes.load_u64_le(state.memory.view_of(), ea)
+            st[sp] = 0
+            sp += 1
+        },
+        SIMD_V128_STORE => {
+            let lo = st[sp - 2]
+            let hi = st[sp - 1]
+            let addr = st[sp - 3]
+            sp -= 3
+            let ea = mem_addr(state.memory.len(), addr, ins.aux, 16)?
+            std.bytes.store_u64_le(mut state.memory.items, ea, lo)
+            std.bytes.store_u64_le(mut state.memory.items, ea + 8, hi)
+        },
+
+        // --- Load/store lane ---
+        SIMD_V128_LOAD8_LANE => {
+            let lane = (ins.imm >> 16) & 0xff
+            let lo = st[sp - 2]
+            let hi = st[sp - 1]
+            let addr = st[sp - 3]
+            sp -= 1
+            let ea = mem_addr(state.memory.len(), addr, ins.aux, 1)?
+            let (nlo, nhi) = v128_set_u8(lo, hi, lane, state.memory[ea])
+            st[sp - 2] = nlo; st[sp - 1] = nhi
+        },
+        SIMD_V128_LOAD16_LANE => {
+            let lane = (ins.imm >> 16) & 0xff
+            let lo = st[sp - 2]
+            let hi = st[sp - 1]
+            let addr = st[sp - 3]
+            sp -= 1
+            let ea = mem_addr(state.memory.len(), addr, ins.aux, 2)?
+            let v = std.bytes.load_u16_le(state.memory.view_of(), ea)
+            let (nlo, nhi) = v128_set_u16(lo, hi, lane, v)
+            st[sp - 2] = nlo; st[sp - 1] = nhi
+        },
+        SIMD_V128_LOAD32_LANE => {
+            let lane = (ins.imm >> 16) & 0xff
+            let lo = st[sp - 2]
+            let hi = st[sp - 1]
+            let addr = st[sp - 3]
+            sp -= 1
+            let ea = mem_addr(state.memory.len(), addr, ins.aux, 4)?
+            let v = std.bytes.load_u32_le(state.memory.view_of(), ea)
+            let (nlo, nhi) = v128_set_u32(lo, hi, lane, v)
+            st[sp - 2] = nlo; st[sp - 1] = nhi
+        },
+        SIMD_V128_LOAD64_LANE => {
+            let lane = (ins.imm >> 16) & 0xff
+            let lo = st[sp - 2]
+            let hi = st[sp - 1]
+            let addr = st[sp - 3]
+            sp -= 1
+            let ea = mem_addr(state.memory.len(), addr, ins.aux, 8)?
+            let v = std.bytes.load_u64_le(state.memory.view_of(), ea)
+            if lane == 0 { st[sp - 2] = v; st[sp - 1] = hi } else { st[sp - 2] = lo; st[sp - 1] = v }
+        },
+        SIMD_V128_STORE8_LANE => {
+            let lane = (ins.imm >> 16) & 0xff
+            let lo = st[sp - 2]; let hi = st[sp - 1]; let addr = st[sp - 3]
+            sp -= 3
+            let ea = mem_addr(state.memory.len(), addr, ins.aux, 1)?
+            state.memory[ea] = v128_u8(lo, hi, lane)
+        },
+        SIMD_V128_STORE16_LANE => {
+            let lane = (ins.imm >> 16) & 0xff
+            let lo = st[sp - 2]; let hi = st[sp - 1]; let addr = st[sp - 3]
+            sp -= 3
+            let ea = mem_addr(state.memory.len(), addr, ins.aux, 2)?
+            std.bytes.store_u16_le(mut state.memory.items, ea, v128_u16(lo, hi, lane))
+        },
+        SIMD_V128_STORE32_LANE => {
+            let lane = (ins.imm >> 16) & 0xff
+            let lo = st[sp - 2]; let hi = st[sp - 1]; let addr = st[sp - 3]
+            sp -= 3
+            let ea = mem_addr(state.memory.len(), addr, ins.aux, 4)?
+            std.bytes.store_u32_le(mut state.memory.items, ea, v128_u32(lo, hi, lane))
+        },
+        SIMD_V128_STORE64_LANE => {
+            let lane = (ins.imm >> 16) & 0xff
+            let lo = st[sp - 2]; let hi = st[sp - 1]; let addr = st[sp - 3]
+            sp -= 3
+            let ea = mem_addr(state.memory.len(), addr, ins.aux, 8)?
+            std.bytes.store_u64_le(mut state.memory.items, ea, if lane == 0 { lo } else { hi })
+        },
+
+        // --- Const, shuffle, swizzle, splat ---
+        SIMD_V128_CONST => {
+            let ci = ins.aux.to_u64() * 2
+            st[sp] = m.simd_consts[ci]
+            st[sp + 1] = m.simd_consts[ci + 1]
+            sp += 2
+        },
+        SIMD_I8X16_SHUFFLE => {
+            let ci = ins.aux.to_u64() * 2
+            let mlo = m.simd_consts[ci]
+            let mhi = m.simd_consts[ci + 1]
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let rlo: u64 = 0
+            let rhi: u64 = 0
+            for i in 0..8u64 {
+                let l0 = ((mlo >> (i * 8)) & 0xff)
+                let b0 = if l0 < 16 { v128_u8(alo, ahi, l0) } else { v128_u8(blo, bhi, l0 - 16) }
+                rlo |= b0.to_u64() << (i * 8)
+                let l1 = ((mhi >> (i * 8)) & 0xff)
+                let b1 = if l1 < 16 { v128_u8(alo, ahi, l1) } else { v128_u8(blo, bhi, l1 - 16) }
+                rhi |= b1.to_u64() << (i * 8)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I8X16_SWIZZLE | SIMD_I8X16_RELAXED_SWIZZLE => {
+            let (rlo, rhi) = v128_swizzle(st[sp - 4], st[sp - 3], st[sp - 2], st[sp - 1])
+            sp -= 2
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I8X16_SPLAT => {
+            let b = (st[sp - 1] & 0xff) * 0x0101_0101_0101_0101
+            st[sp - 1] = b; st[sp] = b; sp += 1
+        },
+        SIMD_I16X8_SPLAT => {
+            let h = (st[sp - 1] & 0xffff) * 0x0001_0001_0001_0001
+            st[sp - 1] = h; st[sp] = h; sp += 1
+        },
+        SIMD_I32X4_SPLAT | SIMD_F32X4_SPLAT => {
+            let w = st[sp - 1] & 0xffff_ffff
+            let ww = w | (w << 32)
+            st[sp - 1] = ww; st[sp] = ww; sp += 1
+        },
+        SIMD_I64X2_SPLAT | SIMD_F64X2_SPLAT => {
+            let w = st[sp - 1]
+            st[sp] = w; sp += 1
+        },
+
+        // --- Extract & replace lane ---
+        SIMD_I8X16_EXTRACT_LANE_S => {
+            let v = v128_u8(st[sp - 2], st[sp - 1], (ins.imm >> 16) & 0xff)
+            sp -= 1
+            st[sp - 1] = v.to_i8().to_i32().to_u32().to_u64()
+        },
+        SIMD_I8X16_EXTRACT_LANE_U => {
+            let v = v128_u8(st[sp - 2], st[sp - 1], (ins.imm >> 16) & 0xff)
+            sp -= 1
+            st[sp - 1] = v.to_u64()
+        },
+        SIMD_I8X16_REPLACE_LANE => {
+            let val = (st[sp - 1] & 0xff).to_u8()
+            sp -= 1
+            let (nlo, nhi) = v128_set_u8(st[sp - 2], st[sp - 1], (ins.imm >> 16) & 0xff, val)
+            st[sp - 2] = nlo; st[sp - 1] = nhi
+        },
+        SIMD_I16X8_EXTRACT_LANE_S => {
+            let v = v128_u16(st[sp - 2], st[sp - 1], (ins.imm >> 16) & 0xff)
+            sp -= 1
+            st[sp - 1] = v.to_i16().to_i32().to_u32().to_u64()
+        },
+        SIMD_I16X8_EXTRACT_LANE_U => {
+            let v = v128_u16(st[sp - 2], st[sp - 1], (ins.imm >> 16) & 0xff)
+            sp -= 1
+            st[sp - 1] = v.to_u64()
+        },
+        SIMD_I16X8_REPLACE_LANE => {
+            let val = (st[sp - 1] & 0xffff).to_u16()
+            sp -= 1
+            let (nlo, nhi) = v128_set_u16(st[sp - 2], st[sp - 1], (ins.imm >> 16) & 0xff, val)
+            st[sp - 2] = nlo; st[sp - 1] = nhi
+        },
+        SIMD_I32X4_EXTRACT_LANE | SIMD_F32X4_EXTRACT_LANE => {
+            let v = v128_u32(st[sp - 2], st[sp - 1], (ins.imm >> 16) & 0xff)
+            sp -= 1
+            st[sp - 1] = v.to_u64()
+        },
+        SIMD_I32X4_REPLACE_LANE | SIMD_F32X4_REPLACE_LANE => {
+            let val = st[sp - 1].to_u32()
+            sp -= 1
+            let (nlo, nhi) = v128_set_u32(st[sp - 2], st[sp - 1], (ins.imm >> 16) & 0xff, val)
+            st[sp - 2] = nlo; st[sp - 1] = nhi
+        },
+        SIMD_I64X2_EXTRACT_LANE | SIMD_F64X2_EXTRACT_LANE => {
+            let lane = (ins.imm >> 16) & 0xff
+            let v = if lane == 0 { st[sp - 2] } else { st[sp - 1] }
+            sp -= 1
+            st[sp - 1] = v
+        },
+        SIMD_I64X2_REPLACE_LANE | SIMD_F64X2_REPLACE_LANE => {
+            let lane = (ins.imm >> 16) & 0xff
+            let val = st[sp - 1]
+            sp -= 1
+            if lane == 0 { st[sp - 2] = val } else { st[sp - 1] = val }
+        },
+
+        // --- Bitwise & any_true (whole u64 words) ---
+        SIMD_V128_NOT => {
+            st[sp - 2] = ~st[sp - 2]
+            st[sp - 1] = ~st[sp - 1]
+        },
+        SIMD_V128_AND => {
+            st[sp - 4] &= st[sp - 2]
+            st[sp - 3] &= st[sp - 1]
+            sp -= 2
+        },
+        SIMD_V128_ANDNOT => {
+            st[sp - 4] &= ~st[sp - 2]
+            st[sp - 3] &= ~st[sp - 1]
+            sp -= 2
+        },
+        SIMD_V128_OR => {
+            st[sp - 4] |= st[sp - 2]
+            st[sp - 3] |= st[sp - 1]
+            sp -= 2
+        },
+        SIMD_V128_XOR => {
+            st[sp - 4] ^= st[sp - 2]
+            st[sp - 3] ^= st[sp - 1]
+            sp -= 2
+        },
+        SIMD_V128_BITSELECT |
+        SIMD_I8X16_RELAXED_LANESELECT | SIMD_I16X8_RELAXED_LANESELECT |
+        SIMD_I32X4_RELAXED_LANESELECT | SIMD_I64X2_RELAXED_LANESELECT => {
+            let clo = st[sp - 2]; let chi = st[sp - 1]
+            let blo = st[sp - 4]; let bhi = st[sp - 3]
+            let alo = st[sp - 6]; let ahi = st[sp - 5]
+            sp -= 4
+            st[sp - 2] = (alo & clo) | (blo & ~clo)
+            st[sp - 1] = (ahi & chi) | (bhi & ~chi)
+        },
+        SIMD_V128_ANY_TRUE => {
+            let lo = st[sp - 2]; let hi = st[sp - 1]
+            sp -= 1
+            st[sp - 1] = if (lo | hi) != 0 { 1 } else { 0 }
+        },
+
+        // --- i8x16 comparisons ---
+        SIMD_I8X16_EQ => {
+            st[sp - 4] = swar_eq_u8(st[sp - 4], st[sp - 2])
+            st[sp - 3] = swar_eq_u8(st[sp - 3], st[sp - 1])
+            sp -= 2
+        },
+        SIMD_I8X16_NE => {
+            st[sp - 4] = ~swar_eq_u8(st[sp - 4], st[sp - 2])
+            st[sp - 3] = ~swar_eq_u8(st[sp - 3], st[sp - 1])
+            sp -= 2
+        },
+        SIMD_I8X16_LT_S | SIMD_I8X16_LT_U | SIMD_I8X16_GT_S | SIMD_I8X16_GT_U |
+        SIMD_I8X16_LE_S | SIMD_I8X16_LE_U | SIMD_I8X16_GE_S | SIMD_I8X16_GE_U => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..16u64 {
+                let au = v128_u8(alo, ahi, i); let bu = v128_u8(blo, bhi, i)
+                let ok = match sub {
+                    SIMD_I8X16_LT_S => au.to_i8() < bu.to_i8(),
+                    SIMD_I8X16_LT_U => au < bu,
+                    SIMD_I8X16_GT_S => au.to_i8() > bu.to_i8(),
+                    SIMD_I8X16_GT_U => au > bu,
+                    SIMD_I8X16_LE_S => au.to_i8() <= bu.to_i8(),
+                    SIMD_I8X16_LE_U => au <= bu,
+                    SIMD_I8X16_GE_S => au.to_i8() >= bu.to_i8(),
+                    _ => au >= bu,
+                }
+                if ok {
+                    if i < 8 { rlo |= 0xffu64 << (i * 8) } else { rhi |= 0xffu64 << ((i - 8) * 8) }
+                }
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+
+        // --- i16x8 comparisons ---
+        SIMD_I16X8_EQ => {
+            st[sp - 4] = swar_eq_u16(st[sp - 4], st[sp - 2])
+            st[sp - 3] = swar_eq_u16(st[sp - 3], st[sp - 1])
+            sp -= 2
+        },
+        SIMD_I16X8_NE => {
+            st[sp - 4] = ~swar_eq_u16(st[sp - 4], st[sp - 2])
+            st[sp - 3] = ~swar_eq_u16(st[sp - 3], st[sp - 1])
+            sp -= 2
+        },
+        SIMD_I16X8_LT_S | SIMD_I16X8_LT_U | SIMD_I16X8_GT_S | SIMD_I16X8_GT_U |
+        SIMD_I16X8_LE_S | SIMD_I16X8_LE_U | SIMD_I16X8_GE_S | SIMD_I16X8_GE_U => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..8u64 {
+                let au = v128_u16(alo, ahi, i); let bu = v128_u16(blo, bhi, i)
+                let ok = match sub {
+                    SIMD_I16X8_LT_S => au.to_i16() < bu.to_i16(),
+                    SIMD_I16X8_LT_U => au < bu,
+                    SIMD_I16X8_GT_S => au.to_i16() > bu.to_i16(),
+                    SIMD_I16X8_GT_U => au > bu,
+                    SIMD_I16X8_LE_S => au.to_i16() <= bu.to_i16(),
+                    SIMD_I16X8_LE_U => au <= bu,
+                    SIMD_I16X8_GE_S => au.to_i16() >= bu.to_i16(),
+                    _ => au >= bu,
+                }
+                if ok {
+                    if i < 4 { rlo |= 0xffffu64 << (i * 16) } else { rhi |= 0xffffu64 << ((i - 4) * 16) }
+                }
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+
+        // --- i32x4 comparisons ---
+        SIMD_I32X4_EQ | SIMD_I32X4_NE | SIMD_I32X4_LT_S | SIMD_I32X4_LT_U |
+        SIMD_I32X4_GT_S | SIMD_I32X4_GT_U | SIMD_I32X4_LE_S | SIMD_I32X4_LE_U |
+        SIMD_I32X4_GE_S | SIMD_I32X4_GE_U => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                let au = v128_u32(alo, ahi, i); let bu = v128_u32(blo, bhi, i)
+                let ok = match sub {
+                    SIMD_I32X4_EQ => au == bu,
+                    SIMD_I32X4_NE => au != bu,
+                    SIMD_I32X4_LT_S => au.to_i32() < bu.to_i32(),
+                    SIMD_I32X4_LT_U => au < bu,
+                    SIMD_I32X4_GT_S => au.to_i32() > bu.to_i32(),
+                    SIMD_I32X4_GT_U => au > bu,
+                    SIMD_I32X4_LE_S => au.to_i32() <= bu.to_i32(),
+                    SIMD_I32X4_LE_U => au <= bu,
+                    SIMD_I32X4_GE_S => au.to_i32() >= bu.to_i32(),
+                    _ => au >= bu,
+                }
+                if ok {
+                    if i < 2 { rlo |= 0xffff_ffffu64 << (i * 32) } else { rhi |= 0xffff_ffffu64 << ((i - 2) * 32) }
+                }
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+
+        // --- i64x2 comparisons ---
+        SIMD_I64X2_EQ | SIMD_I64X2_NE | SIMD_I64X2_LT_S | SIMD_I64X2_GT_S |
+        SIMD_I64X2_LE_S | SIMD_I64X2_GE_S => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let ok0 = match sub {
+                SIMD_I64X2_EQ => alo == blo,
+                SIMD_I64X2_NE => alo != blo,
+                SIMD_I64X2_LT_S => alo.to_i64() < blo.to_i64(),
+                SIMD_I64X2_GT_S => alo.to_i64() > blo.to_i64(),
+                SIMD_I64X2_LE_S => alo.to_i64() <= blo.to_i64(),
+                _ => alo.to_i64() >= blo.to_i64(),
+            }
+            let ok1 = match sub {
+                SIMD_I64X2_EQ => ahi == bhi,
+                SIMD_I64X2_NE => ahi != bhi,
+                SIMD_I64X2_LT_S => ahi.to_i64() < bhi.to_i64(),
+                SIMD_I64X2_GT_S => ahi.to_i64() > bhi.to_i64(),
+                SIMD_I64X2_LE_S => ahi.to_i64() <= bhi.to_i64(),
+                _ => ahi.to_i64() >= bhi.to_i64(),
+            }
+            st[sp - 2] = if ok0 { 0xffff_ffff_ffff_ffff } else { 0 }
+            st[sp - 1] = if ok1 { 0xffff_ffff_ffff_ffff } else { 0 }
+        },
+
+        // --- f32x4 comparisons ---
+        SIMD_F32X4_EQ | SIMD_F32X4_NE | SIMD_F32X4_LT | SIMD_F32X4_GT | SIMD_F32X4_LE | SIMD_F32X4_GE => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                let af = std.f32.from_bits(v128_u32(alo, ahi, i))
+                let bf = std.f32.from_bits(v128_u32(blo, bhi, i))
+                let ok = match sub {
+                    SIMD_F32X4_EQ => af == bf,
+                    SIMD_F32X4_NE => af != bf,
+                    SIMD_F32X4_LT => af < bf,
+                    SIMD_F32X4_GT => af > bf,
+                    SIMD_F32X4_LE => af <= bf,
+                    _ => af >= bf,
+                }
+                if ok {
+                    if i < 2 { rlo |= 0xffff_ffffu64 << (i * 32) } else { rhi |= 0xffff_ffffu64 << ((i - 2) * 32) }
+                }
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+
+        // --- f64x2 comparisons ---
+        SIMD_F64X2_EQ | SIMD_F64X2_NE | SIMD_F64X2_LT | SIMD_F64X2_GT | SIMD_F64X2_LE | SIMD_F64X2_GE => {
+            let blo = std.f64.from_bits(st[sp - 2]); let bhi = std.f64.from_bits(st[sp - 1])
+            let alo = std.f64.from_bits(st[sp - 4]); let ahi = std.f64.from_bits(st[sp - 3])
+            sp -= 2
+            let ok0 = match sub {
+                SIMD_F64X2_EQ => alo == blo,
+                SIMD_F64X2_NE => alo != blo,
+                SIMD_F64X2_LT => alo < blo,
+                SIMD_F64X2_GT => alo > blo,
+                SIMD_F64X2_LE => alo <= blo,
+                _ => alo >= blo,
+            }
+            let ok1 = match sub {
+                SIMD_F64X2_EQ => ahi == bhi,
+                SIMD_F64X2_NE => ahi != bhi,
+                SIMD_F64X2_LT => ahi < bhi,
+                SIMD_F64X2_GT => ahi > bhi,
+                SIMD_F64X2_LE => ahi <= bhi,
+                _ => ahi >= bhi,
+            }
+            st[sp - 2] = if ok0 { 0xffff_ffff_ffff_ffff } else { 0 }
+            st[sp - 1] = if ok1 { 0xffff_ffff_ffff_ffff } else { 0 }
+        },
+
+        // --- i8x16 unary/arith/shifts ---
+        SIMD_I8X16_ABS => {
+            let alo = st[sp - 2]; let ahi = st[sp - 1]
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..8u64 {
+                let a0 = ((alo >> (i * 8)) & 0xff).to_u8().to_i8()
+                let a1 = ((ahi >> (i * 8)) & 0xff).to_u8().to_i8()
+                rlo |= (if a0 < 0 { 0i8 - a0 } else { a0 }).to_u8().to_u64() << (i * 8)
+                rhi |= (if a1 < 0 { 0i8 - a1 } else { a1 }).to_u8().to_u64() << (i * 8)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I8X16_NEG => {
+            st[sp - 2] = swar_sub_i8(0, st[sp - 2])
+            st[sp - 1] = swar_sub_i8(0, st[sp - 1])
+        },
+        SIMD_I8X16_POPCNT => {
+            st[sp - 2] = swar_popcnt_u8(st[sp - 2])
+            st[sp - 1] = swar_popcnt_u8(st[sp - 1])
+        },
+        SIMD_I8X16_ALL_TRUE => {
+            let lo = st[sp - 2]; let hi = st[sp - 1]; sp -= 1
+            st[sp - 1] = if swar_all_nonzero_u8(lo) && swar_all_nonzero_u8(hi) { 1 } else { 0 }
+        },
+        SIMD_I8X16_BITMASK => {
+            let lo = st[sp - 2]; let hi = st[sp - 1]; sp -= 1
+            st[sp - 1] = swar_bitmask_i8(lo) | (swar_bitmask_i8(hi) << 8)
+        },
+        SIMD_I8X16_NARROW_I16X8_S => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..8u64 {
+                rlo |= sat_i8(v128_u16(alo, ahi, i).to_i16().to_i32()).to_u64() << (i * 8)
+                rhi |= sat_i8(v128_u16(blo, bhi, i).to_i16().to_i32()).to_u64() << (i * 8)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I8X16_NARROW_I16X8_U => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..8u64 {
+                rlo |= sat_u8_from_i16(v128_u16(alo, ahi, i).to_i16()).to_u64() << (i * 8)
+                rhi |= sat_u8_from_i16(v128_u16(blo, bhi, i).to_i16()).to_u64() << (i * 8)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I8X16_SHL | SIMD_I8X16_SHR_S | SIMD_I8X16_SHR_U => {
+            let sh = (st[sp - 1].to_u32() & 7).to_u8()
+            let alo = st[sp - 3]; let ahi = st[sp - 2]
+            sp -= 1
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..8u64 {
+                let a0 = ((alo >> (i * 8)) & 0xff).to_u8()
+                let a1 = ((ahi >> (i * 8)) & 0xff).to_u8()
+                let v0 = match sub {
+                    SIMD_I8X16_SHL => a0 << sh,
+                    SIMD_I8X16_SHR_S => (a0.to_i8() >> sh.to_i8()).to_u8(),
+                    _ => a0 >> sh,
+                }
+                let v1 = match sub {
+                    SIMD_I8X16_SHL => a1 << sh,
+                    SIMD_I8X16_SHR_S => (a1.to_i8() >> sh.to_i8()).to_u8(),
+                    _ => a1 >> sh,
+                }
+                rlo |= v0.to_u64() << (i * 8)
+                rhi |= v1.to_u64() << (i * 8)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I8X16_ADD => {
+            st[sp - 4] = swar_add_i8(st[sp - 4], st[sp - 2])
+            st[sp - 3] = swar_add_i8(st[sp - 3], st[sp - 1])
+            sp -= 2
+        },
+        SIMD_I8X16_SUB => {
+            st[sp - 4] = swar_sub_i8(st[sp - 4], st[sp - 2])
+            st[sp - 3] = swar_sub_i8(st[sp - 3], st[sp - 1])
+            sp -= 2
+        },
+        SIMD_I8X16_ADD_SAT_S => {
+            let (rlo, rhi) = v128_i8x16_add_sat_s(st[sp - 4], st[sp - 3], st[sp - 2], st[sp - 1])
+            sp -= 2; st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I8X16_ADD_SAT_U => {
+            let (rlo, rhi) = v128_i8x16_add_sat_u(st[sp - 4], st[sp - 3], st[sp - 2], st[sp - 1])
+            sp -= 2; st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I8X16_SUB_SAT_S => {
+            let (rlo, rhi) = v128_i8x16_sub_sat_s(st[sp - 4], st[sp - 3], st[sp - 2], st[sp - 1])
+            sp -= 2; st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I8X16_SUB_SAT_U => {
+            let (rlo, rhi) = v128_i8x16_sub_sat_u(st[sp - 4], st[sp - 3], st[sp - 2], st[sp - 1])
+            sp -= 2; st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I8X16_MIN_S | SIMD_I8X16_MIN_U | SIMD_I8X16_MAX_S | SIMD_I8X16_MAX_U => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..16u64 {
+                let a = v128_u8(alo, ahi, i); let b = v128_u8(blo, bhi, i)
+                let v = match sub {
+                    SIMD_I8X16_MIN_S => if a.to_i8() < b.to_i8() { a } else { b },
+                    SIMD_I8X16_MIN_U => if a < b { a } else { b },
+                    SIMD_I8X16_MAX_S => if a.to_i8() > b.to_i8() { a } else { b },
+                    _ => if a > b { a } else { b },
+                }
+                if i < 8 { rlo |= v.to_u64() << (i * 8) } else { rhi |= v.to_u64() << ((i - 8) * 8) }
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I8X16_AVGR_U => {
+            st[sp - 4] = swar_avgr_u8(st[sp - 4], st[sp - 2])
+            st[sp - 3] = swar_avgr_u8(st[sp - 3], st[sp - 1])
+            sp -= 2
+        },
+
+        // --- Pairwise extadd ---
+        SIMD_I16X8_EXTADD_PAIRWISE_I8X16_S => {
+            let alo = st[sp - 2]; let ahi = st[sp - 1]
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                let s0 = v128_u8(alo, ahi, i * 2).to_i8().to_i16() + v128_u8(alo, ahi, i * 2 + 1).to_i8().to_i16()
+                let s1 = v128_u8(alo, ahi, i * 2 + 8).to_i8().to_i16() + v128_u8(alo, ahi, i * 2 + 9).to_i8().to_i16()
+                rlo |= s0.to_u16().to_u64() << (i * 16)
+                rhi |= s1.to_u16().to_u64() << (i * 16)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I16X8_EXTADD_PAIRWISE_I8X16_U => {
+            let alo = st[sp - 2]; let ahi = st[sp - 1]
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                let s0 = v128_u8(alo, ahi, i * 2).to_u16() + v128_u8(alo, ahi, i * 2 + 1).to_u16()
+                let s1 = v128_u8(alo, ahi, i * 2 + 8).to_u16() + v128_u8(alo, ahi, i * 2 + 9).to_u16()
+                rlo |= s0.to_u64() << (i * 16)
+                rhi |= s1.to_u64() << (i * 16)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I32X4_EXTADD_PAIRWISE_I16X8_S => {
+            let alo = st[sp - 2]; let ahi = st[sp - 1]
+            let a0 = v128_u16(alo, ahi, 0).to_i16().to_i32() + v128_u16(alo, ahi, 1).to_i16().to_i32()
+            let a1 = v128_u16(alo, ahi, 2).to_i16().to_i32() + v128_u16(alo, ahi, 3).to_i16().to_i32()
+            let a2 = v128_u16(alo, ahi, 4).to_i16().to_i32() + v128_u16(alo, ahi, 5).to_i16().to_i32()
+            let a3 = v128_u16(alo, ahi, 6).to_i16().to_i32() + v128_u16(alo, ahi, 7).to_i16().to_i32()
+            st[sp - 2] = a0.to_u32().to_u64() | (a1.to_u32().to_u64() << 32)
+            st[sp - 1] = a2.to_u32().to_u64() | (a3.to_u32().to_u64() << 32)
+        },
+        SIMD_I32X4_EXTADD_PAIRWISE_I16X8_U => {
+            let alo = st[sp - 2]; let ahi = st[sp - 1]
+            let a0 = v128_u16(alo, ahi, 0).to_u32() + v128_u16(alo, ahi, 1).to_u32()
+            let a1 = v128_u16(alo, ahi, 2).to_u32() + v128_u16(alo, ahi, 3).to_u32()
+            let a2 = v128_u16(alo, ahi, 4).to_u32() + v128_u16(alo, ahi, 5).to_u32()
+            let a3 = v128_u16(alo, ahi, 6).to_u32() + v128_u16(alo, ahi, 7).to_u32()
+            st[sp - 2] = a0.to_u64() | (a1.to_u64() << 32)
+            st[sp - 1] = a2.to_u64() | (a3.to_u64() << 32)
+        },
+
+        // --- i16x8 unary/arith/shifts/extmul ---
+        SIMD_I16X8_ABS => {
+            let alo = st[sp - 2]; let ahi = st[sp - 1]
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                let a0 = v128_u16(alo, ahi, i).to_i16()
+                let a1 = v128_u16(alo, ahi, i + 4).to_i16()
+                rlo |= (if a0 < 0 { 0i16 - a0 } else { a0 }).to_u16().to_u64() << (i * 16)
+                rhi |= (if a1 < 0 { 0i16 - a1 } else { a1 }).to_u16().to_u64() << (i * 16)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I16X8_NEG => {
+            st[sp - 2] = swar_sub_i16(0, st[sp - 2])
+            st[sp - 1] = swar_sub_i16(0, st[sp - 1])
+        },
+        SIMD_I16X8_Q15MULR_SAT_S | SIMD_I16X8_RELAXED_Q15MULR_S => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                let p0 = (v128_u16(alo, ahi, i).to_i16().to_i32() * v128_u16(blo, bhi, i).to_i16().to_i32() + 0x4000) >> 15
+                let p1 = (v128_u16(alo, ahi, i + 4).to_i16().to_i32() * v128_u16(blo, bhi, i + 4).to_i16().to_i32() + 0x4000) >> 15
+                rlo |= sat_i16(p0).to_u64() << (i * 16)
+                rhi |= sat_i16(p1).to_u64() << (i * 16)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I16X8_ALL_TRUE => {
+            let lo = st[sp - 2]; let hi = st[sp - 1]; sp -= 1
+            st[sp - 1] = if swar_all_nonzero_u16(lo) && swar_all_nonzero_u16(hi) { 1 } else { 0 }
+        },
+        SIMD_I16X8_BITMASK => {
+            let lo = st[sp - 2]; let hi = st[sp - 1]; sp -= 1
+            st[sp - 1] = swar_bitmask_i16(lo) | (swar_bitmask_i16(hi) << 4)
+        },
+        SIMD_I16X8_NARROW_I32X4_S => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                rlo |= sat_i16(v128_u32(alo, ahi, i).to_i32()).to_u64() << (i * 16)
+                rhi |= sat_i16(v128_u32(blo, bhi, i).to_i32()).to_u64() << (i * 16)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I16X8_NARROW_I32X4_U => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                rlo |= sat_u16_from_i32(v128_u32(alo, ahi, i).to_i32()).to_u64() << (i * 16)
+                rhi |= sat_u16_from_i32(v128_u32(blo, bhi, i).to_i32()).to_u64() << (i * 16)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I16X8_EXTEND_LOW_I8X16_S | SIMD_I16X8_EXTEND_HIGH_I8X16_S => {
+            let src = if sub == SIMD_I16X8_EXTEND_LOW_I8X16_S { st[sp - 2] } else { st[sp - 1] }
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                rlo |= ((src >> (i * 8)) & 0xff).to_u8().to_i8().to_i16().to_u16().to_u64() << (i * 16)
+                rhi |= ((src >> ((i + 4) * 8)) & 0xff).to_u8().to_i8().to_i16().to_u16().to_u64() << (i * 16)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I16X8_EXTEND_LOW_I8X16_U | SIMD_I16X8_EXTEND_HIGH_I8X16_U => {
+            let src = if sub == SIMD_I16X8_EXTEND_LOW_I8X16_U { st[sp - 2] } else { st[sp - 1] }
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                rlo |= ((src >> (i * 8)) & 0xff) << (i * 16)
+                rhi |= ((src >> ((i + 4) * 8)) & 0xff) << (i * 16)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I16X8_SHL | SIMD_I16X8_SHR_S | SIMD_I16X8_SHR_U => {
+            let sh = (st[sp - 1].to_u32() & 15).to_u16()
+            let alo = st[sp - 3]; let ahi = st[sp - 2]
+            sp -= 1
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                let a0 = v128_u16(alo, ahi, i)
+                let a1 = v128_u16(alo, ahi, i + 4)
+                let v0 = match sub {
+                    SIMD_I16X8_SHL => a0 << sh,
+                    SIMD_I16X8_SHR_S => (a0.to_i16() >> sh.to_i16()).to_u16(),
+                    _ => a0 >> sh,
+                }
+                let v1 = match sub {
+                    SIMD_I16X8_SHL => a1 << sh,
+                    SIMD_I16X8_SHR_S => (a1.to_i16() >> sh.to_i16()).to_u16(),
+                    _ => a1 >> sh,
+                }
+                rlo |= v0.to_u64() << (i * 16)
+                rhi |= v1.to_u64() << (i * 16)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I16X8_ADD => {
+            st[sp - 4] = swar_add_i16(st[sp - 4], st[sp - 2])
+            st[sp - 3] = swar_add_i16(st[sp - 3], st[sp - 1])
+            sp -= 2
+        },
+        SIMD_I16X8_SUB => {
+            st[sp - 4] = swar_sub_i16(st[sp - 4], st[sp - 2])
+            st[sp - 3] = swar_sub_i16(st[sp - 3], st[sp - 1])
+            sp -= 2
+        },
+        SIMD_I16X8_ADD_SAT_S => {
+            let (rlo, rhi) = v128_i16x8_add_sat_s(st[sp - 4], st[sp - 3], st[sp - 2], st[sp - 1])
+            sp -= 2; st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I16X8_SUB_SAT_S => {
+            let (rlo, rhi) = v128_i16x8_sub_sat_s(st[sp - 4], st[sp - 3], st[sp - 2], st[sp - 1])
+            sp -= 2; st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I16X8_ADD_SAT_U | SIMD_I16X8_SUB_SAT_U => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                let a0 = v128_u16(alo, ahi, i); let b0 = v128_u16(blo, bhi, i)
+                let a1 = v128_u16(alo, ahi, i + 4); let b1 = v128_u16(blo, bhi, i + 4)
+                let v0 = if sub == SIMD_I16X8_ADD_SAT_U { sat_add_u16(a0, b0) } else { sat_sub_u16(a0, b0) }
+                let v1 = if sub == SIMD_I16X8_ADD_SAT_U { sat_add_u16(a1, b1) } else { sat_sub_u16(a1, b1) }
+                rlo |= v0.to_u64() << (i * 16)
+                rhi |= v1.to_u64() << (i * 16)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I16X8_MUL => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                rlo |= (v128_u16(alo, ahi, i) * v128_u16(blo, bhi, i)).to_u64() << (i * 16)
+                rhi |= (v128_u16(alo, ahi, i + 4) * v128_u16(blo, bhi, i + 4)).to_u64() << (i * 16)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I16X8_MIN_S | SIMD_I16X8_MIN_U | SIMD_I16X8_MAX_S | SIMD_I16X8_MAX_U => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..8u64 {
+                let a = v128_u16(alo, ahi, i); let b = v128_u16(blo, bhi, i)
+                let v = match sub {
+                    SIMD_I16X8_MIN_S => if a.to_i16() < b.to_i16() { a } else { b },
+                    SIMD_I16X8_MIN_U => if a < b { a } else { b },
+                    SIMD_I16X8_MAX_S => if a.to_i16() > b.to_i16() { a } else { b },
+                    _ => if a > b { a } else { b },
+                }
+                if i < 4 { rlo |= v.to_u64() << (i * 16) } else { rhi |= v.to_u64() << ((i - 4) * 16) }
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I16X8_AVGR_U => {
+            st[sp - 4] = swar_avgr_u16(st[sp - 4], st[sp - 2])
+            st[sp - 3] = swar_avgr_u16(st[sp - 3], st[sp - 1])
+            sp -= 2
+        },
+        SIMD_I16X8_EXTMUL_LOW_I8X16_S | SIMD_I16X8_EXTMUL_HIGH_I8X16_S => {
+            let a = if sub == SIMD_I16X8_EXTMUL_LOW_I8X16_S { st[sp - 4] } else { st[sp - 3] }
+            let b = if sub == SIMD_I16X8_EXTMUL_LOW_I8X16_S { st[sp - 2] } else { st[sp - 1] }
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                let p0 = ((a >> (i * 8)) & 0xff).to_u8().to_i8().to_i16() * ((b >> (i * 8)) & 0xff).to_u8().to_i8().to_i16()
+                let p1 = ((a >> ((i + 4) * 8)) & 0xff).to_u8().to_i8().to_i16() * ((b >> ((i + 4) * 8)) & 0xff).to_u8().to_i8().to_i16()
+                rlo |= p0.to_u16().to_u64() << (i * 16)
+                rhi |= p1.to_u16().to_u64() << (i * 16)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I16X8_EXTMUL_LOW_I8X16_U | SIMD_I16X8_EXTMUL_HIGH_I8X16_U => {
+            let a = if sub == SIMD_I16X8_EXTMUL_LOW_I8X16_U { st[sp - 4] } else { st[sp - 3] }
+            let b = if sub == SIMD_I16X8_EXTMUL_LOW_I8X16_U { st[sp - 2] } else { st[sp - 1] }
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                let p0 = ((a >> (i * 8)) & 0xff) * ((b >> (i * 8)) & 0xff)
+                let p1 = ((a >> ((i + 4) * 8)) & 0xff) * ((b >> ((i + 4) * 8)) & 0xff)
+                rlo |= p0 << (i * 16)
+                rhi |= p1 << (i * 16)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+
+        // --- i32x4 unary/arith/shifts/dot/extmul ---
+        SIMD_I32X4_ABS => {
+            let alo = st[sp - 2]; let ahi = st[sp - 1]
+            let a0 = alo.to_u32().to_i32(); let a1 = (alo >> 32).to_u32().to_i32()
+            let a2 = ahi.to_u32().to_i32(); let a3 = (ahi >> 32).to_u32().to_i32()
+            st[sp - 2] = (if a0 < 0 { 0i32 - a0 } else { a0 }).to_u32().to_u64() | ((if a1 < 0 { 0i32 - a1 } else { a1 }).to_u32().to_u64() << 32)
+            st[sp - 1] = (if a2 < 0 { 0i32 - a2 } else { a2 }).to_u32().to_u64() | ((if a3 < 0 { 0i32 - a3 } else { a3 }).to_u32().to_u64() << 32)
+        },
+        SIMD_I32X4_NEG => {
+            st[sp - 2] = swar_sub_i32(0, st[sp - 2])
+            st[sp - 1] = swar_sub_i32(0, st[sp - 1])
+        },
+        SIMD_I32X4_ALL_TRUE => {
+            let lo = st[sp - 2]; let hi = st[sp - 1]; sp -= 1
+            st[sp - 1] = if swar_all_nonzero_u32(lo) && swar_all_nonzero_u32(hi) { 1 } else { 0 }
+        },
+        SIMD_I32X4_BITMASK => {
+            let lo = st[sp - 2]; let hi = st[sp - 1]; sp -= 1
+            st[sp - 1] = ((lo >> 31) & 1) | (((lo >> 63) & 1) << 1) | (((hi >> 31) & 1) << 2) | (((hi >> 63) & 1) << 3)
+        },
+        SIMD_I32X4_EXTEND_LOW_I16X8_S | SIMD_I32X4_EXTEND_HIGH_I16X8_S => {
+            let src = if sub == SIMD_I32X4_EXTEND_LOW_I16X8_S { st[sp - 2] } else { st[sp - 1] }
+            let a0 = (src & 0xffff).to_u16().to_i16().to_i32().to_u32().to_u64()
+            let a1 = ((src >> 16) & 0xffff).to_u16().to_i16().to_i32().to_u32().to_u64()
+            let a2 = ((src >> 32) & 0xffff).to_u16().to_i16().to_i32().to_u32().to_u64()
+            let a3 = ((src >> 48) & 0xffff).to_u16().to_i16().to_i32().to_u32().to_u64()
+            st[sp - 2] = a0 | (a1 << 32)
+            st[sp - 1] = a2 | (a3 << 32)
+        },
+        SIMD_I32X4_EXTEND_LOW_I16X8_U | SIMD_I32X4_EXTEND_HIGH_I16X8_U => {
+            let src = if sub == SIMD_I32X4_EXTEND_LOW_I16X8_U { st[sp - 2] } else { st[sp - 1] }
+            st[sp - 2] = (src & 0xffff) | (((src >> 16) & 0xffff) << 32)
+            st[sp - 1] = ((src >> 32) & 0xffff) | (((src >> 48) & 0xffff) << 32)
+        },
+        SIMD_I32X4_SHL | SIMD_I32X4_SHR_S | SIMD_I32X4_SHR_U => {
+            let sh = st[sp - 1].to_u32() & 31
+            let alo = st[sp - 3]; let ahi = st[sp - 2]
+            sp -= 1
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                let a = v128_u32(alo, ahi, i)
+                let v = match sub {
+                    SIMD_I32X4_SHL => a << sh,
+                    SIMD_I32X4_SHR_S => (a.to_i32() >> sh.to_i32()).to_u32(),
+                    _ => a >> sh,
+                }
+                if i < 2 { rlo |= v.to_u64() << (i * 32) } else { rhi |= v.to_u64() << ((i - 2) * 32) }
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I32X4_ADD => {
+            st[sp - 4] = swar_add_i32(st[sp - 4], st[sp - 2])
+            st[sp - 3] = swar_add_i32(st[sp - 3], st[sp - 1])
+            sp -= 2
+        },
+        SIMD_I32X4_SUB => {
+            st[sp - 4] = swar_sub_i32(st[sp - 4], st[sp - 2])
+            st[sp - 3] = swar_sub_i32(st[sp - 3], st[sp - 1])
+            sp -= 2
+        },
+        SIMD_I32X4_MUL => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let r0 = (alo.to_u32() * blo.to_u32()).to_u64()
+            let r1 = ((alo >> 32).to_u32() * (blo >> 32).to_u32()).to_u64()
+            let r2 = (ahi.to_u32() * bhi.to_u32()).to_u64()
+            let r3 = ((ahi >> 32).to_u32() * (bhi >> 32).to_u32()).to_u64()
+            st[sp - 2] = r0 | (r1 << 32)
+            st[sp - 1] = r2 | (r3 << 32)
+        },
+        SIMD_I32X4_MIN_S | SIMD_I32X4_MIN_U | SIMD_I32X4_MAX_S | SIMD_I32X4_MAX_U => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                let a = v128_u32(alo, ahi, i); let b = v128_u32(blo, bhi, i)
+                let v = match sub {
+                    SIMD_I32X4_MIN_S => if a.to_i32() < b.to_i32() { a } else { b },
+                    SIMD_I32X4_MIN_U => if a < b { a } else { b },
+                    SIMD_I32X4_MAX_S => if a.to_i32() > b.to_i32() { a } else { b },
+                    _ => if a > b { a } else { b },
+                }
+                if i < 2 { rlo |= v.to_u64() << (i * 32) } else { rhi |= v.to_u64() << ((i - 2) * 32) }
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I32X4_DOT_I16X8_S => {
+            let (rlo, rhi) = v128_i32x4_dot_i16x8_s(st[sp - 4], st[sp - 3], st[sp - 2], st[sp - 1])
+            sp -= 2; st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I32X4_EXTMUL_LOW_I16X8_S | SIMD_I32X4_EXTMUL_HIGH_I16X8_S => {
+            let a = if sub == SIMD_I32X4_EXTMUL_LOW_I16X8_S { st[sp - 4] } else { st[sp - 3] }
+            let b = if sub == SIMD_I32X4_EXTMUL_LOW_I16X8_S { st[sp - 2] } else { st[sp - 1] }
+            sp -= 2
+            let p0 = ((a & 0xffff).to_u16().to_i16().to_i32() * (b & 0xffff).to_u16().to_i16().to_i32()).to_u32().to_u64()
+            let p1 = (((a >> 16) & 0xffff).to_u16().to_i16().to_i32() * ((b >> 16) & 0xffff).to_u16().to_i16().to_i32()).to_u32().to_u64()
+            let p2 = (((a >> 32) & 0xffff).to_u16().to_i16().to_i32() * ((b >> 32) & 0xffff).to_u16().to_i16().to_i32()).to_u32().to_u64()
+            let p3 = (((a >> 48) & 0xffff).to_u16().to_i16().to_i32() * ((b >> 48) & 0xffff).to_u16().to_i16().to_i32()).to_u32().to_u64()
+            st[sp - 2] = p0 | (p1 << 32)
+            st[sp - 1] = p2 | (p3 << 32)
+        },
+        SIMD_I32X4_EXTMUL_LOW_I16X8_U | SIMD_I32X4_EXTMUL_HIGH_I16X8_U => {
+            let a = if sub == SIMD_I32X4_EXTMUL_LOW_I16X8_U { st[sp - 4] } else { st[sp - 3] }
+            let b = if sub == SIMD_I32X4_EXTMUL_LOW_I16X8_U { st[sp - 2] } else { st[sp - 1] }
+            sp -= 2
+            let p0 = (a & 0xffff) * (b & 0xffff)
+            let p1 = ((a >> 16) & 0xffff) * ((b >> 16) & 0xffff)
+            let p2 = ((a >> 32) & 0xffff) * ((b >> 32) & 0xffff)
+            let p3 = ((a >> 48) & 0xffff) * ((b >> 48) & 0xffff)
+            st[sp - 2] = p0 | (p1 << 32)
+            st[sp - 1] = p2 | (p3 << 32)
+        },
+
+        // --- i64x2 unary/arith/shifts/extmul ---
+        SIMD_I64X2_ABS => {
+            let a0 = st[sp - 2].to_i64(); let a1 = st[sp - 1].to_i64()
+            st[sp - 2] = (if a0 < 0 { 0i64 - a0 } else { a0 }).to_u64()
+            st[sp - 1] = (if a1 < 0 { 0i64 - a1 } else { a1 }).to_u64()
+        },
+        SIMD_I64X2_NEG => {
+            st[sp - 2] = 0u64 - st[sp - 2]
+            st[sp - 1] = 0u64 - st[sp - 1]
+        },
+        SIMD_I64X2_ALL_TRUE => {
+            let lo = st[sp - 2]; let hi = st[sp - 1]; sp -= 1
+            st[sp - 1] = if lo != 0 && hi != 0 { 1 } else { 0 }
+        },
+        SIMD_I64X2_BITMASK => {
+            let lo = st[sp - 2]; let hi = st[sp - 1]; sp -= 1
+            st[sp - 1] = (lo >> 63) | ((hi >> 63) << 1)
+        },
+        SIMD_I64X2_EXTEND_LOW_I32X4_S | SIMD_I64X2_EXTEND_HIGH_I32X4_S => {
+            let src = if sub == SIMD_I64X2_EXTEND_LOW_I32X4_S { st[sp - 2] } else { st[sp - 1] }
+            st[sp - 2] = (src & 0xffff_ffff).to_u32().to_i32().to_i64().to_u64()
+            st[sp - 1] = (src >> 32).to_u32().to_i32().to_i64().to_u64()
+        },
+        SIMD_I64X2_EXTEND_LOW_I32X4_U | SIMD_I64X2_EXTEND_HIGH_I32X4_U => {
+            let src = if sub == SIMD_I64X2_EXTEND_LOW_I32X4_U { st[sp - 2] } else { st[sp - 1] }
+            st[sp - 2] = src & 0xffff_ffff
+            st[sp - 1] = src >> 32
+        },
+        SIMD_I64X2_SHL => {
+            let sh = st[sp - 1] & 63; sp -= 1
+            st[sp - 2] <<= sh; st[sp - 1] <<= sh
+        },
+        SIMD_I64X2_SHR_S => {
+            let sh = (st[sp - 1] & 63).to_i64(); sp -= 1
+            st[sp - 2] = (st[sp - 2].to_i64() >> sh).to_u64()
+            st[sp - 1] = (st[sp - 1].to_i64() >> sh).to_u64()
+        },
+        SIMD_I64X2_SHR_U => {
+            let sh = st[sp - 1] & 63; sp -= 1
+            st[sp - 2] >>= sh; st[sp - 1] >>= sh
+        },
+        SIMD_I64X2_ADD => {
+            st[sp - 4] += st[sp - 2]; st[sp - 3] += st[sp - 1]; sp -= 2
+        },
+        SIMD_I64X2_SUB => {
+            st[sp - 4] -= st[sp - 2]; st[sp - 3] -= st[sp - 1]; sp -= 2
+        },
+        SIMD_I64X2_MUL => {
+            st[sp - 4] *= st[sp - 2]; st[sp - 3] *= st[sp - 1]; sp -= 2
+        },
+        SIMD_I64X2_EXTMUL_LOW_I32X4_S | SIMD_I64X2_EXTMUL_HIGH_I32X4_S => {
+            let a = if sub == SIMD_I64X2_EXTMUL_LOW_I32X4_S { st[sp - 4] } else { st[sp - 3] }
+            let b = if sub == SIMD_I64X2_EXTMUL_LOW_I32X4_S { st[sp - 2] } else { st[sp - 1] }
+            sp -= 2
+            st[sp - 2] = (a.to_u32().to_i32().to_i64() * b.to_u32().to_i32().to_i64()).to_u64()
+            st[sp - 1] = ((a >> 32).to_u32().to_i32().to_i64() * (b >> 32).to_u32().to_i32().to_i64()).to_u64()
+        },
+        SIMD_I64X2_EXTMUL_LOW_I32X4_U | SIMD_I64X2_EXTMUL_HIGH_I32X4_U => {
+            let a = if sub == SIMD_I64X2_EXTMUL_LOW_I32X4_U { st[sp - 4] } else { st[sp - 3] }
+            let b = if sub == SIMD_I64X2_EXTMUL_LOW_I32X4_U { st[sp - 2] } else { st[sp - 1] }
+            sp -= 2
+            st[sp - 2] = (a & 0xffff_ffff) * (b & 0xffff_ffff)
+            st[sp - 1] = (a >> 32) * (b >> 32)
+        },
+
+        // --- f32x4 unary/arith ---
+        SIMD_F32X4_ABS => {
+            st[sp - 2] &= 0x7fff_ffff_7fff_ffff
+            st[sp - 1] &= 0x7fff_ffff_7fff_ffff
+        },
+        SIMD_F32X4_NEG => {
+            st[sp - 2] ^= 0x8000_0000_8000_0000
+            st[sp - 1] ^= 0x8000_0000_8000_0000
+        },
+        SIMD_F32X4_CEIL | SIMD_F32X4_FLOOR | SIMD_F32X4_TRUNC | SIMD_F32X4_NEAREST | SIMD_F32X4_SQRT => {
+            let alo = st[sp - 2]; let ahi = st[sp - 1]
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                let x = v128_u32(alo, ahi, i)
+                let v = match sub {
+                    SIMD_F32X4_CEIL => wasm_f32_ceil(x),
+                    SIMD_F32X4_FLOOR => wasm_f32_floor(x),
+                    SIMD_F32X4_TRUNC => wasm_f32_trunc(x),
+                    SIMD_F32X4_NEAREST => wasm_f32_nearest(x),
+                    _ => wasm_f32_sqrt(x),
+                }
+                if i < 2 { rlo |= v.to_u64() << (i * 32) } else { rhi |= v.to_u64() << ((i - 2) * 32) }
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_F32X4_ADD | SIMD_F32X4_SUB | SIMD_F32X4_MUL | SIMD_F32X4_DIV |
+        SIMD_F32X4_MIN | SIMD_F32X4_MAX | SIMD_F32X4_PMIN | SIMD_F32X4_PMAX |
+        SIMD_F32X4_RELAXED_MIN | SIMD_F32X4_RELAXED_MAX => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                let ab = v128_u32(alo, ahi, i); let bb = v128_u32(blo, bhi, i)
+                let v = match sub {
+                    SIMD_F32X4_ADD => (std.f32.from_bits(ab) + std.f32.from_bits(bb)).to_bits(),
+                    SIMD_F32X4_SUB => (std.f32.from_bits(ab) - std.f32.from_bits(bb)).to_bits(),
+                    SIMD_F32X4_MUL => (std.f32.from_bits(ab) * std.f32.from_bits(bb)).to_bits(),
+                    SIMD_F32X4_DIV => (std.f32.from_bits(ab) / std.f32.from_bits(bb)).to_bits(),
+                    SIMD_F32X4_MIN => wasm_f32_min(ab, bb),
+                    SIMD_F32X4_MAX => wasm_f32_max(ab, bb),
+                    SIMD_F32X4_PMIN | SIMD_F32X4_RELAXED_MIN => v128_f32_pmin(ab, bb),
+                    _ => v128_f32_pmax(ab, bb),
+                }
+                if i < 2 { rlo |= v.to_u64() << (i * 32) } else { rhi |= v.to_u64() << ((i - 2) * 32) }
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+
+        // --- f64x2 unary/arith ---
+        SIMD_F64X2_ABS => {
+            st[sp - 2] &= 0x7fff_ffff_ffff_ffff
+            st[sp - 1] &= 0x7fff_ffff_ffff_ffff
+        },
+        SIMD_F64X2_NEG => {
+            st[sp - 2] ^= 0x8000_0000_0000_0000
+            st[sp - 1] ^= 0x8000_0000_0000_0000
+        },
+        SIMD_F64X2_CEIL => {
+            st[sp - 2] = wasm_f64_ceil(st[sp - 2]); st[sp - 1] = wasm_f64_ceil(st[sp - 1])
+        },
+        SIMD_F64X2_FLOOR => {
+            st[sp - 2] = wasm_f64_floor(st[sp - 2]); st[sp - 1] = wasm_f64_floor(st[sp - 1])
+        },
+        SIMD_F64X2_TRUNC => {
+            st[sp - 2] = wasm_f64_trunc(st[sp - 2]); st[sp - 1] = wasm_f64_trunc(st[sp - 1])
+        },
+        SIMD_F64X2_NEAREST => {
+            st[sp - 2] = wasm_f64_nearest(st[sp - 2]); st[sp - 1] = wasm_f64_nearest(st[sp - 1])
+        },
+        SIMD_F64X2_SQRT => {
+            st[sp - 2] = wasm_f64_sqrt(st[sp - 2]); st[sp - 1] = wasm_f64_sqrt(st[sp - 1])
+        },
+        SIMD_F64X2_ADD => {
+            let b0 = std.f64.from_bits(st[sp - 2]); let b1 = std.f64.from_bits(st[sp - 1]); sp -= 2
+            st[sp - 2] = (std.f64.from_bits(st[sp - 2]) + b0).to_bits()
+            st[sp - 1] = (std.f64.from_bits(st[sp - 1]) + b1).to_bits()
+        },
+        SIMD_F64X2_SUB => {
+            let b0 = std.f64.from_bits(st[sp - 2]); let b1 = std.f64.from_bits(st[sp - 1]); sp -= 2
+            st[sp - 2] = (std.f64.from_bits(st[sp - 2]) - b0).to_bits()
+            st[sp - 1] = (std.f64.from_bits(st[sp - 1]) - b1).to_bits()
+        },
+        SIMD_F64X2_MUL => {
+            let b0 = std.f64.from_bits(st[sp - 2]); let b1 = std.f64.from_bits(st[sp - 1]); sp -= 2
+            st[sp - 2] = (std.f64.from_bits(st[sp - 2]) * b0).to_bits()
+            st[sp - 1] = (std.f64.from_bits(st[sp - 1]) * b1).to_bits()
+        },
+        SIMD_F64X2_DIV => {
+            let b0 = std.f64.from_bits(st[sp - 2]); let b1 = std.f64.from_bits(st[sp - 1]); sp -= 2
+            st[sp - 2] = (std.f64.from_bits(st[sp - 2]) / b0).to_bits()
+            st[sp - 1] = (std.f64.from_bits(st[sp - 1]) / b1).to_bits()
+        },
+        SIMD_F64X2_MIN => {
+            let b0 = st[sp - 2]; let b1 = st[sp - 1]; sp -= 2
+            st[sp - 2] = wasm_f64_min(st[sp - 2], b0)
+            st[sp - 1] = wasm_f64_min(st[sp - 1], b1)
+        },
+        SIMD_F64X2_MAX => {
+            let b0 = st[sp - 2]; let b1 = st[sp - 1]; sp -= 2
+            st[sp - 2] = wasm_f64_max(st[sp - 2], b0)
+            st[sp - 1] = wasm_f64_max(st[sp - 1], b1)
+        },
+        SIMD_F64X2_PMIN | SIMD_F64X2_RELAXED_MIN => {
+            let b0 = st[sp - 2]; let b1 = st[sp - 1]; sp -= 2
+            st[sp - 2] = v128_f64_pmin(st[sp - 2], b0)
+            st[sp - 1] = v128_f64_pmin(st[sp - 1], b1)
+        },
+        SIMD_F64X2_PMAX | SIMD_F64X2_RELAXED_MAX => {
+            let b0 = st[sp - 2]; let b1 = st[sp - 1]; sp -= 2
+            st[sp - 2] = v128_f64_pmax(st[sp - 2], b0)
+            st[sp - 1] = v128_f64_pmax(st[sp - 1], b1)
+        },
+
+        // --- Conversions ---
+        SIMD_F32X4_DEMOTE_F64X2_ZERO => {
+            let r0 = std.f64.from_bits(st[sp - 2]).to_f32().to_bits().to_u64()
+            let r1 = std.f64.from_bits(st[sp - 1]).to_f32().to_bits().to_u64()
+            st[sp - 2] = r0 | (r1 << 32)
+            st[sp - 1] = 0
+        },
+        SIMD_F64X2_PROMOTE_LOW_F32X4 => {
+            let alo = st[sp - 2]
+            st[sp - 2] = std.f32.from_bits(alo.to_u32()).to_f64().to_bits()
+            st[sp - 1] = std.f32.from_bits((alo >> 32).to_u32()).to_f64().to_bits()
+        },
+        SIMD_I32X4_TRUNC_SAT_F32X4_S | SIMD_I32X4_RELAXED_TRUNC_F32X4_S => {
+            let alo = st[sp - 2]; let ahi = st[sp - 1]
+            let r0 = wasm_i32_trunc_sat_f32_s(alo.to_u32())
+            let r1 = wasm_i32_trunc_sat_f32_s((alo >> 32).to_u32())
+            let r2 = wasm_i32_trunc_sat_f32_s(ahi.to_u32())
+            let r3 = wasm_i32_trunc_sat_f32_s((ahi >> 32).to_u32())
+            st[sp - 2] = r0 | (r1 << 32)
+            st[sp - 1] = r2 | (r3 << 32)
+        },
+        SIMD_I32X4_TRUNC_SAT_F32X4_U | SIMD_I32X4_RELAXED_TRUNC_F32X4_U => {
+            let alo = st[sp - 2]; let ahi = st[sp - 1]
+            let r0 = wasm_i32_trunc_sat_f32_u(alo.to_u32())
+            let r1 = wasm_i32_trunc_sat_f32_u((alo >> 32).to_u32())
+            let r2 = wasm_i32_trunc_sat_f32_u(ahi.to_u32())
+            let r3 = wasm_i32_trunc_sat_f32_u((ahi >> 32).to_u32())
+            st[sp - 2] = r0 | (r1 << 32)
+            st[sp - 1] = r2 | (r3 << 32)
+        },
+        SIMD_F32X4_CONVERT_I32X4_S => {
+            let alo = st[sp - 2]; let ahi = st[sp - 1]
+            let r0 = alo.to_u32().to_i32().to_f32().to_bits().to_u64()
+            let r1 = (alo >> 32).to_u32().to_i32().to_f32().to_bits().to_u64()
+            let r2 = ahi.to_u32().to_i32().to_f32().to_bits().to_u64()
+            let r3 = (ahi >> 32).to_u32().to_i32().to_f32().to_bits().to_u64()
+            st[sp - 2] = r0 | (r1 << 32)
+            st[sp - 1] = r2 | (r3 << 32)
+        },
+        SIMD_F32X4_CONVERT_I32X4_U => {
+            let alo = st[sp - 2]; let ahi = st[sp - 1]
+            let r0 = alo.to_u32().to_f32().to_bits().to_u64()
+            let r1 = (alo >> 32).to_u32().to_f32().to_bits().to_u64()
+            let r2 = ahi.to_u32().to_f32().to_bits().to_u64()
+            let r3 = (ahi >> 32).to_u32().to_f32().to_bits().to_u64()
+            st[sp - 2] = r0 | (r1 << 32)
+            st[sp - 1] = r2 | (r3 << 32)
+        },
+        SIMD_I32X4_TRUNC_SAT_F64X2_S_ZERO | SIMD_I32X4_RELAXED_TRUNC_F64X2_S_ZERO => {
+            let r0 = wasm_i32_trunc_sat_f64_s(st[sp - 2])
+            let r1 = wasm_i32_trunc_sat_f64_s(st[sp - 1])
+            st[sp - 2] = r0 | (r1 << 32)
+            st[sp - 1] = 0
+        },
+        SIMD_I32X4_TRUNC_SAT_F64X2_U_ZERO | SIMD_I32X4_RELAXED_TRUNC_F64X2_U_ZERO => {
+            let r0 = wasm_i32_trunc_sat_f64_u(st[sp - 2])
+            let r1 = wasm_i32_trunc_sat_f64_u(st[sp - 1])
+            st[sp - 2] = r0 | (r1 << 32)
+            st[sp - 1] = 0
+        },
+        SIMD_F64X2_CONVERT_LOW_I32X4_S => {
+            let alo = st[sp - 2]
+            st[sp - 2] = alo.to_u32().to_i32().to_f64().to_bits()
+            st[sp - 1] = (alo >> 32).to_u32().to_i32().to_f64().to_bits()
+        },
+        SIMD_F64X2_CONVERT_LOW_I32X4_U => {
+            let alo = st[sp - 2]
+            st[sp - 2] = alo.to_u32().to_f64().to_bits()
+            st[sp - 1] = (alo >> 32).to_u32().to_f64().to_bits()
+        },
+
+        // --- Remaining Relaxed SIMD ---
+        SIMD_F32X4_RELAXED_MADD | SIMD_F32X4_RELAXED_NMADD => {
+            let clo = st[sp - 2]; let chi = st[sp - 1]
+            let blo = st[sp - 4]; let bhi = st[sp - 3]
+            let alo = st[sp - 6]; let ahi = st[sp - 5]
+            sp -= 4
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                let a = std.f32.from_bits(v128_u32(alo, ahi, i))
+                let b = std.f32.from_bits(v128_u32(blo, bhi, i))
+                let c = std.f32.from_bits(v128_u32(clo, chi, i))
+                let v = if sub == SIMD_F32X4_RELAXED_MADD { (a * b + c).to_bits() } else { (-(a * b) + c).to_bits() }
+                if i < 2 { rlo |= v.to_u64() << (i * 32) } else { rhi |= v.to_u64() << ((i - 2) * 32) }
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_F64X2_RELAXED_MADD | SIMD_F64X2_RELAXED_NMADD => {
+            let c0 = std.f64.from_bits(st[sp - 2]); let c1 = std.f64.from_bits(st[sp - 1])
+            let b0 = std.f64.from_bits(st[sp - 4]); let b1 = std.f64.from_bits(st[sp - 3])
+            let a0 = std.f64.from_bits(st[sp - 6]); let a1 = std.f64.from_bits(st[sp - 5])
+            sp -= 4
+            if sub == SIMD_F64X2_RELAXED_MADD {
+                st[sp - 2] = (a0 * b0 + c0).to_bits()
+                st[sp - 1] = (a1 * b1 + c1).to_bits()
+            } else {
+                st[sp - 2] = (-(a0 * b0) + c0).to_bits()
+                st[sp - 1] = (-(a1 * b1) + c1).to_bits()
+            }
+        },
+        SIMD_I16X8_RELAXED_DOT_I8X16_I7X16_S => {
+            let blo = st[sp - 2]; let bhi = st[sp - 1]
+            let alo = st[sp - 4]; let ahi = st[sp - 3]
+            sp -= 2
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for i in 0..4u64 {
+                let p0 = v128_u8(alo, ahi, i * 2).to_i8().to_i16() * v128_u8(blo, bhi, i * 2).to_i8().to_i16()
+                    + v128_u8(alo, ahi, i * 2 + 1).to_i8().to_i16() * v128_u8(blo, bhi, i * 2 + 1).to_i8().to_i16()
+                let p1 = v128_u8(alo, ahi, i * 2 + 8).to_i8().to_i16() * v128_u8(blo, bhi, i * 2 + 8).to_i8().to_i16()
+                    + v128_u8(alo, ahi, i * 2 + 9).to_i8().to_i16() * v128_u8(blo, bhi, i * 2 + 9).to_i8().to_i16()
+                rlo |= p0.to_u16().to_u64() << (i * 16)
+                rhi |= p1.to_u16().to_u64() << (i * 16)
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+        SIMD_I32X4_RELAXED_DOT_I8X16_I7X16_ADD_S => {
+            let clo = st[sp - 2]; let chi = st[sp - 1]
+            let blo = st[sp - 4]; let bhi = st[sp - 3]
+            let alo = st[sp - 6]; let ahi = st[sp - 5]
+            sp -= 4
+            let rlo: u64 = 0; let rhi: u64 = 0
+            for k in 0..4u64 {
+                let acc = v128_u32(clo, chi, k).to_i32()
+                for j in 0..4u64 {
+                    acc += v128_u8(alo, ahi, k * 4 + j).to_i8().to_i32() * v128_u8(blo, bhi, k * 4 + j).to_i8().to_i32()
+                }
+                if k < 2 { rlo |= acc.to_u32().to_u64() << (k * 32) } else { rhi |= acc.to_u32().to_u64() << ((k - 2) * 32) }
+            }
+            st[sp - 2] = rlo; st[sp - 1] = rhi
+        },
+
+        _ => return .Err("illegal SIMD opcode"),
+    }
+    .Ok(sp)
+}

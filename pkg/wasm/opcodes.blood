@@ -283,5 +283,8 @@ pub const OP_LOCAL_GET_I32_LOAD8_U: u32 = 243
 pub const OP_LOCAL_GET_I64_LOAD: u32 = 244
 pub const OP_LOCAL_GET_F64_LOAD: u32 = 245
 
+// SIMD and 2-slot v128 operations (sub-opcode in `imm & 0xffff`, lane in `(imm >> 16) & 0xff`).
+pub const OP_SIMD: u32 = 246
+
 // Branch marker for fuel charging on backward edges (pc <= current_pc).
 // Checked dynamically inside OP_BR_* and OP_BR_TABLE handlers.

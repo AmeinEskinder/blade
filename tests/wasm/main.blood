@@ -26,9 +26,6 @@ fn env_new() -> Env {
 }
 
 fn skip_reason(name: str) -> Option<str> {
-    if name.starts_with("simd_") {
-        return .Some("SIMD")
-    }
     if name == "obsolete-keywords" {
         return .Some("text format only")
     }
@@ -53,10 +50,52 @@ fn parse_u64_dec(s: str) -> u64 {
     std.num.parse_u64(s) ?? 0
 }
 
-fn parse_arg(v: std.json.Value) -> u64 {
+fn parse_v128(v: std.json.Value) -> (u64, u64) {
+    let lt = json_str(v, "lane_type") ?? ""
+    let lo: u64 = 0
+    let hi: u64 = 0
+    if v.get_view("value") is .Some(lv) {
+        if lv is .List { items } {
+            match lt {
+                "i8" => {
+                    for i in 0..8u64 {
+                        lo |= (parse_u64_dec(items.get(i).as_str() ?? "0") & 0xff) << (i * 8)
+                        hi |= (parse_u64_dec(items.get(i + 8).as_str() ?? "0") & 0xff) << (i * 8)
+                    }
+                },
+                "i16" => {
+                    for i in 0..4u64 {
+                        lo |= (parse_u64_dec(items.get(i).as_str() ?? "0") & 0xffff) << (i * 16)
+                        hi |= (parse_u64_dec(items.get(i + 4).as_str() ?? "0") & 0xffff) << (i * 16)
+                    }
+                },
+                "i32" | "f32" => {
+                    for i in 0..2u64 {
+                        lo |= (parse_u64_dec(items.get(i).as_str() ?? "0") & 0xffff_ffff) << (i * 32)
+                        hi |= (parse_u64_dec(items.get(i + 2).as_str() ?? "0") & 0xffff_ffff) << (i * 32)
+                    }
+                },
+                "i64" | "f64" => {
+                    lo = parse_u64_dec(items.get(0).as_str() ?? "0")
+                    hi = parse_u64_dec(items.get(1).as_str() ?? "0")
+                },
+                _ => {},
+            }
+        }
+    }
+    (lo, hi)
+}
+
+fn push_arg(v: std.json.Value, mut out: Vec<u64>) {
     let ty = json_str(v, "type") ?? ""
+    if ty == "v128" {
+        let (lo, hi) = parse_v128(v)
+        out.push(lo)
+        out.push(hi)
+        return
+    }
     let val_s = json_str(v, "value") ?? "0"
-    match ty {
+    let val: u64 = match ty {
         "i32" => parse_u64_dec(val_s) & 0xffff_ffff,
         "i64" => parse_u64_dec(val_s),
         "f32" => parse_u64_dec(val_s) & 0xffff_ffff,
@@ -69,38 +108,121 @@ fn parse_arg(v: std.json.Value) -> u64 {
         },
         _ => 0,
     }
+    out.push(val)
 }
 
-fn check_expected(got: u64, exp: std.json.Value) -> bool {
+fn check_f32_lane(gb: u32, val_s: str) -> bool {
+    if val_s == "nan:canonical" {
+        return gb == 0x7fc0_0000 || gb == 0xffc0_0000
+    }
+    if val_s == "nan:arithmetic" {
+        return (gb & 0x7fff_ffff) > 0x7f80_0000 && (gb & 0x0040_0000) != 0
+    }
+    gb == (parse_u64_dec(val_s) & 0xffff_ffff).to_u32()
+}
+
+fn check_f64_lane(got: u64, val_s: str) -> bool {
+    if val_s == "nan:canonical" {
+        return got == 0x7ff8_0000_0000_0000 || got == 0xfff8_0000_0000_0000
+    }
+    if val_s == "nan:arithmetic" {
+        return (got & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000 && (got & 0x0008_0000_0000_0000) != 0
+    }
+    got == parse_u64_dec(val_s)
+}
+
+fn check_expected_slots(got: [u64], exp: std.json.Value, mut pos: u64) -> bool {
     let ty = json_str(exp, "type") ?? ""
+    if ty == "either" {
+        if exp.get_view("values") is .Some(ev) {
+            if ev is .List { items } {
+                let start_pos = pos
+                for i in 0..items.len() {
+                    let try_pos = start_pos
+                    if check_expected_slots(got, items.get(i), mut try_pos) {
+                        pos = try_pos
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+    if ty == "v128" {
+        if pos + 2 > got.len() { return false }
+        let lo = got[pos]
+        let hi = got[pos + 1]
+        pos += 2
+        let lt = json_str(exp, "lane_type") ?? ""
+        let .Some(lv) = exp.get_view("value") else { return false }
+        if !(lv is .List) { return false }
+        match lv {
+            .List { items } => {
+                match lt {
+                    "i8" => {
+                        for i in 0..16u64 {
+                            let w = if i < 8 { lo } else { hi }
+                            let g = (w >> ((i & 7) * 8)) & 0xff
+                            let want = parse_u64_dec(items.get(i).as_str() ?? "0") & 0xff
+                            if g != want { return false }
+                        }
+                        return true
+                    },
+                    "i16" => {
+                        for i in 0..8u64 {
+                            let w = if i < 4 { lo } else { hi }
+                            let g = (w >> ((i & 3) * 16)) & 0xffff
+                            let want = parse_u64_dec(items.get(i).as_str() ?? "0") & 0xffff
+                            if g != want { return false }
+                        }
+                        return true
+                    },
+                    "i32" => {
+                        for i in 0..4u64 {
+                            let w = if i < 2 { lo } else { hi }
+                            let g = (w >> ((i & 1) * 32)) & 0xffff_ffff
+                            let want = parse_u64_dec(items.get(i).as_str() ?? "0") & 0xffff_ffff
+                            if g != want { return false }
+                        }
+                        return true
+                    },
+                    "i64" => {
+                        let w0 = parse_u64_dec(items.get(0).as_str() ?? "0")
+                        let w1 = parse_u64_dec(items.get(1).as_str() ?? "0")
+                        return lo == w0 && hi == w1
+                    },
+                    "f32" => {
+                        for i in 0..4u64 {
+                            let w = if i < 2 { lo } else { hi }
+                            let gb = ((w >> ((i & 1) * 32)) & 0xffff_ffff).to_u32()
+                            if !check_f32_lane(gb, items.get(i).as_str() ?? "") { return false }
+                        }
+                        return true
+                    },
+                    "f64" => {
+                        return check_f64_lane(lo, items.get(0).as_str() ?? "")
+                            && check_f64_lane(hi, items.get(1).as_str() ?? "")
+                    },
+                    _ => return false,
+                }
+            },
+            _ => return false,
+        }
+    }
+    if pos >= got.len() { return false }
+    let g = got[pos]
+    pos += 1
     let val_s = json_str(exp, "value") ?? ""
     match ty {
-        "i32" => (got & 0xffff_ffff) == (parse_u64_dec(val_s) & 0xffff_ffff),
-        "i64" => got == parse_u64_dec(val_s),
-        "f32" => {
-            let gb = (got & 0xffff_ffff).to_u32()
-            if val_s == "nan:canonical" {
-                return gb == 0x7fc0_0000 || gb == 0xffc0_0000
-            }
-            if val_s == "nan:arithmetic" {
-                return (gb & 0x7fff_ffff) > 0x7f80_0000 && (gb & 0x0040_0000) != 0
-            }
-            gb == (parse_u64_dec(val_s) & 0xffff_ffff).to_u32()
-        },
-        "f64" => {
-            if val_s == "nan:canonical" {
-                return got == 0x7ff8_0000_0000_0000 || got == 0xfff8_0000_0000_0000
-            }
-            if val_s == "nan:arithmetic" {
-                return (got & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000 && (got & 0x0008_0000_0000_0000) != 0
-            }
-            got == parse_u64_dec(val_s)
-        },
+        "i32" => (g & 0xffff_ffff) == (parse_u64_dec(val_s) & 0xffff_ffff),
+        "i64" => g == parse_u64_dec(val_s),
+        "f32" => check_f32_lane((g & 0xffff_ffff).to_u32(), val_s),
+        "f64" => check_f64_lane(g, val_s),
         "externref" => {
-            if val_s == "null" { got == wasm.REF_NULL } else { got == parse_u64_dec(val_s) + 1 }
+            if val_s == "null" { g == wasm.REF_NULL } else { g == parse_u64_dec(val_s) + 1 }
         },
         "funcref" => {
-            if val_s == "null" { got == wasm.REF_NULL } else { got != wasm.REF_NULL }
+            if val_s == "null" { g == wasm.REF_NULL } else { g != wasm.REF_NULL }
         },
         _ => false,
     }
@@ -156,11 +278,16 @@ fn link_and_instantiate(mut env: Env, move m: wasm.Module, name: Option<str>) ->
             },
             .Global(req_gt) => {
                 if !(exp_kind is .Global) { return .Err("unlinkable: incompatible import type") }
-                let actual_gt = env.instances[src_idx].module.globals[exp_idx.to_u64()]
+                let src_m = env.instances[src_idx].module
+                let actual_gt = src_m.globals[exp_idx.to_u64()]
                 if actual_gt.val != req_gt.val || actual_gt.mutable != req_gt.mutable {
                     return .Err("unlinkable: incompatible import type")
                 }
-                imported_globals.push(env.instances[src_idx].state.globals[exp_idx.to_u64()])
+                let src_slot = src_m.global_slots[exp_idx.to_u64()].to_u64()
+                imported_globals.push(env.instances[src_idx].state.globals[src_slot])
+                if actual_gt.val is .V128 {
+                    imported_globals.push(env.instances[src_idx].state.globals[src_slot + 1])
+                }
             },
             .Table(req_tt) => {
                 if !(exp_kind is .Table) { return .Err("unlinkable: incompatible import type") }
@@ -246,9 +373,15 @@ fn sync_imports_back(mut env: Env, inst_idx: u64) {
         let .Some((_, exp_idx)) = find_export_in(env.instances[src_idx].module, field_name) else { continue }
         match env.instances[inst_idx].module.imports[i].kind {
             .Func(_) => {},
-            .Global(_) => {
-                let v = env.instances[inst_idx].state.globals[g_i]
-                env.instances[src_idx].state.globals[exp_idx.to_u64()] = v
+            .Global(gt) => {
+                let dst_slot = env.instances[inst_idx].module.global_slots[g_i].to_u64()
+                let src_slot = env.instances[src_idx].module.global_slots[exp_idx.to_u64()].to_u64()
+                let v = env.instances[inst_idx].state.globals[dst_slot]
+                env.instances[src_idx].state.globals[src_slot] = v
+                if gt.val is .V128 {
+                    let v1 = env.instances[inst_idx].state.globals[dst_slot + 1]
+                    env.instances[src_idx].state.globals[src_slot + 1] = v1
+                }
                 g_i += 1
             },
             .Table(_) => {
@@ -277,9 +410,15 @@ fn sync_imports_in(mut env: Env, inst_idx: u64) {
         let .Some((_, exp_idx)) = find_export_in(env.instances[src_idx].module, field_name) else { continue }
         match env.instances[inst_idx].module.imports[i].kind {
             .Func(_) => {},
-            .Global(_) => {
-                let v = env.instances[src_idx].state.globals[exp_idx.to_u64()]
-                env.instances[inst_idx].state.globals[g_i] = v
+            .Global(gt) => {
+                let dst_slot = env.instances[inst_idx].module.global_slots[g_i].to_u64()
+                let src_slot = env.instances[src_idx].module.global_slots[exp_idx.to_u64()].to_u64()
+                let v = env.instances[src_idx].state.globals[src_slot]
+                env.instances[inst_idx].state.globals[dst_slot] = v
+                if gt.val is .V128 {
+                    let v1 = env.instances[src_idx].state.globals[src_slot + 1]
+                    env.instances[inst_idx].state.globals[dst_slot + 1] = v1
+                }
                 g_i += 1
             },
             .Table(_) => {
@@ -479,7 +618,15 @@ fn run_action(mut env: Env, action: std.json.Value) -> Result<Vec<u64>, str> {
     if atype == "get" {
         if !(kind is .Global) { return .Err("export is not global") }
         sync_imports_in(mut env, inst_idx)
-        return .Ok([env.instances[inst_idx].state.globals[idx.to_u64()]])
+        let m = env.instances[inst_idx].module
+        let slot = m.global_slots[idx.to_u64()].to_u64()
+        if m.globals[idx.to_u64()].val is .V128 {
+            return .Ok([
+                env.instances[inst_idx].state.globals[slot],
+                env.instances[inst_idx].state.globals[slot + 1],
+            ])
+        }
+        return .Ok([env.instances[inst_idx].state.globals[slot]])
     }
     if atype == "invoke" {
         if !(kind is .Func) { return .Err("export is not func") }
@@ -487,7 +634,7 @@ fn run_action(mut env: Env, action: std.json.Value) -> Result<Vec<u64>, str> {
         if action.get_view("args") is .Some(av) {
             if av is .List { items } {
                 for i in 0..items.len() {
-                    args.push(parse_arg(items.get(i)))
+                    push_arg(items.get(i), mut args)
                 }
             }
         }
@@ -608,15 +755,14 @@ fn run_spec_file(dir: str, name: str) -> (u64, u64) needs { std.sys.Fs, std.sys.
                                 let ok = true
                                 if cmd.get_view("expected") is .Some(ev) {
                                     if ev is .List { items: eitems } {
-                                        if eitems.len() != vals.len() {
-                                            ok = false
-                                        } else {
-                                            for k in 0..eitems.len() {
-                                                if !check_expected(vals[k], eitems.get(k)) {
-                                                    ok = false
-                                                }
+                                        let pos: u64 = 0
+                                        for k in 0..eitems.len() {
+                                            if !check_expected_slots(vals.view_of(), eitems.get(k), mut pos) {
+                                                ok = false
+                                                break
                                             }
                                         }
+                                        if pos != vals.len() { ok = false }
                                     }
                                 }
                                 if ok {

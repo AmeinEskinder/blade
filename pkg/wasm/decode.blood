@@ -47,15 +47,18 @@ pub fn parse(bytes: [u8]) -> Module fails { Invalid } {
     let tables: Vec<TableType> = []
     let memories: Vec<MemType> = []
     let globals: Vec<GlobalType> = []
+    let global_slots: Vec<u32> = []
     let global_defs: Vec<GlobalDef> = []
     let exports: Vec<Export> = []
     let start: Option<u32> = .None
     let elems: Vec<ElemSeg> = []
     let datas: Vec<DataSeg> = []
     let custom_sections: Vec<CustomSection> = []
+    let simd_consts: Vec<u64> = []
     let data_count: Option<u32> = .None
     let declared_funcs: Vec<bool> = []
     let func_count_section: u32 = 0
+    let code_sec_size: u64 = 0
     let saw_code_sec = false
     let saw_data_sec = false
     let code_ranges: Vec<(u64, u64)> = []
@@ -112,6 +115,7 @@ pub fn parse(bytes: [u8]) -> Module fails { Invalid } {
                     mut tables,
                     mut memories,
                     mut globals,
+                    mut global_slots,
                     mut func_imports,
                     mut table_imports,
                     mut mem_imports,
@@ -130,8 +134,10 @@ pub fn parse(bytes: [u8]) -> Module fails { Invalid } {
                     global_imports.to_u64(),
                     func_types.len(),
                     mut globals,
+                    mut global_slots,
                     mut global_defs,
                     mut declared_funcs,
+                    mut simd_consts,
                 )?
             },
             SEC_EXPORT => {
@@ -163,10 +169,12 @@ pub fn parse(bytes: [u8]) -> Module fails { Invalid } {
                     mut sr,
                     tables,
                     globals,
+                    global_slots,
                     global_imports.to_u64(),
                     func_types.len(),
                     mut elems,
                     mut declared_funcs,
+                    mut simd_consts,
                 )?
             },
             SEC_DATA_COUNT => {
@@ -178,6 +186,7 @@ pub fn parse(bytes: [u8]) -> Module fails { Invalid } {
             },
             SEC_CODE => {
                 saw_code_sec = true
+                code_sec_size = sec_size
                 let count = read_leb_u32(bytes, mut sr)?
                 if count != func_count_section {
                     fail Invalid { why: "function and code section have inconsistent lengths" }
@@ -195,9 +204,11 @@ pub fn parse(bytes: [u8]) -> Module fails { Invalid } {
                     mut sr,
                     memories.len(),
                     globals,
+                    global_slots,
                     global_imports.to_u64(),
                     data_count,
                     mut datas,
+                    mut simd_consts,
                 )?
             },
             _ => fail Invalid { why: "malformed section id" },
@@ -223,6 +234,15 @@ pub fn parse(bytes: [u8]) -> Module fails { Invalid } {
         }
     }
 
+    // Sentinel entry holding total global slots at `global_slots[globals.len()]`.
+    let total_global_slots: u32 = if global_slots.is_empty() {
+        0
+    } else {
+        let last = globals.len() - 1
+        global_slots[last] + globals[last].val.slots()
+    }
+    global_slots.push(total_global_slots)
+
     // Ensure declared_funcs covers the full function index space.
     while declared_funcs.len() < func_types.len() {
         declared_funcs.push(false)
@@ -233,6 +253,7 @@ pub fn parse(bytes: [u8]) -> Module fails { Invalid } {
     let fn_code: Vec<Inst> = []
     let code: Vec<Inst> = []
     let br_targets: Vec<BrTarget> = []
+    let br_table_budget: u64 = code_sec_size
 
     let m_ctx = ModuleCtx {
         types,
@@ -240,6 +261,7 @@ pub fn parse(bytes: [u8]) -> Module fails { Invalid } {
         tables,
         memories,
         globals,
+        global_slots,
         declared_funcs,
         data_count,
         elem_types: collect_elem_types(elems),
@@ -250,7 +272,9 @@ pub fn parse(bytes: [u8]) -> Module fails { Invalid } {
         let f_idx = func_imports.to_u64() + i
         let t_idx = m_ctx.func_types[f_idx]
         fn_code.clear()
-        let fc = validate_and_lower_func(bytes, bs, be, m_ctx, t_idx, code.len(), mut fn_code, mut br_targets)?
+        let fc = validate_and_lower_func(
+            bytes, bs, be, m_ctx, t_idx, code.len(), mut fn_code, mut br_targets, mut br_table_budget, mut simd_consts,
+        )?
         let (new_start, new_len) = peephole_func(fn_code.view_of(), 0, fc.code_len, mut br_targets, mut code)
         funcs.push(FuncCode {
             type_idx: fc.type_idx,
@@ -284,6 +308,8 @@ pub fn parse(bytes: [u8]) -> Module fails { Invalid } {
         code,
         br_targets,
         declared_funcs: m_ctx.declared_funcs,
+        global_slots: m_ctx.global_slots,
+        simd_consts,
     }
 }
 
@@ -301,9 +327,9 @@ priv fn decode_valtype(b: u8) -> ValType fails { Invalid } {
         0x7e => .I64,
         0x7d => .F32,
         0x7c => .F64,
+        0x7b => .V128,
         0x70 => .FuncRef,
         0x6f => .ExternRef,
-        0x7b => fail Invalid { why: "SIMD proposal is not yet supported" },
         0x63 => fail Invalid { why: "GC proposal is not supported" },
         0x64 => fail Invalid { why: "GC proposal is not supported" },
         0x6e => fail Invalid { why: "GC proposal is not supported" },
@@ -424,6 +450,7 @@ priv fn decode_import_section(
     mut tables: Vec<TableType>,
     mut memories: Vec<MemType>,
     mut globals: Vec<GlobalType>,
+    mut global_slots: Vec<u32>,
     mut func_imports: u32,
     mut table_imports: u32,
     mut mem_imports: u32,
@@ -474,6 +501,13 @@ priv fn decode_import_section(
                     fail Invalid { why: "too many globals" }
                 }
                 let gt = decode_global_type(bytes, mut r)?
+                let slot: u32 = if global_slots.is_empty() {
+                    0
+                } else {
+                    let last = globals.len() - 1
+                    global_slots[last] + globals[last].val.slots()
+                }
+                global_slots.push(slot)
                 globals.push(gt)
                 global_imports += 1
                 imports.push(Import { module, name, kind: .Global(gt) })
@@ -539,15 +573,17 @@ priv fn mark_declared(mut declared: Vec<bool>, func_idx: u64, total_funcs: u64) 
     declared[func_idx] = true
 }
 
-/// Decodes and validates a constant expression (MVP + reference types + extended const).
+/// Decodes and validates a constant expression (MVP + reference types + extended const + v128.const).
 priv fn decode_const_expr(
     bytes: [u8],
     mut r: Reader,
     expected: ValType,
     globals: [GlobalType],
+    global_slots: [u32],
     max_global_idx: u64,
     total_funcs: u64,
     mut declared_funcs: Vec<bool>,
+    mut simd_consts: Vec<u64>,
 ) -> ConstExpr fails { Invalid } {
     let insts: Vec<Inst> = []
     let stack: Vec<ValType> = []
@@ -579,6 +615,19 @@ priv fn decode_const_expr(
                 insts.push(Inst { op: OP_F64_CONST, aux: 0, imm: v })
                 stack.push(.F64)
             },
+            0xfd => {
+                let sub = read_leb_u32(bytes, mut r)?
+                if sub != SIMD_V128_CONST {
+                    fail Invalid { why: "constant expression required" }
+                }
+                let lo = read_u64_le(bytes, mut r)?
+                let hi = read_u64_le(bytes, mut r)?
+                let ci = (simd_consts.len() / 2).to_u32()
+                simd_consts.push(lo)
+                simd_consts.push(hi)
+                insts.push(Inst { op: OP_SIMD, aux: ci, imm: SIMD_V128_CONST.to_u64() })
+                stack.push(.V128)
+            },
             0xd0 => {
                 let rt = decode_reftype(read_u8(bytes, mut r)?)?
                 insts.push(Inst { op: OP_REF_NULL, aux: 0, imm: 0 })
@@ -599,7 +648,12 @@ priv fn decode_const_expr(
                 if gt.mutable {
                     fail Invalid { why: "constant expression required" }
                 }
-                insts.push(Inst { op: OP_GLOBAL_GET, aux: gi, imm: 0 })
+                let slot = global_slots[gi.to_u64()]
+                if gt.val is .V128 {
+                    insts.push(Inst { op: OP_SIMD, aux: slot, imm: SIMD_GLOBAL_GET.to_u64() })
+                } else {
+                    insts.push(Inst { op: OP_GLOBAL_GET, aux: slot, imm: 0 })
+                }
                 stack.push(gt.val)
             },
             // Extended const: i32.add, i32.sub, i32.mul
@@ -639,8 +693,10 @@ priv fn decode_global_section(
     max_global_idx: u64,
     total_funcs: u64,
     mut globals: Vec<GlobalType>,
+    mut global_slots: Vec<u32>,
     mut global_defs: Vec<GlobalDef>,
     mut declared_funcs: Vec<bool>,
+    mut simd_consts: Vec<u64>,
 ) fails { Invalid } {
     let count = read_leb_u32(bytes, mut r)?.to_u64()
     if globals.len() + count > MAX_GLOBALS {
@@ -653,10 +709,19 @@ priv fn decode_global_section(
             mut r,
             gt.val,
             globals,
+            global_slots,
             max_global_idx,
             total_funcs,
             mut declared_funcs,
+            mut simd_consts,
         )?
+        let slot: u32 = if global_slots.is_empty() {
+            0
+        } else {
+            let last = globals.len() - 1
+            global_slots[last] + globals[last].val.slots()
+        }
+        global_slots.push(slot)
         globals.push(gt)
         global_defs.push(GlobalDef { ty: gt, init })
     }
@@ -723,10 +788,12 @@ priv fn decode_element_section(
     mut r: Reader,
     tables: [TableType],
     globals: [GlobalType],
+    global_slots: [u32],
     max_g: u64,
     total_funcs: u64,
     mut elems: Vec<ElemSeg>,
     mut declared_funcs: Vec<bool>,
+    mut simd_consts: Vec<u64>,
 ) fails { Invalid } {
     let count = read_leb_u32(bytes, mut r)?.to_u64()
     if count > MAX_ELEMS {
@@ -751,7 +818,7 @@ priv fn decode_element_section(
             if table_idx.to_u64() >= tables.len() {
                 fail Invalid { why: "unknown table" }
             }
-            let offset = decode_const_expr(bytes, mut r, .I32, globals, max_g, total_funcs, mut declared_funcs)?
+            let offset = decode_const_expr(bytes, mut r, .I32, globals, global_slots, max_g, total_funcs, mut declared_funcs, mut simd_consts)?
             .Active { table: table_idx, offset }
         }
 
@@ -784,7 +851,7 @@ priv fn decode_element_section(
         let items: Vec<ConstExpr> = Vec.with_capacity(std.num.min(item_count, reader_remaining(r)))
         for _j in 0..item_count {
             if uses_exprs {
-                let expr = decode_const_expr(bytes, mut r, elem_type, globals, max_g, total_funcs, mut declared_funcs)?
+                let expr = decode_const_expr(bytes, mut r, elem_type, globals, global_slots, max_g, total_funcs, mut declared_funcs, mut simd_consts)?
                 items.push(expr)
             } else {
                 let fi = read_leb_u32(bytes, mut r)?
@@ -802,9 +869,11 @@ priv fn decode_data_section(
     mut r: Reader,
     num_memories: u64,
     globals: [GlobalType],
+    global_slots: [u32],
     max_g: u64,
     data_count: Option<u32>,
     mut datas: Vec<DataSeg>,
+    mut simd_consts: Vec<u64>,
 ) fails { Invalid } {
     let count = read_leb_u32(bytes, mut r)?.to_u64()
     if count > MAX_DATAS {
@@ -825,7 +894,7 @@ priv fn decode_data_section(
                 if num_memories == 0 {
                     fail Invalid { why: "unknown memory" }
                 }
-                let offset = decode_const_expr(bytes, mut r, .I32, globals, max_g, 0, mut dummy_decl)?
+                let offset = decode_const_expr(bytes, mut r, .I32, globals, global_slots, max_g, 0, mut dummy_decl, mut simd_consts)?
                 .Active { offset }
             },
             1 => .Passive,
@@ -837,7 +906,7 @@ priv fn decode_data_section(
                 if num_memories == 0 {
                     fail Invalid { why: "unknown memory" }
                 }
-                let offset = decode_const_expr(bytes, mut r, .I32, globals, max_g, 0, mut dummy_decl)?
+                let offset = decode_const_expr(bytes, mut r, .I32, globals, global_slots, max_g, 0, mut dummy_decl, mut simd_consts)?
                 .Active { offset }
             },
             _ => fail Invalid { why: "malformed data segment kind" },

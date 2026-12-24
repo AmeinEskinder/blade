@@ -116,7 +116,8 @@ An instance, a memory, a table and a global are objects of the heap. The bytes o
 `ArrayBuffer`, so nothing is copied between the two: a running instance takes them out of the heap, and puts them back
 before a call to JavaScript or to another instance. `memory.grow` leaves the old buffer detached, and answers -1 beyond
 the 64 MB of the VM; tables count too. The interpreter stops when its fuel is used up, so a turn has the same time limit as
-one of JavaScript, whatever it calls. Snapshots have the state of all of them, and write long runs of zeros as a number.
+one of JavaScript, whatever it calls. Snapshots have the state of all of them, and write long runs of zeros as a number. A
+`v128` is two values on the stack of the interpreter, and never leaves WebAssembly.
 
 With `nodejs_compat` the program also holds `node:buffer`, `node:process` and `node:timers`, which are behind that flag's
 globals and run when the first of those is used, and every other `node:` module the app imports or asks for with `require`. One that BLADE lacks loads too, and
