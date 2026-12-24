@@ -43,7 +43,7 @@ pub fn Cell.own(mut c: Cell, f: wire.Frame) {
 /// The change that has to be in the bucket before `vms[at]` may say anything, if one does. Starts
 /// sending what is not on its way yet.
 pub fn Cell.replicate(mut c: Cell, at: u64) -> Option<u64> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
-    if !c.replicated || at == WORKER { return .None }
+    if !c.replicated || at < c.workers() { return .None }
     let key = c.vms[at].name()
     let Replica { captured, stored, durable, .. } = c.replicas.lookup(key) ?? return .None
     if !c.has_changes(at) { return if durable < captured { .Some(captured) } else { .None } }
@@ -52,7 +52,8 @@ pub fn Cell.replicate(mut c: Cell, at: u64) -> Option<u64> needs { std.sys.Clock
 }
 
 pub fn Cell.has_changes(c: Cell, at: u64) -> bool needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool { h.stores[at - 1].has_changes() })
+    let workers = c.workers()
+    std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool { h.stores[at - workers].has_changes() })
 }
 
 /// Writes the object's next change to a file and has it uploaded. `false` means the object was lost.
@@ -64,10 +65,11 @@ pub fn Cell.capture(mut c: Cell, at: u64) -> bool needs { std.sys.Clock, std.sys
     let number = r.captured + 1
     let to = wire.change_file(c.data, cls, id, r.epoch, number, number)
     let now = wall_ms()
+    let workers = c.workers()
     let captured = std.sync.Shared.with_mutex<Host, Option<Option<i64>>>(c.host, |mut h: Host| -> Option<Option<i64>> {
         try {
-            h.stores[at - 1].capture(to, number, now)?
-            h.stores[at - 1].alarm()?
+            h.stores[at - workers].capture(to, number, now)?
+            h.stores[at - workers].alarm()?
         }
     })
     match captured {
@@ -115,6 +117,6 @@ pub fn Cell.lose(mut c: Cell, key: str, why: str) needs { std.sys.Fs, std.sys.Ne
 }
 
 priv fn Cell.place_of(c: Cell, key: str) -> Option<u64> {
-    for at in 1..c.vms.len() { if c.vms[at].name() == key { return .Some(at) } }
+    for at in c.workers()..c.vms.len() { if c.vms[at].name() == key { return .Some(at) } }
     .None
 }

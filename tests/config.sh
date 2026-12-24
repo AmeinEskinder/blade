@@ -8,10 +8,11 @@ app=$(mktemp -d)
 trap 'rm -rf "$app"' EXIT
 failed=0
 
-check() { # name want: what the app answers, or why it does not start
-    local got
+check() { # name want [option...]: what the app answers, or why it does not start
+    local got name=$1 want=$2
+    shift 2
     rm -rf "$app/data"
-    ./bin/blade serve "$app" --port "$port" --data "$app/data" --cells 1 2>"$app/log" &
+    ./bin/blade serve "$app" --port "$port" --data "$app/data" --cells 1 "$@" 2>"$app/log" &
     for _ in $(seq 200); do
         got=$(curl -s -m 20 "localhost:$port/") && break
         got=$(grep -a '^blade: ' "$app/log") && break
@@ -19,7 +20,7 @@ check() { # name want: what the app answers, or why it does not start
     done
     kill -9 $! 2>/dev/null
     wait $! 2>/dev/null
-    if [[ $got == "$2" ]]; then echo "ok    config: $1"; else echo "FAIL  config: $1"; echo "      got:  $got"; echo "      want: $2"; failed=1; fi
+    if [[ $got == "$want" ]]; then echo "ok    config: $name"; else echo "FAIL  config: $name"; echo "      got:  $got"; echo "      want: $want"; failed=1; fi
 }
 
 echo 'export default { fetch: async (_, env) => new Response(env.WORD) };' >"$app/worker.js"
@@ -27,8 +28,25 @@ echo '{ "main": "worker.js", /* no more */ "vars": { "WORD": "hi // there", }, }
 check "comments and last commas" "hi // there"
 echo '{ "vars": { "WORD": "json" } }' >"$app/wrangler.json"
 check "wrangler.json comes first" "json"
-echo '{ "services": [] }' >"$app/wrangler.json"
-check "an unknown key" 'blade: wrangler.json: "services" is not supported'
+echo '{ "assets": {} }' >"$app/wrangler.json"
+check "an unknown key" 'blade: wrangler.json: "assets" is not supported'
+echo '{ "services": [{ "binding": "S", "service": "missing" }] }' >"$app/wrangler.json"
+check "a missing service" 'blade: wrangler.json binds the service "missing": give its directory with --service'
+
+other=$app/other
+mkdir "$other"
+echo 'export class Room {} export default { fetch() {} };' >"$other/worker.js"
+objects='"durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "Room" }] }'
+echo "{ \"name\": \"app\", $objects }" >"$app/wrangler.json"
+service() { # name config want
+    echo "$2" >"$other/wrangler.json"
+    check "$1" "blade: $3" --service "$other"
+}
+service "a service without a name" '{}' '--service number 1 needs a "name" in its wrangler.json'
+service "a service with the app's name" '{ "name": "app" }' 'two Workers have the name "app"'
+service "a class in two Workers" "{ \"name\": \"other\", $objects }" 'two Workers have the Durable Object class "Room"'
+service "a service with cron triggers" '{ "name": "other", "triggers": { "crons": ["* * * * *"] } }' 'service "other": only the app itself can have "triggers.crons" and "queues.consumers"'
+service "a service blade cannot run" '{ "name": "other", "assets": {} }' '--service number 1: wrangler.json: "assets" is not supported'
 
 cat >"$app/wrangler.json" <<'EOF'
 { "kv_namespaces": [{ "binding": "KV" }], "d1_databases": [{ "binding": "DB", "database_name": "app" }], "r2_buckets": [{ "binding": "R2" }] }

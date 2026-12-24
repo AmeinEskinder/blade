@@ -30,6 +30,21 @@ class RpcTarget {}
 
 const _WORKERS_MODULE = { DurableObject, WorkerEntrypoint, RpcTarget, env: _env, waitUntil: _waitUntil };
 
+const _ENTRYPOINT_HANDLERS = ["constructor", "fetch", "scheduled", "queue", "tail", "trace", "email", "test"];
+
+const _entrypointRpcNames = (Class: unknown): string[] => {
+  if (typeof Class !== "function" || !(Class.prototype instanceof WorkerEntrypoint)) return [];
+  const names = new Set<string>();
+  for (let p = Class.prototype; p && p !== WorkerEntrypoint.prototype && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
+    for (const name of Object.getOwnPropertyNames(p)) {
+      if (typeof (Object.getOwnPropertyDescriptor(p, name) as { value?: unknown })?.value === "function" && !_ENTRYPOINT_HANDLERS.includes(name)) {
+        names.add(name);
+      }
+    }
+  }
+  return [...names];
+};
+
 // The worker's handlers, from its default export: an object, or a class that every event gets a new
 // instance of.
 const _workerHandlers = (exported: unknown): WorkerHandlers | null | undefined => {

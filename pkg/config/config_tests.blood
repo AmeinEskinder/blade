@@ -41,6 +41,15 @@ test "what blade does not do is refused by name" {
     assert reading("{\"compatibility_date\": \"2026-02-30\"}") == "wrangler.json: \"compatibility_date\" \"2026-02-30\" is not a real date (YYYY-MM-DD)"
     assert reading("{\"compatibility_flags\": [\"nodejs_compat\", \"later\"]}") == "wrangler.json: compatibility flag \"later\" is not supported"
     assert reading("{\"migrations\": [{\"tag\": \"v1\", \"deleted_classes\": [\"A\"]}]}") == "wrangler.json: \"migrations[0].deleted_classes\" is not supported"
+    assert reading("{\"services\": [{\"binding\": \"B\", \"service\": \"s\", \"props\": {}}]}") == "wrangler.json: \"services[0].props\" is not supported"
+    assert reading("{\"services\": [{\"service\": \"s\"}]}") == "wrangler.json: every entry of services needs a binding"
+    assert reading("{\"services\": [{\"binding\": \"B\"}]}") == "wrangler.json: every entry of services needs a service"
+    assert reading("{\"services\": [{\"binding\": \"B\", \"service\": \"s\", \"entrypoint\": \"bad-name\"}]}") == "wrangler.json: \"services[0].entrypoint\" must be a class name"
+}
+
+test "service bindings distinguish self from external workers" {
+    assert reading("{\"name\": \"app\", \"services\": [{\"binding\": \"B\", \"service\": \"app\", \"entrypoint\": \"Api\"}]}") == binding("service", "{\"service\":\"\",\"entrypoint\":\"Api\"}")
+    assert reading("{\"name\": \"app\", \"services\": [{\"binding\": \"B\", \"service\": \"auth\", \"entrypoint\": \"default\", \"remote\": false}]}") == binding("service", "{\"service\":\"auth\",\"entrypoint\":\"\"}")
 }
 
 test "what only concerns deploying has no effect" {

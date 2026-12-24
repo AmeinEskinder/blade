@@ -1,0 +1,8 @@
+{
+  "name": "auth",
+  "main": "worker.js",
+  "vars": { "ROLE": "auth", "SECRET": "s3cr3t" },
+  "kv_namespaces": [{ "binding": "SHARED", "id": "shared-kv" }],
+  "durable_objects": { "bindings": [{ "name": "VAULT", "class_name": "Vault" }] },
+  "services": [{ "binding": "GATEWAY", "service": "gateway" }]
+}

@@ -1,0 +1,11 @@
+{
+  "name": "gateway",
+  "main": "worker.js",
+  "vars": { "ROLE": "gateway" },
+  "kv_namespaces": [{ "binding": "SHARED", "id": "shared-kv" }],
+  "durable_objects": { "bindings": [{ "name": "ORDER", "class_name": "Order" }] },
+  "services": [
+    { "binding": "AUTH", "service": "auth" },
+    { "binding": "ADMIN", "service": "auth", "entrypoint": "Admin" }
+  ]
+}

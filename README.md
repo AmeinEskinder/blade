@@ -45,6 +45,7 @@ curl localhost:8787/increment
 | `--data DIR` | `APP/.blade` | |
 | `--cells N` | 4 | Processes that run the app, 1 to 16. May change between runs |
 | `--allow-fetch HOST` | none | A host that programs may `fetch`, or `*.example.com`, or `*` for all public ones. Repeatable |
+| `--service DIR` | none | Another Worker that the app binds in `services`, by the `name` in its config. Repeatable |
 | `--bucket s3://NAME[/PREFIX]` | none | Keep all data in this bucket, and share it with every other node that uses it |
 | `--endpoint URL` | | Of the S3 server. Needed with `--bucket` |
 | `--region NAME` | `AWS_REGION`, or `auto` | |
@@ -145,9 +146,9 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
 - **`node:` modules** with `nodejs_compat`: `assert`, `buffer`, `crypto` (hashes, HMAC, PBKDF2, HKDF, random), `events`,
   `os`, `path`, `process`, `querystring`, `string_decoder`, `timers`, `url`, `util` and a few smaller ones, with
   workerd's answers. `AsyncLocalStorage` with `nodejs_als` too.
-- **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; `waitUntil`, also after
-  the answer; streamed bodies both ways; `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`,
-  `deflate-raw`); WebSockets; timers; `fetch` with an allowlist; `crypto.subtle` (digests, HMAC, AES-GCM, HKDF, PBKDF2,
+- **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
+  `fetch` and RPC, to itself and to other Workers; `waitUntil`, also after the answer; streamed bodies both ways;
+  `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`); WebSockets; timers; `fetch` with an allowlist; `crypto.subtle` (digests, HMAC, AES-GCM, HKDF, PBKDF2,
   ECDSA, Ed25519, verifying RSA signatures); `FormData` and `Blob`; `structuredClone`.
 - **Durable Objects:** RPC with everything a structured clone can carry; `sql.exec`, `kv` and async storage,
   `transactionSync`; alarms; hibernating WebSockets with tags, attachments and automatic answers.
@@ -166,8 +167,8 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
 - Outbound `fetch`: IPv6, Brotli (it arrives compressed), request bodies over 8 MiB, a `User-Agent` of your own.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - RPC with functions, stubs or streams as arguments.
-- Config for anything else: service bindings, assets, AI, `rules`, `define`, environments, limits, Durable Objects of
-  another Worker, most compatibility flags.
+- Config for anything else: assets, AI, `rules`, `define`, environments, limits, Durable Objects of
+  another Worker (`script_name`), `props` and cron triggers of a bound service, most compatibility flags.
 - `crypto.subtle`: AES-CBC, 192-bit keys, ECDH, signing with RSA.
 - R2's checksums; an `etag` is random, not the MD5 of the object.
 
@@ -197,7 +198,7 @@ publishes.
 
 [@AmeinEskinder](https://github.com/AmeinEskinder) encrypted the links between nodes, wrote `CompressionStream` and the decoding
 of `fetch` answers, keeps Blood up to date, and found that an app could read the data of every object when the data
-directory was inside the app.
+directory was inside the app. Service bindings are his too.
 
 ## License
 
