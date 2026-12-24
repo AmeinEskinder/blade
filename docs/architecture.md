@@ -47,7 +47,7 @@ changes beside it, where `X` is the partition's hex digit. The alarm index is
 0.1.0-beta.1 wrote `DATA/CLASS/ID.sqlite` and `DATA/alarms-N.sqlite` instead; the front process moves
 those into the partition directories, with their logs first, before any process starts.
 
-Every cell also has a worker VM. `front` hands HTTP requests to the cells in turn.
+Every cell also has a worker VM (and one for each `--service` Worker). `front` hands HTTP and service requests to the cells in turn.
 
 ## Turns
 
@@ -183,12 +183,13 @@ A process ends when its link closes. Without a bucket a cell first hibernates wh
 The sender of a `req` picks `id`, unique among its own unanswered requests on that link. Each direction of a link has
 its own numbers. `front` gives a request it passes on an id of its own.
 
-`to` is `"worker"`, `"net"` or `{cls, obj, name}`: the class, the hex id, and the name the id was made from or `null`.
+`to` is `"worker"`, `"service:<name>"`, `"net"` or `{cls, obj, name}`: the class, the hex id, and the name the id was made from or `null`.
 
 | `kind` | `req` fields | `res` fields |
 |---|---|---|
-| `http` | `url`, `method`, `headers`: `[[name, value]]`, `body` | `status`, `headers`, `body`, `ws` with status 101 |
-| `rpc` | `method`; payload: the encoded argument list, or `body` when it is over 1 MiB | the encoded value, likewise |
+| `http` | `url`, `method`, `headers`: `[[name, value]]`, `body`, optional `entrypoint` | `status`, `headers`, `body`, `ws` with status 101 |
+| `rpc` | `method`, optional `entrypoint`; payload: the encoded argument list, or `body` when it is over 1 MiB | the encoded value, likewise |
+| `scheduled` | optional `entrypoint`; payload: `[cron, scheduledTime]` | `undefined` |
 | `event` | `method`: `"queue"` or `"scheduled"`; payload as for `rpc`. Only to `"worker"`, only from a built-in class | as for `rpc` |
 
 ### Bodies and streams

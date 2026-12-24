@@ -12,11 +12,19 @@ priv const MAX_SILENCE_MS: u64 = 3000
 /// Loading and compiling the app, or making sure of the bucket.
 priv const MAX_START_MS: u64 = 30_000
 
+/// An additional Worker directory mounted read-only into every cell for service bindings.
+pub struct ServiceApp {
+    pub dir: str
+    pub hidden: Vec<str>
+}
+
 pub struct Options {
     app: str
     data: str
     /// Directories in `app` that are not part of it, from `data_in_app`.
     hidden: Vec<str>
+    /// Additional Worker directories passed with `--service`.
+    services: Vec<ServiceApp>
     /// The IPv4 address and the port to serve HTTP on.
     address: std.sys.Ipv4Addr
     port: u16
@@ -109,14 +117,17 @@ priv fn Jailed.command(j: Jailed, binary: Binary, socket: str) -> std.sys.Comman
 priv fn cell_jail(o: Options, shard: u64) -> Jailed {
     let binds: Vec<str> = ["--ro-bind", o.app.clone(), "/app"]
     for dir in o.hidden { binds.append_move(["--tmpfs", "/app/${dir}", "--remount-ro", "/app/${dir}"]) }
+    let args: Vec<str> = ["cell", "/link", "/app", "/data", "${shard}", "${o.cells}", if o.bucket is .Some(_) { "replicated" } else { "local" }]
+    for i in 0..o.services.len() {
+        binds.append_move(["--ro-bind", o.services[i].dir.clone(), "/services/${i}"])
+        for dir in o.services[i].hidden { binds.append_move(["--tmpfs", "/services/${i}/${dir}", "--remount-ro", "/services/${i}/${dir}"]) }
+        args.push("/services/${i}")
+    }
     for partition in 0..wire.PARTITIONS {
         if partition % o.cells != shard { continue }
         binds.append_move(["--bind", wire.part_dir(o.data, partition), wire.part_dir("/data", partition)])
     }
-    Jailed {
-        role: .Cell, memory: CELL_MEMORY_BYTES, binds,
-        args: ["cell", "/link", "/app", "/data", "${shard}", "${o.cells}", if o.bucket is .Some(_) { "replicated" } else { "local" }],
-    }
+    Jailed { role: .Cell, memory: CELL_MEMORY_BYTES, binds, args }
 }
 
 /// The network, with what name resolution and certificates need.

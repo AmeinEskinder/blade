@@ -7,7 +7,7 @@ priv const DEFAULT_CELLS: u64 = 4
 priv const DEFAULT_NODE_PORT: u16 = 8788
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: blade serve APP_DIR [--port N] [--host ADDR] [--data DIR] [--cells N] [--allow-fetch HOST]...")
+    std.sys.Stdio.eprintln("usage: blade serve APP_DIR [--port N] [--host ADDR] [--data DIR] [--cells N] [--service DIR]... [--allow-fetch HOST]...")
     std.sys.Stdio.eprintln("                   [--bucket s3://NAME --endpoint URL [--region NAME] [--advertise ADDR:PORT]]")
     std.sys.Stdio.eprintln("       blade --version")
     2
@@ -24,7 +24,7 @@ priv fn parse_options(args: [str]) -> Option<front.Options> needs { std.sys.Env 
     if args.len() < 2 || args.len() % 2 != 0 { return .None }
     let o = front.Options {
         app: args[1].clone(), data: std.path.join(args[1], ".blade"), address: std.sys.Ipv4Addr.LOCALHOST, port: 8787,
-        hidden: [], cells: DEFAULT_CELLS, allowed: [], bucket: .None,
+        hidden: [], services: [], cells: DEFAULT_CELLS, allowed: [], bucket: .None,
     }
     let b = front.BucketOptions {
         url: "", endpoint: "", zone: std.sys.Env.var("AWS_REGION") ?? "auto", access_key: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "",
@@ -37,6 +37,7 @@ priv fn parse_options(args: [str]) -> Option<front.Options> needs { std.sys.Env 
         else if args[i] == "--host" { o.address = std.sys.Ipv4Addr.parse(value) ?? return .None }
         else if args[i] == "--data" { o.data = value.clone() }
         else if args[i] == "--cells" { o.cells = number(value, 1, wire.PARTITIONS) ?? return .None }
+        else if args[i] == "--service" { o.services.push(front.ServiceApp { dir: value.clone(), hidden: [] }) }
         else if args[i] == "--allow-fetch" { o.allowed.push(value.clone()) }
         else if args[i] == "--bucket" { b.url = value.clone() }
         else if args[i] == "--endpoint" { b.endpoint = value.clone() }
@@ -51,8 +52,8 @@ priv fn parse_options(args: [str]) -> Option<front.Options> needs { std.sys.Env 
 }
 
 priv fn run(args: Vec<str>) -> u8 needs { front.FrontServices, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { config.AppError, front.StartError, std.sys.IoError } {
-    if args.len() == 7 && args[0] == "cell" {
-        return cell.run(args[1], args[2], args[3], std.num.parse_u64(args[4]) ?? 0, std.num.parse_u64(args[5]) ?? 1, args[6] == "replicated")?
+    if args.len() >= 7 && args[0] == "cell" {
+        return cell.run(args[1], args[2], args[3], std.num.parse_u64(args[4]) ?? 0, std.num.parse_u64(args[5]) ?? 1, args[6] == "replicated", args[7..args.len()].to_vec())?
     }
     if args.len() == 4 && args[0] == "fleet" { return fleet.run(args[1], args[2], std.num.parse_u64(args[3]) ?? 1)? }
     if args.len() > 2 && args[0] == "egress" { return egress.run(args[1], args[2..args.len()].to_vec())? }
@@ -72,12 +73,23 @@ priv fn run(args: Vec<str>) -> u8 needs { front.FrontServices, std.sys.Dns, std.
         app = bundled
         hidden = []
     }
+    let services: Vec<front.ServiceApp> = []
+    for i in 0..o.services.len() {
+        let svc_dir = std.sys.Fs.resolve(o.services[i].dir)?
+        let svc_hidden = front.data_in_app(svc_dir, data)?
+        let svc_bundled = std.path.join(data, ".bundle-service-${i}")
+        if bundle(svc_dir, svc_hidden, svc_bundled)? {
+            svc_dir = svc_bundled
+            svc_hidden = []
+        }
+        services.push(front.ServiceApp { dir: svc_dir, hidden: svc_hidden })
+    }
     // A directory of its own: the copies there are deleted at every start.
     if o.bucket is .Some(_) {
         data = std.path.join(data, "replicas")
         std.sys.Fs.make_dir_all(data)?
     }
-    front.serve(move front.Options { app, data, hidden, ..o })?
+    front.serve(move front.Options { app, data, hidden, services, ..o })?
     0
 }
 

@@ -153,11 +153,13 @@ class Response extends _Body {
 }
 
 // Sends `request` and resolves to the Response. `to` is where the frame goes.
-const _fetch = async (to: RpcTarget | string, request: Request): Promise<Response> => {
+const _fetch = async (to: RpcTarget | string, request: Request, entrypoint?: string): Promise<Response> => {
   const { url, method, redirect, signal } = request;
   signal.throwIfAborted();
   const sent = _call((id) => {
-    _sendBody({ t: "req", id, to, kind: "http", url, method, redirect, headers: [...request.headers] }, request._take());
+    const head: FrameHead = { t: "req", id, to, kind: "http", url, method, redirect, headers: [...request.headers] };
+    if (entrypoint) head.entrypoint = entrypoint;
+    _sendBody(head, request._take());
   });
   const aborted = Promise.withResolvers();
   const onAbort = () => aborted.reject(signal.reason);

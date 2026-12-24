@@ -201,7 +201,8 @@ priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64)
     let .Some(to) = f.head.get_view("to") else { return .Err(wire.NO_OBJECT) }
     // Another node has a worker and a way out of its own.
     if s.is_node(from) && !to.is_object() { return .Err(wire.NO_OBJECT) }
-    if to.as_str() == .Some("worker") {
+    let target = to.as_str() ?? ""
+    if target == "worker" || target.starts_with("service:") {
         for _ in 0..s.cells {
             s.turn = (s.turn + 1) % s.cells
             if s.links[s.turn].ready { break }
@@ -333,7 +334,7 @@ priv fn Switch.reader(mut s: Switch, port: u64, move f: wire.Frame, cancel: bool
 priv fn Switch.owner(s: Switch, ws: str) -> Option<u64> {
     let parts = ws.split("/")
     if parts.len() != 3 { return .None }
-    if parts[0] == wire.WORKER_CLASS {
+    if parts[0].starts_with(wire.WORKER_CLASS) {
         let shard = std.num.parse_u64(parts[1]) ?? s.cells
         return if shard < s.cells { .Some(shard) } else { .None }
     }

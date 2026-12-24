@@ -4,21 +4,29 @@ namespace cell
 
 /// Changes with anything that changes snapshots: the PsychoScript pin or the host functions. The
 /// runtime in js/ is part of the program itself.
-priv const ENGINE_BUILD: str = "blade 0.4.0, psychoscript 430022e57b26 with patches/"
+priv const ENGINE_BUILD: str = "blade 0.4.1, psychoscript 430022e57b26 with patches/"
 
 /// The largest program, runtime included.
 priv const MAX_SOURCE_BYTES: u64 = 4_194_304
 
+/// One Worker's linked program: `programs[0]` is the main app, `programs[1..]` are `--service` Workers.
+priv struct WorkerProgram {
+    name: str
+    source: str
+    classes: Vec<str>
+    build: str
+}
+
 /// What the VMs need to start.
 priv struct App {
-    /// The program of the worker and the app's objects: the runtime, every module and the config.
-    source: str
+    /// Every Worker program: the main app first, then any `--service` Workers.
+    programs: Vec<WorkerProgram>
     /// The program of the built-in objects behind the other bindings.
     system: str
-    /// The classes objects may have: those the app binds, and the built-in ones it uses.
+    /// The classes objects may have: those the Workers bind, and the built-in ones they use.
     classes: Vec<str>
-    /// Names both programs and this engine: a snapshot loads only where they match.
-    build: str
+    /// Names the built-in program and this engine: a snapshot loads only where they match.
+    system_build: str
 }
 
 /// Whether `cls` is built in. `pkg/config` keeps the mark out of an app's class names.
@@ -77,15 +85,110 @@ priv fn strip_runtime(text: str, what: str) -> str fails { config.AppError } {
     lowered.code
 }
 
-/// Reads the app in `dir`.
-priv fn load_app(dir: str) -> App needs { std.sys.Fs } fails { config.AppError } {
-    let options = config.read_file(dir)?
-    let main = config.main_of(options)
-    let config.Config { json, classes } = config.read(options)?
+/// The VM class name for `programs[index]`: `@` for the main Worker, `@1`, `@2`, ... for `--service` Workers.
+priv fn worker_cls(index: u64) -> str {
+    if index == 0 { wire.WORKER_CLASS.clone() } else { "${wire.WORKER_CLASS}${index}" }
+}
+
+priv fn worker_index_of_cls(cls: str) -> Option<u64> {
+    if cls == wire.WORKER_CLASS { return .Some(0) }
+    if cls.starts_with(wire.WORKER_CLASS) {
+        return try { .Some(std.num.parse_u64(cls[wire.WORKER_CLASS.len()..cls.len()])?) } catch { _ => .None }
+    }
+    .None
+}
+
+priv fn owner_of_class(app: App, cls: str) -> Option<u64> {
+    if worker_index_of_cls(cls) is .Some(i) {
+        return if i < app.programs.len() { .Some(i) } else { .None }
+    }
+    if is_system(cls) { return .None }
+    for i in 0..app.programs.len() {
+        if app.programs[i].classes.contains(cls) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn build_of_class(app: App, cls: str) -> str {
+    if is_system(cls) { return app.system_build.clone() }
+    match owner_of_class(app, cls) {
+        .Some(i) => app.programs[i].build.clone(),
+        .None => app.programs[0].build.clone(),
+    }
+}
+
+priv fn has_nonempty_list(parsed: std.json.Value, key: str) -> bool {
+    match parsed.get_view(key) {
+        .Some(.List { items }) => items.len() > 0,
+        _ => false,
+    }
+}
+
+/// Reads the app in `dir` and any `--service` Workers in `service_dirs`.
+priv fn load_app(dir: str, service_dirs: [str]) -> App needs { std.sys.Fs } fails { config.AppError } {
     let runtime = strip_runtime(RUNTIME_JS, "the runtime")?
     let builtin = strip_runtime(SYSTEM_JS, "the built-in objects")?
+    let options = config.read_file(dir)?
+    let own_name = config.text_of(options, "name")
+    let main = config.main_of(options)
+    let config.Config { json, classes, services: needed } = config.read(options)?
     let source = "${runtime}return __runtime.start(${link_modules(dir, main)?}, ${std.json.encode<str>(main)}, ${json});\n"
     let system = "${builtin}return _startSystem(${json});\n"
+    let system_build = std.enc.hex_32(std.crypto.sha256("${ENGINE_BUILD}\n${system}"))
     let build = std.enc.hex_32(std.crypto.sha256("${ENGINE_BUILD}\n${source}${system}"))
-    App { source, system, classes, build }
+    let own_classes: Vec<str> = [cls.clone() for cls in classes if !is_system(cls)]
+    let programs: Vec<WorkerProgram> = [WorkerProgram { name: own_name, source, classes: own_classes, build }]
+    let all_classes: Vec<str> = classes.clone()
+
+    for svc_dir in service_dirs {
+        let svc_opts = config.read_file(svc_dir)?
+        let svc_name = config.text_of(svc_opts, "name")
+        if svc_name.is_empty() {
+            fail config.AppError { message: "${svc_dir}/wrangler.json: a service Worker needs a \"name\"" }
+        }
+        for existing in programs {
+            if !existing.name.is_empty() && existing.name == svc_name {
+                fail config.AppError { message: "duplicate service ${std.json.encode<str>(svc_name)}" }
+            }
+        }
+        let config.Config { json: svc_json, classes: svc_classes, services: svc_needed } = config.read(svc_opts)?
+        let parsed = try { std.json.Value.parse(svc_json)? } catch { _ => std.json.object().finish() }
+        if has_nonempty_list(parsed, "consumers") {
+            fail config.AppError { message: "service ${std.json.encode<str>(svc_name)}: queues.consumers is only supported on the main app" }
+        }
+        if has_nonempty_list(parsed, "crons") {
+            fail config.AppError { message: "service ${std.json.encode<str>(svc_name)}: triggers.crons is only supported on the main app" }
+        }
+        let own_svc_classes: Vec<str> = []
+        for cls in svc_classes {
+            if is_system(cls) {
+                if !all_classes.contains(cls) { all_classes.push(cls.clone()) }
+            } else {
+                if all_classes.contains(cls) {
+                    fail config.AppError { message: "duplicate Durable Object class ${std.json.encode<str>(cls)}" }
+                }
+                all_classes.push(cls.clone())
+                own_svc_classes.push(cls.clone())
+            }
+        }
+        for req_svc in svc_needed {
+            if !needed.contains(req_svc) { needed.push(req_svc.clone()) }
+        }
+        let svc_main = config.main_of(svc_opts)
+        let svc_source = "${runtime}return __runtime.start(${link_modules(svc_dir, svc_main)?}, ${std.json.encode<str>(svc_main)}, ${svc_json});\n"
+        let svc_build = std.enc.hex_32(std.crypto.sha256("${ENGINE_BUILD}\n${svc_source}${system}"))
+        programs.push(WorkerProgram { name: svc_name, source: svc_source, classes: own_svc_classes, build: svc_build })
+    }
+
+    for target in needed {
+        let found = false
+        for p in programs {
+            if !p.name.is_empty() && p.name == target { found = true; break }
+        }
+        if !found {
+            fail config.AppError { message: "wrangler.json binds service ${std.json.encode<str>(target)}; pass --service DIR for it" }
+        }
+    }
+
+    App { programs, system, classes: all_classes, system_build }
 }

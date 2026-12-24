@@ -142,7 +142,8 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
 ## Works
 
 - **Packages from npm** that don't need Node, with esbuild. TypeScript without it too.
-- **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; `waitUntil`, also after
+- **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; service bindings
+  (`fetch`, `scheduled` and `WorkerEntrypoint` RPC, to the same Worker or to `--service DIR`); `waitUntil`, also after
   the answer; streamed bodies both ways; WebSockets; timers; `fetch` with an allowlist; `crypto.subtle` (digests, HMAC, AES-GCM, HKDF, PBKDF2, ECDSA, Ed25519,
   verifying RSA signatures); `FormData` and `Blob`; `structuredClone`.
 - **Durable Objects:** RPC with everything a structured clone can carry; `sql.exec`, `kv` and async storage,
@@ -161,8 +162,8 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
 - Outbound `fetch`: IPv6, Brotli (it arrives compressed), request bodies over 8 MiB, a `User-Agent` of your own.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - RPC with functions, stubs or streams as arguments.
-- Config for anything else: service bindings, assets, AI, `rules`, `define`, environments, limits, Durable Objects of
-  another Worker, most compatibility flags.
+- Config for anything else: assets, AI, `rules`, `define`, environments, limits, Durable Objects of
+  another Worker (`script_name`), `props` on service bindings, most compatibility flags.
 - `crypto.subtle`: AES-CBC, 192-bit keys, ECDH, signing with RSA.
 - R2's checksums; an `etag` is random, not the MD5 of the object.
 

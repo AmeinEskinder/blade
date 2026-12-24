@@ -27,8 +27,10 @@ echo '{ "main": "worker.js", /* no more */ "vars": { "WORD": "hi // there", }, }
 check "comments and last commas" "hi // there"
 echo '{ "vars": { "WORD": "json" } }' >"$app/wrangler.json"
 check "wrangler.json comes first" "json"
-echo '{ "services": [] }' >"$app/wrangler.json"
-check "an unknown key" 'blade: wrangler.json: "services" is not supported'
+echo '{ "assets": {} }' >"$app/wrangler.json"
+check "an unknown key" 'blade: wrangler.json: "assets" is not supported'
+echo '{ "services": [{ "binding": "S", "service": "missing" }] }' >"$app/wrangler.json"
+check "a missing service worker" 'blade: wrangler.json binds service "missing"; pass --service DIR for it'
 
 cat >"$app/wrangler.json" <<'EOF'
 { "kv_namespaces": [{ "binding": "KV" }], "d1_databases": [{ "binding": "DB", "database_name": "app" }], "r2_buckets": [{ "binding": "R2" }] }
