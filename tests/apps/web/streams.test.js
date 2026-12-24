@@ -617,6 +617,56 @@ export const checks = [
     wu.releaseLock();
     ru.releaseLock();
   }],
+
+  ["compression and decompression streams", async () => {
+    const text = "hello streaming compression ".repeat(400);
+    for (const format of ["gzip", "deflate", "deflate-raw"]) {
+      const packed = await new Response(
+        new Response(text).body.pipeThrough(new CompressionStream(format)),
+      ).bytes();
+      assert(packed.byteLength < text.length, format + " shrinks repeated text");
+      const back = await new Response(
+        new Response(packed).body.pipeThrough(new DecompressionStream(format)),
+      ).text();
+      eq(back, text);
+    }
+    await throws(() => new CompressionStream("brotli"), TypeError);
+    const truncated = new DecompressionStream("gzip");
+    const wr = truncated.writable.getWriter();
+    const read = new Response(truncated.readable).arrayBuffer();
+    read.then(undefined, () => {});
+    await wr.write(new Uint8Array([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3]));
+    await throws(() => wr.close(), TypeError);
+    await throws(() => read, TypeError);
+
+    // Null-prototype cancel/abort reasons must convert without throwing TypeError.
+    const csNull = new CompressionStream("gzip");
+    const rNull = csNull.readable.getReader();
+    const pendingRead = rNull.read().then(() => "resolved", (e) => e instanceof Error);
+    await rNull.cancel(Object.create(null));
+    eq(await pendingRead, true);
+    const dsNull = new DecompressionStream("gzip");
+    const wNull = dsNull.writable.getWriter();
+    await wNull.abort(Object.create(null));
+
+    // Large zero-run decompression streams across multiple 64 KiB steps and stops on early cancel.
+    const big = new Uint8Array(200000);
+    const packedBig = await new Response(
+      new Response(big).body.pipeThrough(new CompressionStream("gzip")),
+    ).bytes();
+    const fullBig = await new Response(
+      new Response(packedBig).body.pipeThrough(new DecompressionStream("gzip")),
+    ).bytes();
+    eq(fullBig.byteLength, 200000);
+    const partialDs = new DecompressionStream("gzip");
+    const pw = partialDs.writable.getWriter();
+    const pr = partialDs.readable.getReader();
+    const writeBig = pw.write(packedBig);
+    const firstPiece = await pr.read();
+    assert(!firstPiece.done && firstPiece.value.byteLength <= 65794, "bounded first decompression step");
+    await pr.cancel("enough");
+    await writeBig;
+  }],
 ];
 
 // IdentityTransformStream and FixedLengthStream exist in the runtime but not in every

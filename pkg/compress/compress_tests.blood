@@ -1,0 +1,135 @@
+namespace compress
+
+priv fn roundtrip(format: Format, plain: [u8], step: u64) -> Option<Vec<u8>> {
+    let enc = Encoder.new(format)
+    let packed: Vec<u8> = []
+    let at: u64 = 0
+    while at < plain.len() {
+        let end = std.num.min(at + step, plain.len())
+        enc.push(plain[at..end], mut packed)
+        at = end
+    }
+    enc.finish(mut packed)
+
+    let dec = Decoder.new(format)
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < packed.len() {
+        let end = std.num.min(pos + step, packed.len())
+        if (try dec.push(packed[pos..end], mut out)).is_err() { return .None }
+        pos = end
+    }
+    if (try dec.finish(mut out)).is_err() { return .None }
+    .Some(out)
+}
+
+priv fn decode_pieces(format: Format, packed: [u8], step: u64) -> Result<Vec<u8>, str> {
+    let dec = Decoder.new(format)
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < packed.len() {
+        let end = std.num.min(pos + step, packed.len())
+        try { dec.push(packed[pos..end], mut out)? } catch { CodecError { .. } => return .Err("push") }
+        pos = end
+    }
+    try { dec.finish(mut out)?; .Ok(out) } catch { CodecError { .. } => .Err("finish") }
+}
+
+test "streaming gzip, deflate and deflate-raw round-trip across 1-byte and multi-block steps" {
+    let text = std.bytes.of_str("the quick brown fox jumps over the lazy dog. ".repeat(900))
+    for fmt in [Format.Gzip, Format.Zlib, Format.Raw] {
+        assert roundtrip(fmt, [], 1) == .Some([])
+        assert roundtrip(fmt, b"abc", 1) == .Some(b"abc".to_vec())
+        assert roundtrip(fmt, text, 1000) == .Some(text.clone())
+    }
+    // Check cross-interop with std.compress.{gzip,deflate}'s dynamic-Huffman output at 1-byte steps.
+    let std_gz = std.compress.gzip.compress(text)
+    let std_zl = std.compress.deflate.deflate_zlib(text)
+    let std_raw = std.compress.deflate.deflate(text)
+    assert decode_pieces(.Gzip, std_gz, 7) == .Ok(text.clone())
+    assert decode_pieces(.Zlib, std_zl, 7) == .Ok(text.clone())
+    assert decode_pieces(.Raw, std_raw, 7) == .Ok(text.clone())
+    assert decode_pieces(.Gzip, b"small-dynamic", 1).is_err()
+    let short_gz = std.compress.gzip.compress(b"one-byte-step-dynamic-and-trailer")
+    assert decode_pieces(.Gzip, short_gz, 1) == .Ok(b"one-byte-step-dynamic-and-trailer".to_vec())
+}
+
+test "corrupt headers, split bad CRC-32 trailers, empty closes and trailing bytes fail at the right step" {
+    let gz = std.compress.gzip.compress(b"trailer and trailing check payload")
+    assert decode_pieces(.Gzip, [], 1) == .Err("finish")
+    assert decode_pieces(.Gzip, gz[0..10], 3) == .Err("finish")
+
+    // Bad CRC-32 must fail the push that completes the 4 CRC bytes, even before ISIZE arrives.
+    let bad_crc = gz.clone()
+    bad_crc[gz.len() - 8] = bad_crc[gz.len() - 8] ^ 0xff
+    let dec = Decoder.new(.Gzip)
+    let out: Vec<u8> = []
+    assert (try dec.push(bad_crc[0..gz.len() - 8], mut out)).is_ok()
+    assert (try dec.push(bad_crc[gz.len() - 8..gz.len() - 4], mut out)).is_err()
+
+    // Any bytes past the end of a single stream fail on push across all three formats.
+    for (fmt, packed) in [
+        (Format.Gzip, gz.clone()),
+        (Format.Zlib, std.compress.deflate.deflate_zlib(b"hello")),
+        (Format.Raw, std.compress.deflate.deflate(b"hello")),
+    ] {
+        let extra = packed.clone()
+        extra.append_move([1u8, 2, 3])
+        assert decode_pieces(fmt, extra, 64) == .Err("push")
+        let twice = packed.clone()
+        twice.append_move(packed.clone())
+        assert decode_pieces(fmt, twice, 64) == .Err("push")
+    }
+}
+
+test "per-VM quota isolation, owner teardown, global deferral, bounded expansion and invalid 1-symbol CODES" {
+    let t = Table.new()
+    // Global scope (`owner == 0`) validates format without allocating a slot.
+    let .Ok(deferred_id) = try t.open(0, "compress", "gzip") else { assert false; return }
+    assert deferred_id == 0
+    assert (try t.open(0, "compress", "bogus")).is_err()
+
+    // VM 1 and VM 2 each get their own 256-stream quota in one shared table.
+    for _ in 0..MAX_STREAMS {
+        let .Ok(_) = try t.open(1, "compress", "gzip") else { assert false; return }
+    }
+    assert (try t.open(1, "compress", "gzip")).is_err()
+    let .Ok(vm2_h) = try t.open(2, "decompress", "gzip") else { assert false; return }
+    assert vm2_h != 0
+    // Cross-VM handle access is refused.
+    assert !t.close(1, vm2_h)
+
+    // Stopping VM 1 reclaims all 256 of its slots without touching VM 2.
+    t.release_owner(1)
+    let .Ok(vm1_again) = try t.open(1, "compress", "gzip") else { assert false; return }
+    assert t.close(1, vm1_again)
+    assert !t.close(2, vm2_h) // empty decoder reports incomplete (`false`) on close, while releasing slot
+    assert !t.close(2, vm2_h)
+
+    // Bounded decompression steps yield <= DECODE_STEP_BYTES + 258 bytes per call on large zero runs.
+    let zeros = Vec.filled(300_000, 0u8)
+    let bomb = std.compress.gzip.compress(zeros)
+    let .Ok(dh) = try t.open(3, "decompress", "gzip") else { assert false; return }
+    let total: u64 = 0
+    let steps: u64 = 0
+    let empty: Vec<u8> = []
+    let first = true
+    while true {
+        let step_res = try t.push_step(3, dh, if first { bomb } else { empty })
+        first = false
+        let .Ok((piece, more)) = step_res else { assert false; return }
+        assert piece.len() <= DECODE_STEP_BYTES + 258
+        total += piece.len()
+        steps += 1
+        if !more { break }
+    }
+    assert steps >= 4
+    assert total == 300_000
+    let .Ok(fin) = try t.finish(3, dh, false) else { assert false; return }
+    assert fin.is_empty()
+
+    // Dynamic DEFLATE block with a 1-symbol length-1 code-length (`CODES`) tree is rejected.
+    // BFINAL=1, BTYPE=2 (0b101 = 5), HLIT=0 (257), HDIST=0 (1), HCLEN=0 (4), first cl_len = 1 (0b001), rest 0.
+    let bad_dyn: Vec<u8> = [0x05, 0x00, 0x02, 0x00, 0x00, 0x00]
+    assert decode_pieces(.Raw, bad_dyn, 6).is_err()
+}

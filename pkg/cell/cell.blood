@@ -153,8 +153,10 @@ priv fn Cell.refuse(c: Cell, id: u64, why: str) needs { std.sys.Net } {
 /// Points the host functions at the VM about to run. Returns what time it is for its turn.
 priv fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Clock } {
     let now = std.sys.Clock.wall()
+    let serial: u64 = if at < c.vms.len() { c.vms[at].serial } else { 0 }
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
         h.log_lines = 0
+        h.serial = serial
         h.active = if at == WORKER { .None } else { .Some(at - 1) }
         // bsqlite's own clock is a constant unless it is set.
         if at != WORKER { h.stores[at - 1].db.set_clock_wall_ns(now.ns) }
@@ -271,10 +273,11 @@ pub fn Cell.stop_vm(mut c: Cell, at: u64, why: str) needs { std.sys.Fs, std.sys.
     std.sys.Stdio.eprintln("[blade] stopped ${c.vms[at].name()}: ${printable(why)}")
     c.vms[at].dead = .Some(why.clone())
     c.vms[at].gated.clear()
-    if at != WORKER {
-        std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.stores[at - 1].rollback() })
-    }
     let serial = c.vms[at].serial
+    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
+        if at != WORKER { h.stores[at - 1].rollback() }
+        h.codecs.release_owner(serial)
+    })
     c.fail_owed(serial, why)
     for sid in c.receiving.keys() {
         if c.receiving.lookup(sid) is .Some(s) && s == serial {
@@ -599,8 +602,10 @@ priv fn Cell.close_object(mut c: Cell, at: u64) needs { std.sys.Clock, std.sys.F
     // Also what a VM committed before it was stopped.
     if c.replicated && c.file_of(c.vms[at].cls, c.vms[at].obj) is .Some(_) && c.has_changes(at) { let _ = c.capture(at) }
     if saved { std.sys.Stdio.eprintln("[blade] hibernated ${c.vms[at].name()}") }
+    let serial = c.vms[at].serial
     let _ = try c.vms.swap_remove(at)
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
+        h.codecs.release_owner(serial)
         match move (try h.stores.swap_remove(at - 1)) { .Ok(store) => storage.Store.close(move store), .Err(_) => () }
     })
 }

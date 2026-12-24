@@ -114,3 +114,11 @@ declare function __blade_crypto(
   operation: string,
   ...params: unknown[]
 ): string | boolean | null;
+/// Streaming `gzip`, `deflate` and `deflate-raw` in `pkg/compress`: a slot
+/// handle, output bytes as base64, whether a closed decoder completed, or `{e, m}` on refusal.
+declare function __blade_compress(
+  data: Uint8Array,
+  operation: "open" | "push" | "drain" | "finish" | "close",
+  a?: string,
+  b?: string,
+): number | string | boolean | { d: string; m: boolean } | { e: string; m: string } | null;
