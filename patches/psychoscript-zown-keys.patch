@@ -1,0 +1,103 @@
+Own keys of an object, as the language has them: `for-in` leaves out a key that is gone when its turn comes, a numeric
+key that is not enumerable stays out of `for-in`, `Object.keys` and the like, and `{ [key()]: x, ...rest } = object`
+evaluates the key once.
+
+--- a/psychoscript/src/compiler.blood
++++ b/psychoscript/src/compiler.blood
+@@ -1616,16 +1616,28 @@
+     let len: u32 = a.pats[pid].b
+     let i: u32 = 0u32
+     let rest_at: u32 = COMP_NONE
++    while i < len {
++        if a.props[start + i].kind == PROP_KIND_SPREAD { rest_at = i }
++        i = i + 1u32
++    }
+     let key_count: u32 = 0u32
++    // The rest leaves out what the computed keys were when their turn came.
++    let computed: Vec<u32> = []
++    i = 0u32
+     while i < len {
+         let at: u32 = start + i
+-        if a.props[at].kind == PROP_KIND_SPREAD {
+-            rest_at = i
+-        } else {
++        if a.props[at].kind != PROP_KIND_SPREAD {
+             key_count = key_count + 1u32
+             comp_emit(mut c, OP_GET_LOCAL, src, 0u32, a.props[at].pos)
+             if a.props[at].computed {
+                 comp_expr(mut c, a, mut strs, a.props[at].key_expr)
++                if rest_at != COMP_NONE {
++                    let key: u32 = comp_new_tmp(mut c)
++                    computed.push(key)
++                    comp_emit(mut c, OP_TO_KEY, 0u32, 0u32, a.props[at].pos)
++                    comp_emit(mut c, OP_SET_LOCAL, key, 0u32, a.props[at].pos)
++                    comp_emit(mut c, OP_GET_LOCAL, key, 0u32, a.props[at].pos)
++                }
+             } else {
+                 comp_push_str(mut c, mut strs, a.props[at].key_str, a.props[at].pos)
+             }
+@@ -1636,12 +1648,13 @@
+     }
+     if rest_at == COMP_NONE { return }
+     let j: u32 = 0u32
++    let taken: u64 = 0u64
+     while j < len {
+         let at: u32 = start + j
+         if a.props[at].kind != PROP_KIND_SPREAD {
+             if a.props[at].computed {
+-                comp_expr(mut c, a, mut strs, a.props[at].key_expr)
+-                comp_emit(mut c, OP_TO_KEY, 0u32, 0u32, a.props[at].pos)
++                comp_emit(mut c, OP_GET_LOCAL, computed[taken], 0u32, a.props[at].pos)
++                taken += 1u64
+             } else {
+                 comp_push_str(mut c, mut strs, a.props[at].key_str, a.props[at].pos)
+             }
+--- a/psychoscript/src/vm/iter.blood
++++ b/psychoscript/src/vm/iter.blood
+@@ -914,8 +914,10 @@
+     let out: Vec<u32> = Vec.new<u32>()
+     let id: u32 = root
+     let depth: u64 = 0u64
++    let proxied: bool = false
+     let walking: bool = true
+     while walking {
++        if ops_is_proxy_id(vm, id) { proxied = true }
+         let keys_opt: Option<Vec<PropKey>> = ops_own_keys_full(mut vm, id, false, false)
+         if keys_opt is .None { vm.stack.truncate(root_mark); return SLOT_UNDEF }
+         let keys: Vec<PropKey> = if keys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
+@@ -941,6 +943,7 @@
+         }
+     }
+     vm.heap.iters[p].extra_keys = out
++    if !proxied { vm.heap.iters[p].target = val_obj(root) }
+     vm.stack.truncate(root_mark)
+     if !vm_heap_point_slot(mut vm, val_obj(it)) { return SLOT_UNDEF }
+     val_obj(it)
+@@ -1240,10 +1243,15 @@
+     .Some((out, false))
+ }
+ 
+-/// A `for...in` cursor over the key ids collected by `iter_for_in_keys`.
++/// A `for...in` cursor over the key ids collected by `iter_for_in_keys`. A key that is gone when its turn comes is left
++/// out, but not of a proxy, whose traps would run once more for it.
+ priv fn iter_step_keys(mut vm: Vm, p: u64) -> Option<(Slot, bool)> {
+     let i: u64 = vm.heap.iters[p].index
+     let n: u64 = vm.heap.iters[p].extra_keys.len()
++    let target: Slot = vm.heap.iters[p].target
++    if val_is_obj(target) {
++        while i < n && !ops_has_key(vm, val_as_id(target), vm.heap.iters[p].extra_keys[i], false) { i += 1u64 }
++    }
+     if i >= n {
+         vm.heap.iters[p].done = true
+         return .Some((SLOT_UNDEF, true))
+--- a/psychoscript/src/vm/ops.blood
++++ b/psychoscript/src/vm/ops.blood
+@@ -2756,7 +2756,7 @@
+     let i: u64 = 0u64
+     while i < nprops {
+         let p: Prop = vm.heap.objs[obj_id.to_u64()].props[i]
+-        if !p.is_sym {
++        if !p.is_sym && (include_non_enum || (p.flags & PROP_ENUM) != 0u8) {
+             let at: Option<u32> = str_parse_array_index(vm.strs, p.key)
+             if at is .Some(x) {
+                 idxs.push(x)

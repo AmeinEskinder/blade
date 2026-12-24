@@ -87,6 +87,28 @@ export const checks = {
       text.replace(/😀/g, (m, index) => index % 5).startsWith("ż1a ż1a ");
   },
 
+  "a name with half a surrogate pair": () => {
+    const half = "😀"[0], count = {}, { "\ud83d": one, ...rest } = { "\ud83d": 1, "\ude00"() { return 2; }, a: 3 };
+    for (const unit of "😀a😀".split("")) count[unit] = (count[unit] ?? 0) + 1;
+    class C { static "\ud83d" = 4; }
+    return Object.values(count).join() === "2,2,1" && one === 1 && Object.keys(rest).length === 2 && rest["😀"[1]]() === 2 && C[half] === 4 &&
+      JSON.parse('{"\\ud83d":5}')[half] === 5 && half in { [half]: 1 } && !("\ufffd" in { [half]: 1 });
+  },
+  "for-in leaves out a name that is gone": () => {
+    const seen = [], o = { b: 1, 5: 1, 17: 1, c: 1, d: 1 };
+    for (const name in o) { seen.push(name); delete o[17]; delete o.d; o.late = 1; }
+    return seen.join() === "5,b,c";
+  },
+  "a numeric name that is not enumerable": () => {
+    const o = Object.defineProperty({ a: 1 }, 7, { get: () => 8, configurable: true }), seen = [];
+    for (const name in o) seen.push(name);
+    return Object.keys(o).join() + seen.join() + JSON.stringify({ ...o }) === 'aa{"a":1}' && o[7] === 8 && Object.getOwnPropertyNames(o).join() === "7,a";
+  },
+  "a computed name before a rest runs once": () => {
+    let i = 0; const log = [], { [(log.push("x"), i++)]: first, [{ toString: () => (log.push("y"), "1") }]: second, ...rest } = ["a", "b", "c"];
+    return first === "a" && second === "b" && i === 1 && log.join() === "x,y" && Object.keys(rest).join() === "2";
+  },
+
   "string concat: shapes and immutability": async () => {
     let s1 = ""; for (let i = 0; i < 500; i++) s1 += "x";
     const parts = []; for (let i = 0; i < 200; i++) parts.push("ab" + (i & 7));
@@ -182,6 +204,10 @@ export const kept = {
   "an async function": { make: () => ({ run: async () => 5 }), test: async ({ run }) => run.constructor === (async () => {}).constructor && await run() === 5 },
   "wrapper": { make: () => Object("ab"), test: (value) => value + "c" === "abc" && Object(value) === value },
   "subclass of a typed array": { make: () => Uint8Array.of(1, 2).subarray(1), test: (value) => value[0] === 2 && Object.getPrototypeOf(value.constructor) === TypedArray },
+  "a name beside equal text": {
+    make: () => { const text = ["us", "er77"].join(""), o = {}; o[["user", "77"].join("")] = 1; o["😀"[0]] = 2; return { text, o }; },
+    test: ({ text, o }) => o[text] === 1 && o[["u", "ser77"].join("")] === 1 && o["\ud83dx"[0]] === 2 && delete o[text] && Object.keys(o).length === 1,
+  },
   "grown strings": {
     make: () => {
       let a = "";
