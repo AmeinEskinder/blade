@@ -21,7 +21,7 @@ Five kinds of process, all the same binary. They talk only through **links**: Un
 | `blade serve` | Starts the others and ends them. Reads nothing from clients or programs | Everything the user can |
 | `front` | No program code. Serves HTTP and WebSockets, routes frames, watches the others | Its sockets. With a bucket, the network too, for the other nodes |
 | `cell` | Every VM of its shard | Its link, the app (read-only), its partitions' directories |
-| `egress` | Outbound `fetch`, only when a host is allowed | Its link and the network |
+| `egress` | Outbound `fetch` and sockets, only when a host is allowed | Its link and the network |
 | `fleet` | Everything about the bucket, only when there is one | Its link, the data directory and the network |
 
 Each but the first runs in a jail that `bwrap` makes, as its only process: no files but the binary and what the table
@@ -136,11 +136,17 @@ A value or object that KV and R2 keep is a **blob**: its bytes in rows, written 
 blob only once it is whole, in the turn that finishes it, so a crash or a broken upload never shows half a value. Blobs
 that nothing names, old ones and unfinished ones, are deleted ten minutes later.
 
-## Outbound fetch
+## Outbound fetch and sockets
 
-A cell has no network, so a `fetch` goes to `egress`, a process with neither the app nor its data. It connects only to
-hosts that `--allow-fetch` names, and checks every address it resolved: `*` never covers private, loopback or
-link-local ones. It checks redirects the same way.
+A cell has no network, so `fetch` and `cloudflare:sockets`, with `node:net` and `node:tls` on top of it, go to `egress`, a
+process with neither the app nor its data. It connects only to the hosts that `--allow-fetch` and the hosts and ports that
+`--allow-connect` name, and checks every address it resolved: `*` never covers private, loopback or link-local ones. It
+checks redirects the same way. TLS is always verified, against the system's certificates or those in `SSL_CERT_FILE`.
+
+A socket is a `req` of the kind `tcp` with a stream to the server, and its answer has the stream from the server. One
+thread of `egress` serves all sockets, at most 128, and each waits for no more than the credits of its streams. The frame
+`starttls` stands between the last byte in the clear and the first for TLS; `egress` answers with the same frame in the
+other stream. An object with an open socket stays in memory.
 
 ## Alarms
 
@@ -241,6 +247,7 @@ its own numbers.
 | `t` | From | Fields | Meaning |
 |---|---|---|---|
 | `data` | body's sender | `sid` | The payload, 1 byte to 64 KiB, is the next piece |
+| `starttls` | either end of a socket | `sid`, `serverName` | From here on the stream is inside TLS |
 | `end` | body's sender | `sid`, `error`: message, if it broke off | No more pieces |
 | `credit` | body's receiver | `sid`, `bytes` | That many more bytes may be sent |
 | `cancel` | body's receiver | `sid` | Nobody reads the rest; send nothing more, not even `end` |
@@ -335,7 +342,7 @@ flowchart TD
 | `pkg/storage` | An object's SQLite file, with its alarm and snapshot. `capture.blood` takes changes out of SQLite's log |
 | `pkg/compress` | gzip and deflate in pieces, for `CompressionStream`. No capabilities |
 | `pkg/crypto` | The arithmetic of `crypto.subtle` |
-| `pkg/egress` | `egress.blood` the link and the threads, `fetch.blood` one request, `hosts.blood` which hosts and addresses are allowed |
+| `pkg/egress` | `egress.blood` the link and the threads, `fetch.blood` one request, `tcp.blood` the sockets, `hosts.blood` which hosts and addresses are allowed |
 | `js/` | The runtime every VM starts with, in `js/node/` the `node:` modules, and in `js/system/` the built-in objects. `scripts/js.sh` embeds them in `pkg/cell` |
 | `vendor/` | PsychoScript with what it needs, and `bsqlite`. Not in the repository: `scripts/deps.sh` fetches the pinned sources and applies `patches/`, where each patch says why it is needed |
 | `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves, `fleet.py` runs several nodes on `fleet/s3.py`, an S3 server in memory, `escape.py` tries to leave the jails, `npm/` uses packages from npm, `workerd/` runs the same programs on workerd and compares the answers, `node/` does so for the `node:` modules, on Node too, and `sql/` compares random queries with SQLite |

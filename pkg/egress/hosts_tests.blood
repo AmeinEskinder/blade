@@ -22,6 +22,24 @@ test "only a rule that names an address allows a private one" {
     assert !address_allowed("internal.example.com", ["internal.example.com"])
 }
 
+test "connect rules match host and port" {
+    assert parse_connect_rule("localhost:5432") == .Some(("localhost", .Some(5432)))
+    assert parse_connect_rule("*.example.com:443") == .Some(("*.example.com", .Some(443)))
+    assert parse_connect_rule("[::1]:6379") == .Some(("::1", .Some(6379)))
+    assert parse_connect_rule("127.0.0.1:*") == .Some(("127.0.0.1", .None))
+    assert parse_connect_rule("*:*") == .Some(("*", .None))
+    assert parse_connect_rule("localhost") is .None
+    assert parse_connect_rule(":5432") is .None
+    assert parse_connect_rule("localhost:0") is .None
+    assert parse_connect_rule("localhost:65536") is .None
+    assert parse_connect_rule("localhost:abc") is .None
+    assert connect_allowed("db.example.com", 5432, ["*.example.com:5432"])
+    assert !connect_allowed("db.example.com", 5433, ["*.example.com:5432"])
+    assert connect_allowed("db.example.com", 5433, ["db.example.com:*"])
+    assert !connect_allowed("localhost", 0, ["*:*"])
+    assert !connect_allowed("localhost", 5432, [])
+}
+
 /// What a body of `values` encoding that arrives `step` bytes at a time decodes to.
 priv fn decode_in_pieces(compressed: [u8], step: u64) -> Option<Vec<u8>> {
     let .Some(decoder) = decoder_for(["gzip"]) else { return .None }

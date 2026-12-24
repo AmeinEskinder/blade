@@ -340,7 +340,7 @@ pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) 
         if c.owed.lookup(id) != .Some(serial) { return }
         let _ = c.owed.remove(id)
         c.send_with_body(at, head, id, payload)
-    } else if t == "data" || t == "end" {
+    } else if t == "data" || t == "end" || t == "starttls" {
         let own = own_number(head_number(head, "sid") ?? 0)
         if !c.vms[at].sending.contains(own) { return }
         if t == "end" { c.vms[at].sending.remove(own) }
@@ -416,7 +416,7 @@ priv fn Cell.handle(mut c: Cell, f: wire.Frame) needs { CellServices } {
         c.vms[at].calls.remove(own_number(id))
         if f.number("body") is .Some(sid) { c.receiving.insert(sid, serial_of(id)) }
         c.deliver_frame(at, wire.Frame { head: wire.renumber(f.head, "id", own_number(id)), payload: f.payload.clone() })
-    } else if t == "data" || t == "end" {
+    } else if t == "data" || t == "end" || t == "starttls" {
         let sid = f.number("sid") ?? 0
         let .Some(serial) = c.receiving.lookup(sid) else { return }
         if t == "end" { let _ = c.receiving.remove(sid) }

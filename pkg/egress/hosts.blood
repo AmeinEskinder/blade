@@ -2,6 +2,9 @@
 /// operator's own network unless that is what was named.
 namespace egress
 
+/// Error message matching workerd's refused outbound socket message.
+pub const CONNECT_REFUSED: str = "proxy request failed, cannot connect to the specified address"
+
 /// A host as rules and URLs are compared: lower case, no brackets, no final dot.
 priv fn plain_host(host: str) -> str {
     let h = std.text.lower(host)
@@ -27,6 +30,84 @@ priv fn address_allowed(host: str, rules: [str]) -> bool {
     if h != "localhost" && http.parse_ip(h) is .None { return false }
     for i in 0..rules.len() { if plain_host(rules[i]) == h { return true } }
     false
+}
+
+/// Parses a `--allow-connect HOST:PORT` rule. Returns `(host, Some(port))` or `(host, None)` for
+/// a wildcard port `*`.
+pub fn parse_connect_rule(rule: str) -> Option<(str, Option<u16>)> {
+    if rule.is_empty() { return .None }
+    let colon: Option<u64> = .None
+    if rule.starts_with("[") {
+        let close = (try rule.find("]")).ok()?
+        if close + 1 >= rule.len() || rule.byte(close + 1) != ':' { return .None }
+        colon = .Some(close + 1)
+    } else {
+        for i in 0..rule.len() {
+            if rule.byte(i) == ':' {
+                if colon is .Some(_) { return .None }
+                colon = .Some(i)
+            }
+        }
+    }
+    let at = colon?
+    let host_part = rule[0..at]
+    let port_part = rule[at + 1..rule.len()]
+    if host_part.is_empty() || port_part.is_empty() { return .None }
+    let host = plain_host(host_part)
+    if host.is_empty() || host.contains("/") || host.contains("@") || host.contains(" ") || host.contains("\t") { return .None }
+    if port_part == "*" { return .Some((host, .None)) }
+    let n = (try std.num.parse_u64(port_part)).ok()?
+    if n < 1 || n > 65_535 { return .None }
+    .Some((host, .Some(n.to_u16())))
+}
+
+/// The host parts of connect rules that cover `port`.
+priv fn connect_hosts_for_port(rules: [str], port: u16) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..rules.len() {
+        let .Some((host, rule_port)) = parse_connect_rule(rules[i]) else { continue }
+        let port_ok = match rule_port { .None => true, .Some(p) => p == port }
+        if port_ok { out.push(host) }
+    }
+    out
+}
+
+/// Whether one of `rules` allows connecting to `host:port`.
+pub fn connect_allowed(host: str, port: u16, rules: [str]) -> bool {
+    if port == 0 { return false }
+    host_allowed(host, connect_hosts_for_port(rules, port))
+}
+
+/// Formats a hint host:port string for an allow-connect error message.
+priv fn format_host_port(host: str, port: u16) -> str {
+    let h = plain_host(host)
+    if h.contains(":") { "[${h}]:${port}" } else { "${h}:${port}" }
+}
+
+/// Checks the connect allowlist and resolves `host:port` to concrete socket addresses, refusing
+/// private, loopback, or link-local addresses unless explicitly named in a matching rule.
+pub fn resolve_connect(host: str, port: u16, rules: [str]) -> Result<Vec<std.sys.SocketAddr>, str> needs { std.sys.Dns } {
+    if port == 0 { return .Err(CONNECT_REFUSED) }
+    let hosts = connect_hosts_for_port(rules, port)
+    if !host_allowed(host, hosts) {
+        return .Err("${CONNECT_REFUSED} (start blade with --allow-connect ${format_host_port(host, port)})")
+    }
+    let h = plain_host(host)
+    if address_allowed(host, hosts) {
+        if h == "localhost" { return .Ok([std.sys.SocketAddr.localhost(port), std.sys.SocketAddr.localhost_v6(port)]) }
+        let addr = try { std.sys.SocketAddr.parse_ip(h, port)? } catch { _ => return .Err(CONNECT_REFUSED) }
+        return .Ok([addr])
+    }
+    let found = try { std.sys.Dns.resolve(h)? } catch { _ => return .Err(CONNECT_REFUSED) }
+    let out: Vec<std.sys.SocketAddr> = []
+    for i in 0..found.len() {
+        let ip = found[i]
+        if http.is_private(ip) { continue }
+        let addr = try { std.sys.SocketAddr.parse_ip(ip, port)? } catch { std.Malformed { .. } => continue }
+        out.push(addr)
+    }
+    if out.is_empty() { return .Err(CONNECT_REFUSED) }
+    .Ok(out)
 }
 
 /// Resolves names for the HTTP client, which connects to exactly the addresses this returns: a

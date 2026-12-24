@@ -47,6 +47,7 @@ curl localhost:8787/increment
 | `--max-object-bytes N` | 10 GiB | What one object may keep. Then its writes fail with `SQLITE_FULL` |
 | `--max-data-bytes N` | 50 GiB | What all objects may keep, each cell an equal part of it |
 | `--allow-fetch HOST` | none | A host that programs may `fetch`, or `*.example.com`, or `*` for all public ones. Repeatable |
+| `--allow-connect HOST:PORT` | none | Where programs may open sockets, or `*.example.com:PORT`, `HOST:*`, or `*:*` for all public ones. Repeatable |
 | `--service DIR` | none | Another Worker that the app binds in `services`, by the `name` in its config. Repeatable |
 | `--bucket s3://NAME[/PREFIX]` | none | Keep all data in this bucket, and share it with every other node that uses it |
 | `--endpoint URL` | | Of the S3 server. Needed with `--bucket` |
@@ -128,7 +129,7 @@ after a move); and deploying the app through the bucket.
   Runs no program code. It has no files, and can open no connection but to other nodes.
 - **Cell processes:** no network, 2 GB of address space, and only the app and the data of its own objects. A cell holds
   one VM for the worker and one per object, and owns its share of the objects. A full object still reads and deletes.
-- **Egress process:** outbound `fetch`, only if a host is allowed. It can't see the app or its data.
+- **Egress process:** the outbound connections, only if a host is allowed. It can't see the app or its data.
 - **Fleet process:** only with a bucket. It has the credentials, and sees neither the app nor any program.
 - **Storage:** one SQLite file per object. What an event writes until its next `await` is one transaction, committed
   before any answer or call leaves. An event stopped by a limit leaves nothing it had not committed.
@@ -150,11 +151,12 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
 
 - **Packages from npm**, with esbuild. TypeScript without it too.
 - **`node:` modules** with `nodejs_compat`: `assert`, `buffer`, `crypto` (hashes, HMAC, PBKDF2, HKDF, random, secret keys), `events`,
-  `os`, `path`, `process`, `querystring`, `stream`, `string_decoder`, `timers`, `url`, `util`, `zlib` (gzip and deflate)
+  `net` and `tls` (clients), `os`, `path`, `process`, `querystring`, `stream`, `string_decoder`, `timers`, `url`, `util`,
+  `zlib` (gzip and deflate)
   and a few smaller ones, with workerd's answers. `AsyncLocalStorage` with `nodejs_als` too.
 - **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
   `fetch` and RPC, to itself and to other Workers; `waitUntil`, also after the answer; streamed bodies both ways;
-  `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`); WebSockets; timers; `fetch` with an allowlist; `crypto.subtle` (digests, HMAC, AES-GCM, HKDF, PBKDF2,
+  `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`); WebSockets; timers; `fetch` and `cloudflare:sockets`, each with an allowlist; `crypto.subtle` (digests, HMAC, AES-GCM, HKDF, PBKDF2,
   ECDSA, Ed25519, verifying RSA signatures); `FormData` and `Blob`; `structuredClone`.
 - **Durable Objects:** RPC with everything a structured clone can carry; `sql.exec`, `kv` and async storage,
   `transactionSync`; alarms; hibernating WebSockets with tags, attachments and automatic answers.
@@ -165,8 +167,10 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
 
 ## Doesn't
 
-- `node:fs`, `net`, `http` and the other `node:` modules, and `cloudflare:sockets`. A package may import them, and gets an
-  error when it uses one. `node:zlib` has no Brotli, no Zstandard and no dictionaries, and every `level` gives the same.
+- `node:fs`, `http` and the other `node:` modules. A package may import them, and gets an error when it uses one. So do
+  `net.createServer` and `tls.createServer`. `node:zlib` has no Brotli, no Zstandard and no dictionaries, and every
+  `level` gives the same.
+- TLS older than 1.3 for sockets.
 - `Intl`, WebAssembly, top-level `await`, and classes that extend `Function`, `String` or `Number`. A
   `FinalizationRegistry` never calls back. `eval` and `new Function` throw, as they do on Cloudflare, so template
   engines that make code from text need their precompiled form.

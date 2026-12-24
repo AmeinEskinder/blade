@@ -18,6 +18,7 @@ priv const MAX_CREDIT: u64 = 4_294_967_296
 
 priv const STOPPED: str = "The app was stopped and will restart"
 priv const NO_FETCH: str = "Outbound fetch is disabled; start blade with --allow-fetch HOST"
+priv const NO_CONNECT: str = "proxy request failed, cannot connect to the specified address (start blade with --allow-connect HOST:PORT)"
 
 /// A frame for `port`.
 priv struct Routed { port: u64, frame: wire.Frame }
@@ -60,8 +61,10 @@ pub struct Switch {
     /// By port.
     links: Vec<Link>
     cells: u64
-    /// Programs may fetch.
+    /// Programs may fetch or connect out.
     egress: bool
+    fetch_ok: bool
+    connect_ok: bool
     /// Objects can be on other nodes.
     replicated: bool
     /// The port of each object that is found or being looked for, by `class/id`.
@@ -79,9 +82,9 @@ pub struct Switch {
     out: std.VecDeque<Routed>
 }
 
-pub fn Switch.new(cells: u64, egress: bool, replicated: bool) -> Switch requires cells > 0 && cells <= wire.PARTITIONS {
+pub fn Switch.new(cells: u64, fetch_ok: bool, connect_ok: bool, replicated: bool) -> Switch requires cells > 0 && cells <= wire.PARTITIONS {
     Switch {
-        links: [Link.new(MAX_HELD_MS) for _ in 0..=wire.fleet_port(cells)], cells, egress, replicated, routes: Map.new<str, u64>(), turn: 0, last_number: 0,
+        links: [Link.new(MAX_HELD_MS) for _ in 0..=wire.fleet_port(cells)], cells, egress: fetch_ok || connect_ok, fetch_ok, connect_ok, replicated, routes: Map.new<str, u64>(), turn: 0, last_number: 0,
         requests: Map.new<u64, Request>(), streams: Map.new<u64, Stream>(), senders: Map.new<Sender, u64>(),
         sockets: Map.new<str, u64>(), out: std.VecDeque.new<Routed>(),
     }
@@ -181,7 +184,10 @@ pub fn Switch.accept(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) 
     let t = f.text("t") ?? ""
     if t == "req" { s.request(port, move f, now_ms)? }
     else if t == "res" { s.answer(port, move f, now_ms)? }
-    else if t == "data" || t == "end" { s.body(port, move f, t == "end", now_ms)? }
+    else if t == "data" || t == "end" || t == "starttls" {
+        if t == "starttls" && !f.payload.is_empty() { fail Violation {} }
+        s.body(port, move f, t == "end", now_ms)?
+    }
     else if t == "credit" || t == "cancel" { s.reader(port, move f, t == "cancel", now_ms)? }
     else if t == "ws-msg" || t == "ws-close" { s.socket(port, move f, t == "ws-close", now_ms)? }
     else if t == "ws-open" && s.is_node(port) { s.open_remote_socket(port, move f, now_ms)? }
@@ -206,7 +212,12 @@ priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64)
         }
         return .Ok(s.turn)
     }
-    if to.as_str() == .Some("net") { return if s.egress { .Ok(wire.egress_port(s.cells)) } else { .Err(NO_FETCH) } }
+    if to.as_str() == .Some("net") {
+        if f.text("kind") == .Some("tcp") {
+            return if s.connect_ok { .Ok(wire.egress_port(s.cells)) } else { .Err(NO_CONNECT) }
+        }
+        return if s.fetch_ok { .Ok(wire.egress_port(s.cells)) } else { .Err(NO_FETCH) }
+    }
     let obj = match to.get_view("obj") { .Some(v) => v.as_str() ?? "", .None => "" }
     let cls = match to.get_view("cls") { .Some(v) => v.as_str() ?? "", .None => "" }
     if !wire.valid_object_id(obj) || cls.is_empty() { return .Err(wire.NO_OBJECT) }
@@ -225,7 +236,8 @@ priv fn Switch.request(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64
             s.pass(port, to, number, move f, now_ms)
         },
         .Err(why) => {
-            s.refuse(port, id, "TypeError", why, now_ms)
+            let name = if f.text("kind") == .Some("tcp") { "Error" } else { "TypeError" }
+            s.refuse(port, id, name, why, now_ms)
             if f.number("body") is .Some(sid) { s.say(port, "{\"t\":\"cancel\",\"sid\":${sid}}", now_ms) }
         },
     }

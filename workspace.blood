@@ -2,6 +2,5 @@ Workspace {
     members: ["pkg/*", "vendor/*"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http.tls", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

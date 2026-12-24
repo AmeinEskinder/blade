@@ -1,8 +1,9 @@
-/// The `blade egress` process: every connection a program makes with `fetch`. It is the only process
-/// with both a network and something a program chose, so it holds neither data nor secrets.
+/// The `blade egress` process: every outbound connection a program makes with `fetch` or
+/// `cloudflare:sockets`. It is the only process with both a network and something a program chose,
+/// so it holds neither data nor secrets.
 ///
-/// One thread reads the link and puts requests together with their bodies. The others take requests
-/// off a queue, and each works on one at a time.
+/// One thread reads the link and dispatches requests. One thread runs the TCP/TLS socket reactor.
+/// The rest take HTTP requests and DNS lookups off a queue.
 namespace egress
 
 priv const WORKERS: u64 = 64
@@ -19,17 +20,31 @@ priv struct Note { pub id: u64, pub credit: u64, pub cancelled: bool }
 /// A request whose body is still coming.
 priv struct Unsent { fetch: Fetch, pieces: Vec<Vec<u8>>, size: u64 }
 
+/// Work for the blocking worker pool.
+priv enum Job {
+    Http { fetch: Fetch },
+    Dial { id: u64, host: str, port: u16 },
+}
+
 /// What the threads share.
 pub struct Egress {
     link: std.os.Fd
     /// Held while a frame goes out.
     sending: std.sync.Mutex<()>
     pub rules: Vec<str>
-    jobs: std.sync.Channel<Fetch>
-    /// Which worker is sending the body of a request.
+    pub connect_rules: Vec<str>
+    jobs: std.sync.Channel<Job>
+    /// Which worker is sending the body of a fetch response.
     pub serving: std.sync.Mutex<Map<u64, u64>>
     /// One for each worker.
     pub notes: Vec<std.sync.Channel<Note>>
+    /// Commands and wake handle for the TCP/TLS reactor thread.
+    pub tcp_cmds: std.sync.Channel<TcpCmd>
+    tcp_waker: std.sys.Waker
+    tcp_poller: std.sync.Mutex<Option<std.sys.Poller>>
+    /// Active TCP stream IDs owned by the reactor (guarded by mutex).
+    tcp_tx: std.sync.Mutex<Set<u64>>
+    tcp_rx: std.sync.Mutex<Set<u64>>
 }
 
 /// A failure means `front` is gone, which ends `Egress.read_link`.
@@ -45,14 +60,63 @@ pub fn Egress.refuse(e: Egress, id: u64, why: str) needs { std.sys.Net } {
     e.send("{\"t\":\"res\",\"id\":${id},\"error\":{\"name\":\"TypeError\",\"message\":${std.json.encode<str>("fetch failed: ${why}")}}}", [])
 }
 
+pub fn Egress.refuse_tcp(e: Egress, id: u64, tx_sid: Option<u64>, why: str) needs { std.sys.Net } {
+    e.send("{\"t\":\"res\",\"id\":${id},\"error\":{\"name\":\"Error\",\"message\":${std.json.encode<str>(why)}}}", [])
+    if tx_sid is .Some(sid) { e.send("{\"t\":\"cancel\",\"sid\":${sid}}", []) }
+}
+
+pub fn Egress.release_tcp_sids(e: Egress, tx_sid: u64, rx_sid: u64) {
+    e.tcp_tx.with(|mut s: Set<u64>| { let _ = s.remove(tx_sid) })
+    e.tcp_rx.with(|mut s: Set<u64>| { let _ = s.remove(rx_sid) })
+}
+
+priv fn Egress.push_tcp(e: Egress, move cmd: TcpCmd) {
+    let _ = e.tcp_cmds.try_send(move cmd)
+    e.tcp_waker.wake()
+}
+
 priv fn Egress.enqueue(e: Egress, move fetch: Fetch) needs { std.sys.Net } {
     let id = fetch.id
-    if e.jobs.try_send(move fetch).is_err() { e.refuse(id, "too many requests are waiting") }
+    if e.jobs.try_send(.Http { fetch: move fetch }).is_err() { e.refuse(id, "too many requests are waiting") }
 }
 
 priv fn Egress.tell(e: Egress, move note: Note) {
     let worker = e.serving.with(|mut serving: Map<u64, u64>| -> Option<u64> { serving.lookup(note.id) })
     if worker is .Some(w) { let _ = e.notes[w].try_send(move note) }
+}
+
+priv fn Egress.is_tcp_tx(e: Egress, sid: u64) -> bool {
+    e.tcp_tx.with(|mut s: Set<u64>| -> bool { s.contains(sid) })
+}
+
+priv fn Egress.is_tcp_rx(e: Egress, sid: u64) -> bool {
+    e.tcp_rx.with(|mut s: Set<u64>| -> bool { s.contains(sid) })
+}
+
+priv fn Egress.open_tcp(e: Egress, f: wire.Frame, id: u64) needs { std.sys.Net } {
+    let tx_opt = f.number("body")
+    let req = match TcpOpen.parse(f, id) {
+        .Ok(r) => r,
+        .Err(why) => return e.refuse_tcp(id, tx_opt, why),
+    }
+    if !connect_allowed(req.host, req.port, e.connect_rules) {
+        let h = plain_host(req.host)
+        let hp = if h.contains(":") { "[${h}]:${req.port}" } else { "${h}:${req.port}" }
+        return e.refuse_tcp(id, .Some(req.tx_sid), "${CONNECT_REFUSED} (start blade with --allow-connect ${hp})")
+    }
+    let inserted = e.tcp_tx.with(|mut s: Set<u64>| -> bool {
+        if s.len() >= MAX_SOCKETS || s.contains(req.tx_sid) { return false }
+        s.insert(req.tx_sid)
+        true
+    })
+    if !inserted { return e.refuse_tcp(id, .Some(req.tx_sid), "too many open sockets") }
+    e.tcp_rx.with(|mut s: Set<u64>| { s.insert(id) })
+    let dial_host = req.host.clone()
+    let dial_port = req.port
+    e.push_tcp(.Open { req })
+    if e.jobs.try_send(.Dial { id, host: dial_host, port: dial_port }).is_err() {
+        e.push_tcp(.Resolved { id, addrs: .Err("too many requests are waiting") })
+    }
 }
 
 /// Handles a frame. The uploads are by the number of their stream.
@@ -63,6 +127,7 @@ priv fn Egress.receive(e: Egress, f: wire.Frame, mut uploads: Map<u64, Unsent>) 
         e.send("{\"t\":\"pong\"}", [])
     } else if t == "req" {
         let id = f.number("id") ?? 0
+        if f.text("kind") == .Some("tcp") { return e.open_tcp(f, id) }
         let .Some(fetch) = Fetch.parse(f, id) else { return e.refuse(id, "the request is malformed") }
         if f.number("body") is .Some(stream) {
             uploads.insert(stream, Unsent { fetch, pieces: [], size: 0 })
@@ -71,6 +136,7 @@ priv fn Egress.receive(e: Egress, f: wire.Frame, mut uploads: Map<u64, Unsent>) 
             e.enqueue(move fetch)
         }
     } else if t == "data" {
+        if e.is_tcp_tx(sid) { return e.push_tcp(.TxData { tx_sid: sid, bytes: f.payload.clone() }) }
         let size = match uploads.get_view(sid) { .Some(u) => u.size, .None => return }
         if uploads.len() > WORKERS || size + f.payload.len() > MAX_UPLOAD {
             e.send("{\"t\":\"cancel\",\"sid\":${sid}}", [])
@@ -83,15 +149,20 @@ priv fn Egress.receive(e: Egress, f: wire.Frame, mut uploads: Map<u64, Unsent>) 
             u.pieces.push(f.payload.clone())
         })
         e.send("{\"t\":\"credit\",\"sid\":${sid},\"bytes\":${f.payload.len()}}", [])
+    } else if t == "starttls" {
+        if e.is_tcp_tx(sid) { e.push_tcp(.TxStartTls { tx_sid: sid, server_name: f.text("serverName") ?? "" }) }
     } else if t == "end" {
+        if e.is_tcp_tx(sid) { return e.push_tcp(.TxEnd { tx_sid: sid, error: f.text("error") }) }
         let .Some(Unsent { fetch, pieces, size }) = uploads.remove(sid) else { return }
         if f.text("error") is .Some(why) { return e.refuse(fetch.id, why) }
         fetch.body = Vec.with_capacity<u8>(size)
         for i in 0..pieces.len() { fetch.body.push_bytes(pieces[i]) }
         e.enqueue(move fetch)
     } else if t == "credit" {
+        if e.is_tcp_rx(sid) { return e.push_tcp(.RxCredit { rx_sid: sid, bytes: f.number("bytes") ?? 0 }) }
         e.tell(Note { id: sid, credit: f.number("bytes") ?? 0, cancelled: false })
     } else if t == "cancel" {
+        if e.is_tcp_rx(sid) { return e.push_tcp(.RxCancel { rx_sid: sid }) }
         e.tell(Note { id: sid, credit: 0, cancelled: true })
     }
 }
@@ -112,36 +183,110 @@ priv fn Egress.read_link(e: Egress) needs { std.sys.Net, std.sys.Process } {
     }
 }
 
-priv fn Egress.work(e: Egress, me: u64) needs { http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+priv fn Egress.work(e: Egress, me: u64) needs { http.HostLookup, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     provide { http.tls.Live } {
         loop {
-            let f = try { e.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-            e.fetch(f, me)
+            let job = try { e.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+            match move job {
+                .Http { fetch } => e.fetch(fetch, me),
+                .Dial { id, host, port } => {
+                    let addrs = resolve_connect(host, port, e.connect_rules)
+                    e.push_tcp(.Resolved { id, addrs })
+                },
+            }
         }
     }
 }
 
-pub fn run(link_fd: i32, rules: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.TlsRoots, std.sys.Random, std.tasks.Tasks } {
+/// Splits raw CLI rules (`fetch:HOST`, `connect:HOST:PORT`) into the two allowlists.
+priv fn split_rules(raw: [str]) -> (Vec<str>, Vec<str>) {
+    let fetch_rules: Vec<str> = []
+    let connect_rules: Vec<str> = []
+    for i in 0..raw.len() {
+        let r = raw[i]
+        if r.starts_with("fetch:") { fetch_rules.push(r[6..r.len()].clone()) }
+        else if r.starts_with("connect:") { connect_rules.push(r[8..r.len()].clone()) }
+    }
+    (fetch_rules, connect_rules)
+}
+
+/// Provides the operator-supplied CA bundle at `/etc/blade-ca.pem` when present.
+priv layer OverrideRoots(pem: std.bytes.Bytes): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        .Pem { bytes: pem.clone() }
+    }
+}
+
+priv fn load_roots() -> (Option<std.bytes.Bytes>, tls.TrustStore) needs { std.sys.Fs, std.sys.TlsRoots } {
+    let pem = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into("/etc/blade-ca.pem", mut pem)).is_ok() && !pem.is_empty() {
+        let store = (try tls.TrustStore.from_pem(pem.view_of())).ok() ?? tls.TrustStore.new()
+        return (.Some(pem), store)
+    }
+    let store = (try tls.TrustStore.system()).ok() ?? tls.TrustStore.new()
+    (.None, store)
+}
+
+priv fn Egress.run_worker(e: Egress, me: u64, roots: tls.TrustStore) needs { http.HostLookup, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots } {
+    if me == 0 {
+        e.read_link()
+    } else if me == 1 {
+        let p = e.tcp_poller.with(|mut opt: Option<std.sys.Poller>| -> Option<std.sys.Poller> {
+            std.mem.replace(mut opt, .None)
+        })
+        if move p is .Some(pol) { e.run_tcp_reactor(move pol, roots.clone()) }
+    } else {
+        e.work(me)
+    }
+}
+
+pub fn run(link_fd: i32, raw_rules: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.TlsRoots, std.sys.Random, std.tasks.Tasks } {
+    let poller = (try std.sys.Poll.open()).ok() ?? return 1
+    let waker = match (try poller.waker(std.sys.WAKE_TOKEN)) {
+        .Ok(w) => move w,
+        .Err(_) => {
+            let _ = try std.sys.Poll.close(mut poller)
+            return 1
+        },
+    }
     let link = std.os.from_raw(link_fd)
+    let (fetch_rules, connect_rules) = split_rules(raw_rules)
+    let (override_pem, roots) = load_roots()
     send_frame(link, "{\"t\":\"ready\"}", [])
     let notes: Vec<std.sync.Channel<Note>> = Vec.new_linear<std.sync.Channel<Note>>()
     for _ in 0..WORKERS { notes.push_linear(std.sync.Channel.unbounded<Note>()) }
     let e = Egress {
-        link: move link, sending: std.sync.Mutex.new<()>(()), rules: rules.clone(), jobs: std.sync.Channel.new<Fetch>(MAX_WAITING),
+        link: move link, sending: std.sync.Mutex.new<()>(()), rules: fetch_rules.clone(), connect_rules, jobs: std.sync.Channel.new<Job>(MAX_WAITING),
         serving: std.sync.Mutex.new<Map<u64, u64>>(Map.new<u64, u64>()), notes: move notes,
+        tcp_cmds: std.sync.Channel.unbounded<TcpCmd>(), tcp_waker: move waker,
+        tcp_poller: std.sync.Mutex.new<Option<std.sys.Poller>>(.Some(move poller)),
+        tcp_tx: std.sync.Mutex.new<Set<u64>>(Set.new<u64>()), tcp_rx: std.sync.Mutex.new<Set<u64>>(Set.new<u64>()),
     }
-    let shared = std.sync.Shared.new_mutex<Vec<str>>(rules.clone())
+    let shared = std.sync.Shared.new_mutex<Vec<str>>(fetch_rules.clone())
     provide { PublicLookup(shared) } {
-        let _ = std.tasks.run_workers<()>(WORKERS, |me: u64| {
-            if me == 0 { e.read_link() } else { e.work(me) }
-        })
+        match override_pem {
+            .Some(pem) => {
+                provide { OverrideRoots(pem) } {
+                    let _ = std.tasks.run_workers<()>(WORKERS, |me: u64| { e.run_worker(me, roots) })
+                }
+            },
+            .None => {
+                let _ = std.tasks.run_workers<()>(WORKERS, |me: u64| { e.run_worker(me, roots) })
+            },
+        }
     }
     // Only for the compiler: `read_link` has ended the process.
-    let Egress { link, sending, rules: _, jobs, serving, notes } = move e
+    let Egress { link, sending, rules: _, connect_rules: _, jobs, serving, notes, tcp_cmds, tcp_waker, tcp_poller, tcp_tx, tcp_rx } = move e
+    tcp_waker.release()
+    let left_poller = std.sync.Mutex.into_inner(move tcp_poller)
+    if move left_poller is .Some(p) { let _ = try std.sys.Poll.close(mut p) }
     std.sync.Mutex.into_inner(move sending)
     let _ = std.sync.Mutex.into_inner(move serving)
+    let _ = std.sync.Mutex.into_inner(move tcp_tx)
+    let _ = std.sync.Mutex.into_inner(move tcp_rx)
     std.sys.Net.close_quiet(move link)
     jobs.release()
+    tcp_cmds.release()
     Vec.drain_with(move notes) { move n => n.release() }
     std.sync.Shared.release_mutex(move shared)
     0

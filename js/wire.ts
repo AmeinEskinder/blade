@@ -88,13 +88,13 @@ const _pump = async (sid: number, stream: ReadableStream): Promise<void> => {
 };
 const _credited = ({ sid, bytes }: FrameHead): void => {
   const out = _outgoing.get(sid as number);
-  if (!out) return;
+  if (!out) { _tcpHandleCredit(sid as number, bytes as number); return; }
   out.credit += bytes as number;
   out.wake?.();
 };
 const _cancelled = ({ sid }: FrameHead): void => {
   const out = _outgoing.get(sid as number);
-  if (!out) return;
+  if (!out) { _tcpHandleCancel(sid as number); return; }
   out.cancelled = true;
   out.wake?.();
   out.reader.cancel(new Error("The reader went away")).catch(() => {});
@@ -132,13 +132,13 @@ const _receive = (sid: number): ReadableStream => {
 };
 const _received = ({ sid }: FrameHead, payload: string): void => {
   const body = _incoming.get(sid as number);
-  if (!body) return;
+  if (!body) { _tcpHandleData(sid as number, payload); return; }
   body.pieces.push(Uint8Array.fromBase64(payload));
   body.wake?.();
 };
 const _ended = ({ sid, error }: FrameHead): void => {
   const body = _incoming.get(sid as number);
-  if (!body) return;
+  if (!body) { _tcpHandleEnd(sid as number, error as string | null ?? null); return; }
   _incoming.delete(sid as number);
   body.ended = true;
   body.error = error as string | null ?? null;

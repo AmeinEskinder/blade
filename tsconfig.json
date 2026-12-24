@@ -25,6 +25,7 @@
       "node:internal/stream_web": ["./js/node/internal/stream_web.ts"],
       "node:internal/stream_pipeline": ["./js/node/internal/stream_pipeline.ts"],
       "node:internal/stream_operators": ["./js/node/internal/stream_operators.ts"],
+      "node:net": ["./js/node/net.ts"],
       "node:os": ["./js/node/os.ts"],
       "node:path": ["./js/node/path.ts"],
       "node:path/posix": ["./js/node/posix.ts"],
@@ -38,6 +39,7 @@
       "node:string_decoder": ["./js/node/string_decoder.ts"],
       "node:timers": ["./js/node/timers.ts"],
       "node:timers/promises": ["./js/node/promises.ts"],
+      "node:tls": ["./js/node/tls.ts"],
       "node:url": ["./js/node/url.ts"],
       "node:util": ["./js/node/util.ts"],
       "node:zlib": ["./js/node/zlib.ts"]

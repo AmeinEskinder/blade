@@ -31,6 +31,10 @@ pub struct Options {
     max_data_bytes: u64
     /// Hosts that programs may fetch from.
     allowed: Vec<str>
+    /// Where programs may open sockets, each a host and a port.
+    connect_allowed: Vec<str>
+    /// Certificates to trust instead of the system's.
+    ca_file: Option<str>
     bucket: Option<BucketOptions>
 }
 
@@ -116,7 +120,12 @@ priv fn front_jail(o: Options) -> Jailed {
     let nodes = o.bucket is .Some(_)
     let binds: Vec<str> = []
     if nodes { binds.push("--share-net") }
-    let args: Vec<str> = ["${o.cells}", if o.allowed.is_empty() { "no-fetch" } else { "fetch" }, if nodes { "replicated" } else { "local" }]
+    let args: Vec<str> = [
+        "${o.cells}",
+        if o.allowed.is_empty() { "no-fetch" } else { "fetch" },
+        if o.connect_allowed.is_empty() { "no-connect" } else { "connect" },
+        if nodes { "replicated" } else { "local" },
+    ]
     Jailed { role: .Front { nodes }, memory: NETWORK_MEMORY_BYTES, max_file: 0, binds, args, env: [] }
 }
 
@@ -151,7 +160,12 @@ priv fn network() -> Vec<str> {
 
 /// The only process with both a network and something a program chose. It gets no data.
 priv fn egress_jail(o: Options) -> Jailed {
-    Jailed { role: .Egress, memory: NETWORK_MEMORY_BYTES, max_file: 0, binds: network(), args: o.allowed.clone(), env: [] }
+    let binds = network()
+    if o.ca_file is .Some(ca) { binds.append_move(["--ro-bind", ca.clone(), "/etc/blade-ca.pem"]) }
+    let args: Vec<str> = []
+    for r in o.allowed { args.push("fetch:${r}") }
+    for r in o.connect_allowed { args.push("connect:${r}") }
+    Jailed { role: .Egress, memory: NETWORK_MEMORY_BYTES, max_file: 0, binds, args, env: [] }
 }
 
 /// Has the data, the network and the bucket's credentials, but no program and nothing of the app.

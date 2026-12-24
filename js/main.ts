@@ -38,8 +38,8 @@ type ModuleRequire = (name: string) => unknown;
 // The modules of Node that BLADE does not have. Packages import some that they need for a few of their functions, or on
 // Node alone, so one loads: what it is asked for is there, and throws when it is used.
 const _NODE_MISSING = new Set((
-  "child_process cluster console dgram dns dns/promises domain fs fs/promises http http2 https inspector module net path/win32 perf_hooks " +
-  "readline readline/promises repl sys tls tty util/types v8 vm worker_threads"
+  "child_process cluster console dgram dns dns/promises domain fs fs/promises http http2 https inspector module path/win32 perf_hooks " +
+  "readline readline/promises repl sys tty util/types v8 vm worker_threads"
 ).split(" "));
 const _missing = (name: string) => function (): never { throw new Error(name + " is not supported by BLADE"); };
 const _missingModule = (name: string): unknown => {
@@ -68,7 +68,7 @@ const _nodeExports = (exports: Record<string, unknown>): unknown => {
 const _require = (modules: Record<string, ModuleFactory>, node: boolean): ModuleRequire => {
   const loaded: Record<string, { exports: unknown }> = {
     "cloudflare:workers": { exports: _WORKERS_MODULE },
-    "cloudflare:sockets": { exports: { connect: _missing("cloudflare:sockets.connect") } },
+    "cloudflare:sockets": { exports: _SOCKETS_MODULE },
     "node:async_hooks": { exports: _ASYNC_HOOKS_MODULE },
   };
   const require = (given: string): unknown => {
@@ -229,6 +229,6 @@ const _answer = ({ id }: FrameHead, value: unknown): void => { _sendText({ t: "r
 type DeliverHandler = (head: FrameHead, payload: string) => unknown;
 const _DELIVER: Record<string, DeliverHandler> = {
   boot: _boot, req: _serve, alarm: _alarm, timer: _fireTimer, res: _answered,
-  data: _received, end: _ended, credit: _credited, cancel: _cancelled,
+  data: _received, end: _ended, starttls: ({ sid }) => _tcpHandleStartTls(sid as number), credit: _credited, cancel: _cancelled,
   "ws-open": _socketOpened, "ws-msg": _socketMessage, "ws-close": _socketClosed,
 };

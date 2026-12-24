@@ -148,3 +148,35 @@ declare function __blade_compress(
   a?: string,
   b?: string,
 ): number | string | boolean | { e: string; m: string } | null;
+
+/// Ambient type declarations for `cloudflare:sockets`, implemented in `js/sockets.ts`.
+declare module "cloudflare:sockets" {
+  export interface SocketAddress {
+    hostname: string;
+    port: number;
+  }
+  export interface SocketOptions {
+    secureTransport?: "off" | "on" | "starttls";
+    allowHalfOpen?: boolean;
+    highWaterMark?: number | bigint;
+  }
+  export interface TlsOptions {
+    expectedServerHostname?: string;
+  }
+  export interface SocketInfo {
+    remoteAddress?: string;
+    localAddress?: string;
+  }
+  export interface Socket {
+    readonly readable: ReadableStream;
+    readonly writable: WritableStream;
+    readonly opened: Promise<SocketInfo>;
+    readonly closed: Promise<void>;
+    readonly upgraded: boolean;
+    readonly secureTransport: "off" | "on" | "starttls";
+    readonly protocol: "tcp";
+    close(): Promise<void>;
+    startTls(options?: TlsOptions): Socket;
+  }
+  export function connect(address: string | SocketAddress, options?: SocketOptions): Socket;
+}

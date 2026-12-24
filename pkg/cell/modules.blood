@@ -2,10 +2,10 @@
 namespace cell
 
 /// The `node:` modules BLADE has, by the name after the prefix.
-priv const NODE_SUPPORTED: [str; 24] = [
-    "assert", "assert/strict", "async_hooks", "buffer", "constants", "crypto", "diagnostics_channel", "events", "os",
+priv const NODE_SUPPORTED: [str; 26] = [
+    "assert", "assert/strict", "async_hooks", "buffer", "constants", "crypto", "diagnostics_channel", "events", "net", "os",
     "path", "path/posix", "process", "punycode", "querystring", "stream", "stream/consumers", "stream/promises",
-    "stream/web", "string_decoder", "timers", "timers/promises", "url", "util", "zlib",
+    "stream/web", "string_decoder", "timers", "timers/promises", "tls", "url", "util", "zlib",
 ]
 
 /// Every other module Node has, by the name `import ... from "..."` uses without `node:`.
@@ -75,6 +75,7 @@ priv fn node_source(name: str) -> Option<str> {
     if name == "node:internal/equal" { return .Some(NODE_INTERNAL_EQUAL_JS.clone()) }
     if name == "node:internal/errors" { return .Some(NODE_INTERNAL_ERRORS_JS.clone()) }
     if name == "node:internal/path" { return .Some(NODE_INTERNAL_PATH_JS.clone()) }
+    if name == "node:net" { return .Some(NODE_NET_JS.clone()) }
     if name == "node:os" { return .Some(NODE_OS_JS.clone()) }
     if name == "node:path" { return .Some(NODE_PATH_JS.clone()) }
     if name == "node:path/posix" { return .Some(NODE_POSIX_JS.clone()) }
@@ -96,6 +97,7 @@ priv fn node_source(name: str) -> Option<str> {
     if name == "node:string_decoder" { return .Some(NODE_STRING_DECODER_JS.clone()) }
     if name == "node:timers" { return .Some(NODE_TIMERS_JS.clone()) }
     if name == "node:timers/promises" { return .Some(NODE_PROMISES_JS.clone()) }
+    if name == "node:tls" { return .Some(NODE_TLS_JS.clone()) }
     if name == "node:url" { return .Some(NODE_URL_JS.clone()) }
     if name == "node:util" { return .Some(NODE_UTIL_JS.clone()) }
     if name == "node:zlib" { return .Some(NODE_ZLIB_JS.clone()) }
