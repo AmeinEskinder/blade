@@ -1,0 +1,1487 @@
+SQL that programs use and the package refuses: `json_group_array` and `json_group_object`, `ORDER BY` inside an
+aggregate, subqueries at any depth that use the rows around them, also in triggers, and derived tables that do. Drizzle
+writes all of these for `with:`. Compared with SQLite 3.54 on 45,900 random queries.
+
+--- a/bsqlite/README.md
++++ b/bsqlite/README.md
+@@ -45,7 +45,7 @@
+ 
+ Format follows SQLite 3: 100-byte header (page size 1→65536, format 1–2, `usable >= 480`, schema format 1–4, UTF-8), B-trees with overflow chains, and `sqlite_schema` parsing (`STRICT`, `WITHOUT ROWID`, `INTEGER PRIMARY KEY`, `COLLATE`, `DEFAULT`, generated columns, indexes, views). `-wal` verification streams with a bounded `page -> frame` map; hot rollback journals overlay read-only. Writes require UTF-8, schema format 4 or empty, `usable >= 480`, no auto-vacuum; reserved trailers are preserved; unsupported schema objects (expression indexes, non-FTS5 virtual tables) are refused on write.
+ 
+-**Supported:** SELECT/VALUES/non-recursive WITH, joins, set ops, subqueries (plus plain per-row correlated SELECT projection subqueries), `BINARY`/`NOCASE`/`RTRIM`, `GLOB`/`NOT GLOB`, grouping/ordering/limits, aggregates with `FILTER` (including `string_agg` without `ORDER BY`), 11 built-in window functions, SQLite scalar/JSON1/date-time functions, built-in unqualified `json_each`/`json_tree` table-valued functions (text/JSON5, including lateral joins; predicates on hidden `json`/`root` columns act as post-filters), `RETURNING`, conflict policies, upserts, foreign keys, `ALTER TABLE`, triggers, views, `VACUUM` / `VACUUM MAIN`. **Unsupported:** `WITH RECURSIVE`, `RIGHT`/`FULL`/`NATURAL` joins, `REGEXP`, `MATCH` outside non-negated FTS5 queries (including `NOT MATCH` and schema expressions), custom collations, virtual tables (except FTS5 — default content-bearing, contentless `content=''` with `contentless_delete=0|1`, and external-content `content='...'` / `content_rowid='...'`, using `[porter] [unicode61 [remove_diacritics 0|1|2]]` with `columnsize=1` and `detail=full`; other options such as `prefix=` fail — and the built-in `json_each`/`json_tree` TVFs), UTF-16, `VACUUM INTO` / `VACUUM <other>`, `ATTACH`/`DETACH`, `ANALYZE`, `EXPLAIN` (including `EXPLAIN QUERY PLAN`), `ORDER BY` inside aggregates, `json_group_array`, `json_group_object`, `json_pretty`, `jsonb_*`, super-journal, general correlated subqueries (beyond plain per-row SELECT projections); TEMP objects and trigger-body restrictions apply.
++**Supported:** SELECT/VALUES/non-recursive WITH, joins, set ops, subqueries (plus plain per-row correlated SELECT projection subqueries), `BINARY`/`NOCASE`/`RTRIM`, `GLOB`/`NOT GLOB`, grouping/ordering/limits, aggregates with `FILTER`, plus `ORDER BY` inside `group_concat`/`string_agg`/`json_group_array`/`json_group_object`, 11 built-in window functions, SQLite scalar/JSON1/date-time functions, built-in unqualified `json_each`/`json_tree` table-valued functions (text/JSON5, including lateral joins; predicates on hidden `json`/`root` columns act as post-filters), `RETURNING`, conflict policies, upserts, foreign keys, `ALTER TABLE`, triggers, views, `VACUUM` / `VACUUM MAIN`. **Unsupported:** `WITH RECURSIVE`, `RIGHT`/`FULL`/`NATURAL` joins, `REGEXP`, `MATCH` outside non-negated FTS5 queries (including `NOT MATCH` and schema expressions), custom collations, virtual tables (except FTS5 — default content-bearing, contentless `content=''` with `contentless_delete=0|1`, and external-content `content='...'` / `content_rowid='...'`, using `[porter] [unicode61 [remove_diacritics 0|1|2]]` with `columnsize=1` and `detail=full`; other options such as `prefix=` fail — and the built-in `json_each`/`json_tree` TVFs), UTF-16, `VACUUM INTO` / `VACUUM <other>`, `ATTACH`/`DETACH`, `ANALYZE`, `EXPLAIN` (including `EXPLAIN QUERY PLAN`), `ORDER BY` inside other aggregates and window calls, `json_pretty`, `jsonb_*`, super-journal, general correlated subqueries (beyond plain per-row SELECT projections); TEMP objects and trigger-body restrictions apply.
+ 
+ **Durability:** `PRAGMA foreign_keys` defaults OFF per connection and must be toggled outside transactions (changing it inside one is a no-op); deferred checks run at `COMMIT`, transaction-opening `RELEASE`, or autocommit completion (including `RETURNING` reset/finish), and toggling `defer_foreign_keys` off mid-transaction can forget violations. WAL commits flush every commit by default (and under explicit `FULL`/`EXTRA`). `synchronous=NORMAL` defers the WAL commit flush to checkpoint (**can lose recent commits on power failure**) and in `DELETE` mode omits the pre-arm journal sync and the post-unlink directory sync. `OFF` behaves like `NORMAL` in WAL mode (skips the per-commit drain; checkpoints still drain the log) and performs no syncs in `DELETE` mode. `fullfsync` defaults `OFF` (`fdatasync` on Linux; `F_BARRIERFSYNC` or `fsync` on macOS); when `ON` and a per-commit WAL drain runs (i.e. default/`FULL`/`EXTRA`, not `NORMAL` or `OFF`), it upgrades that drain to `fsync` on Linux or `F_FULLFSYNC` on macOS.
+ 
+--- a/bsqlite/functions/json1_tvf_tests.blood
++++ b/bsqlite/functions/json1_tvf_tests.blood
+@@ -236,11 +236,13 @@
+         let db = Database.open_writer("/jtvf_rev.db", "/")?
+         defer Database.close(move db)
+ 
+-        // decorrelated subquery with defer_filter does not drop WHERE predicate.
++        // A middle that cannot decorrelate around a nested per-row subquery
++        // stands down and runs per row, keeping the inner WHERE predicate.
+         jtvf_exec(mut db, "CREATE TABLE p(k INT); INSERT INTO p VALUES (1);")?
+         jtvf_exec(mut db, "CREATE TABLE c(k INT, x INT, s TEXT); INSERT INTO c VALUES (1, 5, 'no');")?
+         jtvf_exec(mut db, "CREATE TABLE u(x INT, v TEXT); INSERT INTO u VALUES (6, 'leaked');")?
+-        assert (try db.exec("SELECT p.k, (SELECT (SELECT u.v FROM u WHERE u.x > c.x) FROM c WHERE c.k = p.k AND length(c.s) = 5) FROM p")) is .Err(.Unsupported)
++        let r_nr = jtvf_prep_rows(mut db, "SELECT p.k, (SELECT (SELECT u.v FROM u WHERE u.x > c.x) FROM c WHERE c.k = p.k AND length(c.s) = 5) FROM p")?
++        assert r_nr.len() == 1 && r_nr[0] == "1|<NULL>"
+ 
+         // subqueries inside TVF arguments are not silently replaced with NULL.
+         assert (try db.exec("SELECT EXISTS (SELECT 1 FROM json_each((SELECT '[1]')))")) is .Ok
+@@ -931,7 +933,7 @@
+         jtvf_one(mut db, "case_15_cnt", "SELECT (SELECT count(*) FROM json_each(j)) FROM doc", "2")
+         jtvf_one(mut db, "case_16_val", "SELECT (SELECT value FROM json_each(j)) FROM doc", "10")
+         jtvf_one(mut db, "case_17_x", "SELECT (SELECT x FROM json_each(j)) FROM doc", "7")
+-        assert (try db.query("SELECT 1 FROM doc WHERE (SELECT count(*) FROM json_each(j)) > 0")) is .Err(.Unsupported)
++        jtvf_one(mut db, "case_17b_where", "SELECT 1 FROM doc WHERE (SELECT count(*) FROM json_each(j)) > 0", "1")
+ 
+         // correlated CTE diamonds stay cached inside per-row validation and execution.
+         jtvf_one(mut db, "case_18_val", "SELECT (WITH a AS (SELECT 1), b AS MATERIALIZED (SELECT 1 FROM a,a,a,a,a,a,a,a,a,a,a) SELECT o.x FROM b,b,b,b,b,b,b,b,b,b,b) FROM (SELECT 9 AS x) o", "9")
+--- a/bsqlite/query/aggregate/finish.blood
++++ b/bsqlite/query/aggregate/finish.blood
+@@ -170,7 +170,26 @@
+         let sep: Val = if spec.separator is .Some(e) { eval_expr(q, row, e, mut tmp)? } else { Val.Null }
+         let v: Val = if spec.arg is .Some(e) { eval_expr(q, row, e, mut tmp)? } else { Val.Int(1) }
+         let coll: Collation = if spec.arg is .Some(e) { expr_coll(q, e) } else { .Binary }
+-        let won: bool = if grouped {
++        // Order-sensitive aggregates buffer (key, fragment) pairs and sort once
++        // at finish; every other aggregate steps in place.
++        let won: bool = if !q.agg_orders[i].is_empty() {
++            let terms: [AggOrder] = q.agg_orders[i].view_of()
++            let keys: Vec<OwnedVal> = []
++            let key_nulls: Vec<bool> = []
++            let colls: Vec<Collation> = []
++            for t in terms {
++                let kv: Val = eval_expr(q, row, t.expr, mut tmp)?
++                key_nulls.push(val_is_null(kv))
++                keys.push(owned_of(kv, row.buf(q, tmp)))
++                colls.push(expr_coll(q, t.expr))
++            }
++            if grouped {
++                add_ordered(spec, v, sep, move keys, move key_nulls, terms, move colls, coll, row.buf(q, tmp), mut buckets.aggs[base + i], mut buckets.aux, mut buckets.retained)?
++            } else {
++                add_ordered(spec, v, sep, move keys, move key_nulls, terms, move colls, coll, row.buf(q, tmp), mut buckets.groups[0].aggs[i], mut buckets.aux, mut buckets.retained)?
++            }
++            false
++        } else if grouped {
+             add_agg(spec, v, sep, row.buf(q, tmp), coll, mut buckets.aggs[base + i], mut buckets.aux, mut buckets.retained)?
+         } else {
+             add_agg(spec, v, sep, row.buf(q, tmp), coll, mut buckets.groups[0].aggs[i], mut buckets.aux, mut buckets.retained)?
+@@ -643,7 +662,7 @@
+                     if all_scalar_aggs {
+                         scalar_group_result(buckets.aggs[base + a], q.agg_args[a].func)?
+                     } else {
+-                        group_result(buckets.aggs[base + a], q.agg_args[a].func, buckets.aux, mut tmp)?
++                        group_result(buckets.aggs[base + a], q.agg_args[a].func, mut buckets.aux, mut tmp, mut buckets.retained)?
+                     }
+                 }
+                 match ares {
+@@ -679,7 +698,7 @@
+                 }
+             }
+         } else {
+-            for a in 0..n_aggs { syms.push(group_result(buckets.groups[i].aggs[a], q.agg_args[a].func, buckets.aux, mut tmp)?) }
++            for a in 0..n_aggs { syms.push(group_result(buckets.groups[i].aggs[a], q.agg_args[a].func, mut buckets.aux, mut tmp, mut buckets.retained)?) }
+         }
+         if group_failed { continue }
+         if use_fast {
+--- a/bsqlite/query/aggregate.blood
++++ b/bsqlite/query/aggregate.blood
+@@ -49,13 +49,30 @@
+     priv best_tag: u8 = 0,
+     priv real: bool = false,
+     priv overflow: bool = false,
++    priv ord_id: u32 = 0,
+ }
+ 
++/// Buffered elements of one order-sensitive aggregate call: flattened sort
++/// keys (`stride` per element), encoded fragments, and each row's separator
++/// bytes. Sorted once at group finish; the sorted-first element takes no
++/// separator. Indices themselves order ties, so the sort is stable.
++priv struct OrdBuf {
++    priv keys: Vec<OwnedVal>,
++    priv key_nulls: Vec<bool>,
++    priv stride: u32,
++    priv elems: Vec<std.bytes.Bytes>,
++    priv seps: Vec<std.bytes.Bytes>,
++    priv descs: Vec<bool>,
++    priv nulls: Vec<NullPlacement>,
++    priv colls: Vec<Collation>,
++}
++
+ /// Out-of-line pools for aggregate state that is absent on the common path.
+ priv struct AggAux {
+     priv texts: Vec<std.bytes.Bytes> = [],
+     priv seen: Vec<std.SecureMap<Vec<u8>, u8>> = [],
+     priv bests: Vec<OwnedVal> = [],
++    priv ords: Vec<OrdBuf> = [],
+     priv scratch: std.bytes.Bytes = std.bytes.Bytes.new(),
+     priv hash_key: std.crypto.SipKey,
+ }
+@@ -402,12 +419,219 @@
+     concat_value(v, buf, mut aux.texts[ti], mut retained)?
+ }
+ 
++/// Encode one `json_group_*` element: NULL is `null`, numbers render as JSON
++/// literals, TEXT is quoted, and already-JSON text is embedded raw. A 1-byte
++/// BLOB holds SQLite's legacy boolean encoding (`0x00` null, `0x01` true,
++/// `0x02` false); any other BLOB fails like `json()` does.
++priv fn json_encode_val(v: Val, buf: Buf, mut scratch: std.bytes.Bytes) fails { Error } {
++    scratch.clear()
++    match v {
++        .Null => scratch.push_str("null"),
++        .Int(i) => scratch.push_i64(i),
++        .Real(f) => {
++            if std.f64.is_nan(f) { scratch.push_str("null") } else { fmt_real_literal(f, mut scratch) }
++        },
++        .Text { .. } | .LitText { .. } | .AggText { .. } => j_encode_bounded(val_bytes(v, buf), mut scratch)?,
++        .JsonText { .. } => {
++            let raw: [u8] = val_bytes(v, buf)
++            if raw.len > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
++            scratch.push_bytes(raw)
++        },
++        .Blob { .. } | .LitBlob { .. } | .AggBlob { .. } => {
++            let raw: [u8] = val_bytes(v, buf)
++            if raw.len == 1 && raw[0] <= 2 {
++                scratch.push_str(if raw[0] == 0 { "null" } else if raw[0] == 1 { "true" } else { "false" })
++            } else {
++                fail Error.Sql { at: 0 }
++            }
++        },
++    }
++}
++
++/// Encode one `json_group_object` key: numbers render as quoted text, while
++/// TEXT, already-JSON text, and BLOB bytes all encode as JSON strings.
++priv fn json_encode_key(v: Val, buf: Buf, mut scratch: std.bytes.Bytes) fails { Error } {
++    scratch.clear()
++    match v {
++        .Int(i) => {
++            scratch.push_byte('"')
++            scratch.push_i64(i)
++            scratch.push_byte('"')
++        },
++        .Real(f) => {
++            scratch.push_byte('"')
++            if std.f64.is_nan(f) { scratch.push_str("null") } else { fmt_real_literal(f, mut scratch) }
++            scratch.push_byte('"')
++        },
++        _ => j_encode_bounded(val_bytes(v, buf), mut scratch)?,
++    }
++}
++
++priv fn json_append_scratch(mut bytes: std.bytes.Bytes, mut retained: u64, scratch: [u8]) fails { Error } {
++    let n: u64 = bytes.len()
++    if scratch.len + n > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
++    bytes.push_bytes(scratch)
++    charge(mut retained, bytes.len() - n)?
++}
++
++priv fn json_text_id(mut state: AggState, mut aux: AggAux) -> u64 {
++    if state.text_id == 0 {
++        aux.texts.push(std.bytes.Bytes.new())
++        state.text_id = aux.texts.len().to_u32()
++    }
++    state.text_id.to_u64() - 1
++}
++
++/// Buffer one row of an order-sensitive aggregate: `keys` holds the row's
++/// evaluated `ORDER BY` terms (owned), `elem` its encoded fragment. DISTINCT
++/// still filters on the element, NULL elements skip `GROUP_CONCAT` but stay
++/// `null` in `json_group_array`, and NULL object keys skip the row.
++priv fn add_ordered(spec: AggArg, v: Val, sep: Val, move keys: Vec<OwnedVal>, move key_nulls: Vec<bool>, terms: [AggOrder], move colls: Vec<Collation>, elem_coll: Collation, buf: Buf, mut state: AggState, mut aux: AggAux, mut retained: u64) -> bool fails { Error } {
++    if spec.func is .Concat && val_is_null(v) { return false }
++    if spec.func is .JsonObject && val_is_null(sep) { return false }
++    if spec.distinct && !add_distinct(v, buf, elem_coll, mut state, mut aux, mut retained)? { return false }
++    state.count += 1
++    let oi: u64 = if state.ord_id != 0 {
++        state.ord_id.to_u64() - 1
++    } else {
++        charge(mut retained, 96)?
++        aux.ords.push(OrdBuf { keys: [], key_nulls: [], stride: keys.len().to_u32(), elems: [], seps: [], descs: [], nulls: [], colls: [] })
++        state.ord_id = aux.ords.len().to_u32()
++        aux.ords.len() - 1
++    }
++    charge(mut retained, keys.len() * 40)?
++    aux.ords[oi].keys.append_move(move keys)
++    aux.ords[oi].key_nulls.append_move(move key_nulls)
++    if aux.ords[oi].descs.len() == 0 {
++        for t in terms {
++            aux.ords[oi].descs.push(t.desc)
++            aux.ords[oi].nulls.push(t.nulls)
++        }
++        aux.ords[oi].colls.append_move(move colls)
++    }
++    // The `json_encode_*` helpers overwrite their destination, so each piece is
++    // staged in scratch and appended to a local fragment; the fragment then moves
++    // into the buffer whole. The separator is stored for every row (evaluated on
++    // that row, as the in-place step does); emit skips it for the sorted-first row.
++    let frag: std.bytes.Bytes = std.bytes.Bytes.new()
++    if spec.func is .JsonArray {
++        json_encode_val(v, buf, mut aux.scratch)?
++        json_append_scratch(mut frag, mut retained, aux.scratch.view_of())?
++    } else if spec.func is .JsonObject {
++        json_encode_key(sep, buf, mut aux.scratch)?
++        json_append_scratch(mut frag, mut retained, aux.scratch.view_of())?
++        charge(mut retained, 1)?
++        frag.push_byte(':')
++        json_encode_val(v, buf, mut aux.scratch)?
++        json_append_scratch(mut frag, mut retained, aux.scratch.view_of())?
++    } else {
++        concat_value(v, buf, mut frag, mut retained)?
++    }
++    charge(mut retained, frag.len() + 32)?
++    aux.ords[oi].elems.push(move frag)
++    let s: std.bytes.Bytes = std.bytes.Bytes.new()
++    if spec.func is .JsonArray | .JsonObject {
++        s.push_byte(',')
++    } else if spec.separator is .Some {
++        concat_value(sep, buf, mut s, mut retained)?
++    } else {
++        s.push_byte(',')
++    }
++    charge(mut retained, s.len() + 32)?
++    aux.ords[oi].seps.push(move s)
++    true
++}
++
++/// Compare two buffered elements by index, term by term: null placement
++/// first, then the collation-aware value with the term direction. The indices
++/// themselves order ties, so the sort is stable. Mirrors the `ORDER BY`
++/// comparator for row results.
++priv fn ord_by_idx(keys: [OwnedVal], key_nulls: [bool], descs: [bool], nulls: [NullPlacement], colls: [Collation], stride: u64, a: u64, b: u64) -> Ordering {
++    for t in 0..stride {
++        let ai: u64 = a * stride + t
++        let bi: u64 = b * stride + t
++        let pair: NullPair = if key_nulls[ai] && key_nulls[bi] { .Both }
++            else if key_nulls[ai] { .Left }
++            else if key_nulls[bi] { .Right }
++            else { .Neither }
++        if order_nulls(nulls[t], descs[t], pair) is .Some(ord) { return ord }
++        if pair is .Neither {
++            let ord: Ordering = apply_dir(descs[t], compare_owned(keys[ai], keys[bi], colls[t]))
++            if !(ord is .Equal) { return ord }
++        }
++    }
++    a.cmp(b)
++}
++
++/// Sort one buffered group and lay its fragments into the group's text in
++/// order, so the existing `json_group_*` and `GROUP_CONCAT` finishers run
++/// unchanged. The sorted-first element takes no separator.
++priv fn emit_ordered(a: AggState, mut aux: AggAux, mut retained: u64) -> u64 fails { Error } {
++    let oi: u64 = a.ord_id.to_u64() - 1
++    let n: u64 = aux.ords[oi].elems.len()
++    let stride: u64 = aux.ords[oi].stride.to_u64()
++    let idx: Vec<u64> = []
++    for i in 0..n { idx.push(i) }
++    idx.sort_by(|x: u64, y: u64| -> Ordering {
++        ord_by_idx(aux.ords[oi].keys.view_of(), aux.ords[oi].key_nulls.view_of(), aux.ords[oi].descs.view_of(), aux.ords[oi].nulls.view_of(), aux.ords[oi].colls.view_of(), stride, x, y)
++    })
++    aux.texts.push(std.bytes.Bytes.new())
++    let ti: u64 = aux.texts.len() - 1
++    for r in 0..n {
++        let i: u64 = idx[r]
++        if r > 0 {
++            charge(mut retained, aux.ords[oi].seps[i].len() + 1)?
++            aux.texts[ti].push_bytes(aux.ords[oi].seps[i].view_of())
++        }
++        charge(mut retained, aux.ords[oi].elems[i].len() + 1)?
++        aux.texts[ti].push_bytes(aux.ords[oi].elems[i].view_of())
++    }
++    ti
++}
++
++priv fn add_json_array(spec: AggArg, v: Val, buf: Buf, coll: Collation, mut state: AggState, mut aux: AggAux, mut retained: u64) -> bool fails { Error } {
++    if spec.distinct && !add_distinct(v, buf, coll, mut state, mut aux, mut retained)? { return false }
++    state.count += 1
++    let ti: u64 = json_text_id(mut state, mut aux)
++    if state.count > 1 {
++        charge(mut retained, 1)?
++        aux.texts[ti].push_byte(',')
++    }
++    json_encode_val(v, buf, mut aux.scratch)?
++    json_append_scratch(mut aux.texts[ti], mut retained, aux.scratch.view_of())?
++    true
++}
++
++priv fn add_json_object(spec: AggArg, v: Val, key: Val, buf: Buf, mut state: AggState, mut aux: AggAux, mut retained: u64) -> bool fails { Error } {
++    // NULL keys skip the row; objects never take DISTINCT (refused at parse).
++    if key is .Null { return false }
++    state.count += 1
++    let ti: u64 = json_text_id(mut state, mut aux)
++    if state.count > 1 {
++        charge(mut retained, 1)?
++        aux.texts[ti].push_byte(',')
++    }
++    json_encode_key(key, buf, mut aux.scratch)?
++    json_append_scratch(mut aux.texts[ti], mut retained, aux.scratch.view_of())?
++    charge(mut retained, 1)?
++    aux.texts[ti].push_byte(':')
++    json_encode_val(v, buf, mut aux.scratch)?
++    json_append_scratch(mut aux.texts[ti], mut retained, aux.scratch.view_of())?
++    true
++}
++
+ priv fn add_agg(spec: AggArg, v: Val, separator: Val, buf: Buf, coll: Collation, mut state: AggState, mut aux: AggAux, mut retained: u64) -> bool fails { Error } {
++    if spec.func is .JsonArray { return add_json_array(spec, v, buf, coll, mut state, mut aux, mut retained)? }
++    if spec.func is .JsonObject {
++        return add_json_object(spec, v, separator, buf, mut state, mut aux, mut retained)?
++    }
+     if v is .Null { return (spec.func is .Min | .Max) && state.best_tag == BEST_NONE }
+     if spec.distinct && !add_distinct(v, buf, coll, mut state, mut aux, mut retained)? { return false }
+     state.count += 1
+     match spec.func {
+         .Count => (),
++        // JSON groups return above before the NULL skip; reaching here is corrupt.
++        .JsonArray | .JsonObject => fail Error.Corrupt,
+         .Concat => add_concat(spec, v, separator, buf, state.count, mut state, mut aux, mut retained)?,
+         .Sum | .Avg | .Total => add_number(mut state, v, buf),
+         .Min | .Max => {
+@@ -427,6 +651,7 @@
+ /// `aux` or `tmp`.
+ @inline
+ priv fn scalar_group_result(a: AggState, func: Aggregate) -> Val fails { Error } {
++    if func is .JsonArray | .JsonObject { fail Error.Unsupported }
+     if func is .Count { return Val.Int(a.count.to_i64()) }
+     if a.count == 0 { return if func is .Total { Val.Real(0.0) } else { Val.Null } }
+     if func is .Sum {
+@@ -440,8 +665,33 @@
+     Val.Real(sum)
+ }
+ 
+-priv fn group_result(a: AggState, func: Aggregate, aux: AggAux, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
++/// Wrap one group's accumulated `json_group_*` elements. An empty group is `[]`
++/// or `{}`, and the result carries the JSON subtype so outer `json_*` calls embed it.
++priv fn json_group_result(a: AggState, object: bool, aux: AggAux, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
++    let body: [u8] = if a.text_id == 0 { b"" } else { aux.texts[a.text_id.to_u64() - 1].view_of() }
++    json_group_wrap(body, object, mut tmp)?
++}
++
++priv fn json_group_wrap(body: [u8], object: bool, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
++    if body.len + 2 > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
++    let at: u64 = tmp.len()
++    if at + body.len + 2 > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
++    tmp.push_byte(if object { '{' } else { '[' })
++    tmp.push_bytes(body)
++    tmp.push_byte(if object { '}' } else { ']' })
++    Val.JsonText { off: at.to_u32(), len: (body.len + 2).to_u32() }
++}
++
++priv fn group_result(a: AggState, func: Aggregate, mut aux: AggAux, mut tmp: std.bytes.Bytes, mut retained: u64) -> Val fails { Error } {
+     if func is .Count { return Val.Int(a.count.to_i64()) }
++    if func is .JsonArray | .JsonObject {
++        if a.ord_id != 0 {
++            let ti: u64 = emit_ordered(a, mut aux, mut retained)?
++            let body: [u8] = aux.texts[ti].view_of()
++            return json_group_wrap(body, func is .JsonObject, mut tmp)?
++        }
++        return json_group_result(a, func is .JsonObject, aux, mut tmp)?
++    }
+     if func is .Min | .Max {
+         if a.best_tag == BEST_NONE { return Val.Null }
+         if a.best_tag == BEST_INT { return Val.Int(a.isum) }
+@@ -450,7 +700,10 @@
+     }
+     if func is .Concat {
+         if a.count == 0 { return Val.Null }
+-        let bytes: [u8] = if a.text_id == 0 { b"" } else { aux.texts[a.text_id.to_u64() - 1].view_of() }
++        let bytes: [u8] = if a.ord_id != 0 {
++            let ti: u64 = emit_ordered(a, mut aux, mut retained)?
++            aux.texts[ti].view_of()
++        } else if a.text_id == 0 { b"" } else { aux.texts[a.text_id.to_u64() - 1].view_of() }
+         return computed(bytes, true, mut tmp)?
+     }
+     scalar_group_result(a, func)?
+--- a/bsqlite/query/fast_scan/agg.blood
++++ b/bsqlite/query/fast_scan/agg.blood
+@@ -181,7 +181,7 @@
+         let op: FastAggOp = match spec.func {
+             .Count => if spec.arg is .None { .CountStar } else { .CountCol },
+             .Sum => .Sum, .Total => .Total, .Avg => .Avg, .Min => .Min, .Max => .Max,
+-            .Concat => return .None,
++            .Concat | .JsonArray | .JsonObject => return .None,
+         }
+         if op is .Min | .Max { has_minmax = true }
+         let term = FastAggTerm { op, col: .Rowid, affinity: .Integer, coll: .Binary }
+--- a/bsqlite/query/group_scan.blood
++++ b/bsqlite/query/group_scan.blood
+@@ -129,6 +129,8 @@
+ priv fn gs_plan(q: Query, t: TableRef) -> Option<GsPlan> {
+     let ng: u64 = q.group_by.len()
+     if !q.has_agg || ng == 0 || ng > KEY_ONLY_MAX_COLS { return .None }
++    // Intra-call ORDER BY buffers and sorts per group; the ordinary scan owns it.
++    for a in 0..q.agg_orders.len() { if !q.agg_orders[a].is_empty() { return .None } }
+     if q.arms.len() > 0 || q.sources.len() != 1 || q.value_rows.len() > 0 { return .None }
+     if t.root == 0 || t.without_rowid { return .None }
+     let .Some(base_need) = fast_scan_need(q) else { return .None }
+@@ -175,6 +177,8 @@
+     for spec in q.agg_args {
+         if spec.filter is .Some || spec.separator is .Some { return .None }
+         if spec.func is .Min | .Max { return .None }
++        // JSON groups accumulate per-row bytes (including NULLs); the generic path owns them.
++        if spec.func is .JsonArray | .JsonObject { return .None }
+         if spec.arg is .Some(e) {
+             let .Some(ci) = gs_simple_col(q, t, e) else { return .None }
+             let step: GsStep = if spec.distinct { GsStep.General } else { match spec.func {
+--- a/bsqlite/query/relation.blood
++++ b/bsqlite/query/relation.blood
+@@ -427,20 +427,48 @@
+             q.arms.len() == 0 && q.sources.len() >= 1 && !q.subqueries[i].per_row &&
+             q.group_by.len() == 0 && q.having is .None && q.agg_args.len() == 0 && !has_win_syntax(q) &&
+             !q.defer_key_err &&
++            // A DISTINCT child would deduplicate under the inner collation
++            // while the per-row probe compares under the outer one, so a
++            // cross-collation set can lose a matching row (e.g. NOCASE 'A'
++            // kept, BINARY probe 'a' misses). Refuse; IN is not in reach
++            // until the probe carries the child's comparison rule.
+             !(kind is .Membership && child.distinct) &&
+             !(child.limit == .Some(0) || child.bad_limit_zero || (kind is .Membership && child.bad_limit is .Some))
+         let saved_lits_d: u64 = q.lits.len()
+         let saved_sites_d: u64 = q.sites.len()
+         let saved_probe_d: ExprNode = q.exprs[probe.raw]
+         let saved_child_d: Option<Query> = if !in_empty_in && references_outer(q, child) { .Some(child.clone()) } else { .None }
+-        let lifted: Option<Correlation> = if in_empty_in { .None } else { decorrelate(mut p, mut q, probe, kind, s, mut env, depth, mut child) }
++        // A nested subquery naming an outer column cannot ride the single-shot
++        // decorrelated or lifted rewrites (the child runs once with no parent
++        // rows); stand down and let the per-row engine carry the whole subtree.
++        let nested_outer: bool = !in_empty_in && child.subqueries.len() > 0 &&
++            child_has_nested_outer_ref(mut p, q, child, s, mut env, depth)?
++        // Trigger scopes stay fail-closed: a rewritten or rebound correlation
++        // must never silently pick a table row over NEW/OLD.
++        let trig_scoped: bool = (env.outer is .Some(o) && o.require_qualifier) ||
++            for o in env.outer_extra { if o.require_qualifier { break true } } else { false }
++        // A decorrelation that succeeds with enclosing scopes set is refused
++        // below; skip it and let the per-row engine carry the subquery instead.
++        let scoped: bool = env.outer is .Some && !trig_scoped
++        let lifted: Option<Correlation> = if in_empty_in || nested_outer || scoped { .None } else { decorrelate(mut p, mut q, probe, kind, s, mut env, depth, mut child) }
++        // A decorrelated lookup cannot carry a nested per-row subquery inside
++        // it: the lookup runs once while the inner rows still vary. Stand the
++        // rewrite down (restoring the nulled comparison) and run per row.
++        // Trigger scopes keep their fail-closed behavior.
++        // A filter-position subquery defining an outer-bound CTE would capture
++        // a fresh outer row on every execution; SQLite evaluates it once.
++        // Keep it out of both the single-shot lookup and the per-row engine.
++        let cte_blocks_row: bool = !trig_scoped && child.ctes.len() > 0 &&
++            sub_only_in_filter_or_group(q, target) && child_cte_uses_outer(child, mut env)?
++        let stand_down: bool = lifted is .Some && !trig_scoped &&
++            (child_has_deferring_sub(mut p, child, s, mut env, depth)? || cte_blocks_row)
+         let per_row_proj_ok: bool = false
+         let checked_proj: bool = lifted is .Some(c) && child.exprs[c.inner.raw].qualifier is .None && can_per_row_base
+         let unqual_proj: bool = checked_proj && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)
+         let extra_outer: bool = !unqual_proj && lifted is .Some &&
+             has_unqualified_outer_ref_mode(mut p, q, probe, mut child, s, mut env, depth, .None, true)?
+-        if unqual_proj || extra_outer {
+-            if unqual_proj || (can_per_row_base && !checked_proj && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)) {
++        if unqual_proj || extra_outer || stand_down {
++            if stand_down || unqual_proj || (can_per_row_base && !checked_proj && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)) {
+                 if saved_child_d is .Some(orig_child) {
+                     q.lits.truncate(saved_lits_d)
+                     q.sites.truncate(saved_sites_d)
+@@ -452,12 +480,23 @@
+             } else { fail Error.Unsupported }
+         }
+         if lifted is .Some && env.outer is .Some { fail Error.Unsupported }
+-        let can_per_row_shape: bool = lifted is .None && can_per_row_base &&
+-            (per_row_proj_ok || sub_only_in_projection(mut p, q, target, false, s, mut env, depth))
++        // Filter and GROUP BY subs run per input row even under grouping, so the
++        // aggregate/GROUP BY/HAVING gates of `can_per_row_base` do not apply to
++        // them; every other gate stands.
++        let can_per_row_filter_base: bool = !in_empty_in && is_plain_sub &&
++            q.arms.len() == 0 && q.sources.len() >= 1 && !q.subqueries[i].per_row &&
++            !has_win_syntax(q) && !q.defer_key_err &&
++            // Same cross-collation hazard as above: refuse DISTINCT IN.
++            !(kind is .Membership && child.distinct) &&
++            !(child.limit == .Some(0) || child.bad_limit_zero || (kind is .Membership && child.bad_limit is .Some))
++        let can_per_row_shape: bool = lifted is .None && (
++            (can_per_row_base && (per_row_proj_ok || sub_only_in_projection(mut p, q, target, false, s, mut env, depth))) ||
++            (can_per_row_filter_base && sub_only_in_filter_or_group(q, target))
++        )
+         let child_has_tvf: bool = for cs in child.sources { if !(cs.tvf_kind is .None) { break true } } else { false }
+         let skip_tvf_lift: bool = can_per_row_shape && child.sources.len() == 1 && !(child.sources[0].tvf_kind is .None)
+         let route_truth_per_row: bool = can_per_row_shape && (skip_tvf_lift || child_has_tvf)
+-        let outer: bool = lifted is .None && !in_empty_in && !skip_tvf_lift && lift_projection(mut p, mut q, probe, mut child, s, mut env, depth)?
++        let outer: bool = lifted is .None && !in_empty_in && !skip_tvf_lift && !nested_outer && lift_projection(mut p, mut q, probe, mut child, s, mut env, depth)?
+         let outer_truth: bool = !in_empty_in && child_has_outer_truth_ref(q, probe, child, s, mut env)?
+         if outer_truth && !route_truth_per_row { fail Error.Unsupported }
+         let has_outer_ref: bool = lifted is .None && !outer && references_outer(q, child)
+@@ -482,7 +521,7 @@
+             outer_charge = ob
+         }
+         let allow_per_row: bool = !outer && can_per_row_shape
+-        if allow_per_row && ((has_outer_ref && !trig_covers) || (outer_truth && route_truth_per_row)) {
++        if allow_per_row && !cte_blocks_row && ((has_outer_ref && !trig_covers) || (outer_truth && route_truth_per_row)) {
+             defer_nested_sub(mut env, mut q, i, target, pre_snap, false)?
+             continue
+         }
+--- a/bsqlite/query/subquery/bind.blood
++++ b/bsqlite/query/subquery/bind.blood
+@@ -279,6 +279,34 @@
+     false
+ }
+ 
++/// True when `target` is consumed only where the per-row loop folds values per
++/// input row: the WHERE filter and GROUP BY keys. HAVING, JOIN ON, TVF args and
++/// ORDER BY keep their refusal, as do the SELECT list and ORDER BY of aggregate
++/// parents (whose SELECT runs per group, not per row).
++priv fn sub_only_in_filter_or_group(q: Query, target: ExprId) -> bool {
++    let root: ExprId = enclosing_sub_target(q, target)
++    if q.having is .Some(he) && expr_reaches(q, he, root, 0) { return false }
++    for src in q.sources {
++        if src.on is .Some(oe) && expr_reaches(q, oe, root, 0) { return false }
++        for ae in src.tvf_args {
++            if expr_reaches(q, ae, root, 0) { return false }
++        }
++    }
++    for ok in q.order {
++        if expr_reaches(q, ok.expr, root, 0) { return false }
++    }
++    if q.agg_args.len() != 0 {
++        for c in q.cols {
++            if expr_reaches(q, c.expr, root, 0) { return false }
++        }
++    }
++    if q.filter is .Some(fe) && expr_reaches(q, fe, root, 0) { return true }
++    for ge in q.group_by {
++        if expr_reaches(q, ge, root, 0) { return true }
++    }
++    false
++}
++
+ priv fn clone_outer_null(o: OuterScope) -> OuterScope {
+     OuterScope {
+         name: o.name.clone(),
+--- a/bsqlite/query/subquery.blood
++++ b/bsqlite/query/subquery.blood
+@@ -275,8 +275,12 @@
+     let has_deferred_errs: bool = set.poison_keys.len() > 0 || set.row_errs.len() > 0
+     if is_scalar {
+         // Grouping by the inner key is legal only when its equality
+-        // classes coincide with the equality used by the correlation.
+-        if coll != set.coll || (f.aff != set.aff && !(numeric_affinity(f.aff) && numeric_affinity(set.aff))) {
++        // classes coincide with the equality used by the correlation. A
++        // numeric inner column groups numerically, and the comparison
++        // applies numeric affinity whenever either side is numeric, so a
++        // numeric inner side always coincides. A text inner side with a
++        // numeric probe would split one comparison class across groups.
++        if coll != set.coll || (f.aff != set.aff && !numeric_affinity(set.aff)) {
+             fail Error.Unsupported
+         }
+     } else if lookup.kind is .SelfIn && has_deferred_errs && coll != where_coll {
+@@ -645,6 +649,93 @@
+     false
+ }
+ 
++/// True when a direct nested subquery of `child` references `child`'s own
++/// tables without a single-shot equality to ride: it will run per row of
++/// `child` (or fail closed), so `child` itself must not decorrelate into a
++/// single eager lookup around it. Syntactic only; over-predicting merely
++/// trades a lookup for the per-row engine, never correctness.
++priv fn child_has_deferring_sub(mut p: Pager, child: Query, s: Schema, mut env: Scope, depth: u64) -> bool needs { std.sys.Fs } fails { Error } {
++    if depth > MAX_EXPR_DEPTH { return false }
++    for si in 0..child.subqueries.len() {
++        let nested: Query = parse_subquery(child.subqueries[si], mut env)?
++        if nested.sources.len() != 1 || nested.arms.len() != 0 || nested.group_by.len() != 0 ||
++            nested.having is .Some || has_win(nested) {
++            continue
++        }
++        let .Some(filter) = nested.filter else { continue }
++        if !references_outer(child, nested) { continue }
++        let cols: InnerSourceCols = InnerSourceCols {}
++        if find_correlation(mut p, child, nested, s, mut env, depth, mut cols, filter, 0) is .Some(_) { continue }
++        return true
++    }
++    false
++}
++
++/// True when `child` names a scope past `parent` (a grandparent, a CTE-shadowed
++/// name, or anything neither side declares): it can only resolve through
++/// scopes bound at run time, never once up front.
++priv fn refs_beyond_scope(parent: Query, child: Query, env: Scope) -> bool {
++    for node in child.exprs {
++        if node.kind is .Name && node.qualifier is .Some(qa) {
++            let qname: str = span_str(child.lits.view_of(), qa)
++            let in_child: bool = for cs in child.sources {
++                if qualifier_matches(cs, qname) { break true }
++            } else { false }
++            if in_child { continue }
++            let in_parent: bool = for ps in parent.sources {
++                if qualifier_matches(ps, qname) { break true }
++            } else { false }
++            if in_parent { continue }
++            if lookup_cte(env, qname) is .Some(_) { continue }
++            return true
++        }
++    }
++    false
++}
++
++/// True when `child` defines a CTE whose body references scopes outside
++/// `child`: the CTE would capture a different outer row on every per-row
++/// execution, while SQLite evaluates it once. Fail closed instead.
++priv fn child_cte_uses_outer(child: Query, mut env: Scope) -> bool fails { Error } {
++    for cte in child.ctes {
++        let body: Query = child_query(mut env, cte.sql, cte.base)?
++        if refs_beyond_scope(child, body, env) { return true }
++    }
++    false
++}
++
++/// True when any subquery nested inside `child` (at any depth) references
++/// `parent`'s tables or columns. The decorrelated and lifted rewrites run the
++/// child once without the parent's row scopes, so they must stand down and let
++/// the per-row engine carry the whole subtree with its scopes.
++priv fn child_has_nested_outer_ref(mut p: Pager, parent: Query, child: Query, s: Schema, mut env: Scope, depth: u64) -> bool needs { std.sys.Fs } fails { Error } {
++    if depth > MAX_EXPR_DEPTH || child.subqueries.len() == 0 { return false }
++    for si in 0..child.subqueries.len() {
++        let nested: Query = parse_subquery(child.subqueries[si], mut env)?
++        if references_outer(parent, nested) { return true }
++        // Alias scope is the direct child's own business; only genuine outer
++        // columns matter here, so probe raw 0 keeps the parent alias scope shut.
++        // The unqualified check borrows the child mutably for flag fixups.
++        let mc: Query = nested.clone()
++        if has_unqualified_outer_ref_mode(mut p, parent, expr_id(0), mut mc, s, mut env, depth + 1, .None, true)? {
++            return true
++        }
++        if child_has_nested_outer_ref(mut p, parent, nested, s, mut env, depth + 1)? { return true }
++    }
++    false
++}
++
++/// An empty `json_group_array`/`json_group_object` group is `[]`/`{}`. The
++/// fallback literal lives in the parent's literal pool beside the decorrelated
++/// membership payloads (which likewise lose the JSON subtype at the boundary).
++priv fn json_empty_fallback(mut q: Query, object: bool) -> Option<Val> {
++    let bytes: [u8] = if object { b"{}" } else { b"[]" }
++    let at: u64 = q.lits.len()
++    if at + bytes.len > MAX_BUFFERED_RECORD { return .None }
++    q.lits.push_bytes(bytes)
++    .Some(Val.LitText { off: at.to_u32(), len: bytes.len.to_u32() })
++}
++
+ /// Lift one equi-correlation (qualified outer column, qualified or inner-owned
+ /// unqualified inner column) from the inner WHERE. EXISTS becomes a set lookup.
+ /// A single aggregate becomes a GROUP BY with the correct empty-set fallback;
+@@ -715,10 +806,52 @@
+         TestKind.Exists(false)
+     } else if how is .ScalarValue && child.cols.len() == 1 && child.agg_args.len() == 1 &&
+         child.limit is .None && child.order.len() == 0 && !child.distinct {
+-        if !(child.exprs[child.cols[0].expr.raw].kind is .Agg) { return .None }
++        // A `coalesce()`/`ifnull()` around the bare aggregate still groups by
++        // the inner key: the grouped rows evaluate the wrapper per group
++        // exactly like SQLite, and an outer row with no group gets the wrapper
++        // applied to the aggregate's empty value. That empty answer is the
++        // aggregate's own empty value when it is non-null (count/total/json);
++        // otherwise every fallback argument must be a literal, and the first
++        // non-null one wins. Anything else stands down to the per-row engine.
++        // The no-second-outer-reference check below keeps an outer-bound
++        // fallback out of the single-shot child.
++        let wrap_first: u64 = std.u64.MAX
++        let wrap_n: u64 = 0
++        match child.exprs[child.cols[0].expr.raw].kind {
++            .Agg(_) => (),
++            .Call(cc) => {
++                if !(cc.func is .Coalesce) { return .None }
++                if cc.count.to_u64() < 2 || cc.first.to_u64() >= child.args.len() { return .None }
++                if !(child.exprs[child.args[cc.first.to_u64()].raw].kind is .Agg) { return .None }
++                wrap_first = cc.first.to_u64()
++                wrap_n = cc.count.to_u64()
++            }
++            _ => return .None,
++        }
+         let fallback: Val = match child.agg_args[0].func {
+             .Count => Val.Int(0), .Total => Val.Real(0.0), .Avg | .Min | .Max | .Sum | .Concat => Val.Null,
++            .JsonArray | .JsonObject => {
++                let empty = json_empty_fallback(mut q, child.agg_args[0].func is .JsonObject)
++                let .Some(v) = empty else {
++                    if cap_single { clamp_single_row(mut child) }
++                    return .None
++                }
++                v
++            },
+         }
++        if wrap_n > 0 && fallback is .Null {
++            // Nullable aggregate under a wrapper: fold the wrapper now. Any
++            // non-literal fallback argument stands down to the per-row engine.
++            let folded: Val = Val.Null
++            for k in 1..wrap_n {
++                if wrap_first + k >= child.args.len() { return .None }
++                match child.exprs[child.args[wrap_first + k].raw].kind {
++                    .Lit(v) => if folded is .Null && !(v is .Null) { folded = v },
++                    _ => return .None,
++                }
++            }
++            fallback = folded
++        }
+         grouped_agg = true
+         TestKind.Scalar(fallback, 0)
+     } else if how is .ScalarValue && child.cols.len() == 1 && child.agg_args.len() == 0 {
+@@ -1230,6 +1363,15 @@
+             else { false },
+         .Like(lk) => expr_can_return_subtype(q, lk.operand, next) || expr_can_return_subtype(q, lk.pattern, next) ||
+             (lk.escape is .Some(es) && expr_can_return_subtype(q, es, next)),
++        .Agg(i) => {
++            // A JSON group aggregate computes fresh JSON text with a subtype.
++            // SQLite drops that subtype at every scalar-subquery boundary, so
++            // it must not count as preserved here (min/max ride the value
++            // paths, which already strip it; other aggregates carry none).
++            let ai: u64 = i.to_u64()
++            if ai >= q.agg_args.len() { return true }
++            match q.agg_args[ai].func { .JsonArray | .JsonObject => true, _ => false }
++        }
+         .Call(c) => {
+             if c.func is .BitNot { return false }
+             if c.func is .Json(jf) && json_fn_returns_subtype(jf) { return true }
+@@ -2524,6 +2666,78 @@
+     .Need
+ }
+ 
++/// True when the WHERE filter reaches a per-row subquery target.
++priv fn filter_uses_per_row(q: Query) -> bool {
++    let .Some(fe) = q.filter else { return false }
++    for si in 0..q.subqueries.len() {
++        if q.subqueries[si].per_row &&
++            expr_reaches(q, fe, enclosing_sub_target(q, q.subqueries[si].target), 0) {
++            return true
++        }
++    }
++    false
++}
++
++/// Whether the WHERE filter needs `target` for this row, with SQLite's
++/// short-circuiting: a decided sibling can skip an unevaluated subquery.
++priv fn sub_needed_in_filter(mut q: Query, row: RowView, target: ExprId, done: [bool], mut tmp: std.bytes.Bytes, mut pinned: Vec<(u32, ExprKind, JsonLit)>) -> SubNeed fails { Error } {
++    let .Some(fe) = q.filter else { return .Skip }
++    sub_needed_in_expr_mode(mut q, row, fe, target, .Value, done, mut tmp, mut pinned, 0)?
++}
++
++/// Whether any GROUP BY key needs `target` for this row. Keys always evaluate
++/// per input row, so reachability alone decides.
++priv fn sub_needed_in_group(mut q: Query, row: RowView, target: ExprId, done: [bool], mut tmp: std.bytes.Bytes, mut pinned: Vec<(u32, ExprKind, JsonLit)>) -> SubNeed fails { Error } {
++    for ge in q.group_by {
++        let r = sub_needed_in_expr_mode(mut q, row, ge, target, .Value, done, mut tmp, mut pinned, 0)?
++        if !(r is .Skip) { return r }
++    }
++    .Skip
++}
++
++/// Run one pending per-row subquery for the current row and pin its result.
++/// Shares the caller's scopes, charges bounded memory, and records use of
++/// outer scopes for shadowing checks.
++priv fn run_per_row_child(mut p: Pager, mut q: Query, si: u64, s: Schema, mut env: Scope, mode: Run,
++                          mut min_seen: u32, mut min_nt_seen: u32, mut set_charge: u64) needs { std.sys.Fs } fails { Error } {
++    let target = q.subqueries[si].target
++    if env.correlated_execs >= MAX_CORRELATED_EXECS { fail Error.ResourceLimit }
++    env.correlated_execs += 1
++    env.used_outer = false
++    env.min_non_trig_depth = std.u32.MAX
++    env.min_outer_depth = std.u32.MAX
++    let kind = q.subqueries[si].kind
++    let child = parse_subquery(q.subqueries[si], mut env)?
++    let c_charge: u64 = 0
++    defer { env.retained -= c_charge }
++    let (co, ce, cb) = charge_clone_outer_pair(mut env.retained, env.outer, env.outer_extra.view_of(), mode.depth + 1)?
++    child.outer = move co
++    child.outer_extra = move ce
++    c_charge = cb
++    if !(kind is .Membership) { clamp_single_row(mut child) }
++    let srel = relation()
++    let ssink = Output.memory()
++    let _ = run_query(mut p, mut child, s, mut env, Run { destination: .Typed, depth: mode.depth + 1, exists_only: kind is .Exists, trusted_indexes: mode.trusted_indexes }, mut srel, mut ssink)?
++    child.outer = .None
++    child.outer_extra = []
++    env.retained -= c_charge
++    c_charge = 0
++    if env.used_outer && env.min_outer_depth < min_seen { min_seen = env.min_outer_depth }
++    if env.min_non_trig_depth < min_nt_seen { min_nt_seen = env.min_non_trig_depth }
++    if kind is .Membership(e, negated) {
++        bind_set(mut q, target, e, TestKind.In(negated), false, srel)?
++        let sid = q.sets.len() - 1
++        q.sets[sid].hash_key = env.hash_key
++        let .SetTest(lookup) = q.exprs[target.raw].kind else { fail Error.Corrupt }
++        let before_idx: u64 = env.retained
++        let idx_res = try { index_set(q.facts[lookup.probe.raw], lookup, q.lits.view_of(), mut q.sets[lookup.id], mut env.retained)? }
++        set_charge += env.retained - before_idx
++        if idx_res is .Err(ie) { fail ie }
++    } else {
++        bind_result(mut q, target, kind, srel)?
++    }
++}
++
+ priv fn reset_per_row_state(
+     mut q: Query,
+     mut env: Scope,
+@@ -2583,7 +2797,11 @@
+             } else { false }
+             if hit { break true }
+         } else { false }
+-        if !q.distinct && !order_uses_per_row {
++        // A filter over per-row subqueries cannot run during materialization:
++        // its targets are still NULL there. The loop below folds them per row
++        // and enforces the filter itself, so the scan runs unfiltered.
++        let filter_per_row: bool = filter_uses_per_row(q)
++        if !q.distinct && !order_uses_per_row && !filter_per_row {
+             q_scan.limit = q.limit
+             q_scan.offset = q.offset
+             if q.order.len() == 0 && q.offset == 0 && q.skip_proj > 0 { q_scan.skip_proj = q.skip_proj }
+@@ -2595,6 +2813,8 @@
+             q_scan.order.clear()
+             q_scan.limit = .None
+             q_scan.offset = 0
++            q_scan.skip_proj = 0
++            if filter_per_row { q_scan.filter = .None }
+         }
+         let rid_e = push_node(mut q_scan, if t.root != 0 && !t.without_rowid { ExprKind.Rowid } else { ExprKind.Lit(Val.Int(0)) })
+         q_scan.facts.push(ExprFacts {})
+@@ -2629,14 +2849,21 @@
+         q_scan.resident = resident_slots(q_scan, t)
+         let msink = Output.memory()
+         let scan_mode = Run { destination: .Typed, depth: mode.depth + 1, header: false, pull: false, exists_only: false, trusted_indexes: mode.trusted_indexes }
+-        run_plan(mut p, mut q_scan, t, s, mut env, ids, index, scan_mode, mut mat, mut msink)?
++        // Index bounds were planned against unfolded per-row targets; without
++        // the filter they cannot apply, so the scan walks the whole source.
++        let scan_index: Option<IndexPlan> = if filter_per_row { .None } else { index }
++        run_plan(mut p, mut q_scan, t, s, mut env, ids, scan_index, scan_mode, mut mat, mut msink)?
+     }
+     let mat_charge: u64 = mat.retained
+     if mat_charge > 0 { charge(mut env.retained, mat_charge)? }
+     defer { env.retained -= mat_charge }
+ 
+-    q.filter = .None
+-    q.defer_filter = .None
++    // With a per-row filter the loop below enforces it per row; otherwise the
++    // scan already did and the loop must not see it again.
++    if !filter_uses_per_row(q) {
++        q.filter = .None
++        q.defer_filter = .None
++    }
+     q.stream = false
+     let acc = accumulator_with_key(q, mode.header, env.hash_key)
+     let base_lits = q.lits.len()
+@@ -2707,64 +2934,71 @@
+             let saved_row_td: Vec<TempDescEntry> = enter_temp_desc(mut env)
+             let done: Vec<bool> = Vec.filled(q.subqueries.len(), false)
+             let in_stack: Vec<bool> = Vec.filled(q.subqueries.len(), false)
++            let fskip: Vec<bool> = Vec.filled(q.subqueries.len(), false)
+             let stack: Vec<u64> = []
++            let row_rejected: bool = false
+             let sub_res = try {
+-                for root_si in 0..q.subqueries.len() {
+-                    if !q.subqueries[root_si].per_row || done[root_si] { continue }
+-                    in_stack[root_si] = true
+-                    stack.push(root_si)
+-                    while stack.len() > 0 {
+-                        let si: u64 = stack[stack.len() - 1]
+-                        let target = q.subqueries[si].target
+-                        let need: SubNeed = sub_needed_for_proj(mut q, rv, target, done.view_of(), mut acc.tmp, mut pinned)?
+-                        if need is .Defer(sj) && sj < done.len() && q.subqueries[sj].per_row && !done[sj] && !in_stack[sj] {
+-                            in_stack[sj] = true
+-                            stack.push(sj)
+-                            continue
++                // Phase 1: fold what the WHERE filter needs, then enforce it per
++                // row. A subquery the filter short-circuits away stays unfolded
++                // here; skipping a row never runs its projection subqueries.
++                if filter_uses_per_row(q) {
++                    for root_si in 0..q.subqueries.len() {
++                        if !q.subqueries[root_si].per_row || done[root_si] { continue }
++                        in_stack[root_si] = true
++                        stack.push(root_si)
++                        while stack.len() > 0 {
++                            let si: u64 = stack[stack.len() - 1]
++                            let target = q.subqueries[si].target
++                            let need_f: SubNeed = sub_needed_in_filter(mut q, rv, target, done.view_of(), mut acc.tmp, mut pinned)?
++                            if need_f is .Defer(sj) && sj < done.len() && q.subqueries[sj].per_row && !done[sj] && !in_stack[sj] && !fskip[sj] {
++                                in_stack[sj] = true
++                                stack.push(sj)
++                                continue
++                            }
++                            stack.truncate(stack.len() - 1)
++                            in_stack[si] = false
++                            if need_f is .Skip {
++                                fskip[si] = true
++                                continue
++                            }
++                            done[si] = true
++                            run_per_row_child(mut p, mut q, si, s, mut env, mode, mut min_seen, mut min_nt_seen, mut set_charge)?
+                         }
+-                        stack.truncate(stack.len() - 1)
+-                        in_stack[si] = false
+-                        done[si] = true
+-                        if need is .Skip {
+-                            q.exprs[target.raw].kind = ExprKind.Lit(Val.Null)
+-                            q.exprs[target.raw].json_lit = .None
+-                            continue
+-                        }
+-                if env.correlated_execs >= MAX_CORRELATED_EXECS { fail Error.ResourceLimit }
+-                env.correlated_execs += 1
+-                env.used_outer = false
+-                env.min_non_trig_depth = std.u32.MAX
+-                env.min_outer_depth = std.u32.MAX
+-                let kind = q.subqueries[si].kind
+-                let child = parse_subquery(q.subqueries[si], mut env)?
+-                let c_charge: u64 = 0
+-                defer { env.retained -= c_charge }
+-                let (co, ce, cb) = charge_clone_outer_pair(mut env.retained, env.outer, env.outer_extra.view_of(), mode.depth + 1)?
+-                child.outer = move co
+-                child.outer_extra = move ce
+-                c_charge = cb
+-                if !(kind is .Membership) { clamp_single_row(mut child) }
+-                let srel = relation()
+-                let ssink = Output.memory()
+-                let _ = run_query(mut p, mut child, s, mut env, Run { destination: .Typed, depth: mode.depth + 1, exists_only: kind is .Exists, trusted_indexes: mode.trusted_indexes }, mut srel, mut ssink)?
+-                child.outer = .None
+-                child.outer_extra = []
+-                env.retained -= c_charge
+-                c_charge = 0
+-                if env.used_outer && env.min_outer_depth < min_seen { min_seen = env.min_outer_depth }
+-                if env.min_non_trig_depth < min_nt_seen { min_nt_seen = env.min_non_trig_depth }
+-                if kind is .Membership(e, negated) {
+-                    bind_set(mut q, target, e, TestKind.In(negated), false, srel)?
+-                    let sid = q.sets.len() - 1
+-                    q.sets[sid].hash_key = env.hash_key
+-                    let .SetTest(lookup) = q.exprs[target.raw].kind else { fail Error.Corrupt }
+-                    let before_idx: u64 = env.retained
+-                    let idx_res = try { index_set(q.facts[lookup.probe.raw], lookup, q.lits.view_of(), mut q.sets[lookup.id], mut env.retained)? }
+-                    set_charge += env.retained - before_idx
+-                    if idx_res is .Err(ie) { fail ie }
+-                } else {
+-                    bind_result(mut q, target, kind, srel)?
++                    }
++                    acc.tmp.clear()
++                    if q.filter is .Some(fe) && !(predicate(q, rv, fe, mut acc.tmp)? is .True) {
++                        row_rejected = true
++                    }
+                 }
++                // Phase 2: fold what the SELECT list and GROUP BY keys need.
++                if !row_rejected {
++                    for root_si in 0..q.subqueries.len() {
++                        if !q.subqueries[root_si].per_row || done[root_si] { continue }
++                        in_stack[root_si] = true
++                        stack.push(root_si)
++                        while stack.len() > 0 {
++                            let si: u64 = stack[stack.len() - 1]
++                            let target = q.subqueries[si].target
++                            let need_p: SubNeed = sub_needed_for_proj(mut q, rv, target, done.view_of(), mut acc.tmp, mut pinned)?
++                            let need_g: SubNeed = sub_needed_in_group(mut q, rv, target, done.view_of(), mut acc.tmp, mut pinned)?
++                            let need: SubNeed = if need_p is .Defer(_) { need_p }
++                                else if need_g is .Defer(_) { need_g }
++                                else if need_p is .Need || need_g is .Need { .Need } else { .Skip }
++                            if need is .Defer(sj) && sj < done.len() && q.subqueries[sj].per_row && !done[sj] && !in_stack[sj] {
++                                in_stack[sj] = true
++                                stack.push(sj)
++                                continue
++                            }
++                            stack.truncate(stack.len() - 1)
++                            in_stack[si] = false
++                            done[si] = true
++                            if need is .Skip {
++                                q.exprs[target.raw].kind = ExprKind.Lit(Val.Null)
++                                q.exprs[target.raw].json_lit = .None
++                                continue
++                            }
++                            run_per_row_child(mut p, mut q, si, s, mut env, mode, mut min_seen, mut min_nt_seen, mut set_charge)?
++                        }
+                     }
+                 }
+             }
+@@ -2772,6 +3006,10 @@
+             if sub_res is .Err(se) { fail se }
+             if env.statements > max_stmts { max_stmts = env.statements }
+             if env.spec_work > max_spec { max_spec = env.spec_work }
++            if row_rejected {
++                reset_per_row_state(mut q, mut env, mut pinned, base_lits, base_sets, mut set_charge, saved_orefs)
++                continue
++            }
+             for ci in 0..q.cols.len() { let _ = pin_absorbed_consts(mut q, q.cols[ci].expr, mut pinned, 0) }
+             for oi in 0..q.order.len() { let _ = pin_absorbed_consts(mut q, q.order[oi].expr, mut pinned, 0) }
+             emit(mut p, q, rv, no_tail(), mut acc, mut out)?
+--- a/bsqlite/query/window/eval.blood
++++ b/bsqlite/query/window/eval.blood
+@@ -249,9 +249,9 @@
+     st.real
+ }
+ 
+-priv fn win_finish_agg(state: AggState, func: Aggregate, aux: AggAux, mut tmp: std.bytes.Bytes) -> OwnedVal fails { Error } {
++priv fn win_finish_agg(state: AggState, func: Aggregate, mut aux: AggAux, mut tmp: std.bytes.Bytes, mut retained: u64) -> OwnedVal fails { Error } {
+     tmp.clear()
+-    let v: Val = group_result(state, func, aux, mut tmp)?
++    let v: Val = group_result(state, func, mut aux, mut tmp, mut retained)?
+     owned_of(v, Buf { row: b"", lits: b"", agg: tmp.view_of() })
+ }
+ 
+@@ -502,7 +502,7 @@
+                 for pos in 0..m {
+                     win_step_agg(q, t, win, perm[ps + pos].to_u64(), aspec, mut st, mut aux, mut retained, mut aux_ret, mut tmp)?
+                 }
+-                let res: OwnedVal = win_finish_agg(st, aspec.func, aux, mut tmp)?
++                let res: OwnedVal = win_finish_agg(st, aspec.func, mut aux, mut tmp, mut retained)?
+                 if aux_ret > 0 {
+                     aux = AggAux { hash_key }
+                     retained -= aux_ret
+@@ -601,7 +601,7 @@
+                     for pos in 0..m {
+                         let ri: u64 = perm[ps + pos].to_u64()
+                         win_step_agg(q, t, win, ri, aspec, mut st, mut aux, mut retained, mut aux_ret, mut tmp)?
+-                        let res: OwnedVal = win_finish_agg(st, aspec.func, aux, mut tmp)?
++                        let res: OwnedVal = win_finish_agg(st, aspec.func, mut aux, mut tmp, mut retained)?
+                         store_out(mut out, ri * nw + wi, move res, mut retained)?
+                     }
+                 } else if grp_starts.len() > 1 {
+@@ -612,7 +612,7 @@
+                         for pos in gs..ge {
+                             win_step_agg(q, t, win, perm[ps + pos].to_u64(), aspec, mut st, mut aux, mut retained, mut aux_ret, mut tmp)?
+                         }
+-                        let res: OwnedVal = win_finish_agg(st, aspec.func, aux, mut tmp)?
++                        let res: OwnedVal = win_finish_agg(st, aspec.func, mut aux, mut tmp, mut retained)?
+                         for pos in gs..ge {
+                             store_out(mut out, perm[ps + pos].to_u64() * nw + wi, res.clone(), mut retained)?
+                         }
+@@ -621,7 +621,7 @@
+                     for pos in 0..m {
+                         win_step_agg(q, t, win, perm[ps + pos].to_u64(), aspec, mut st, mut aux, mut retained, mut aux_ret, mut tmp)?
+                     }
+-                    let res: OwnedVal = win_finish_agg(st, aspec.func, aux, mut tmp)?
++                    let res: OwnedVal = win_finish_agg(st, aspec.func, mut aux, mut tmp, mut retained)?
+                     if aux_ret > 0 {
+                         aux = AggAux { hash_key }
+                         retained -= aux_ret
+@@ -799,7 +799,7 @@
+                             res = pf_last_res.clone()
+                         } else {
+                             pf_last_res = OwnedVal.Null
+-                            let v: OwnedVal = win_finish_agg(pf_st, aspec.func, aux, mut tmp)?
++                            let v: OwnedVal = win_finish_agg(pf_st, aspec.func, mut aux, mut tmp, mut retained)?
+                             if !(v is .Text | .Blob) {
+                                 pf_last_res = v.clone()
+                                 pf_last_hi = hi
+@@ -829,7 +829,7 @@
+                                 win_step_agg(q, t, win, perm[ps + j].to_u64(), aspec, mut st, mut aux, mut retained, mut aux_ret, mut tmp)?
+                             }
+                         }
+-                        res = win_finish_agg(st, aspec.func, aux, mut tmp)?
++                        res = win_finish_agg(st, aspec.func, mut aux, mut tmp, mut retained)?
+                         if track_sticky_real && st.real { sticky_real = true }
+                         if aux_ret > 0 {
+                             aux = AggAux { hash_key }
+--- a/bsqlite/query_tests.blood
++++ b/bsqlite/query_tests.blood
+@@ -330,11 +330,7 @@
+         std.sys.Fs.write("/p", fixture(FIXTURE_R9))?
+         assert r9_sql("/p", "SELECT x.id, (SELECT y.b FROM d y WHERE y.a = x.a ORDER BY y.id DESC LIMIT 1) FROM d x ORDER BY x.id")? == "1\tw\n2\tw\n3\tz\n4\tw\n"
+         assert r9_sql("/p", "SELECT x.id, x.id IN (SELECT y.id FROM d y WHERE y.id = x.id AND y.a = 10), x.id NOT IN (SELECT y.id FROM d y WHERE y.id = x.id AND y.a = 10) FROM d x ORDER BY x.id")? == "1\t1\t0\n2\t1\t0\n3\t0\t1\n4\t1\t0\n"
+-        let unsupported: bool = try {
+-            let _ = r9_sql("/p", "SELECT x.id FROM d x WHERE EXISTS (SELECT 1 FROM d y WHERE y.id < x.id)")?
+-            false
+-        } catch { e => e is .Unsupported }
+-        assert unsupported
++        assert r9_sql("/p", "SELECT x.id FROM d x WHERE EXISTS (SELECT 1 FROM d y WHERE y.id < x.id)")? == "2\n3\n4\n"
+         let p: Pager = Pager.open("/p")?
+         defer Pager.close(move p)
+         let s: Schema = load_schema(mut p)?
+@@ -389,6 +385,9 @@
+         assert write_test_script("SELECT a.x IN (SELECT b.y FROM b WHERE a.x = b.y), a.x NOT IN (SELECT b.y FROM b WHERE a.x = b.y) FROM a")? == "1\t0\n"
+         // A DISTINCT projection deduplicates under the inner collation after the
+         // lift compared under the outer one, so the set can lose a matching row.
++        // (The per-row probe has the same hazard: it compares under the outer
++        // collation, so NOCASE-kept 'A' misses BINARY probe 'a'. Refuse until
++        // the probe carries the child's comparison rule.)
+         let _ = write_test_script("DROP TABLE a; DROP TABLE b; CREATE TABLE a(x TEXT COLLATE BINARY); CREATE TABLE b(y TEXT COLLATE NOCASE); INSERT INTO a VALUES('a'); INSERT INTO b VALUES('A'),('a')")?
+         let distinct_membership: bool = try {
+             let _ = write_test_script("SELECT a.x IN (SELECT DISTINCT b.y FROM b WHERE b.y = a.x) FROM a")?
+@@ -3118,34 +3117,34 @@
+         assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE id = mum.id)") == "ERR:Unsupported"
+         assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE mum.id = id)") == "ERR:Unsupported"
+         assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM wr WHERE rowid = mum.id)") == "ERR:Unsupported"
+-        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE true = mum.id)") == "ERR:Unsupported"
+-        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 AS x FROM kid WHERE x = mum.id)") == "ERR:Unsupported"
+-        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 2 AS id FROM kid WHERE id = mum.id)") == "ERR:Unsupported"
+-        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent < mum.id)") == "ERR:Unsupported"
+-        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent <> mum.id)") == "ERR:Unsupported"
+-        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent IS mum.id)") == "ERR:Unsupported"
+-        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent = mum.id OR parent = 99)") == "ERR:Unsupported"
+-        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE NOT (parent = mum.id))") == "ERR:Unsupported"
+-        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent COLLATE BINARY = mum.id)") == "ERR:Unsupported"
+-        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent = mum.id COLLATE BINARY)") == "ERR:Unsupported"
+-        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent + 0 = mum.id)") == "ERR:Unsupported"
+-        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE v = mum.v AND parent = mum.id)") == "ERR:Unsupported"
+-        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent = mum.id AND parent = mum.id)") == "ERR:Unsupported"
++        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE true = mum.id)") == "1"
++        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 AS x FROM kid WHERE x = mum.id)") == "1"
++        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 2 AS id FROM kid WHERE id = mum.id)") == "2"
++        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent < mum.id)") == "2;3"
++        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent <> mum.id)") == "2;3"
++        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent IS mum.id)") == "1"
++        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent = mum.id OR parent = 99)") == "1"
++        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE NOT (parent = mum.id))") == "2;3"
++        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent COLLATE BINARY = mum.id)") == "1"
++        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent = mum.id COLLATE BINARY)") == "1"
++        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent + 0 = mum.id)") == "1"
++        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE v = mum.v AND parent = mum.id)") == "1"
++        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent = mum.id AND parent = mum.id)") == "1"
+         assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE only_m = 5 AND parent = mum.id)") == "ERR:Unsupported"
+         assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE id = mum.id AND parent = mum.id)") == "ERR:Unsupported"
+         assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (WITH k AS (SELECT 1 AS a) SELECT 1 FROM k WHERE a = mum.id AND only_m = 5)") == "ERR:Unsupported"
+         assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (WITH k AS (SELECT mum.id AS a) SELECT 1 FROM k WHERE a = mum.id)") == "ERR:Unsupported"
+-        assert tp_rows(mut db, "SELECT id FROM mum WHERE id IN (SELECT val FROM kid WHERE parent = mum.id)") == "ERR:Unsupported"
++        assert tp_rows(mut db, "SELECT id FROM mum WHERE id IN (SELECT val FROM kid WHERE parent = mum.id)") == ""
+         assert tp_rows(mut db, "SELECT id FROM mum WHERE id IN (SELECT DISTINCT parent FROM kid WHERE parent = mum.id)") == "ERR:Unsupported"
+-        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid k1, kid k2 WHERE k1.parent = mum.id)") == "ERR:Unsupported"
++        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid k1, kid k2 WHERE k1.parent = mum.id)") == "1"
+         assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent = mum.bogus)") == "ERR:NotFound"
+         assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent = mum.id AND bogus = 1)") == "ERR:NotFound"
+         assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent = no_such.id)") == "ERR:NotFound"
+         assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent = mum.id AND parent = no_such.id)") == "ERR:NotFound"
+-        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (WITH kid AS (SELECT 2 AS other) SELECT 1 FROM kid WHERE parent = mum.id)") == "ERR:Unsupported"
+-        assert tp_rows(mut db, "WITH kid AS (SELECT 2 AS other) SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent = mum.id)") == "ERR:Unsupported"
+-        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE bogus = mum.id)") == "ERR:Unsupported"
+-        assert tp_exec_err(mut db, "DELETE FROM tr_u WHERE EXISTS (SELECT 1 FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent = mum.id));") == "ERR:Unsupported"
++        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (WITH kid AS (SELECT 2 AS other) SELECT 1 FROM kid WHERE parent = mum.id)") == "ERR:NotFound"
++        assert tp_rows(mut db, "WITH kid AS (SELECT 2 AS other) SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent = mum.id)") == "ERR:NotFound"
++        assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE bogus = mum.id)") == "ERR:NotFound"
++        assert tp_exec_err(mut db, "DELETE FROM tr_u WHERE EXISTS (SELECT 1 FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE parent = mum.id));") == "OK"
+         assert tp_exec_err(mut db, "CREATE TABLE tr_d(x INT); CREATE TRIGGER tr_dec_u AFTER INSERT ON tr_s BEGIN DELETE FROM tr_d WHERE EXISTS (SELECT 1 FROM tr_u AS new WHERE EXISTS (SELECT 1 FROM tr_u AS v WHERE x = new.x)); END;") == "OK"
+         assert tp_exec_err(mut db, "INSERT INTO tr_s VALUES (2);") == "ERR:Unsupported"
+         assert tp_exec_err(mut db, "DROP TRIGGER tr_dec_u;") == "OK"
+@@ -3156,7 +3155,7 @@
+         // Reversed main. qualifier, nested CTE shadowing outer CTE, and per-row projection fallback with extra outer ref.
+         assert tp_rows(mut db, "SELECT id FROM mum WHERE EXISTS (SELECT 1 FROM kid WHERE main.mum.id = parent) ORDER BY id") == "1"
+         assert tp_rows(mut db, "WITH k AS (SELECT 1 AS a, 99 AS secret) SELECT id FROM mum WHERE EXISTS (WITH k AS (SELECT 2 AS a) SELECT 1 FROM k WHERE a = mum.id) ORDER BY id") == "2"
+-        assert tp_rows(mut db, "WITH k AS (SELECT 1 AS secret) SELECT id FROM mum WHERE EXISTS (WITH k AS (SELECT 2 AS a) SELECT 1 FROM k WHERE secret = mum.id)") == "ERR:Unsupported"
++        assert tp_rows(mut db, "WITH k AS (SELECT 1 AS secret) SELECT id FROM mum WHERE EXISTS (WITH k AS (SELECT 2 AS a) SELECT 1 FROM k WHERE secret = mum.id)") == "ERR:NotFound"
+         assert tp_rows(mut db, "SELECT (SELECT max(val) FROM kid WHERE parent = mum.id AND mum.only_m = 5) FROM mum ORDER BY id") == "200;NULL;NULL"
+         assert tp_rows(mut db, "SELECT (SELECT max(val) FROM kid WHERE parent = mum.id AND only_m = 5) FROM mum ORDER BY id") == "ERR:Unsupported"
+         assert tp_rows(mut db, "SELECT (SELECT value FROM json_each(j) WHERE type = d.kind) FROM (SELECT '[42]' AS j, 'integer' AS kind) d") == "42"
+--- a/bsqlite/sql/clauses.blood
++++ b/bsqlite/sql/clauses.blood
+@@ -702,7 +702,7 @@
+     Query {
+         exprs: [], args: [], facts: [], lits: [], cols: [], sources: [], ctes: [], arms: [], subqueries: [], sets: [], value_rows: [],
+         filter: .None, group_by: [], group_ord: [], having: .None, order: [],
+-        limit: .None, offset: 0, distinct: false, agg_args: [], resident: [], need_cmp: 0, need: 0,
++        limit: .None, offset: 0, distinct: false, agg_args: [], agg_orders: [], resident: [], need_cmp: 0, need: 0,
+         has_agg: false, stream: false, defaults: [],
+     }
+ }
+--- a/bsqlite/sql/expr.blood
++++ b/bsqlite/sql/expr.blood
+@@ -143,12 +143,8 @@
+     let at: u64 = p.peek().off
+     p.expect_punct('(')?
+     if name_eq(name, "string_agg") { return parse_aggregate(mut p, mut q, .Concat, true)? }
+-    if name_eq(name, "json_group_array") || name_eq(name, "json_group_object") {
+-        let two: bool = name_eq(name, "json_group_object")
+-        let id: ExprId = parse_aggregate(mut p, mut q, if two { .Concat } else { .Sum }, two)?
+-        q.has_ordered_agg = true
+-        return id
+-    }
++    if name_eq(name, "json_group_array") { return parse_json_group(mut p, mut q, false)? }
++    if name_eq(name, "json_group_object") { return parse_json_group(mut p, mut q, true)? }
+     if aggregate_of(name) is .Some(func) { return parse_aggregate(mut p, mut q, func, false)? }
+     if win_fn_of(name) is .Some(wf) { return parse_builtin_window(mut p, mut q, wf, at)? }
+     if name_eq(name, "cast") {
+--- a/bsqlite/sql.blood
++++ b/bsqlite/sql.blood
+@@ -137,9 +137,18 @@
+ }
+ 
+ @derive(Copy, Eq, Show)
+-priv enum Aggregate { Count, Sum, Min, Max, Avg, Total, Concat }
++priv enum Aggregate { Count, Sum, Min, Max, Avg, Total, Concat, JsonArray, JsonObject }
+ 
++/// One `ORDER BY` term inside an aggregate call: the element sort key, its
++/// direction, and its null placement (`Native` means SQLite's default).
+ @derive(Copy, Eq, Show)
++pub struct AggOrder {
++    pub expr: ExprId,
++    pub desc: bool,
++    pub nulls: NullPlacement,
++}
++
++@derive(Copy, Eq, Show)
+ pub struct AggArg {
+     priv func: Aggregate,
+     pub arg: Option<ExprId>,
+@@ -374,6 +383,9 @@
+     pub row_order: Option<bool> = .None,
+     pub needs_sample: bool = false,
+     pub agg_args: Vec<AggArg>,
++    /// Intra-call `ORDER BY` terms parallel to `agg_args` (empty when absent).
++    /// Separate because `AggArg` is `Copy` and order terms own expressions.
++    pub agg_orders: Vec<Vec<AggOrder>>,
+     priv windows: Vec<WinExpr> = [],
+     priv window_defs: Vec<WinDef> = [],
+     pub win_parts: Vec<ExprId> = [],
+@@ -675,24 +687,26 @@
+ /// record entries there) and, when `max_terms` is `.Some`, rejecting more
+ /// than `limit` terms with `.Sql`. Zero-argument calls pass `.None` because
+ /// SQLite discards their `ORDER BY` clause before enforcing `SQLITE_LIMIT_COLUMN`.
+-priv fn parse_agg_order_by(mut p: Parser, mut q: Query, max_terms: Option<u64>) fails { Error } {
++priv fn parse_agg_order_by(mut p: Parser, mut q: Query, max_terms: Option<u64>) -> Vec<AggOrder> fails { Error } {
+     p.pos += 2
+     let aggs_before: u64 = q.agg_args.len()
+     let wins_before: u64 = q.windows.len()
+-    let terms: u64 = 0
++    let terms: Vec<AggOrder> = []
+     loop {
+         if max_terms is .Some(limit) {
+-            if terms >= limit { fail .Sql { at: p.peek().off } }
++            if terms.len() >= limit { fail .Sql { at: p.peek().off } }
+         }
+-        terms += 1
+-        let _ = parse_expr(mut p, mut q, 0)?
+-        if p.word("DESC") || p.word("ASC") { p.pos += 1 }
+-        if p.consume("NULLS") {
+-            if !p.consume("LAST") { p.expect("FIRST")? }
+-        }
++        let e: ExprId = parse_expr(mut p, mut q, 0)?
++        let desc: bool = false
++        if p.word("DESC") { p.pos += 1; desc = true } else if p.word("ASC") { p.pos += 1 }
++        let nulls: NullPlacement = if p.consume("NULLS") {
++            if p.consume("LAST") { .Last } else { p.expect("FIRST")?; .First }
++        } else { .Native }
++        terms.push(AggOrder { expr: e, desc, nulls })
+         if p.punct(',') { p.pos += 1 } else { break }
+     }
+     if q.agg_args.len() != aggs_before || q.windows.len() != wins_before { fail Error.Sql { at: p.peek().off } }
++    move terms
+ }
+ 
+ priv fn parse_aggregate(mut p: Parser, mut q: Query, func: Aggregate, require_sep: bool) -> ExprId fails { Error } {
+@@ -725,11 +739,10 @@
+         separator = .Some(parse_expr(mut p, mut q, 0)?)
+     }
+     if require_sep && separator is .None { fail Error.Sql { at: p.peek().off } }
+-    let has_order: bool = false
++    let order: Vec<AggOrder> = []
+     if !has_star && p.word("ORDER") && p.word_at(1, "BY") {
+         let order_limit: Option<u64> = if arg is .Some(_) { .Some(MAX_CALL_ORDER_TERMS) } else { .None }
+-        parse_agg_order_by(mut p, mut q, order_limit)?
+-        has_order = true
++        order = parse_agg_order_by(mut p, mut q, order_limit)?
+     }
+     p.expect_punct(')')?
+     let filter: Option<ExprId> = .None
+@@ -740,22 +753,76 @@
+         p.expect_punct(')')?
+     }
+     let over_here: bool = is_over_clause(p)
+-    if has_order {
++    if order.len() > 0 {
+         if arg is .Some && over_here { fail Error.Sql { at: p.peek().off } }
+-        q.has_ordered_agg = true
++        // Only the order-sensitive aggregates implement intra-call ordering;
++        // anything else stays refused rather than silently ignoring it.
++        if !(func is .Concat | .JsonArray | .JsonObject) { q.has_ordered_agg = true }
++        // Windowed ordered aggregates need the window engine to sort; refuse.
++        if over_here { fail Error.Unsupported }
+     }
+     let spec: AggArg = AggArg { func, arg, distinct, separator, filter }
++    let win_ordered: bool = !order.is_empty()
+     if over_here {
+         let over_at: u64 = p.peek().off
+         let (ref_name, wspec) = parse_over(mut p, mut q)?
+-        if distinct && !has_order { fail Error.Sql { at: over_at } }
++        if distinct && !win_ordered { fail Error.Sql { at: over_at } }
+         return push_win_expr(mut q, WinExpr { func: .Agg, agg: spec, ref_name, spec: wspec, at: over_at.to_u32(), node: expr_id(0) })?
+     }
+     let index: u32 = q.agg_args.len().to_u32()
+     q.agg_args.push(spec)
++    q.agg_orders.push(move order)
+     push_node(mut q, ExprKind.Agg(index))
+ }
+ 
++/// `json_group_array(X)` and `json_group_object(K, V)`. The object key rides in
++/// `separator` (never a real separator: objects refuse `DISTINCT`, and the fast
++/// single-table scans bail on any separator). `ORDER BY` inside the call sorts
++/// the elements before formatting; `OVER` stays refused.
++priv fn parse_json_group(mut p: Parser, mut q: Query, object: bool) -> ExprId fails { Error } {
++    let at: u64 = p.peek().off
++    let distinct: bool = p.consume("DISTINCT")
++    if !distinct { let _ = p.consume("ALL") }
++    if object && distinct { fail Error.Sql { at } }
++    if p.punct('*') || p.punct(')') || (p.word("ORDER") && p.word_at(1, "BY")) {
++        fail Error.Sql { at: p.peek().off }
++    }
++    let func: Aggregate = if object { .JsonObject } else { .JsonArray }
++    let arg: Option<ExprId> = .None
++    let separator: Option<ExprId> = .None
++    if object {
++        let key: ExprId = parse_expr(mut p, mut q, 0)?
++        if !p.punct(',') { fail Error.Sql { at: p.peek().off } }
++        p.pos += 1
++        let value: ExprId = parse_expr(mut p, mut q, 0)?
++        arg = .Some(value)
++        separator = .Some(key)
++    } else {
++        arg = .Some(parse_expr(mut p, mut q, 0)?)
++    }
++    let order: Vec<AggOrder> = []
++    if p.word("ORDER") && p.word_at(1, "BY") {
++        let order_limit: Option<u64> = if arg is .Some(_) { .Some(MAX_CALL_ORDER_TERMS) } else { .None }
++        order = parse_agg_order_by(mut p, mut q, order_limit)?
++    }
++    p.expect_punct(')')?
++    let filter: Option<ExprId> = .None
++    if p.consume("FILTER") {
++        p.expect_punct('(')?
++        p.expect("WHERE")?
++        filter = .Some(parse_expr(mut p, mut q, 0)?)
++        p.expect_punct(')')?
++    }
++    let over_here: bool = is_over_clause(p)
++    if order.len() > 0 && arg is .Some && over_here { fail Error.Sql { at: p.peek().off } }
++    if over_here { fail Error.Unsupported }
++    let spec: AggArg = AggArg { func, arg, distinct, separator, filter }
++    q.agg_orders.push(move order)
++    let index: u32 = q.agg_args.len().to_u32()
++    q.agg_args.push(spec)
++    push_node(mut q, ExprKind.Agg(index))
++}
++
+ /// Arguments are appended together *after* parsing. Nested lists cannot
+ /// interleave their entries with a parent's IN list or function arguments.
+ priv fn arguments(mut p: Parser, mut q: Query) -> Vec<ExprId> fails { Error } {
+--- a/bsqlite/tcl_parity_d_tests.blood
++++ b/bsqlite/tcl_parity_d_tests.blood
+@@ -25,7 +25,7 @@
+     } catch { e => "ERR:${tp_err(e)}" }
+ }
+ 
+-test "tcl_parity_d: zero-arg printf/format and json_group aggregate classification" {
++test "tcl_parity_d: zero-arg printf/format and json_group aggregates" {
+     provide { std.sys.MemFs } {
+         let db = Database.open_writer("/tpd_fn", "")?
+         defer Database.close(move db)
+@@ -42,20 +42,42 @@
+         assert tp_rows(mut db, "SELECT concat()") == "ERR:Sql"
+         assert tp_prep_err(mut db, "SELECT concat()") == "ERR:Sql"
+ 
+-        // Valid json_group_array / json_group_object forms report Unsupported (not Sql).
++        // Implemented json_group_array / json_group_object forms evaluate.
+         let valid_jg: [str] = [
+             "SELECT json_group_array(a) FROM t",
+             "SELECT json_group_array(DISTINCT a) FROM t",
+             "SELECT json_group_array(ALL a) FROM t",
+-            "SELECT json_group_array(a ORDER BY b) FROM t",
+             "SELECT json_group_array(a) FILTER (WHERE a > 0) FROM t",
+-            "SELECT json_group_array(a) OVER () FROM t",
+             "SELECT json_group_object(b, a) FROM t",
+             "SELECT json_group_object(ALL b, a) FROM t",
+-            "SELECT json_group_object(b, a ORDER BY a DESC) FROM t",
+             "SELECT json_group_object(b, a) FILTER (WHERE a > 0) FROM t",
++            "SELECT json_group_array(a ORDER BY b) FROM t",
++            "SELECT json_group_array(a ORDER BY b DESC) FROM t",
++            "SELECT json_group_object(b, a ORDER BY a DESC) FROM t",
+         ]
+-        for q in valid_jg {
++        let valid_want: [str] = [
++            "[1,2]",
++            "[1,2]",
++            "[1,2]",
++            "[1,2]",
++            "{\"x\":1,\"y\":2}",
++            "{\"x\":1,\"y\":2}",
++            "{\"x\":1,\"y\":2}",
++            "[1,2]",
++            "[2,1]",
++            "{\"y\":2,\"x\":1}",
++        ]
++        for i in 0..valid_jg.len() {
++            assert tp_rows(mut db, valid_jg[i]) == valid_want[i]
++            assert tp_prep_err(mut db, valid_jg[i]) == "OK"
++        }
++
++        // OVER stays refused (not Sql); ORDER BY inside the call now evaluates.
++        let refused_jg: [str] = [
++            "SELECT json_group_array(a) OVER () FROM t",
++            "SELECT json_group_object(b, a) OVER () FROM t",
++        ]
++        for q in refused_jg {
+             assert tp_rows(mut db, q) == "ERR:Unsupported"
+             assert tp_prep_err(mut db, q) == "ERR:Unsupported"
+         }
+@@ -1160,9 +1182,9 @@
+         let _ = db.exec("CREATE TABLE ctt(a INT, b INT); INSERT INTO ctt VALUES(1, 1); CREATE TABLE css(a INT); INSERT INTO css VALUES(99);")?
+         assert tp_exec_err(mut db, "DELETE FROM ctt WHERE (1, 1) = (WITH c(x) AS (SELECT a) SELECT (SELECT x FROM c), (SELECT (SELECT x FROM c) FROM (SELECT 99 AS a)))") == "OK"
+         assert tp_exec_err(mut db, "UPDATE ctt SET b = 2 WHERE (1, 1) = (WITH c(x) AS (SELECT a) SELECT (SELECT x FROM c), (SELECT (SELECT x FROM c) FROM css))") == "OK"
+-        assert tp_exec_err(mut db, "DELETE FROM ctt WHERE 1 = (WITH c(x) AS (SELECT a) SELECT 1 WHERE EXISTS(SELECT x FROM c) AND EXISTS(SELECT 1 FROM (SELECT 99 AS a) WHERE (SELECT x FROM c) = 1))") == "ERR:Unsupported"
++        assert tp_exec_err(mut db, "DELETE FROM ctt WHERE 1 = (WITH c(x) AS (SELECT a) SELECT 1 WHERE EXISTS(SELECT x FROM c) AND EXISTS(SELECT 1 FROM (SELECT 99 AS a) WHERE (SELECT x FROM c) = 1))") == "OK"
+         assert tp_exec_err(mut db, "DELETE FROM ctt WHERE 1 = (WITH c(x) AS (SELECT a) SELECT 1 WHERE (SELECT x FROM c) = 1 AND EXISTS(SELECT 99 AS a WHERE (SELECT x FROM c) = 1))") == "ERR:Unsupported"
+-        assert tp_exec_err(mut db, "DELETE FROM ctt WHERE 1 = (WITH c(x) AS (SELECT rowid) SELECT 1 WHERE (SELECT x FROM c) = 1 AND EXISTS(SELECT 1 FROM (SELECT 99 AS rowid) WHERE (SELECT x FROM c) = 1))") == "ERR:Unsupported"
++        assert tp_exec_err(mut db, "DELETE FROM ctt WHERE 1 = (WITH c(x) AS (SELECT rowid) SELECT 1 WHERE (SELECT x FROM c) = 1 AND EXISTS(SELECT 1 FROM (SELECT 99 AS rowid) WHERE (SELECT x FROM c) = 1))") == "OK"
+         assert tp_exec_err(mut db, "DELETE FROM ctt WHERE (1, 2) IN (WITH c(x) AS (SELECT a) SELECT x, 1 FROM c UNION ALL SELECT (SELECT x FROM c), 2 FROM (SELECT 99 AS a))") == "OK"
+         assert tp_exec_err(mut db, "DELETE FROM ctt WHERE (1, 1) = (WITH c1(x) AS (SELECT a), c2(y) AS (SELECT x FROM c1) SELECT (SELECT x FROM c1), (SELECT (SELECT y FROM c2) FROM (SELECT 99 AS a)))") == "OK"
+         assert tp_exec_err(mut db, "DELETE FROM ctt WHERE (1, 1) = (WITH c(x) AS (SELECT a) SELECT (SELECT x FROM c LIMIT 0), (SELECT 1 FROM (SELECT 99 AS a) WHERE EXISTS(SELECT x FROM c LIMIT 0)))") == "ERR:Unsupported"
+@@ -1483,7 +1505,7 @@
+         assert tp_exec_err(mut db, "DELETE FROM fg_t WHERE EXISTS(SELECT 1 AS x WHERE 1 IN (SELECT x FROM fg_u WHERE z=1 OR json('!')));") == "ERR:Unsupported"
+         assert tp_rows(mut db, "SELECT EXISTS(SELECT 1 AS x WHERE 1 IN (SELECT x LIMIT 0))") == "ERR:Unsupported"
+         assert tp_rows(mut db, "SELECT EXISTS(SELECT 1 AS x WHERE 1 IN (SELECT x FROM fg_u LIMIT 1 OFFSET 1))") == "ERR:Unsupported"
+-        assert tp_exec_err(mut db, "DELETE FROM fg_p WHERE EXISTS(SELECT 1 FROM fg_u AS x WHERE EXISTS(SELECT 1 FROM fg_u AS y WHERE y.z=x.z AND true));") == "ERR:Unsupported"
++        assert tp_exec_err(mut db, "DELETE FROM fg_p WHERE EXISTS(SELECT 1 FROM fg_u AS x WHERE EXISTS(SELECT 1 FROM fg_u AS y WHERE y.z=x.z AND true));") == "OK"
+         assert tp_exec_err(mut db, "DELETE FROM fg_t WHERE EXISTS(SELECT 1 AS x, 0 AS \"true\" WHERE (SELECT x FROM fg_u AS fg_t WHERE true OR fg_t.a));") == "ERR:Unsupported"
+         assert tp_exec_err(mut db, "DELETE FROM fg_t WHERE EXISTS(SELECT 0 AS \"true\" WHERE (SELECT fg_t.a OR true FROM fg_u AS fg_t));") == "ERR:Unsupported"
+         assert tp_exec_err(mut db, "DELETE FROM fg_t WHERE EXISTS(SELECT 1 AS x, 0 AS \"true\" WHERE (SELECT fg_t.a FROM fg_u AS fg_t WHERE true));") == "ERR:Unsupported"
+--- a/bsqlite/tcl_parity_tests.blood
++++ b/bsqlite/tcl_parity_tests.blood
+@@ -682,14 +682,26 @@
+         assert tp_prep_err(mut db, "SELECT a FROM t ORDER BY a LIMIT count(*) + (SELECT 1)") == "ERR:Sql"
+         assert tp_prep_err(mut db, "SELECT a FROM t ORDER BY a LIMIT (SELECT 1) + count(*)") == "ERR:Sql"
+ 
+-        // Aggregate ORDER BY (valid syntax & arity, no *, no nested agg) -> Unsupported.
+-        for unsup in [
++        // Aggregate ORDER BY on group_concat/string_agg now evaluates in ORDER BY order.
++        for sup in [
+             "SELECT group_concat(b ORDER BY a) FROM t",
+             "SELECT group_concat(b ORDER BY a DESC, b NULLS FIRST) FROM t",
+             "SELECT group_concat(b ORDER BY a COLLATE NOCASE NULLS LAST) FROM t",
+             "SELECT group_concat(b ORDER BY a) FILTER (WHERE a > 0) FROM t",
+             "SELECT group_concat(DISTINCT b ORDER BY a) FROM t",
+             "SELECT string_agg(b, ',' ORDER BY a DESC) FROM t",
++        ] {
++            assert tp_prep_err(mut db, sup) == "OK"
++        }
++        assert tp_rows(mut db, "SELECT group_concat(b ORDER BY a) FROM t") == "a,b"
++        assert tp_rows(mut db, "SELECT group_concat(b ORDER BY a DESC, b NULLS FIRST) FROM t") == "b,a"
++        assert tp_rows(mut db, "SELECT group_concat(b ORDER BY a COLLATE NOCASE NULLS LAST) FROM t") == "a,b"
++        assert tp_rows(mut db, "SELECT group_concat(b ORDER BY a) FILTER (WHERE a > 0) FROM t") == "a,b"
++        assert tp_rows(mut db, "SELECT group_concat(DISTINCT b ORDER BY a) FROM t") == "a,b"
++        assert tp_rows(mut db, "SELECT string_agg(b, ',' ORDER BY a DESC) FROM t") == "b,a"
++        // Aggregate ORDER BY on other aggregates, in window calls, and in scalar
++        // subqueries over non-trio aggregates stays Unsupported.
++        for unsup in [
+             "SELECT count(ORDER BY a) FROM t",
+             "SELECT count(ALL ORDER BY a) FROM t",
+             "SELECT count(ALL a ORDER BY a) FROM t",
+--- a/bsqlite/write/mutation_tests.blood
++++ b/bsqlite/write/mutation_tests.blood
+@@ -2615,9 +2615,9 @@
+         // Nested derived-table subquery correlating with outer alias + empty table valid correlated subquery.
+         let _ = db.exec("UPDATE items AS i SET y = 700 WHERE EXISTS (SELECT 1 FROM (SELECT k FROM other WHERE v = 333) AS s WHERE s.k = i.id)")?
+         assert connection_int(mut db, "SELECT y FROM items WHERE id = 3")? == 700i64
+-        // Pre-existing unsupported nested correlated WHERE-EXISTS stays Error.Unsupported (no mutation).
+-        assert (try db.exec("UPDATE items AS i SET y = 999 WHERE EXISTS (SELECT 1 FROM other o WHERE o.v = 333 AND EXISTS (SELECT 1 FROM other o2 WHERE o2.k = i.id AND o2.k = o.k))")) is .Err(.Unsupported)
+-        assert connection_int(mut db, "SELECT y FROM items WHERE id = 3")? == 700i64
++        // Nested correlated WHERE-EXISTS runs per row: only id 3 has o2.k = 3 = o.k.
++        let _ = db.exec("UPDATE items AS i SET y = 999 WHERE EXISTS (SELECT 1 FROM other o WHERE o.v = 333 AND EXISTS (SELECT 1 FROM other o2 WHERE o2.k = i.id AND o2.k = o.k))")?
++        assert connection_int(mut db, "SELECT y FROM items WHERE id = 3")? == 999i64
+         let _ = db.exec("UPDATE empty_t AS e SET x = 1 WHERE EXISTS (SELECT 1 FROM other o WHERE o.k = e.id)")?
+ 
+         // Prepared UPDATE paths: FastUpdate, FastUpdateScan, FastUpdateChecked, deferred subquery with params, and unaliased UPDATE.
+--- a/bsqlite/write/trigger/parse.blood
++++ b/bsqlite/write/trigger/parse.blood
+@@ -303,8 +303,11 @@
+         if p.consume("WHERE") { q.filter = .Some(parse_expr(mut p, mut q, 0)?) }
+         end_statement(p)?
+     }
++    // INSERT/UPDATE steps run their subqueries through the same per-firing
++    // machinery as DELETE (trigger_resolve_subqueries at execution,
++    // trigger_validate_target_subqueries at bind); anything it cannot carry
++    // still fails closed downstream.
+     if q.subqueries.len() != 0 {
+-        if verb != .Delete { fail Error.Unsupported }
+         trigger_check_subqueries(q.subqueries.view_of(), 0)?
+     }
+     TriggerSyntax { verb, table, fields, mode, arena: move q }
