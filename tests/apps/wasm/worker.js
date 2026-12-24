@@ -130,7 +130,12 @@ const runChecks = async (env) => {
   const imports = {
     env: {
       cb: (x) => x * 2,
-      multi: (x) => [x + 1, x + 2],
+      multi: (x) => {
+        if (x === 0) return [1];
+        if (x === 1) return new Set([1, 2, 3]);
+        let at = 0;
+        return x < 10 ? { [Symbol.iterator]() { return this; }, next: () => ({ done: at === 2, value: x + ++at }) } : [x + 1, x + 2];
+      },
       boom: () => { throw thrown; },
       g_imp: gImp,
       g_const: gConst,
@@ -161,6 +166,10 @@ const runChecks = async (env) => {
     if (ex.call_cb(21) !== 42) return "cb failed";
     const mv = ex.call_multi(10);
     if (!Array.isArray(mv) || mv[0] !== 11 || mv[1] !== 12) return "multi import failed";
+    if (String(ex.call_multi(5)) !== "6,7") return "multi import of an iterator failed";
+    for (const x of [0, 1]) try { ex.call_multi(x); return "wrong length did not throw"; } catch (e) {
+      if (!(e instanceof TypeError)) return `wrong length: ${e}`;
+    }
     try { ex.call_boom(); return "boom did not throw"; } catch (e) {
       if (e !== thrown) return "exception identity changed";
     }

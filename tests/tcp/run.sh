@@ -75,7 +75,7 @@ check() {
 check_json() {
     local name=$1 url=$2
     local answer
-    answer=$(curl -s -m 30 "$url")
+    answer=$(curl -s -m 30 "$url" || true)
     if ! jq -e 'type == "object" and length > 0' >/dev/null 2>&1 <<<"$answer"; then
         check "$name" "$answer" "json object"
         return
@@ -116,7 +116,7 @@ check "do closed" "$(curl -s -m 10 "http://127.0.0.1:$port/do/close")" closed
 
 # 5. WebSockets to other servers, under the rules of `fetch`.
 start --allow-fetch 127.0.0.1
-check_json "ws" "http://127.0.0.1:$port/ws-out"
+check_json "ws" "http://127.0.0.1:$port/ws-out?ports=$enc_ports"
 check "ws: a host that is not allowed" "$(curl -s -m 10 "http://127.0.0.1:$port/ws-denied?host=localhost" | grep -c 'start blade with --allow-fetch localhost')" 1
 start --allow-fetch '*'
 check "ws: a wildcard blocks loopback" "$(curl -s -m 10 "http://127.0.0.1:$port/ws-denied?host=127.0.0.1" | grep -c 'Network connection lost\|not allowed')" 1

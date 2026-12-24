@@ -22,7 +22,6 @@ diff -r a/psychoscript/package.blood b/psychoscript/package.blood
      test_caps: [.Clock]
  }
 \ No newline at end of file
-diff -r a/psychoscript/src/builtin/typed.blood b/psychoscript/src/builtin/typed.blood
 --- a/psychoscript/src/builtin/typed.blood
 +++ b/psychoscript/src/builtin/typed.blood
 @@ -1403,9 +1403,18 @@
@@ -66,10 +65,9 @@ diff -r a/psychoscript/src/builtin/typed.blood b/psychoscript/src/builtin/typed.
              return val_num(view.byte_offset.to_f64())
          }
      }
-diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.blood
 --- a/psychoscript/src/builtin/wasm.blood
 +++ b/psychoscript/src/builtin/wasm.blood
-@@ -0,0 +1,1455 @@
+@@ -0,0 +1,1436 @@
 +/// WebAssembly host glue over `pkg/wasm` (native ids 900..=925).
 +namespace ps
 +
@@ -1067,44 +1065,25 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +        let v = match wasm_js_to_val(mut vm, res, vt) { .Some(x) => x, .None => return .None }
 +        return .Some([v])
 +    }
-+    // Multi-value return: JS function returns an iterable.
-+    let iter_opt = iter_get(mut vm, res)
-+    let iter = match iter_opt { .Some(it) => it, .None => return .None }
-+    let out: Vec<u64> = Vec.with_capacity(rcount)
-+    for i in 0..rcount {
-+        let step_opt = wasm_iter_next(mut vm, iter)
-+        let (val, done) = match step_opt { .Some(pair) => pair, .None => return .None }
-+        if done {
-+            vm_throw_type(mut vm, "Insufficient elements in iterable returned from imported function")
-+            return .None
-+        }
-+        let vt = wasm_vt_code(ft.results[i])
-+        let cv = match wasm_js_to_val(mut vm, val, vt) { .Some(x) => x, .None => return .None }
-+        out.push(cv)
-+    }
-+    .Some(out)
++    let iter = iter_get(mut vm, res) ?? return .None
++    let flags = if val_is_obj(iter) { iter_hold(mut vm, val_as_id(iter)) } else { 0u8 }
++    let out = wasm_take_results(mut vm, iter, ft.results)
++    if val_is_obj(iter) { iter_unhold(mut vm, val_as_id(iter), flags) }
++    out
 +}
 +
-+priv fn wasm_iter_next(mut vm: Vm, iter: Slot) -> Option<(Slot, bool)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-+    if !val_is_obj(iter) {
-+        vm_throw_type(mut vm, "Iterator result is not an object")
-+        return .None
++/// The results of a function that has more than one, from the iterable it returned.
++priv fn wasm_take_results(mut vm: Vm, iter: Slot, types: [wasm.ValType]) -> Option<Vec<u64>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    let out: Vec<u64> = Vec.with_capacity(types.len())
++    loop {
++        let (val, done) = iter_next(mut vm, iter, SLOT_UNINIT) ?? return .None
++        if done && out.len() == types.len() { return .Some(out) }
++        if done || out.len() == types.len() {
++            vm_throw_type(mut vm, "multi-return length mismatch")
++            return .None
++        }
++        out.push(wasm_js_to_val(mut vm, val, wasm_vt_code(types[out.len()])) ?? return .None)
 +    }
-+    let next_kid: u32 = str_intern(mut vm.strs, "next")
-+    let next_fn = ops_get_prop(mut vm, iter, next_kid, false) ?? return .None
-+    let step_obj = vm_call(mut vm, next_fn, iter, []) ?? return .None
-+    if !val_is_obj(step_obj) {
-+        vm_throw_type(mut vm, "Iterator result is not an object")
-+        return .None
-+    }
-+    let done_kid: u32 = str_intern(mut vm.strs, "done")
-+    let done_v = ops_get_prop(mut vm, step_obj, done_kid, false) ?? return .None
-+    if ops_truthy(vm, done_v) {
-+        return .Some((SLOT_UNDEF, true))
-+    }
-+    let val_kid: u32 = str_intern(mut vm.strs, "value")
-+    let val_v = ops_get_prop(mut vm, step_obj, val_kid, false) ?? return .None
-+    .Some((val_v, false))
 +}
 +
 +priv fn bi_wasm_call_export(mut vm: Vm, data: i64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
@@ -1525,7 +1504,6 @@ diff -r a/psychoscript/src/builtin/wasm.blood b/psychoscript/src/builtin/wasm.bl
 +    if native_id == BI_WASM_INSTANTIATE { return bi_wasm_instantiate(mut vm, args) }
 +    SLOT_UNDEF
 +}
-diff -r a/psychoscript/src/runtime.blood b/psychoscript/src/runtime.blood
 --- a/psychoscript/src/runtime.blood
 +++ b/psychoscript/src/runtime.blood
 @@ -38,6 +38,7 @@
@@ -1664,7 +1642,6 @@ diff -r a/psychoscript/src/runtime.blood b/psychoscript/src/runtime.blood
      copy
  }
  
-diff -r a/psychoscript/src/snapshot/decode.blood b/psychoscript/src/snapshot/decode.blood
 --- a/psychoscript/src/snapshot/decode.blood
 +++ b/psychoscript/src/snapshot/decode.blood
 @@ -373,6 +373,9 @@
@@ -1973,9 +1950,9 @@ diff -r a/psychoscript/src/snapshot/decode.blood b/psychoscript/src/snapshot/dec
 +    if kind == KIND_WASM_TABLE { return p < vm.heap.wasm_tables.len() && vm.heap.wasm_tables[p].elem <= 1u8 }
 +    if kind == KIND_WASM_GLOBAL { return p < vm.heap.wasm_globals.len() && vm.heap.wasm_globals[p].val_type <= 6u8 }
 +    if kind == KIND_WASM_INSTANCE { return p < vm.heap.wasm_instances.len() }
-     true
- }
- 
++    true
++}
++
 +priv fn snap_place_wasm_module(mut heap: Heap, idx: u64, cap: u64, val: WasmModuleObj) -> bool {
 +    if idx > cap { return false }
 +    while heap.wasm_modules.len() <= idx { heap.wasm_modules.push(WasmModuleObj { mod_idx: 0u32 }) }
@@ -2032,9 +2009,9 @@ diff -r a/psychoscript/src/snapshot/decode.blood b/psychoscript/src/snapshot/dec
 +        })
 +    }
 +    heap.wasm_instances[idx] = move val
-+    true
-+}
-+
+     true
+ }
+ 
 +priv fn snap_wasm_valtype_code(vt: wasm.ValType) -> u8 {
 +    match vt {
 +        .I32 => 0u8,
@@ -2212,7 +2189,6 @@ diff -r a/psychoscript/src/snapshot/decode.blood b/psychoscript/src/snapshot/dec
      if !snap_slot_ok(vm, vm.program_result) {
          return .Some(snap_bad_slot())
      }
-diff -r a/psychoscript/src/snapshot/encode.blood b/psychoscript/src/snapshot/encode.blood
 --- a/psychoscript/src/snapshot/encode.blood
 +++ b/psychoscript/src/snapshot/encode.blood
 @@ -66,6 +66,89 @@
@@ -2437,7 +2413,6 @@ diff -r a/psychoscript/src/snapshot/encode.blood b/psychoscript/src/snapshot/enc
  }
  
  priv fn snap_w_omap(mut b: std.bytes.Bytes, vm: Vm, at: u64) {
-diff -r a/psychoscript/src/snapshot.blood b/psychoscript/src/snapshot.blood
 --- a/psychoscript/src/snapshot.blood
 +++ b/psychoscript/src/snapshot.blood
 @@ -102,6 +102,25 @@
@@ -2466,7 +2441,6 @@ diff -r a/psychoscript/src/snapshot.blood b/psychoscript/src/snapshot.blood
  // -- checksums and little-endian header reads ---------------------------------------------
  
  /// One FNV-1a step over byte `x`.
-diff -r a/psychoscript/src/vm/gc.blood b/psychoscript/src/vm/gc.blood
 --- a/psychoscript/src/vm/gc.blood
 +++ b/psychoscript/src/vm/gc.blood
 @@ -766,6 +766,10 @@
@@ -2628,7 +2602,6 @@ diff -r a/psychoscript/src/vm/gc.blood b/psychoscript/src/vm/gc.blood
      0u64
  }
  
-diff -r a/psychoscript/src/vm/heap.blood b/psychoscript/src/vm/heap.blood
 --- a/psychoscript/src/vm/heap.blood
 +++ b/psychoscript/src/vm/heap.blood
 @@ -41,6 +41,11 @@
@@ -2763,7 +2736,6 @@ diff -r a/psychoscript/src/vm/heap.blood b/psychoscript/src/vm/heap.blood
          _ => 0u64
      }
  }
-diff -r a/psychoscript/src/vm/ops.blood b/psychoscript/src/vm/ops.blood
 --- a/psychoscript/src/vm/ops.blood
 +++ b/psychoscript/src/vm/ops.blood
 @@ -530,10 +530,17 @@
@@ -2798,7 +2770,6 @@ diff -r a/psychoscript/src/vm/ops.blood b/psychoscript/src/vm/ops.blood
              }
              return ops_get_prop(mut vm, target, key, is_sym)
          }
-diff -r a/psychoscript/src/vm.blood b/psychoscript/src/vm.blood
 --- a/psychoscript/src/vm.blood
 +++ b/psychoscript/src/vm.blood
 @@ -251,6 +251,13 @@

@@ -155,6 +155,11 @@ export default {
         const all = await Promise.all(Array.from({ length: 40 }, async (_, i) => { const ws = await open(url); const back = take(ws, 1); ws.send("c" + i); const got = (await back)[0]; ws.close(); return got; }));
         results["many at once"] = eq(all.every((x, i) => x === "c" + i), true);
       }
+      {
+        const ws = await open(`ws://127.0.0.1:${ports.ws}/`, ["one", "two"]);
+        results["an answer in two parts"] = eq([ws.protocol, await take(ws, 1)], ["two", ["hi"]]);
+        ws.close();
+      }
       results["a server that refuses"] = eq((await catchAsync(() => open(url.replace("ws-echo", "denied?port=1")))).includes("101"), true);
       results["nobody there"] = eq(await catchAsync(() => open("ws://127.0.0.1:1/")).then((e) => e !== "no error"), true);
       return Response.json(results);
@@ -213,7 +218,12 @@ export default {
       const back = dec.decode(await readN(tr, 13));
       const upgraded = ts.upgraded;
       await ts.close();
-      return Response.json({ okLine: eq(okLine, "OK\n"), back: eq(back, "after-upgrade"), upgraded: eq(upgraded, true) });
+      const left = connect({ hostname: "127.0.0.1", port: ports.startTls }, { secureTransport: "starttls" });
+      await left.opened;
+      const half = left.startTls();
+      await half.close();
+      const closed = await catchAsync(() => half.opened);
+      return Response.json({ "closed on the way": eq(closed, "Error: TLS connection closed"), okLine: eq(okLine, "OK\n"), back: eq(back, "after-upgrade"), upgraded: eq(upgraded, true) });
     }
 
     if (u.pathname === "/node-tls") {

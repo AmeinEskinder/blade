@@ -203,6 +203,16 @@ export class Box extends DurableObject {
         return new Response("ok:" + this.mem);
       } catch (e) { return new Response("err:" + e.message); }
     }
+    if (act === "sql-blob") {
+      try {
+        this.ctx.storage.sql.exec("INSERT INTO items(body) VALUES (zeroblob(?))", size);
+        return new Response("ok");
+      } catch (e) { return new Response("err:" + e.message); }
+    }
+    if (act === "keep") {
+      this.kept = new Uint8Array(size).fill(7);
+      return new Response("ok");
+    }
     if (act === "sql-count") {
       const c = this.ctx.storage.sql.exec("SELECT count(*) AS c FROM items").one().c;
       return Response.json({ count: c, mem: this.mem });
@@ -301,6 +311,26 @@ export default {
                 app_full = True
                 break
         check("many objects hit --max-data-bytes with SQLITE_FULL", app_full, seen[:15])
+    finally:
+        stop_clean(p)
+
+    # The whole app may have 2 MiB, and one object as much as it wants of them.
+    shutil.rmtree(data)
+    p = subprocess.Popen(
+        [BLADE, "serve", app, "--port", str(PORT), "--data", data, "--cells", "1", "--max-data-bytes", "2097152"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert wait_up(p, f"http://127.0.0.1:{PORT}/sql-count")
+        big = [get(f"/sql-blob?obj=big{i}&size=40000000")[1] for i in range(3)]
+        check("one statement cannot fill the disk", not any(r == "ok" for r in big), big)
+        _, after = get("/sql-put?obj=other&size=1000")
+        check("what was not written is not counted", after.startswith("ok:"), after)
+        get("/keep?obj=other&size=20000000")
+        p.send_signal(signal.SIGTERM)
+        p.wait(timeout=20)
+        used = sum(os.path.getsize(os.path.join(d, f)) for d, _, files in os.walk(data) for f in files)
+        check("a sleeping object's memory has to fit", used < 12_000_000, used)
     finally:
         stop_clean(p)
 

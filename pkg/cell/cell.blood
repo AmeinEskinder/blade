@@ -164,7 +164,7 @@ priv fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Cl
         // bsqlite's own clock is a constant unless it is set.
         if at >= workers {
             h.stores[at - workers].db.set_clock_wall_ns(now.ns)
-            h.stores[at - workers].limit(h.disk.max_object_bytes, std.u64.saturating_sub(h.disk.max_bytes, h.disk.used))
+            h.limit_disk(at - workers)
             h.stores[at - workers].db.set_deadline_ns(std.sys.Clock.now() + SQL_TIMEOUT_NS)
         }
     })
@@ -289,7 +289,10 @@ pub fn Cell.stop_vm(mut c: Cell, at: u64, why: str) needs { std.sys.Fs, std.sys.
     c.vms[at].gated.clear()
     let workers = c.workers()
     if at >= workers {
-        std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.stores[at - workers].rollback() })
+        std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
+            h.stores[at - workers].rollback()
+            h.count_disk(at - workers)
+        })
     }
     let serial = c.vms[at].serial
     c.fail_owed(serial, why)
@@ -713,7 +716,9 @@ priv fn Cell.close_object(mut c: Cell, at: u64) needs { std.sys.Clock, std.sys.F
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.drop_codecs(closed_serial) })
     let _ = try c.vms.swap_remove(at)
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
-        match move (try h.stores.swap_remove(at - workers)) { .Ok(store) => storage.Store.close(move store), .Err(_) => () }
+        let .Ok(store) = move (try h.stores.swap_remove(at - workers)) else { return }
+        let (before, now) = storage.Store.close_measured(move store)
+        h.disk.used = std.u64.saturating_sub(h.disk.used + now, before)
     })
 }
 
@@ -730,6 +735,7 @@ priv fn Cell.save_vm(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
     bytes = delta.encode(program.base, bytes)
     let build = build_of_class(c.app, c.vms[at].cls)
     std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool {
+        h.limit_disk(at - workers)
         let ok = (try h.stores[at - workers].save_snapshot(build, move bytes)).is_ok()
         h.count_disk(at - workers)
         ok
@@ -792,9 +798,10 @@ priv fn Host.commit(mut h: Host, at: u64, key: str) -> (bool, Option<i64>) needs
     }
     if due.is_some() && !later && !h.index_alarm(key, due) { return (false, .None) }
     let committed = (try h.stores[at].commit()).is_ok()
-    if committed { h.stores[at].shrink() }
-    h.count_disk(at)
+    // The file still has what did not commit, until the rollback.
     if !committed { return (false, .None) }
+    h.stores[at].shrink()
+    h.count_disk(at)
     if later { let _ = h.index_alarm(key, due) }
     (true, due)
 }

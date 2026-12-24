@@ -94,6 +94,11 @@ pub fn Host.new(move alarms: Vec<bsqlite.Database>, cells: u64, disk: Disk) -> H
     }
 }
 
+/// Sets how far the store `at` may grow now. The other objects may have taken more since it was last asked.
+pub fn Host.limit_disk(mut h: Host, at: u64) {
+    h.stores[at].limit(h.disk.max_object_bytes, std.u64.saturating_sub(h.disk.max_bytes, h.disk.used))
+}
+
 /// Counts what the store `at` has on the disk after a change to its file.
 pub fn Host.count_disk(mut h: Host, at: u64) needs { std.sys.Fs } {
     let (before, now) = h.stores[at].measure()

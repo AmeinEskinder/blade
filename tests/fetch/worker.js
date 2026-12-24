@@ -23,7 +23,7 @@ const checks = {
     return equal(await (await fetch(server + "/length", { method: "POST", body: stream })).text(), "2000000");
   },
   "a body over 8 MiB is refused": (server) =>
-    fails("the body is larger than 8388608 bytes, or too many are being sent", server + "/length", { method: "POST", body: new Uint8Array(9000000) }),
+    fails("the body is larger than 8388608 bytes", server + "/length", { method: "POST", body: new Uint8Array(9000000) }),
   async "20 MB comes back whole"(server) {
     let size = 0;
     let wrong = 0;

@@ -1,4 +1,5 @@
 // Local TCP and TLS test servers for tests/tcp. Prints JSON ports on stdout.
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import tls from "node:tls";
@@ -103,6 +104,19 @@ const startTlsSrv = hasTls ? net.createServer((sock) => {
   sock.on("data", onData);
 }) : null;
 
+// 9. WebSocket server whose answer to the upgrade comes in two parts. It takes the second protocol.
+const wsSrv = net.createServer((sock) => {
+  sock.on("error", () => {});
+  sock.once("data", (d) => {
+    const key = /sec-websocket-key: (.*)\r\n/i.exec(d.toString())[1];
+    const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+    sock.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: web");
+    setTimeout(() => {
+      sock.write(`socket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nSec-WebSocket-Protocol: two\r\n\r\n\x81\x02hi`, "latin1");
+    }, 50);
+  });
+});
+
 const ports = {
   echo: await listen(echoSrv),
   half: await listen(halfSrv),
@@ -112,6 +126,7 @@ const ports = {
   idle: await listen(idleSrv),
   tls: tlsSrv ? await listen(tlsSrv) : 0,
   startTls: startTlsSrv ? await listen(startTlsSrv) : 0,
+  ws: await listen(wsSrv),
 };
 
 console.log(JSON.stringify(ports));

@@ -81,7 +81,7 @@ pub fn Store.open(path: str, name: Option<str>, replicated: bool) -> Store needs
 pub fn Store.limit(mut s: Store, max_used: u64, left: u64) {
     s.max_used = max_used
     s.max_size = std.u64.saturating_add(s.db.size_bytes(), left)
-    s.db.set_max_bytes(std.u64.saturating_add(std.num.max(max_used, s.db.size_bytes()), SLACK_BYTES))
+    s.db.set_max_bytes(std.u64.saturating_add(std.num.min(std.num.max(max_used, s.db.size_bytes()), s.max_size), SLACK_BYTES))
 }
 
 priv fn Store.is_full(s: Store) -> bool {
@@ -106,9 +106,14 @@ pub fn Store.shrink(mut s: Store) needs { std.sys.Fs } {
     if used < free && used <= MAX_SHRINK_COPY_BYTES { let _ = try s.db.exec("VACUUM") }
 }
 
-pub fn Store.close(move s: Store) needs { std.sys.Fs } {
-    let Store { db, .. } = move s
+pub fn Store.close(move s: Store) needs { std.sys.Fs } { let _ = Store.close_measured(move s) }
+
+/// Closes the file, which ends its log, and answers as `measure` does.
+pub fn Store.close_measured(move s: Store) -> (u64, u64) needs { std.sys.Fs } {
+    let Store { db, path, disk_bytes, .. } = move s
     bsqlite.Database.close(move db)
+    let file: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    (disk_bytes, (match file { .Some(stat) => stat.len, .None => 0 }) + log_size(path))
 }
 
 priv fn Store.begin(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -136,6 +141,8 @@ pub fn Store.commit(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
 pub fn Store.rollback(mut s: Store) needs { std.sys.Fs } {
     if !s.in_tx { return }
     let _ = try s.db.exec("ROLLBACK")
+    // What of it went to the disk already would stay in the log.
+    if !s.replicated && log_size(s.path) > MIN_SHRINK_BYTES { let _ = try s.db.exec("PRAGMA wal_checkpoint(TRUNCATE)") }
     s.in_tx = false
     s.due_touched = false
     s.firing = false
@@ -200,10 +207,10 @@ pub fn Store.finish_alarm(mut s: Store, ok: bool) needs { std.sys.Fs } fails { b
     let _ = s.db.exec("UPDATE _blade_meta SET alarm = NULL, attempts = 0")?
 }
 
-/// Saves the VM beside the storage it matches.
+/// Saves the VM beside the storage it matches. If it cannot, the store may only be closed.
 pub fn Store.save_snapshot(mut s: Store, build: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    // A full object may sleep too: what the snapshot takes is free again with the next write.
-    s.db.set_max_bytes(std.u64.MAX)
+    // A full object may sleep too: what the snapshot takes is free again with the next write. But it has to fit on the disk.
+    s.db.set_max_bytes(std.u64.saturating_add(s.max_size, SLACK_BYTES))
     let _ = s.db.exec_params("UPDATE _blade_meta SET build = ?, snapshot = ?", [bsqlite.OwnedVal.text(build), .Blob(move bytes)])?
 }
 
@@ -475,7 +482,11 @@ priv fn Store.database_size(mut s: Store) -> i64 needs { std.sys.Fs } fails { Er
 
 priv fn Store.run_statement(mut s: Store, statement: SqlStatement, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     if statement.writes { try { s.begin()? } catch { e => fail store_fail("SQL error", e) } }
-    if statement.grows && s.is_full() { fail store_fail("SQL error", .Full) }
+    if statement.writes && s.is_full() {
+        if statement.grows { fail store_fail("SQL error", .Full) }
+        // A trigger may write more than the statement deletes, turn after turn.
+        s.db.set_max_bytes(s.db.size_bytes())
+    }
     let before_changes = s.db.total_changes()
     let before_schema = if statement.writes { s.schema_version() } else { 0 }
     let st = try { s.db.prepare(statement.text)? } catch { e => fail stmt_fail(mut s.db, statement.text, e) }

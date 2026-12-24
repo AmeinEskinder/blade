@@ -258,8 +258,10 @@ priv fn Switch.answer(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64)
     // On its way through another VM a socket's name is only text.
     let .Some(name) = ws else { return s.pass(port, r.from, r.from_id, move f, now_ms) }
     if r.from < FIRST_CLIENT {
-        // An outbound WebSocket opened by a cell through egress: remember which cell owns it.
-        if name.starts_with("net/") { s.sockets.insert(name.clone(), r.from) }
+        // An outgoing WebSocket belongs to the cell that opened it, and to one that this cell passes it on to.
+        if name.starts_with("net/") && (port == wire.egress_port(s.cells) || s.sockets.lookup(name) == .Some(port)) {
+            s.sockets.insert(name.clone(), r.from)
+        }
         return s.pass(port, r.from, r.from_id, move f, now_ms)
     }
     // One name is one connection: a program could return the same one twice.

@@ -103,6 +103,18 @@ test "a full object reads, deletes and sleeps, and what is deleted makes room" {
             Store.close(move store)
         } else { assert false }
         if move (try Store.open("${dir}/a.sqlite", .None, false)) is .Ok(store) {
+            let _ = said(mut store, "CREATE TABLE log(body BLOB); CREATE TRIGGER more AFTER DELETE ON t BEGIN INSERT INTO log VALUES (zeroblob(200000)); END")
+            assert (try store.commit()).is_ok()
+            // A deletion that writes more than it frees, by a trigger, is a write.
+            store.limit(100_000, std.u64.MAX)
+            assert said(mut store, "DELETE FROM t WHERE id = 3").contains(FULL)
+            store.rollback()
+            // Nor may the memory of an object that sleeps take more than there is.
+            store.limit(120_000, 0)
+            assert (try store.save_snapshot("build", Vec.filled<u8>(20_000_000, 7))).is_err()
+            Store.close(move store)
+        } else { assert false }
+        if move (try Store.open("${dir}/a.sqlite", .None, false)) is .Ok(store) {
             assert said(mut store, "SELECT count(*) FROM t").contains("[[2]]")
             Store.close(move store)
         } else { assert false }

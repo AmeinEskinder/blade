@@ -68,6 +68,12 @@ const _tcpReleaseHold = (st: TcpState): void => {
 };
 
 const _tcpSettleClose = (st: TcpState, err?: Error): void => {
+  if (st.startTlsRej !== null) {
+    const rej = st.startTlsRej;
+    st.startTlsRes = null;
+    st.startTlsRej = null;
+    rej(err ?? new Error("TLS connection closed"));
+  }
   if (!st.closedSettled) {
     st.closedSettled = true;
     if (err !== undefined) st.closedRej(err);
@@ -137,12 +143,6 @@ const _tcpHandleEnd = (sid: number, error: string | null): boolean => {
   const st = _tcpRx.get(sid);
   if (!st) return false;
   const err = error !== null ? new Error(error) : undefined;
-  if (st.startTlsRej !== null) {
-    const rej = st.startTlsRej;
-    st.startTlsRes = null;
-    st.startTlsRej = null;
-    rej(err ?? new Error("TLS connection closed"));
-  }
   _tcpCleanupRx(st.rx, err);
   if (st.nextRx !== null) {
     _tcpCleanupRx(st.nextRx, err);
@@ -430,12 +430,6 @@ const _connect = (address: string | SocketAddressInput, options?: SocketOptionsI
     st.openedRes({ remoteAddress: remote });
   }, (err) => {
     st.openedRej(err);
-    if (st.startTlsRej !== null) {
-      const rej = st.startTlsRej;
-      st.startTlsRes = null;
-      st.startTlsRej = null;
-      rej(err);
-    }
     _tcpCleanupRx(st.rx, err instanceof Error ? err : new Error(String(err)));
     if (st.nextRx !== null) {
       _tcpCleanupRx(st.nextRx, err instanceof Error ? err : new Error(String(err)));

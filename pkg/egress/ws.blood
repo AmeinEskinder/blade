@@ -200,6 +200,12 @@ pub fn Reactor.ws_read(mut r: Reactor, e: Egress, idx: u64) needs { std.sys.Net,
     if taken.is_ok() && r.conns[idx].peer_eof { ws.on_eof(mut events) }
     flush_ws(mut ws, mut r.conns[idx].tx_buf)
     r.conns[idx].ws = .Some(ws)
+    // Every ping gets an answer, also from a server that reads none.
+    if r.conns[idx].tx_pending() > MAX_WS_WAITING {
+        r.conns[idx].tx_buf.clear()
+        r.conns[idx].tx_at = 0
+        return r.ws_end(e, idx, 1006, "")
+    }
     let id = r.conns[idx].id
     for event in move events {
         match move event {
