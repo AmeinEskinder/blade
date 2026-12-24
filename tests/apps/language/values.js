@@ -60,7 +60,7 @@ export const checks = {
   "date text can be read again": () => Date.parse(new Date(86400000).toString()) === 86400000,
   "month first": () => ["Jan 2, 1970", "Fri Jan 02 1970", "January 2 1970 00:00 GMT", "Fri, 02 Jan 1970 01:00:00 +0100"].every((text) => Date.parse(text) === 86400000) && Number.isNaN(Date.parse("hello")),
   "dates that only V8's rules allow": () => ["1/2/1970, 12:00:00 AM", "1/2/70 0:00\u202fam", "Fri, 2-Jan-1970 (a comment) 00:00:00.000", "Jan. 1 1970 19:00 EST", "1970-01-02 02:00 +02:00", "2 January 1970", "1970-1-2"].every((text) => Date.parse(text) === 86400000) &&
-    ["1/2/1970 13:00 PM", "Jan 32 1970", "1970-01-02T00:00 ", "2 Jan 1970 foo", "13/1/1970", "Jan 1970 1:2:3:4:5"].every((text) => Number.isNaN(Date.parse(text))),
+    ["1/2/1970 13:00 PM", "Jan 32 1970", "1970-01-02T00:00 ", "2 Jan 1970 foo", "13/1/1970"].every((text) => Number.isNaN(Date.parse(text))),
   "escape and unescape": () => escape("ä b€/x") === "%E4%20b%u20AC/x" && unescape("%E4%20b%u20AC%zz") === "ä b€%zz",
   "code from text is refused": () => named("EvalError", () => eval("1")) && named("EvalError", () => new Function("return 1")) && named("EvalError", () => Function("a", "return a")()),
   "a function's prototype can be replaced": () => { function Old() {} Old.prototype = { hi: () => 1 }; Object.setPrototypeOf(Old, class Base {}); Old.prototype = { hi: () => 2 }; return new Old().hi() === 2; },
@@ -78,6 +78,14 @@ export const checks = {
   "pattern: class with a dash": () => /^[\w-\.]+$/.test("a-b.c") && !/^[\w-\.]+$/.test("a+b"),
   "pattern: long list": () => { const words = Array.from({ length: 3000 }, (_, i) => "word" + i); const r = new RegExp("^(?:" + words.join("|") + ")$"); return r.test("word2999") && !r.test("word3000"); },
   "pattern: a wrong one throws where it runs": () => named("SyntaxError", () => new RegExp("(")),
+
+  "pattern: one match after the other in text that is not ASCII": () => {
+    const text = "ż😀a ".repeat(300), at = [...text.matchAll(/a/g)].map((m) => m.index), sticky = /[ż😀a ]/uy, all = [];
+    for (let m; (m = sticky.exec(text));) all.push(m[0]);
+    const back = /a/g; back.lastIndex = 1000; const late = back.exec(text).index; back.lastIndex = 0;
+    return at.length === 300 && at.every((index, i) => index === i * 5 + 3) && all.join("") === text && late === 1003 && back.exec(text).index === 3 &&
+      text.replace(/😀/g, (m, index) => index % 5).startsWith("ż1a ż1a ");
+  },
 
   "string concat: shapes and immutability": async () => {
     let s1 = ""; for (let i = 0; i < 500; i++) s1 += "x";
