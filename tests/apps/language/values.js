@@ -59,6 +59,8 @@ export const checks = {
   "date as text": () => new Date(0).toString() === "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)" && String(new Date(NaN)) === "Invalid Date" && typeof Date() === "string",
   "date text can be read again": () => Date.parse(new Date(86400000).toString()) === 86400000,
   "month first": () => ["Jan 2, 1970", "Fri Jan 02 1970", "January 2 1970 00:00 GMT", "Fri, 02 Jan 1970 01:00:00 +0100"].every((text) => Date.parse(text) === 86400000) && Number.isNaN(Date.parse("hello")),
+  "dates that only V8's rules allow": () => ["1/2/1970, 12:00:00 AM", "1/2/70 0:00\u202fam", "Fri, 2-Jan-1970 (a comment) 00:00:00.000", "Jan. 1 1970 19:00 EST", "1970-01-02 02:00 +02:00", "2 January 1970", "1970-1-2"].every((text) => Date.parse(text) === 86400000) &&
+    ["1/2/1970 13:00 PM", "Jan 32 1970", "1970-01-02T00:00 ", "2 Jan 1970 foo", "13/1/1970", "Jan 1970 1:2:3:4:5"].every((text) => Number.isNaN(Date.parse(text))),
   "escape and unescape": () => escape("ä b€/x") === "%E4%20b%u20AC/x" && unescape("%E4%20b%u20AC%zz") === "ä b€%zz",
   "code from text is refused": () => named("EvalError", () => eval("1")) && named("EvalError", () => new Function("return 1")) && named("EvalError", () => Function("a", "return a")()),
   "a function's prototype can be replaced": () => { function Old() {} Old.prototype = { hi: () => 1 }; Object.setPrototypeOf(Old, class Base {}); Old.prototype = { hi: () => 2 }; return new Old().hi() === 2; },
