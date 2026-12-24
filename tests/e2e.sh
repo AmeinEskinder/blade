@@ -160,11 +160,12 @@ done
 check "every object is in its partition's directory" "$misplaced" ""
 check "errors hide their text" "$(get throw)" "Internal error"
 check "an event that never settles ends" "$(get never)" "Internal error"
+check "an object's event may wait for another" "$(get waiting)" '["request","alarm"]'
 check "memory hog is stopped" "$(get hog)" "Internal error"
 # By the limit of the turn or, on a slow machine, by the watchdog: nothing interrupts a statement.
 check "slow SQL is stopped" "$(get slowSql | sed 's/^The app was stopped and will restart$/Internal error/')" "Internal error"
 for stuck in $(processes cell); do kill -STOP "$stuck"; done
-check "stuck processes are replaced" "$(get ping; get ping)" $'The app was stopped and will restart\n"pong"'
+check "stuck processes are replaced" "$(get ping; sleep 1; get ping)" $'The app was stopped and will restart\n"pong"'
 head -c 5000000 /dev/urandom >"$work/bytes"
 curl -s -D "$work/head" -H 'x-sent: yes' --data-binary @"$work/bytes" "localhost:$port/echo" -o "$work/back"
 check "5 MB of bytes round trip" "$(cmp "$work/bytes" "$work/back" && echo same)" same

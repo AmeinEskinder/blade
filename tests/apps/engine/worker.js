@@ -294,7 +294,12 @@ export class Probe extends DurableObject {
     return [null];
   }
   poisoned() { return this.ctx.storage.kv.get("poison") ?? null; }
+  // Both wait for another event of this object, with nothing else under way.
+  waitForRequest() { return new Promise((done) => { this.done = done; }); }
+  waitForAlarm() { this.ctx.storage.setAlarm(Date.now() + 100); return this.waitForRequest(); }
+  wake(by) { this.done(by); }
   async alarm() {
+    if (this.done) return this.wake("alarm");
     this.ctx.storage.kv.put("poison", 1);
     for (;;) {}
   }
@@ -335,6 +340,12 @@ export default {
       return new Response(request.body, { status: 202, headers: { "x-got": request.headers.get("x-sent") ?? "", "content-length": "999" } });
     }
     if (path === "throw") throw new Error("a secret");
+    if (path === "waiting") {
+      const waiting = env.PROBE.getByName("waiting");
+      const first = waiting.waitForRequest();
+      await waiting.wake("request");
+      return Response.json([await first, await waiting.waitForAlarm()]);
+    }
     if (path === "never") await new Promise(() => {});
     return Response.json(await probe[path]() ?? null);
   },

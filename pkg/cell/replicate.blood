@@ -101,7 +101,6 @@ pub fn Cell.settle(mut c: Cell, f: wire.Frame) needs { CellServices } {
         c.dispatch(at, head, payload)
     }
     let _ = c.replicate(at)
-    if c.vms[at].dead is .None { c.fail_unsettled(at) }
 }
 
 /// This node does not own the object any more, or not for certain: nothing it still holds counts.

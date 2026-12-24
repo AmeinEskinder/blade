@@ -18,6 +18,8 @@ priv const MAX_DELAY_MS: u64 = 2_147_483_647
 priv const MAX_SNAPSHOT_BYTES: u64 = 268_435_456
 /// How long a cell of the last run may take to end: its turn, and then its files.
 priv const MAX_HANDOVER_MS: u64 = 10_000
+/// How long an object's events may wait for another event of the object, when nothing else is to come.
+priv const MAX_WAIT_MS: u64 = 300_000
 /// Where the worker's VM is in `Cell.vms`.
 priv const WORKER: u64 = 0
 /// One more than the largest `Vm.serial`: with a VM's own 32-bit numbers below it, a number on
@@ -220,7 +222,8 @@ priv fn Cell.finish_turn(mut c: Cell, at: u64, out: ps.OutcomeData) needs { Cell
         return
     }
     c.vms[at].used_ms = mono_ms()
-    c.fail_unsettled(at)
+    // What an object waits for may come with its next request or alarm. A worker's requests are strangers.
+    if at == WORKER { c.fail_unsettled(at) }
 }
 
 /// Whether the turn ended the alarm handler, and how.
@@ -631,6 +634,7 @@ priv fn Cell.sweep(mut c: Cell) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, 
     let now = mono_ms()
     let at: u64 = 1
     while at < c.vms.len() {
+        if c.vms[at].used_ms + MAX_WAIT_MS <= now { c.fail_unsettled(at) }
         if c.vms[at].dead is .Some(_) || (c.vms[at].used_ms + IDLE_MS <= now && c.is_idle(at)) {
             c.close_object(at)
         } else { at += 1 }
