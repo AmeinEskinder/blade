@@ -6,3 +6,4 @@ pkg/cell/js.blood
 __pycache__/
 dist/
 node_modules/
+tests/sql/.sqlite/

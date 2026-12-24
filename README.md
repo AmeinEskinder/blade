@@ -162,7 +162,7 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
 - `node:stream`, `fs`, `net`, `http`, `zlib` and the other `node:` modules, so packages that need them, as
   `jsonwebtoken` does. `Intl`, WebAssembly, top-level `await`, `eval`, and classes that extend `Function`. A
   `FinalizationRegistry` never calls back.
-- SQL: `RIGHT` and `FULL JOIN`, `WITH RECURSIVE`.
+- SQL: `RIGHT`, `FULL` and `NATURAL JOIN`, and `ORDER BY` inside a `WITH RECURSIVE`.
 - Outbound `fetch`: IPv6, Brotli (it arrives compressed), request bodies over 8 MiB, a `User-Agent` of your own.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - RPC with functions, stubs or streams as arguments.

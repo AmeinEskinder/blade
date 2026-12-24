@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Random queries on BLADE and on the SQLite of Python. Usage: tests/sql/run.py PORT FIRST_SEED SEEDS
 
-An answer must be the same. BLADE may refuse a query, but not many. SQLite has to be 3.44 or newer."""
+An answer must be the same. BLADE may refuse a query, but not many, and must refuse one that never ends. What a
+subquery hands on as JSON differs between versions of SQLite: an older one than 3.54 is replaced by that, built here."""
 
-import json, random, re, sqlite3, subprocess, sys, tempfile, time, urllib.request
+import hashlib, io, json, os, pathlib, random, re, sqlite3, subprocess, sys, tempfile, time, urllib.request, zipfile
+
+SQLITE = "https://sqlite.org/2026/sqlite-amalgamation-3540100.zip", "0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9"
 
 COLUMNS = {"u": ["id", "v", "k"], "p": ["id", "uid", "t", "k"], "c": ["id", "pid", "q"],
            "mix": ["i", "t", "n", "b", "r", "x"], "txt": ["name", "num"]}
@@ -14,17 +17,37 @@ TEXTS = ["'ann'", "'ANN'", "''", "'a''b'", "'x\"y'", "'café'", "'long long long
 VALUES = ["1", "2", "5", "0", "'1'", "'2'", "'5'", "'0'", "1.0", "2.5", "'2.5'", "'1.0'", "x'31'", "x'35'", "NULL", "'abc'", "'ABC'",
           "'a'", "'A'", "''", "' 1'", "9007199254740993", "'9007199254740993'"]
 
+ENDLESS = ["SELECT 1 UNION ALL SELECT n + 1 FROM w", "SELECT 1 UNION ALL SELECT w.n FROM w, mix", "SELECT 'ab' UNION ALL SELECT n || n FROM w"]
+
+
+def right_sqlite():
+    """Starts this program again with the pinned SQLite if Python has an older one."""
+    if sqlite3.sqlite_version_info >= (3, 54): return
+    built = pathlib.Path(__file__).parent / ".sqlite"
+    if str(built) in os.environ.get("LD_LIBRARY_PATH", ""): sys.exit(f"FAIL  sql: Python keeps to its own SQLite {sqlite3.sqlite_version}")
+    if not (built / "libsqlite3.so.0").exists():
+        url, digest = SQLITE
+        archive = urllib.request.urlopen(url, timeout=60).read()
+        if hashlib.sha256(archive).hexdigest() != digest: sys.exit(f"FAIL  sql: {url} is not what it was")
+        with tempfile.TemporaryDirectory() as work:
+            source = zipfile.ZipFile(io.BytesIO(archive)).extract("sqlite-amalgamation-3540100/sqlite3.c", work)
+            subprocess.run(["cc", "-O1", "-shared", "-fPIC", "-o", f"{work}/lib", source], check=True)
+            built.mkdir(exist_ok=True); (built / "libsqlite3.so.0").write_bytes(pathlib.Path(work, "lib").read_bytes())
+    os.execve(sys.executable, [sys.executable, *sys.argv], os.environ | {"LD_LIBRARY_PATH": str(built)})
+
 
 def tables(r):
     out = ["CREATE TABLE u(id INTEGER PRIMARY KEY, k INT, v TEXT)", "CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT, k INT, t TEXT)",
            "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT, q TEXT)", "CREATE TABLE mix(i INTEGER, t TEXT, n NUMERIC, b BLOB, r REAL, x TEXT COLLATE NOCASE)",
-           "CREATE TABLE txt(name TEXT COLLATE NOCASE, num NUMERIC)"]
+           "CREATE TABLE edge(a INT, b INT)", "CREATE TABLE txt(name TEXT COLLATE NOCASE, num NUMERIC)"]
     some = lambda *of: str(r.choice(of))
     out += [f"INSERT INTO u(k, v) VALUES({some(1, 2, 3, 4, 5)}, {some(*TEXTS)})" for _ in range(r.choice([1, 3, 8]))]
     out += [f"INSERT INTO p(uid, k, t) VALUES({some(1, 2, 3, 4, 'NULL')}, {some(1, 2, 3, 4, 5)}, {some(*TEXTS)})" for _ in range(r.choice([2, 10, 30]))]
     out += [f"INSERT INTO c(pid, q) VALUES({some(1, 2, 3, 9, 'NULL')}, {some(*TEXTS)})" for _ in range(r.choice([0, 5, 30]))]
     out += [f"INSERT INTO mix VALUES({', '.join(r.choice(VALUES) for _ in range(6))})" for _ in range(25)]
     out += [f"INSERT INTO txt VALUES({some(*VALUES)}, {some(*VALUES)})" for _ in range(6)]
+    out += [f"INSERT INTO edge VALUES({some(1, 2, 3, 4, 5)}, {some(1, 2, 3, 4, 5, 6, 'NULL')})" for _ in range(r.choice([3, 8, 12]))]
+    if r.random() < .5: out.append("CREATE INDEX edge_a ON edge(a)")
     for table, columns in COLUMNS.items():
         for column in columns:
             if column != "id" and r.random() < .4:
@@ -103,6 +126,41 @@ def typed(r):
     return f"SELECT o.rowid, (SELECT {value} FROM {inner} i WHERE {where}) FROM {outer} o ORDER BY o.rowid"
 
 
+def recursive(r):
+    """Tables defined by themselves: counters, trees, graphs, and values of any type and collation."""
+    union, end = r.choice(["UNION", "UNION ALL"]), r.randint(1, 5)
+    if r.random() < .35:
+        table = r.choice(["mix", "txt"]); column = r.choice(COLUMNS[table])
+        step = r.choice(["v", "v || ''", "v || 'a'", "v + 1", "upper(v)", "lower(v)", "CAST(v AS TEXT)", "coalesce(v, 1)", "x.i", "x.x", "x.b", "x.n"])
+        rows = f"w JOIN mix x ON x.{r.choice('itnbrx')} = v" if "x." in step else r.choice(["w", "w JOIN edge ON a = d + 1"])
+        where = r.choice(["", "", " AND v > 1", " AND v = '1'", " AND v <> 'a'", " AND v IN (1, '2', 'abc')", " AND v IN (SELECT name FROM txt)"])
+        if re.search(r"x\.|\+|coal", step): union = "UNION ALL"  # which of two equal values stays, 'a' or 'A', 1 or 1.0, is up to the order
+        body = f"SELECT {column}, 0 FROM {table} {union} SELECT {step}, d + 1 FROM {rows} WHERE d < {min(end, 2)}{where}"
+        use = r.choice(["quote(v), typeof(v), d FROM w ORDER BY 1, 2, 3", "count(DISTINCT v), count(*) FROM w", "count(*) FROM w GROUP BY v ORDER BY 1",
+                        "count(*) FROM w WHERE v = '1'", "count(*) FROM w WHERE v = 1", "count(*) FROM w WHERE v < 'B'", "count(*) FROM w" if column == "r" else "count(*) FROM w JOIN txt ON txt.name = v",
+                        "count(*) FROM mix WHERE t IN (SELECT v FROM w)", "u.id, (SELECT count(*) FROM w WHERE v = u.id) FROM u ORDER BY 1"])
+        return f"WITH RECURSIVE w(v, d) AS ({body}) SELECT {use}"
+    if r.random() < .2:
+        body = f"SELECT {r.choice(['1', 'NULL', '5'])}, 0 {union} SELECT n + {r.choice([0, 1, 3])}, d + 1 FROM w{r.choice(['', ' WHERE n < 20'])} LIMIT {r.randint(0, 40)}"
+        if " + 0" in body: body = body.replace("d + 1", "d + 1 - (d = 3)")
+        return f"WITH w(n, d) AS ({body}) SELECT {r.choice(['n, d', 'count(*), sum(n)', 'group_concat(n)'])} FROM w"
+    near, far = r.choice([("a", "b"), ("b", "a")])
+    arm = r.choice([f"SELECT {far}, d + 1 FROM w, edge WHERE {near} = n AND d < {end}", f"SELECT edge.{far}, w.d + 1 FROM edge JOIN w ON edge.{near} = w.n WHERE w.d < {end}",
+                    f"SELECT {far}, d + 1 FROM w LEFT JOIN edge ON {near} = n AND {far} > d WHERE d < 3 AND n IS NOT NULL", f"SELECT n + 1, d + 1 FROM w WHERE n < {end * 6}",
+                    f"SELECT n + 1, d + (SELECT count(*) FROM edge WHERE {near} = w.n) FROM w WHERE n < {end * 4}", f"SELECT u.k, d + 1 FROM w JOIN edge ON {near} = n JOIN u ON u.id = {far} WHERE d < {min(end, 3)}",
+                    f"SELECT n + 2, d + 1 FROM w WHERE d < {end} AND EXISTS (SELECT 1 FROM edge WHERE {near} = w.n)", f"SELECT x.{far}, d + 1 FROM (SELECT * FROM edge WHERE a > 1) x JOIN w ON x.{near} = n WHERE d < {end}"])
+    if union == "UNION" and r.random() < .3: arm = f"SELECT {far}, 0 FROM w, edge WHERE {near} = n"
+    if r.random() < .2: arm += f" {union} SELECT n + 7, d + 1 FROM w WHERE n < {end * 5} AND d < 4"
+    start = r.choice(["VALUES(1, 0)", "SELECT 1, 0", "SELECT id, 0 FROM u", "SELECT a, 0 FROM edge WHERE b = 2", "SELECT 1, 0 UNION SELECT 2, 0", "SELECT NULL, 0", "SELECT 1, 0 UNION ALL SELECT id, 1 FROM p"])
+    name = "WITH RECURSIVE " + ("w(n, d) AS " if r.random() < .9 else f"e2 AS (SELECT * FROM edge), other(z) AS (SELECT 1 UNION ALL SELECT z + 1 FROM other WHERE z < 3), w(n, d) AS ")
+    if r.random() < .2:
+        start = start.replace("SELECT id, 0 FROM u", "SELECT o.id, 0"); start = start if "o.id" in start else "SELECT o.k, 0"
+        return f"SELECT o.id, ({name}({start} {union} {arm}) SELECT {r.choice(['count(*)', 'sum(n)', 'max(d)', 'group_concat(n ORDER BY n)'])} FROM w) FROM u o ORDER BY o.id"
+    use = r.choice(["count(*), sum(n), max(d) FROM w", "n, count(*) FROM w GROUP BY n ORDER BY n", "u.id, (SELECT count(*) FROM w WHERE w.n = u.id) FROM u ORDER BY u.id", "n, d FROM w ORDER BY n, d",
+                    "a.n, count(*), max(b.d) FROM w a JOIN w b ON a.n = b.n + 1 GROUP BY a.n ORDER BY 1", "u.id, w.d FROM u LEFT JOIN w ON w.n = u.id ORDER BY 1, 2", "DISTINCT n FROM w ORDER BY n DESC LIMIT 4", "id FROM u WHERE id IN (SELECT n FROM w) ORDER BY id"])
+    return f"{name}({start} {union} {arm}) SELECT {use}"
+
+
 def main():
     port, first, seeds = map(int, sys.argv[1:])
     server = subprocess.Popen(["./bin/blade", "serve", "tests/sql", "--port", str(port), "--data", tempfile.mkdtemp(), "--cells", "1"], stderr=subprocess.DEVNULL)
@@ -110,7 +168,7 @@ def main():
     try:
         for seed in range(first, first + seeds):
             r = random.Random(seed); db = sqlite3.connect(":memory:")
-            queries = [Nested(r).query() if r.random() < .5 else typed(r) for _ in range(200)]
+            queries = [r.choice([lambda r: Nested(r).query(), typed, recursive])(r) for _ in range(200)]
             setup = tables(r)
             for sql in setup: db.execute(sql)
 
@@ -125,6 +183,9 @@ def main():
                 sys.exit("FAIL  sql: blade does not answer")
             failed = [answer for answer in ask(setup) if isinstance(answer, str)]
             if failed: sys.exit(f"FAIL  sql: seed {seed}: {failed[0]}")
+            for body in ENDLESS:
+                sql = f"WITH RECURSIVE w(n) AS ({body}) SELECT count(*) FROM w"; got = ask([sql])[0]
+                if "resource limit" not in str(got): wrong.append((len(sql), seed, sql, got, "a refusal"))
             for at in range(0, len(queries), 20):
                 for sql, got in zip(queries[at:at + 20], ask(queries[at:at + 20])):
                     want = [list(row) for row in db.execute(sql)]
@@ -138,4 +199,5 @@ def main():
     sys.exit(bool(wrong) or refused * 10 > same)
 
 
+right_sqlite()
 main()

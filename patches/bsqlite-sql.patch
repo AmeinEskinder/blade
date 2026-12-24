@@ -1,10 +1,12 @@
 SQL that programs use and the package refuses: `json_group_array` and `json_group_object`, `ORDER BY` inside an
 aggregate, subqueries at any depth that use the rows around them, also in triggers and in the arguments of
-aggregates, and derived tables that do. Drizzle writes all of these for `with:`.
+aggregates, and derived tables that do. Drizzle writes all of these for `with:`. And
+`WITH RECURSIVE`: the arms that name the table run in rounds, each over the rows that the round before added.
 
-Two corrections come with it. A correlated subquery finds its rows with an index: an outer column was no key for
-one, so each outer row read the whole table. And an aggregate that names only outer columns, which SQL gives to the
-outer query, is refused instead of computed in the wrong one.
+Three corrections come with it. A correlated subquery finds its rows with an index: an outer column was no key for
+one, so each outer row read the whole table. An aggregate that names only outer columns, which SQL gives to the outer
+query, is refused instead of computed in the wrong one. And a whole number in a `REAL` column of a `UNION` reads as
+`1.0`.
 
 `tests/sql/run.py` compares random queries of this kind with SQLite.
 
@@ -15,7 +17,7 @@ outer query, is refused instead of computed in the wrong one.
  Format follows SQLite 3: 100-byte header (page size 1→65536, format 1–2, `usable >= 480`, schema format 1–4, UTF-8), B-trees with overflow chains, and `sqlite_schema` parsing (`STRICT`, `WITHOUT ROWID`, `INTEGER PRIMARY KEY`, `COLLATE`, `DEFAULT`, generated columns, indexes, views). `-wal` verification streams with a bounded `page -> frame` map; hot rollback journals overlay read-only. Writes require UTF-8, schema format 4 or empty, `usable >= 480`, no auto-vacuum; reserved trailers are preserved; unsupported schema objects (expression indexes, non-FTS5 virtual tables) are refused on write.
  
 -**Supported:** SELECT/VALUES/non-recursive WITH, joins, set ops, subqueries (plus plain per-row correlated SELECT projection subqueries), `BINARY`/`NOCASE`/`RTRIM`, `GLOB`/`NOT GLOB`, grouping/ordering/limits, aggregates with `FILTER` (including `string_agg` without `ORDER BY`), 11 built-in window functions, SQLite scalar/JSON1/date-time functions, built-in unqualified `json_each`/`json_tree` table-valued functions (text/JSON5, including lateral joins; predicates on hidden `json`/`root` columns act as post-filters), `RETURNING`, conflict policies, upserts, foreign keys, `ALTER TABLE`, triggers, views, `VACUUM` / `VACUUM MAIN`. **Unsupported:** `WITH RECURSIVE`, `RIGHT`/`FULL`/`NATURAL` joins, `REGEXP`, `MATCH` outside non-negated FTS5 queries (including `NOT MATCH` and schema expressions), custom collations, virtual tables (except FTS5 — default content-bearing, contentless `content=''` with `contentless_delete=0|1`, and external-content `content='...'` / `content_rowid='...'`, using `[porter] [unicode61 [remove_diacritics 0|1|2]]` with `columnsize=1` and `detail=full`; other options such as `prefix=` fail — and the built-in `json_each`/`json_tree` TVFs), UTF-16, `VACUUM INTO` / `VACUUM <other>`, `ATTACH`/`DETACH`, `ANALYZE`, `EXPLAIN` (including `EXPLAIN QUERY PLAN`), `ORDER BY` inside aggregates, `json_group_array`, `json_group_object`, `json_pretty`, `jsonb_*`, super-journal, general correlated subqueries (beyond plain per-row SELECT projections); TEMP objects and trigger-body restrictions apply.
-+**Supported:** SELECT/VALUES/non-recursive WITH, joins, set ops, subqueries (plus plain per-row correlated SELECT projection subqueries), `BINARY`/`NOCASE`/`RTRIM`, `GLOB`/`NOT GLOB`, grouping/ordering/limits, aggregates with `FILTER`, plus `ORDER BY` inside `group_concat`/`string_agg`/`json_group_array`/`json_group_object`, 11 built-in window functions, SQLite scalar/JSON1/date-time functions, built-in unqualified `json_each`/`json_tree` table-valued functions (text/JSON5, including lateral joins; predicates on hidden `json`/`root` columns act as post-filters), `RETURNING`, conflict policies, upserts, foreign keys, `ALTER TABLE`, triggers, views, `VACUUM` / `VACUUM MAIN`. **Unsupported:** `WITH RECURSIVE`, `RIGHT`/`FULL`/`NATURAL` joins, `REGEXP`, `MATCH` outside non-negated FTS5 queries (including `NOT MATCH` and schema expressions), custom collations, virtual tables (except FTS5 — default content-bearing, contentless `content=''` with `contentless_delete=0|1`, and external-content `content='...'` / `content_rowid='...'`, using `[porter] [unicode61 [remove_diacritics 0|1|2]]` with `columnsize=1` and `detail=full`; other options such as `prefix=` fail — and the built-in `json_each`/`json_tree` TVFs), UTF-16, `VACUUM INTO` / `VACUUM <other>`, `ATTACH`/`DETACH`, `ANALYZE`, `EXPLAIN` (including `EXPLAIN QUERY PLAN`), `ORDER BY` inside other aggregates and window calls, `json_pretty`, `jsonb_*`, super-journal, general correlated subqueries (beyond plain per-row SELECT projections); TEMP objects and trigger-body restrictions apply.
++**Supported:** SELECT/VALUES/WITH (a table that names itself without `ORDER BY` or `OFFSET` in its definition, and a `LIMIT` only over one arm), joins, set ops, subqueries (plus plain per-row correlated SELECT projection subqueries), `BINARY`/`NOCASE`/`RTRIM`, `GLOB`/`NOT GLOB`, grouping/ordering/limits, aggregates with `FILTER`, plus `ORDER BY` inside `group_concat`/`string_agg`/`json_group_array`/`json_group_object`, 11 built-in window functions, SQLite scalar/JSON1/date-time functions, built-in unqualified `json_each`/`json_tree` table-valued functions (text/JSON5, including lateral joins; predicates on hidden `json`/`root` columns act as post-filters), `RETURNING`, conflict policies, upserts, foreign keys, `ALTER TABLE`, triggers, views, `VACUUM` / `VACUUM MAIN`. **Unsupported:** `WITH RECURSIVE`, `RIGHT`/`FULL`/`NATURAL` joins, `REGEXP`, `MATCH` outside non-negated FTS5 queries (including `NOT MATCH` and schema expressions), custom collations, virtual tables (except FTS5 — default content-bearing, contentless `content=''` with `contentless_delete=0|1`, and external-content `content='...'` / `content_rowid='...'`, using `[porter] [unicode61 [remove_diacritics 0|1|2]]` with `columnsize=1` and `detail=full`; other options such as `prefix=` fail — and the built-in `json_each`/`json_tree` TVFs), UTF-16, `VACUUM INTO` / `VACUUM <other>`, `ATTACH`/`DETACH`, `ANALYZE`, `EXPLAIN` (including `EXPLAIN QUERY PLAN`), `ORDER BY` inside other aggregates and window calls, `json_pretty`, `jsonb_*`, super-journal, general correlated subqueries (beyond plain per-row SELECT projections); TEMP objects and trigger-body restrictions apply.
  
  **Durability:** `PRAGMA foreign_keys` defaults OFF per connection and must be toggled outside transactions (changing it inside one is a no-op); deferred checks run at `COMMIT`, transaction-opening `RELEASE`, or autocommit completion (including `RETURNING` reset/finish), and toggling `defer_foreign_keys` off mid-transaction can forget violations. WAL commits flush every commit by default (and under explicit `FULL`/`EXTRA`). `synchronous=NORMAL` defers the WAL commit flush to checkpoint (**can lose recent commits on power failure**) and in `DELETE` mode omits the pre-arm journal sync and the post-unlink directory sync. `OFF` behaves like `NORMAL` in WAL mode (skips the per-commit drain; checkpoints still drain the log) and performs no syncs in `DELETE` mode. `fullfsync` defaults `OFF` (`fdatasync` on Linux; `F_BARRIERFSYNC` or `fsync` on macOS); when `ON` and a per-commit WAL drain runs (i.e. default/`FULL`/`EXTRA`, not `NORMAL` or `OFF`), it upgrades that drain to `fsync` on Linux or `F_FULLFSYNC` on macOS.
  
@@ -96,13 +98,13 @@ outer query, is refused instead of computed in the wrong one.
          if use_fast {
 --- a/bsqlite/query/aggregate.blood
 +++ b/bsqlite/query/aggregate.blood
-@@ -49,13 +49,30 @@
+@@ -49,6 +49,22 @@
      priv best_tag: u8 = 0,
      priv real: bool = false,
      priv overflow: bool = false,
 +    priv ord_id: u32 = 0,
- }
- 
++}
++
 +/// Buffered elements of one order-sensitive aggregate call: flattened sort
 +/// keys (`stride` per element), encoded fragments, and each row's separator
 +/// bytes. Sorted once at group finish; the sorted-first element takes no
@@ -116,10 +118,10 @@ outer query, is refused instead of computed in the wrong one.
 +    priv descs: Vec<bool>,
 +    priv nulls: Vec<NullPlacement>,
 +    priv colls: Vec<Collation>,
-+}
-+
+ }
+ 
  /// Out-of-line pools for aggregate state that is absent on the common path.
- priv struct AggAux {
+@@ -56,6 +72,7 @@
      priv texts: Vec<std.bytes.Bytes> = [],
      priv seen: Vec<std.SecureMap<Vec<u8>, u8>> = [],
      priv bests: Vec<OwnedVal> = [],
@@ -402,6 +404,56 @@ outer query, is refused instead of computed in the wrong one.
          return computed(bytes, true, mut tmp)?
      }
      scalar_group_result(a, func)?
+--- a/bsqlite/query/ctes.blood
++++ b/bsqlite/query/ctes.blood
+@@ -109,10 +109,13 @@
+         c.outer_extra = move ce
+         outer_charge = ob
+     }
+-    child_result(mut p, s, mut env, depth, move c)?
++    let compound: bool = c.arms.len() > 1
++    let rel: Relation = child_result(mut p, s, mut env, depth, move c)?
++    if compound { for row in mut rel.rows { read_reals(rel.cols.view_of(), mut row) } }
++    rel
+ }
+ 
+-priv fn eval_cte_body(mut p: Pager, s: Schema, mut env: Scope, body: CteBody, depth: u64) -> (Result<Relation, Error>, CteOuterMeta) needs { std.sys.Fs } {
++priv fn eval_cte_body(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body: CteBody, depth: u64) -> (Result<Relation, Error>, CteOuterMeta) needs { std.sys.Fs } {
+     let caller = env.visible
+     let saved_used: bool = env.used_outer
+     let saved_min_nt: u32 = env.min_non_trig_depth
+@@ -123,7 +126,12 @@
+     env.min_outer_depth = std.u32.MAX
+     let res = try {
+         let child = child_query(mut env, body.sql, body.base)?
+-        let rel = eval_derived_with_outer(mut p, s, mut env, move child, depth)?
++        let name: str = env.bindings[id.raw].name.clone()
++        let rel = if recursive_from(child, name, mut env)? is .Some(first) {
++            recursive_rows(mut p, s, mut env, id, body.columns.view_of(), child, first, depth)?
++        } else {
++            eval_derived_with_outer(mut p, s, mut env, move child, depth)?
++        }
+         name_relation(mut rel, body.columns.view_of(), env.hash_key)?
+         rel
+     }
+@@ -190,7 +198,7 @@
+     let body = enter_cte(mut env.bindings[id.raw])?
+     let saved_nondet: bool = env.used_nondet
+     env.used_nondet = false
+-    let (res, meta) = eval_cte_body(mut p, s, mut env, body, depth)
++    let (res, meta) = eval_cte_body(mut p, s, mut env, id, body, depth)
+     let cte_nondet: bool = env.used_nondet
+     // An uncorrelated CTE cached as .Ready freezes its rows across reuses, so
+     // only an uncached outer-dependent volatile CTE propagates nondeterminism.
+@@ -245,7 +253,7 @@
+         return table
+     }
+     let body = enter_cte(mut env.bindings[id.raw])?
+-    let (res, meta) = eval_cte_body(mut p, s, mut env, body, depth)
++    let (res, meta) = eval_cte_body(mut p, s, mut env, id, body, depth)
+     match move res {
+         .Ok(rel) => {
+             if can_temp {
 --- a/bsqlite/query/fast_scan/agg.blood
 +++ b/bsqlite/query/fast_scan/agg.blood
 @@ -181,7 +181,7 @@
@@ -433,6 +485,201 @@ outer query, is refused instead of computed in the wrong one.
          if spec.arg is .Some(e) {
              let .Some(ci) = gs_simple_col(q, t, e) else { return .None }
              let step: GsStep = if spec.distinct { GsStep.General } else { match spec.func {
+--- a/bsqlite/query/recursion.blood
++++ b/bsqlite/query/recursion.blood
+@@ -0,0 +1,192 @@
++namespace bsqlite
++
++/// Rows a recursive table may have. One that never ends would only stop at the limit on memory.
++priv const MAX_RECURSIVE_ROWS: u64 = 250_000
++
++/// Whether `q` names the table `name` anywhere below its own FROM: in a subquery, a derived table or a WITH. An
++/// alias that happens to be the same counts too; `name.column` is a column.
++priv fn names_below(q: Query, name: str) -> bool fails { Error } {
++    let texts: Vec<str> = []
++    for sub in q.subqueries { texts.push(sub.sql.clone()) }
++    for src in q.sources { if src.sql.len > 0 { texts.push(src.sql.clone()) } }
++    for cte in q.ctes { texts.push(cte.sql.clone()) }
++    for text in texts {
++        let toks: Vec<Token> = tokenize(text)?
++        for i in 0..toks.len() {
++            if (toks[i].kind != TK_IDENT && toks[i].kind != TK_QUOTED) || !name_eq(raw_text(text, toks[i]), name) { continue }
++            if i + 1 == toks.len() || !tok_punct(text, toks[i + 1], '.') { return true }
++        }
++    }
++    false
++}
++
++/// Where the arms of the table `name` begin that read the table itself: `None` if none does. Refuses what SQLite
++/// refuses, and what is different when an arm sees several rows at once instead of one.
++priv fn recursive_from(q: Query, name: str, mut env: Scope) -> Option<u64> fails { Error } {
++    let from: Option<u64> = .None
++    let parts: u64 = env.fragments.len()
++    for i in 0..q.arms.len() {
++        let arm: Query = child_query(mut env, q.arms[i].sql, q.arms[i].base)?
++        env.fragments.truncate(parts)
++        let own: u64 = 0
++        for src in arm.sources {
++            if src.sql.len > 0 || src.in_main || !(src.tvf_kind is .None) || !name_eq(src.name, name) { continue }
++            if src.join is .Left { fail Error.Unsupported }
++            own += 1
++        }
++        if own == 0 && from is .None && !names_below(arm, name)? { continue }
++        if own != 1 || i == 0 || names_below(arm, name)? || !(q.arms[i].op is .Union | .UnionAll) { fail Error.Unsupported }
++        if arm.agg_args.len() > 0 || arm.group_by.len() > 0 || arm.having is .Some || has_win_syntax(arm) || arm.distinct {
++            fail Error.Unsupported
++        }
++        if from is .Some(first) && (q.arms[first].op is .Union) != (q.arms[i].op is .Union) { fail Error.Unsupported }
++        // Which rows come first is only certain for one arm over nothing else.
++        if q.limit is .Some && (i != 1 || q.arms.len() != 2 || arm.sources.len() != 1) { fail Error.Unsupported }
++        if from is .None { from = .Some(i) }
++    }
++    if from is .Some && (q.order.len() > 0 || q.has_offset || q.bad_limit is .Some || q.ctes.len() > 0) { fail Error.Unsupported }
++    from
++}
++
++priv fn run_arm(mut p: Pager, s: Schema, mut env: Scope, arm: Arm, depth: u64) -> Relation needs { std.sys.Fs } fails { Error } {
++    let statements: u64 = env.statements
++    let child: Query = child_query(mut env, arm.sql, arm.base)?
++    let (outer, extra, outer_charge) = charge_clone_outer_pair(mut env.retained, env.outer, env.outer_extra.view_of(), depth)?
++    child.outer = move outer
++    child.outer_extra = move extra
++    defer { env.retained -= outer_charge }
++    let rel: Relation = child_result(mut p, s, mut env, depth, move child)?
++    if rel.row_errs.len() > 0 || rel.poison_errs.len() > 0 { fail Error.Unsupported }
++    env.statements = statements
++    rel
++}
++
++/// A whole number in a column that is REAL reads as one: 1 as 1.0.
++priv fn read_reals(cols: [ColSpec], mut row: OutRow) {
++    for i in 0..cols.len {
++        if cols[i].affinity is .Real && row.vals[i] is .Int(n) { row.vals[i] = .Real(n.to_f64()) }
++    }
++}
++
++/// The same bytes for two rows that UNION takes for the same.
++priv fn row_key(row: OutRow, set_coll: [Option<Collation>]) -> Vec<u8> {
++    let key = std.bytes.Bytes.new()
++    for i in 0..row.vals.len() {
++        let bytes: [u8] = match row.vals[i] { .Text(b) => b.view_of(), .Blob(b) => b.view_of(), _ => b"" }
++        append_key(owned_ref(row.vals[i], 0, .Row), Buf { row: bytes, lits: b"", agg: b"" }, set_coll[i] ?? .Binary, mut key)
++    }
++    own_bytes(key.view_of())
++}
++
++/// Moves the rows of `from` to the end of `to`; with `once` only those that are not in `seen` yet.
++priv fn take_rows(mut to: Relation, move from: Relation, once: bool, mut seen: std.SecureMap<Vec<u8>, ()>) fails { Error } {
++    for i in 0..from.rows.len() {
++        let row: OutRow = std.mem.replace(mut from.rows[i], OutRow { vals: [], keys: [], ord: 0, bytes: 0 })
++        if once {
++            let key: Vec<u8> = row_key(row, to.set_coll.view_of())
++            if seen.contains(key) { continue }
++            charge(mut to.retained, key.len())?
++            seen.insert(move key, ())
++        }
++        charge(mut to.retained, row.bytes)?
++        read_reals(to.cols.view_of(), mut row)
++        row.keys.clear()
++        row.ord = to.rows.len()
++        to.rows.push(move row)
++    }
++}
++
++/// What the arms that read the table make of its columns. SQLite finds the affinities from left to right, and an arm
++/// that hands on a column of the table itself sees what is known of it by then.
++priv fn recursive_columns(mut p: Pager, s: Schema, mut env: Scope, table: u64, mut rows: Relation, q: Query, first: u64, depth: u64) needs { std.sys.Fs } fails { Error } {
++    let known: Vec<Affinity> = []
++    for k in 0..rows.cols.len() {
++        known.push(rows.cols[k].affinity)
++        env.tables[table].cols[k].affinity = .None
++    }
++    let arms: Vec<Relation> = []
++    for k in 0..rows.cols.len() {
++        env.tables[table].cols[k].affinity = known[k]
++        let kind: ColAffKind = rows.col_kind[k]
++        let parts: u64 = env.fragments.len()
++        for i in first..q.arms.len() {
++            let arm: Relation = run_arm(mut p, s, mut env, q.arms[i], depth)?
++            if arm.cols.len() != rows.cols.len() { fail Error.Unsupported }
++            let (affinity, merged) = merge_col_affinity(known[k], kind, arm.cols[k].affinity, arm.col_kind[k])
++            known[k] = affinity
++            kind = merged
++            if k == 0 { arms.push(move arm) } else {
++                arms[i - first].cols[k].affinity = arm.cols[k].affinity
++                arms[i - first].col_kind[k] = arm.col_kind[k]
++            }
++        }
++        env.tables[table].cols[k].affinity = known[k]
++        // A statement that is prepared keeps every part of it, but once.
++        if k > 0 { env.fragments.truncate(parts) }
++    }
++    for arm in mut arms { combine_rows(mut rows, std.mem.replace(mut arm, relation()), .UnionAll, false)? }
++}
++
++/// The rows of a table that is defined by itself: `q`, whose arms from `first` on read it. Those arms run again and
++/// again, each time over the rows that the round before added, until one adds none. Each reads the table once and
++/// row by row, so a round over many rows gives what a round for each of them would.
++priv fn recursive_rows(mut p: Pager, s: Schema, mut env: Scope, id: CteId, columns: [str], q: Query, first: u64, depth: u64) -> Relation needs { std.sys.Fs } fails { Error } {
++    let rows: Relation = run_arm(mut p, s, mut env, q.arms[0], depth)?
++    for i in 1..first {
++        let more: Relation = run_arm(mut p, s, mut env, q.arms[i], depth)?
++        combine_rows(mut rows, move more, q.arms[i].op, false)?
++    }
++    // While they run, the arms find the newest rows under the table's name.
++    let table: u64 = env.bindings[id.raw].table
++    let newest: u64 = env.tables.len()
++    let shape: Relation = relation()
++    shape.cols = rows.cols.clone()
++    name_relation(mut shape, columns, env.hash_key)?
++    env.tables.push(move shape)
++    let placed: u64 = 0
++    env.bindings[id.raw].table = newest
++    env.bindings[id.raw].state = .Ready
++    defer {
++        env.bindings[id.raw].table = table
++        env.bindings[id.raw].state = .Resolving
++        env.tables[newest].rows.clear()
++        env.tables[newest].retained = 0
++        env.retained -= placed
++    }
++    let describe: bool = env.describe_only
++    env.describe_only = true
++    let described = try { recursive_columns(mut p, s, mut env, newest, mut rows, q, first, depth)? }
++    env.describe_only = describe
++    described?
++    if describe || env.pass is .Describe { return rows }
++    let once: bool = q.arms[first].op is .Union
++    let seen: std.SecureMap<Vec<u8>, ()> = std.SecureMap.with_key<Vec<u8>, ()>(env.hash_key)
++    let start: Relation = relation()
++    start.rows = std.mem.replace(mut rows.rows, [])
++    rows.retained = 0
++    take_rows(mut rows, move start, once, mut seen)?
++    let done: u64 = 0
++    while done < rows.rows.len() && !(q.limit is .Some(limit) && rows.rows.len() >= limit) {
++        if rows.rows.len() > MAX_RECURSIVE_ROWS { fail Error.ResourceLimit }
++        env.retained -= placed
++        placed = 0
++        let bytes: u64 = 0
++        env.tables[newest].rows.clear()
++        for i in done..rows.rows.len() {
++            bytes += rows.rows[i].bytes
++            env.tables[newest].rows.push(rows.rows[i].clone())
++        }
++        charge(mut env.retained, bytes)?
++        placed = bytes
++        env.tables[newest].retained = bytes
++        done = rows.rows.len()
++        for i in first..q.arms.len() {
++            let made: Relation = run_arm(mut p, s, mut env, q.arms[i], depth)?
++            take_rows(mut rows, move made, once, mut seen)?
++        }
++    }
++    if q.limit is .Some(limit) { rows.rows.truncate(limit) }
++    rows.retained = 0
++    for row in rows.rows { rows.retained += row.bytes }
++    rows
++}
 --- a/bsqlite/query/relation.blood
 +++ b/bsqlite/query/relation.blood
 @@ -414,6 +414,7 @@
@@ -736,11 +983,11 @@ outer query, is refused instead of computed in the wrong one.
 +            if in_parent { continue }
 +            if lookup_cte(env, qname) is .Some(_) { continue }
 +            return true
-         }
-     }
-     false
- }
- 
++        }
++    }
++    false
++}
++
 +/// True when `child` defines a CTE whose body references scopes outside
 +/// `child`: the CTE would capture a different outer row on every per-row
 +/// execution, while SQLite evaluates it once. Fail closed instead.
@@ -767,12 +1014,12 @@ outer query, is refused instead of computed in the wrong one.
 +        let mc: Query = nested.clone()
 +        if has_unqualified_outer_ref_mode(mut p, parent, expr_id(0), mut mc, s, mut env, depth + 1, .None, true)? {
 +            return true
-+        }
+         }
 +        if child_has_nested_outer_ref(mut p, parent, nested, s, mut env, depth + 1)? { return true }
-+    }
-+    false
-+}
-+
+     }
+     false
+ }
+ 
 +/// An empty `json_group_array`/`json_group_object` group is `[]`/`{}`. The
 +/// fallback literal lives in the parent's literal pool beside the decorrelated
 +/// membership payloads (which likewise lose the JSON subtype at the boundary).
@@ -787,7 +1034,7 @@ outer query, is refused instead of computed in the wrong one.
  /// Lift one equi-correlation (qualified outer column, qualified or inner-owned
  /// unqualified inner column) from the inner WHERE. EXISTS becomes a set lookup.
  /// A single aggregate becomes a GROUP BY with the correct empty-set fallback;
-@@ -715,10 +872,52 @@
+@@ -715,9 +872,51 @@
          TestKind.Exists(false)
      } else if how is .ScalarValue && child.cols.len() == 1 && child.agg_args.len() == 1 &&
          child.limit is .None && child.order.len() == 0 && !child.distinct {
@@ -824,7 +1071,7 @@ outer query, is refused instead of computed in the wrong one.
 +                }
 +                v
 +            },
-         }
++        }
 +        if wrap_n > 0 && fallback is .Null {
 +            // Nullable aggregate under a wrapper: fold the wrapper now. Any
 +            // non-literal fallback argument stands down to the per-row engine.
@@ -837,10 +1084,9 @@ outer query, is refused instead of computed in the wrong one.
 +                }
 +            }
 +            fallback = folded
-+        }
+         }
          grouped_agg = true
          TestKind.Scalar(fallback, 0)
-     } else if how is .ScalarValue && child.cols.len() == 1 && child.agg_args.len() == 0 {
 @@ -1230,6 +1429,15 @@
              else { false },
          .Like(lk) => expr_can_return_subtype(q, lk.operand, next) || expr_can_return_subtype(q, lk.pattern, next) ||
@@ -1029,6 +1275,14 @@ outer query, is refused instead of computed in the wrong one.
 -                            in_stack[sj] = true
 -                            stack.push(sj)
 -                            continue
+-                        }
+-                        stack.truncate(stack.len() - 1)
+-                        in_stack[si] = false
+-                        done[si] = true
+-                        if need is .Skip {
+-                            q.exprs[target.raw].kind = ExprKind.Lit(Val.Null)
+-                            q.exprs[target.raw].json_lit = .None
+-                            continue
 +                // Phase 1: fold what the WHERE filter needs, then enforce it per
 +                // row. A subquery the filter short-circuits away stays unfolded
 +                // here; skipping a row never runs its projection subqueries.
@@ -1055,14 +1309,6 @@ outer query, is refused instead of computed in the wrong one.
 +                            done[si] = true
 +                            run_per_row_child(mut p, mut q, si, s, mut env, mode, mut min_seen, mut min_nt_seen, mut set_charge)?
                          }
--                        stack.truncate(stack.len() - 1)
--                        in_stack[si] = false
--                        done[si] = true
--                        if need is .Skip {
--                            q.exprs[target.raw].kind = ExprKind.Lit(Val.Null)
--                            q.exprs[target.raw].json_lit = .None
--                            continue
--                        }
 -                if env.correlated_execs >= MAX_CORRELATED_EXECS { fail Error.ResourceLimit }
 -                env.correlated_execs += 1
 -                env.used_outer = false
@@ -1410,7 +1656,17 @@ outer query, is refused instead of computed in the wrong one.
      for i in 0..q.exprs.len() {
 --- a/bsqlite/sql/clauses.blood
 +++ b/bsqlite/sql/clauses.blood
-@@ -702,7 +702,7 @@
+@@ -565,7 +565,8 @@
+ }
+ 
+ priv fn parse_ctes(mut p: Parser, mut q: Query) fails { Error } {
+-    if p.word("RECURSIVE") { fail Error.Unsupported }
++    // It changes nothing: a table that names itself is recursive without it too.
++    let _ = p.consume("RECURSIVE")
+     loop {
+         let name: str = p.ident()?
+         for c in q.ctes { if name_eq(c.name, name) { fail Error.Sql { at: p.peek().off } } }
+@@ -702,7 +703,7 @@
      Query {
          exprs: [], args: [], facts: [], lits: [], cols: [], sources: [], ctes: [], arms: [], subqueries: [], sets: [], value_rows: [],
          filter: .None, group_by: [], group_ord: [], having: .None, order: [],
@@ -1438,26 +1694,24 @@ outer query, is refused instead of computed in the wrong one.
      if name_eq(name, "cast") {
 --- a/bsqlite/sql.blood
 +++ b/bsqlite/sql.blood
-@@ -137,9 +137,18 @@
+@@ -137,7 +137,16 @@
  }
  
  @derive(Copy, Eq, Show)
 -priv enum Aggregate { Count, Sum, Min, Max, Avg, Total, Concat }
 +priv enum Aggregate { Count, Sum, Min, Max, Avg, Total, Concat, JsonArray, JsonObject }
- 
++
 +/// One `ORDER BY` term inside an aggregate call: the element sort key, its
 +/// direction, and its null placement (`Native` means SQLite's default).
- @derive(Copy, Eq, Show)
++@derive(Copy, Eq, Show)
 +pub struct AggOrder {
 +    pub expr: ExprId,
 +    pub desc: bool,
 +    pub nulls: NullPlacement,
 +}
-+
-+@derive(Copy, Eq, Show)
+ 
+ @derive(Copy, Eq, Show)
  pub struct AggArg {
-     priv func: Aggregate,
-     pub arg: Option<ExprId>,
 @@ -374,6 +383,9 @@
      pub row_order: Option<bool> = .None,
      pub needs_sample: bool = false,
@@ -1482,14 +1736,14 @@ outer query, is refused instead of computed in the wrong one.
      loop {
          if max_terms is .Some(limit) {
 -            if terms >= limit { fail .Sql { at: p.peek().off } }
-+            if terms.len() >= limit { fail .Sql { at: p.peek().off } }
-         }
+-        }
 -        terms += 1
 -        let _ = parse_expr(mut p, mut q, 0)?
 -        if p.word("DESC") || p.word("ASC") { p.pos += 1 }
 -        if p.consume("NULLS") {
 -            if !p.consume("LAST") { p.expect("FIRST")? }
--        }
++            if terms.len() >= limit { fail .Sql { at: p.peek().off } }
+         }
 +        let e: ExprId = parse_expr(mut p, mut q, 0)?
 +        let desc: bool = false
 +        if p.word("DESC") { p.pos += 1; desc = true } else if p.word("ASC") { p.pos += 1 }
@@ -1518,7 +1772,7 @@ outer query, is refused instead of computed in the wrong one.
      }
      p.expect_punct(')')?
      let filter: Option<ExprId> = .None
-@@ -740,22 +753,76 @@
+@@ -740,19 +753,73 @@
          p.expect_punct(')')?
      }
      let over_here: bool = is_over_clause(p)
@@ -1544,9 +1798,9 @@ outer query, is refused instead of computed in the wrong one.
      let index: u32 = q.agg_args.len().to_u32()
      q.agg_args.push(spec)
 +    q.agg_orders.push(move order)
-     push_node(mut q, ExprKind.Agg(index))
- }
- 
++    push_node(mut q, ExprKind.Agg(index))
++}
++
 +/// `json_group_array(X)` and `json_group_object(K, V)`. The object key rides in
 +/// `separator` (never a real separator: objects refuse `DISTINCT`, and the fast
 +/// single-table scans bail on any separator). `ORDER BY` inside the call sorts
@@ -1592,12 +1846,9 @@ outer query, is refused instead of computed in the wrong one.
 +    q.agg_orders.push(move order)
 +    let index: u32 = q.agg_args.len().to_u32()
 +    q.agg_args.push(spec)
-+    push_node(mut q, ExprKind.Agg(index))
-+}
-+
- /// Arguments are appended together *after* parsing. Nested lists cannot
- /// interleave their entries with a parent's IN list or function arguments.
- priv fn arguments(mut p: Parser, mut q: Query) -> Vec<ExprId> fails { Error } {
+     push_node(mut q, ExprKind.Agg(index))
+ }
+ 
 --- a/bsqlite/tcl_parity_d_tests.blood
 +++ b/bsqlite/tcl_parity_d_tests.blood
 @@ -25,7 +25,7 @@
@@ -1629,8 +1880,7 @@ outer query, is refused instead of computed in the wrong one.
 +            "SELECT json_group_array(a ORDER BY b) FROM t",
 +            "SELECT json_group_array(a ORDER BY b DESC) FROM t",
 +            "SELECT json_group_object(b, a ORDER BY a DESC) FROM t",
-         ]
--        for q in valid_jg {
++        ]
 +        let valid_want: [str] = [
 +            "[1,2]",
 +            "[1,2]",
@@ -1652,7 +1902,8 @@ outer query, is refused instead of computed in the wrong one.
 +        let refused_jg: [str] = [
 +            "SELECT json_group_array(a) OVER () FROM t",
 +            "SELECT json_group_object(b, a) OVER () FROM t",
-+        ]
+         ]
+-        for q in valid_jg {
 +        for q in refused_jg {
              assert tp_rows(mut db, q) == "ERR:Unsupported"
              assert tp_prep_err(mut db, q) == "ERR:Unsupported"
