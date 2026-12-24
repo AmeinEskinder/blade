@@ -4,14 +4,15 @@ to detect `MatchLimitExceeded`.
 
 --- a/psychoscript/src/builtin/regexp.blood
 +++ b/psychoscript/src/builtin/regexp.blood
-@@ -1222,7 +1222,17 @@
+@@ -1222,7 +1222,18 @@
      end_units: u64,
  }
  
 -priv fn bi_re_run_bytes(m: regex.PcreMatcher, flags: u8, hay: [u8], is_ascii: bool, start_u16: u64, want_indices: bool) -> Option<BiReRawHit> fails { regex.MatchLimitExceeded } {
-+/// Cumulative backtracking step and instruction caps applied when a VM has a turn timeout.
-+priv const BI_RE_STEP_CAP: u64 = 60_000_000u64
-+priv const BI_RE_INSN_CAP: u64 = 200_000_000u64
++/// Cumulative backtracking step and instruction caps applied when a VM has a turn timeout: 0.3 s of a fast machine, so
++/// that a slow one also ends inside the turn, and the program can catch the error.
++priv const BI_RE_STEP_CAP: u64 = 25_000_000u64
++priv const BI_RE_INSN_CAP: u64 = 80_000_000u64
 +
 +priv fn bi_re_scratch(vm: Vm, m: regex.PcreMatcher) -> regex.PcreScratch {
 +    let sc: regex.PcreScratch = m.scratch()
@@ -23,7 +24,7 @@ to detect `MatchLimitExceeded`.
      let sticky: bool = (flags & BI_RE_FLAG_Y) != 0u8
      let start_byte: u64 = if is_ascii {
          start_u16
-@@ -1233,12 +1243,11 @@
+@@ -1233,12 +1244,11 @@
          sb
      }
      if start_byte > hay.len() { return .None }
@@ -40,7 +41,7 @@ to detect `MatchLimitExceeded`.
      }
      if caps.len() == 0u64 { return .None }
      let first: regex.Span = match caps[0] {
-@@ -1291,7 +1300,7 @@
+@@ -1291,7 +1301,7 @@
      .Some(BiReRawHit { caps: cap_strs, u16_spans, names, start_units, end_units })
  }
  
@@ -49,7 +50,7 @@ to detect `MatchLimitExceeded`.
      let sticky: bool = (flags & BI_RE_FLAG_Y) != 0u8
      let start_byte: u64 = if is_ascii {
          start_u16
-@@ -1302,7 +1311,9 @@
+@@ -1302,7 +1312,9 @@
          sb
      }
      if start_byte > hay.len() { return .None }
@@ -60,7 +61,7 @@ to detect `MatchLimitExceeded`.
          .Some(v) => v,
          .None => return .None,
      }
-@@ -1323,20 +1334,21 @@
+@@ -1323,20 +1335,21 @@
          .Some(v) => v,
          .None => return .None,
      }
@@ -85,7 +86,7 @@ to detect `MatchLimitExceeded`.
          }
      }
      bi_re_put_cached(mut vm, source, flags, mode, est, move m)
-@@ -1359,20 +1371,21 @@
+@@ -1359,20 +1372,21 @@
          .None => return .None,
      }
      let want_indices: bool = (flags & BI_RE_FLAG_D) != 0u8
