@@ -26,25 +26,25 @@ jobs:
           - runner: ubuntu-24.04
             arch: amd64
             blood: linux-x86_64
-            sha256: d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c
+            sha256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
           - runner: ubuntu-24.04-arm
             arch: arm64
             blood: linux-arm64
-            sha256: 6b64e1616218c160e4d42788cf559bff881f454b457e60e7df96f60ffa298870
+            sha256: 2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Install what blade needs
         env:
-          ARCHIVE: blood-0.0.21-${{ matrix.blood }}.tar.gz
+          ARCHIVE: blood-0.0.22-${{ matrix.blood }}.tar.gz
           SHA256: ${{ matrix.sha256 }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq bubblewrap clang file jq musl-dev
           # Ubuntu forbids the namespaces that bubblewrap makes jails of.
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
-          curl -fsSL -o "$RUNNER_TEMP/$ARCHIVE" "https://github.com/anomalyco/blood/releases/download/v0.0.21/$ARCHIVE"
+          curl -fsSL -o "$RUNNER_TEMP/$ARCHIVE" "https://github.com/anomalyco/blood/releases/download/v0.0.22/$ARCHIVE"
           echo "$SHA256  $RUNNER_TEMP/$ARCHIVE" | sha256sum -c -
           mkdir "$RUNNER_TEMP/blood"
           tar -xzf "$RUNNER_TEMP/$ARCHIVE" -C "$RUNNER_TEMP/blood"

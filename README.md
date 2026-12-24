@@ -177,7 +177,7 @@ per object in memory. With Hono, Zod and Drizzle in the app that is 55 MB and 3 
 
 ## Build
 
-With Blood 0.0.21, clang and git, and `musl-dev` for a binary that runs on any Linux:
+With Blood 0.0.22, clang and git, and `musl-dev` for a binary that runs on any Linux:
 
 ```sh
 ./scripts/build.sh [--static]            # makes bin/blade
