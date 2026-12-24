@@ -6,6 +6,7 @@ const _globals = {
   Event, EventTarget, CustomEvent, MessageEvent, CloseEvent, ErrorEvent, DOMException, AbortController, AbortSignal,
   ReadableStream, WritableStream, TransformStream, CountQueuingStrategy, ByteLengthQueuingStrategy,
   TextEncoderStream, TextDecoderStream, FixedLengthStream, IdentityTransformStream,
+  CompressionStream, DecompressionStream,
   navigator: _navigator, globalThis: _globalThis, self: _globalThis,
 };
 _defineGlobals(_globals);
@@ -18,5 +19,6 @@ const {
   Event, EventTarget, CustomEvent, MessageEvent, CloseEvent, ErrorEvent, DOMException, AbortController, AbortSignal,
   ReadableStream, WritableStream, TransformStream, CountQueuingStrategy, ByteLengthQueuingStrategy,
   TextEncoderStream, TextDecoderStream, FixedLengthStream, IdentityTransformStream,
+  CompressionStream, DecompressionStream,
   navigator, globalThis, self,
 } = __runtime.globals;

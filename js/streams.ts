@@ -56,6 +56,7 @@ interface ReadableState {
   ctrl: ReadableController;
   drain: (() => void)[];
   waitPull: ((value?: unknown) => void) | null;
+  internal: boolean;
 }
 /// A read's answer: its chunk, or nothing when done.
 interface ReadResult {
@@ -229,7 +230,12 @@ const _rsCancel = (s: ReadableState, reason?: unknown): Promise<unknown> => {
   s.disturbed = true;
   if (s.state === "closed") return Promise.resolve(undefined);
   if (s.state === "errored") return Promise.reject(s.stored);
-  for (const r of s.reads) r.res({ value: undefined, done: true });
+  if (s.internal) {
+    const err = reason instanceof Error ? reason : new Error(String(reason));
+    for (const r of s.reads) r.rej(err);
+  } else {
+    for (const r of s.reads) r.res({ value: undefined, done: true });
+  }
   s.reads = [];
   s.queue = [];
   s.head = 0;
@@ -277,7 +283,7 @@ class ReadableStream {
       started: false, hwm, sizeFn: size,
       srcPull: typeof source.pull === "function" ? source.pull : null,
       srcCancel: typeof source.cancel === "function" ? source.cancel : null,
-      ctrl: null as unknown as ReadableController, drain: [], waitPull: null,
+      ctrl: null as unknown as ReadableController, drain: [], waitPull: null, internal: false,
     };
     // The controller reaches the state through a closure, so the state can hold the
     // controller (and the reader below) without making a property cycle.
@@ -306,7 +312,12 @@ class ReadableStream {
     }
   }
   get locked(): boolean { return this._rs.reader !== null; }
-  cancel(reason?: unknown): Promise<unknown> { return _rsCancel(this._rs, reason); }
+  cancel(reason?: unknown): Promise<unknown> {
+    if (this._rs.reader !== null) {
+      return Promise.reject(new TypeError("This ReadableStream is currently locked to a reader."));
+    }
+    return _rsCancel(this._rs, reason);
+  }
   getReader(options?: { mode?: unknown }): ReadableStreamDefaultReader {
     let mode: unknown;
     if (options !== undefined && options !== null) {
@@ -513,10 +524,18 @@ class ReadableStream {
     });
   }
   /// Pipes through `transform` and answers with its readable side.
-  pipeThrough(transform: TransformStream, options?: PipeOptions): ReadableStream {
-    if (!(transform instanceof TransformStream)) throw new TypeError("pipeThrough requires a TransformStream");
-    this.pipeTo(transform.writable, options).then(undefined, () => {});
-    return transform.readable;
+  pipeThrough(transform: { readable?: unknown; writable?: unknown }, options?: PipeOptions): ReadableStream {
+    if (transform === null || transform === undefined || (typeof transform !== "object" && typeof transform !== "function")) {
+      throw new TypeError("pipeThrough requires a readable/writable pair");
+    }
+    const { readable, writable } = transform;
+    if (!(readable instanceof ReadableStream) || !(writable instanceof WritableStream)) {
+      throw new TypeError("pipeThrough requires a readable/writable pair");
+    }
+    if (this.locked) throw new TypeError("This ReadableStream is currently locked to a reader.");
+    if (writable.locked) throw new TypeError("This WritableStream is currently locked to a writer.");
+    this.pipeTo(writable, options).then(undefined, () => {});
+    return readable;
   }
   /// An async iterator over the stream; stopping early cancels it unless told not to.
   values(options?: { preventCancel?: unknown }): ReadableIterator {
@@ -693,6 +712,9 @@ interface WritableState {
   readyD: Deferred;
   readyPending: boolean;
   inflight: { chunk: unknown; size: number; res: (value?: unknown) => void; rej: (reason?: unknown) => void } | null;
+  internal: boolean;
+  validate: ((chunk: unknown) => unknown) | null;
+  customAbort: ((reason: unknown) => Promise<unknown>) | null;
 }
 /// A chunk size that errors the stream when the strategy throws or answers badly.
 const _wsSize = (s: WritableState, chunk: unknown): number => {
@@ -816,7 +838,16 @@ const _wsPump = (s: WritableState): void => {
 
 const _wsWrite = (s: WritableState, chunk: unknown): Promise<unknown> => {
   if (s.state === "errored") return Promise.reject(s.stored);
-  if (s.state === "closed" || s.closeReq) return Promise.reject(new TypeError("Cannot write after close"));
+  if (s.state === "closed" || s.closeReq) {
+    return Promise.reject(new TypeError(s.internal ? "This WritableStream has been closed." : "Cannot write after close"));
+  }
+  if (s.validate !== null) {
+    try {
+      chunk = s.validate(chunk);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
   let size;
   try {
     size = _wsSize(s, chunk);
@@ -833,6 +864,9 @@ const _wsWrite = (s: WritableState, chunk: unknown): Promise<unknown> => {
 
 const _wsClose = (s: WritableState): Promise<unknown> => {
   if (s.state === "errored") return Promise.reject(s.stored);
+  if (s.internal && (s.state === "closed" || s.closeReq)) {
+    return Promise.reject(new TypeError("This WritableStream has been closed."));
+  }
   if (s.state === "closed") return Promise.reject(new TypeError("Stream is already closed"));
   if (s.closeReq) return Promise.reject(new TypeError("Close already requested"));
   s.closeReq = true;
@@ -843,6 +877,7 @@ const _wsClose = (s: WritableState): Promise<unknown> => {
 };
 
 const _wsAbort = (s: WritableState, reason?: unknown): Promise<unknown> => {
+  if (s.customAbort !== null) return s.customAbort(reason);
   if (s.state === "closed") return Promise.resolve(undefined);
   if (s.state === "errored") return Promise.reject(s.stored);
   for (const q of s.queue) q.rej(reason);
@@ -896,6 +931,7 @@ class WritableStream {
       sinkClose: typeof sink.close === "function" ? sink.close : null,
       sinkAbort: typeof sink.abort === "function" ? sink.abort : null,
       ctrl: null as unknown as WritableController, closedD: null as unknown as Deferred, readyD: null as unknown as Deferred, readyPending: false, inflight: null,
+      internal: false, validate: null, customAbort: null,
     };
     // Only functions cross into the state, so holding them never makes a property cycle.
     s.ctrl = { error: (e) => _wsError(s, e) };
@@ -934,7 +970,9 @@ class WritableStream {
   }
   getWriter(): WritableStreamDefaultWriter {
     const s = this._ws;
-    if (s.writer !== null) throw new TypeError("Stream is already locked");
+    if (s.writer !== null) {
+      throw new TypeError(s.internal ? "This WritableStream is currently locked to a writer." : "Stream is already locked");
+    }
     return new WritableStreamDefaultWriter(this);
   }
 }
@@ -947,7 +985,9 @@ class WritableStreamDefaultWriter {
       throw new TypeError("WritableStreamDefaultWriter requires a WritableStream");
     }
     const s = stream._ws;
-    if (s.writer !== null) throw new TypeError("Stream is already locked");
+    if (s.writer !== null) {
+      throw new TypeError(s.internal ? "This WritableStream is currently locked to a writer." : "Stream is already locked");
+    }
     _writerStates.set(this, { s });
     s.writer = this;
   }
@@ -987,6 +1027,7 @@ class WritableStreamDefaultWriter {
   releaseLock(): void {
     const w = _writerStates.get(this);
     if (w === undefined || w.s === null) return;
+    if (w.s.internal && w.s.state === "closed") return;
     w.s.writer = null;
     w.s = null;
   }
@@ -1234,3 +1275,254 @@ class IdentityTransformStream extends TransformStream {
     super(undefined, writableStrategy, readableStrategy);
   }
 }
+
+const _EMPTY_COMPRESS = new Uint8Array(0);
+const _COMPRESS_ENCODER = new TextEncoder();
+
+const _unwrapCompress = <T>(answer: T | { e: string; m: string }): T => {
+  if (answer !== null && typeof answer === "object" && "e" in answer) {
+    throw answer.e === "RangeError" ? new RangeError(answer.m) : new TypeError(answer.m);
+  }
+  return answer as T;
+};
+
+const _BYTE_STREAM_TYPE_ERROR =
+  "This TransformStream is being used as a byte stream, but received an object of non-ArrayBuffer/ArrayBufferView type on its writable side.";
+
+const _compressChunk = (chunk: unknown): Uint8Array => {
+  if (chunk === undefined) return _EMPTY_COMPRESS;
+  if (typeof chunk === "string") return _COMPRESS_ENCODER.encode(chunk);
+  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk.slice(0));
+  if (ArrayBuffer.isView(chunk)) {
+    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength).slice();
+  }
+  throw new TypeError(_BYTE_STREAM_TYPE_ERROR);
+};
+
+const _asError = (reason: unknown): unknown =>
+  reason instanceof Error ? reason : new Error(String(reason));
+
+const _makeCompressionPair = (mode: "compress" | "decompress", className: string, args: IArguments): { readable: ReadableStream; writable: WritableStream } => {
+  if (args.length === 0) {
+    throw new TypeError(`Failed to construct '${className}': 1 argument required, but only 0 present.`);
+  }
+  const format = String(args[0]);
+  let handle: number | null = _unwrapCompress(__blade_compress(_EMPTY_COMPRESS, "open", mode, format)) as number;
+  let complete = mode === "compress";
+  let held = false;
+  try {
+    __blade_hold(true);
+    held = true;
+  } catch {
+    // Allowed at global scope too, where there is nothing to hibernate yet.
+  }
+  const release = (): void => {
+    if (handle !== null) {
+      const id = String(handle);
+      handle = null;
+      const done = __blade_compress(_EMPTY_COMPRESS, "close", id);
+      if (typeof done === "boolean") complete = done;
+    }
+    if (held) {
+      held = false;
+      try { __blade_hold(false); } catch {}
+    }
+  };
+  let cancelled = false;
+  let pushing = false;
+  let aborting = false;
+  let abortReason: unknown = undefined;
+  let abortDone: Deferred | null = null;
+  let pushFailed = false;
+  let rCtrl: ReadableController | null = null;
+  let rs: ReadableState | null = null;
+  let ws: WritableState | null = null;
+
+  // Internal compression writables close (keeping locked writer and desiredSize 0) when a push fails
+  // or an uncontested abort lands, while rejecting `closed` with the failure/abort reason.
+  const closeWritableWithReason = (reason: unknown): void => {
+    if (ws === null || ws.state !== "writable") return;
+    ws.state = "closed";
+    ws.closeReq = false;
+    ws.total = 0;
+    ws.closedD.reject(reason);
+    if (ws.readyPending) {
+      ws.readyD.resolve();
+      ws.readyPending = false;
+    }
+  };
+
+  const finishAbort = (): void => {
+    release();
+    if (!cancelled && rCtrl !== null && rs !== null && rs.state === "readable") {
+      rCtrl.error(_asError(abortReason));
+    }
+    if (ws !== null && ws.state === "writable") {
+      if (ws.closeWait !== null) {
+        ws.closeWait.rej(abortReason);
+        ws.closeWait = null;
+      }
+      if (!pushFailed) closeWritableWithReason(abortReason);
+    }
+    if (abortDone !== null) abortDone.resolve(undefined);
+  };
+
+  const drainReadable = (): Promise<unknown> | undefined => {
+    if (cancelled || aborting || rs === null || rs.state !== "readable" || (rs.ctrl.desiredSize as number) > 0) return undefined;
+    return new Promise<void>((resolve) => {
+      const check = (): void => {
+        if (cancelled || aborting || rs === null || rs.state !== "readable" || (rs.ctrl.desiredSize as number) > 0) resolve();
+        else rs.drain.push(check);
+      };
+      check();
+    });
+  };
+
+  const readable = new ReadableStream({
+    start(c: ReadableController) { rCtrl = c; },
+    cancel() {
+      cancelled = true;
+      if (!pushing && ws !== null && ws.queue.length === 0 && !ws.closeReq) release();
+      if (rs !== null) _rsDrainWaiters(rs);
+    },
+  });
+  rs = readable._rs;
+  rs.internal = true;
+
+  const writable = new WritableStream({
+    start() {},
+    async write(chunk: unknown) {
+      const bytes = chunk as Uint8Array;
+      if (handle === null) return;
+      pushing = true;
+      try {
+        let b64: string;
+        try {
+          b64 = _unwrapCompress(__blade_compress(bytes, "push", String(handle))) as string;
+        } catch (e) {
+          pushFailed = true;
+          release();
+          if (!cancelled && rCtrl !== null) rCtrl.error(e);
+          if (ws !== null) {
+            const closedErr = new TypeError("This WritableStream has been closed.");
+            for (const q of ws.queue) q.rej(closedErr);
+            ws.queue = [];
+            if (ws.closeWait !== null) {
+              ws.closeWait.rej(aborting ? abortReason : closedErr);
+              ws.closeWait = null;
+            }
+          }
+          closeWritableWithReason(e);
+          if (abortDone !== null) abortDone.resolve(undefined);
+          throw e;
+        }
+        await null;
+        if (cancelled || aborting) return;
+        if (b64 !== "" && rCtrl !== null && rs !== null && rs.state === "readable" && !rs.closeReq) {
+          rCtrl.enqueue(Uint8Array.fromBase64(b64));
+        }
+        await drainReadable();
+      } finally {
+        pushing = false;
+        if (cancelled && !aborting && ws !== null && ws.queue.length === 0 && !ws.closeReq) release();
+      }
+    },
+    async close() {
+      if (aborting && handle === null) {
+        finishAbort();
+        return;
+      }
+      await null;
+      let b64 = "";
+      if (handle === null) {
+        if (!complete) {
+          const err = new TypeError("Called close() on a decompression stream with incomplete data");
+          if (!cancelled && rCtrl !== null) rCtrl.error(err);
+          await null;
+          if (aborting) {
+            finishAbort();
+            return;
+          }
+          if (ws !== null && ws.closeWait !== null) {
+            ws.closeWait.rej(err);
+            ws.closeWait = null;
+          }
+          closeWritableWithReason(err);
+          return;
+        }
+      } else {
+        const id = String(handle);
+        handle = null;
+        try {
+          b64 = _unwrapCompress(__blade_compress(_EMPTY_COMPRESS, "finish", id)) as string;
+          complete = true;
+        } catch (e) {
+          release();
+          if (!cancelled && rCtrl !== null) rCtrl.error(e);
+          await null;
+          if (aborting) {
+            finishAbort();
+            return;
+          }
+          if (ws !== null && ws.closeWait !== null) {
+            ws.closeWait.rej(e);
+            ws.closeWait = null;
+          }
+          closeWritableWithReason(e);
+          return;
+        }
+      }
+      release();
+      if (aborting) {
+        finishAbort();
+        return;
+      }
+      if (!cancelled && rCtrl !== null && rs !== null && rs.state === "readable" && !rs.closeReq) {
+        if (b64 !== "") rCtrl.enqueue(Uint8Array.fromBase64(b64));
+        rCtrl.close();
+      }
+    },
+  }, { highWaterMark: 1 });
+  ws = writable._ws;
+  ws.internal = true;
+  ws.validate = _compressChunk;
+  ws.customAbort = (reason: unknown): Promise<unknown> => {
+    if (ws === null || ws.state === "closed") return Promise.resolve(undefined);
+    if (aborting) return (abortDone as Deferred).promise.then(() => undefined);
+    aborting = true;
+    abortReason = reason;
+    abortDone = _defer();
+    const hadCloseReq = ws.closeReq;
+    ws.closeReq = true;
+    if (rs !== null) _rsDrainWaiters(rs);
+    if (!ws.writing && ws.queue.length === 0 && (!hadCloseReq || !ws.started)) {
+      finishAbort();
+    }
+    return abortDone.promise.then(() => undefined);
+  };
+  return { readable, writable };
+};
+
+class CompressionStream {
+  declare readable: ReadableStream;
+  declare writable: WritableStream;
+  declare [Symbol.toStringTag]: string;
+  constructor(_format: string) {
+    const pair = _makeCompressionPair("compress", "CompressionStream", arguments);
+    this.readable = pair.readable;
+    this.writable = pair.writable;
+  }
+}
+CompressionStream.prototype[Symbol.toStringTag] = "CompressionStream";
+
+class DecompressionStream {
+  declare readable: ReadableStream;
+  declare writable: WritableStream;
+  declare [Symbol.toStringTag]: string;
+  constructor(_format: string) {
+    const pair = _makeCompressionPair("decompress", "DecompressionStream", arguments);
+    this.readable = pair.readable;
+    this.writable = pair.writable;
+  }
+}
+DecompressionStream.prototype[Symbol.toStringTag] = "DecompressionStream";

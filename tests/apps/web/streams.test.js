@@ -617,6 +617,28 @@ export const checks = [
     wu.releaseLock();
     ru.releaseLock();
   }],
+
+  ["compression and decompression streams", async () => {
+    const text = "hello streaming compression ".repeat(400);
+    for (const format of ["gzip", "deflate", "deflate-raw"]) {
+      const packed = await new Response(
+        new Response(text).body.pipeThrough(new CompressionStream(format)),
+      ).bytes();
+      assert(packed.byteLength < text.length, format + " shrinks repeated text");
+      const back = await new Response(
+        new Response(packed).body.pipeThrough(new DecompressionStream(format)),
+      ).text();
+      eq(back, text);
+    }
+    await throws(() => new CompressionStream("brotli"), TypeError);
+    const truncated = new DecompressionStream("gzip");
+    const wr = truncated.writable.getWriter();
+    const read = new Response(truncated.readable).arrayBuffer();
+    read.then(undefined, () => {});
+    await wr.write(new Uint8Array([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3]));
+    await throws(() => wr.close(), TypeError);
+    await throws(() => read, TypeError);
+  }],
 ];
 
 // IdentityTransformStream and FixedLengthStream exist in the runtime but not in every

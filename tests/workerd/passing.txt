@@ -1,5 +1,6 @@
 AbortSignal.timeout, any
 Array new methods
+CompressionStream
 Date time zones
 ECDSA, Ed25519, HMAC, HKDF
 Error.captureStackTrace
@@ -35,9 +36,32 @@ chunk-shadow-response-dataview
 chunk-shadow-response-tight
 class WorkerEntrypoint default
 clone-both
+compression-abort-failing-flush
+compression-abort-racing-push
+compression-cancel-releases-slot
+compression-cancel-then-abort
+compression-close-abort
+compression-close-cancel-cancel-first
+compression-close-cancel-inflight
+compression-close-cancel-no-write
+compression-close-cancel-queued
+compression-gzip-header-crc
+compression-invalid-chunk
+compression-pipe-fail-releases-slot
+compression-queued-write-cancel
+compression-release-after-failure
+compression-response-cancel-releases-slot
+compression-string-chunks
+compression-trailer-split
+compression-trailing-bytes
+compression-truncated-close
 d1-meta
 d1-session
 d1-shape
+decompression-close-after-error
+decompression-empty-close
+decompression-invalid-chunk
+deflate-roundtrip
 do-offpeak-hint-allowed
 do/alarm-handler
 do/nested-hold-crossfail
@@ -62,6 +86,9 @@ fixed-length
 generators
 getters and setters
 globalThis
+gzip-large
+gzip-member-names
+gzip-roundtrip
 headers-basics
 headers-forbidden-request-names
 headers-set-cookie
@@ -109,6 +136,7 @@ thenable await
 toLocaleString
 transform-close-after-cancel
 transform-error
+transform-flush-cancel-drain
 transform-order
 url-canparse
 url-relative

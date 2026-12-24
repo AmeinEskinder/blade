@@ -1,0 +1,7 @@
+/// `compress`: streaming `gzip`, `deflate` and `deflate-raw` for `CompressionStream` and
+/// `DecompressionStream`, in bounded sliding-window memory.
+Package {
+    name: "compress"
+    deps: []
+    caps: []
+}

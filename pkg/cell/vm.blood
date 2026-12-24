@@ -24,6 +24,7 @@ priv const FN_SEND: u64 = 8
 priv const FN_TIMER: u64 = 9
 priv const FN_HOLD: u64 = 10
 priv const FN_CRYPTO: u64 = 11
+priv const FN_COMPRESS: u64 = 12
 
 priv const CB_FAILED: i64 = -2
 priv const CB_REPLY: i64 = -102
@@ -62,6 +63,8 @@ pub linear struct Host {
     /// Which objects may have an alarm due, by partition, so a restart need not open every file.
     /// Each object's own file has the truth.
     alarms: Vec<bsqlite.Database>
+    /// Active streaming compression and decompression states.
+    codecs: compress.Table
     /// How many cells share the partitions.
     cells: u64
 }
@@ -69,7 +72,7 @@ pub linear struct Host {
 pub fn Host.new(move alarms: Vec<bsqlite.Database>, cells: u64) -> Host {
     Host {
         stores: Vec.new_linear<storage.Store>(), active: .None, global: false, outbox: [], outbox_bytes: 0, log_lines: 0,
-        reply: std.bytes.Bytes.new(), alarms: move alarms, cells,
+        reply: std.bytes.Bytes.new(), alarms: move alarms, codecs: compress.Table.new(), cells,
     }
 }
 
@@ -155,6 +158,9 @@ priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec
         // The first two are the lent message and the operation.
         if args.len() < 2 { fail HostError { message: "Bad host call" } }
         crypto.call(arg_text(args, 1) ?? "", args[2..args.len()], lent ?? [])
+    } else if op == FN_COMPRESS {
+        if args.len() < 2 { fail HostError { message: "Bad host call" } }
+        compress.call(mut h.codecs, arg_text(args, 1) ?? "", arg_text(args, 2) ?? "", arg_text(args, 3) ?? "", lent ?? [])
     } else if op == FN_ID {
         std.json.encode<str>(name_id(arg_text(args, 0) ?? "", arg_text(args, 1) ?? ""))
     } else if op == FN_RANDOM {
@@ -258,6 +264,7 @@ priv fn new_runtime() -> ps.Runtime needs { std.sys.Clock } {
     ps.rt_register_host_fn(mut rt, "__blade_timer", 2, sync, HOST_CB, FN_TIMER)
     ps.rt_register_host_fn(mut rt, "__blade_hold", 1, sync, HOST_CB, FN_HOLD)
     ps.rt_register_host_fn(mut rt, "__blade_crypto", 7, sync, HOST_CB, FN_CRYPTO)
+    ps.rt_register_host_fn(mut rt, "__blade_compress", 4, sync, HOST_CB, FN_COMPRESS)
     rt
 }
 
