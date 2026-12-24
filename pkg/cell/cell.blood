@@ -153,7 +153,7 @@ priv fn Cell.refuse(c: Cell, id: u64, why: str) needs { std.sys.Net } {
 /// Points the host functions at the VM about to run. Returns what time it is for its turn.
 priv fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Clock } {
     let now = std.sys.Clock.wall()
-    let serial = c.vms[at].serial
+    let serial: u64 = if at < c.vms.len() { c.vms[at].serial } else { 0 }
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
         h.log_lines = 0
         h.serial = serial
