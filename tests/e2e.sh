@@ -128,7 +128,7 @@ check "a run that fails is made again" "$(get runs)" '[["* * * * *",0],["* * * *
 echo "# fetch"
 python3 tests/fetch/server.py 8790 &
 server=$!
-for _ in {1..100}; do curl -fs -o /dev/null http://127.0.0.1:8790/reset && break; sleep 0.05; done
+for _ in $(seq 100); do curl -s -o /dev/null localhost:8790/length && break; sleep 0.05; done
 fresh tests/fetch --allow-fetch localhost
 check_app fetch ""
 for path in proxy again manual; do
