@@ -2,10 +2,11 @@
 echo "# cron"
 cp -r tests/cron "$work/cron"
 { cat js/system/schedule.ts; echo 'export { _nextRun, _parseCron };'; } >"$work/cron/schedule.ts"
-fresh "$work/cron"
+fresh "$work/cron" --service tests/services/auth
 check_app cron ""
 for _ in $(seq 70); do [[ $(get runs | jq length) -ge 2 ]] && break; sleep 1; done
 check "a run that fails is made again" "$(get runs)" '[["* * * * *",0],["* * * * *",0]]'
+check "the same trigger runs on the service too" "$(get service-cron)" '["auth","* * * * *",0,{}]'
 
 echo "# fetch"
 python3 tests/fetch/server.py 8790 &

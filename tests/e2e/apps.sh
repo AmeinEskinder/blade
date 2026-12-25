@@ -13,9 +13,11 @@ for app in tests/apps/*/; do
 done
 
 echo "# services"
-fresh tests/services/main --service tests/services/auth
+fresh tests/services/main --service tests/services/auth --cells 1
 check_app services ""
 check_app "services again" ""
+crash; start tests/services/main --service tests/services/auth
+check "the service object's storage survives a crash" "$(get stored)" '["auth","records",2,{}]'
 
 echo "# npm"
 if [[ -d tests/npm/node_modules ]]; then

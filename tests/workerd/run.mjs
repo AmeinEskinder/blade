@@ -472,7 +472,8 @@ async function bootBlade(dir) {
   const child = spawn(
     bladeBin,
     ["serve", dir, "--port", "0", "--data", join(dir, ".blade-data"), "--cells", "1",
-      "--allow-fetch", "127.0.0.1", "--allow-fetch", "localhost"],
+      "--allow-fetch", "127.0.0.1", "--allow-fetch", "localhost",
+      ...(existsSync(join(dir, "service/wrangler.json")) ? ["--service", join(dir, "service")] : [])],
     { cwd: dir, env, stdio: ["ignore", "ignore", "pipe"] },
   );
   let stderr = "";
