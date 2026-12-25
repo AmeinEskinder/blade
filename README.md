@@ -87,9 +87,8 @@ esbuild that is somewhere else. It runs in a jail of its own: it can only read t
 the lock file, and has no network.
 
 esbuild is not required. Any bundler will do that makes one ES module, for example
-[rolldown](https://rolldown.rs) with `transform: { target: "es2021" }` and `cloudflare:*` as external. Point `main` at
-what it makes and set `"no_bundle": true`. An app that was not bundled can only import its own files, and can't use
-`#private` members or static blocks, which bundlers rewrite.
+[rolldown](https://rolldown.rs) with `transform: { target: "es2024" }` and `cloudflare:*` as external. Point `main` at
+what it makes and set `"no_bundle": true`. An app that was not bundled can only import its own files.
 
 ## More than one machine
 

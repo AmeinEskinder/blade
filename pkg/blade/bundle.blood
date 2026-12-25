@@ -69,14 +69,10 @@ priv fn find_bundler(app: str) -> Option<Bundler> needs { std.sys.Env, std.sys.F
     .Some(Bundler { esbuild: found, project })
 }
 
-/// Wrangler's options, but with syntax that PsychoScript lacks written in older words. The script is
-/// `/out/worker.js`, beside the `.wasm` files it imports.
+/// Wrangler's options. The script is `/out/worker.js`, beside the `.wasm` files it imports.
 priv fn esbuild_options(main: str) -> Vec<str> {
     let options: Vec<str> = [
         main.clone(), "--bundle", "--format=esm", "--platform=browser", "--target=es2024", "--conditions=workerd,worker,browser",
-        "--supported:class-private-accessor=false", "--supported:class-private-brand-check=false", "--supported:class-private-field=false",
-        "--supported:class-private-method=false", "--supported:class-private-static-accessor=false", "--supported:class-private-static-field=false",
-        "--supported:class-private-static-method=false", "--supported:class-static-blocks=false",
         "--log-level=warning", "--color=false", "--outdir=/out", "--entry-names=worker", "--asset-names=[name]-[hash]",
         "--loader:.txt=text", "--loader:.html=text", "--loader:.sql=text", "--loader:.bin=binary",
         "--loader:.wasm=copy", "--loader:.css=empty", "--external:node:*", "--external:cloudflare:*",

@@ -1,0 +1,3080 @@
+Parts of the language, most of them found by the official test suite (tests/test262):
+
+- Private members (`#x`: fields, methods, accessors, static ones, `#x in o`) and `static {}` blocks. A private name is a
+  symbol without a prototype that only the class can reach; the member is an own property that nothing lists.
+- `using` and `await using` were read as `const`, and nothing was ever disposed of.
+- `[].map()` of more than 65,536 elements gave an array of holes.
+- A `finally` that runs because of a `return`, `break` or `continue` saw the names of the block that was left.
+- `{ set [key](v) {} }` defined a getter.
+- Functions get the names the language gives them; built-in functions and accessors are configurable.
+- `arguments` in the default of a parameter, `yield` before a new line, `do … while (x)` without a semicolon, `in` in the
+  head of a `for`, `for … in` past a hidden key, the `length` of a function with patterns.
+- A write to an undeclared name throws, and one to a property of `globalThis` arrives there.
+- Elements of an array can have accessors and attributes, and `length` can be read-only.
+- `Reflect.set`, `.deleteProperty` and `.defineProperty` answer false where they threw.
+- `Map`, `Set`, `WeakMap` and `WeakSet` fill themselves with the `set` or `add` of the class that extends them.
+- `Iterator`, `WeakRef` and `FinalizationRegistry` can be extended; iterator helpers read `next` once, and close their
+  source if they are called wrongly.
+- `ArrayBuffer.prototype.transfer()`. A buffer that is detached while an argument is read ended the process.
+- Native code that calls back held every exception that was caught in between, and a batch of instructions held all it
+  had made: a collection now ends the batch.
+--- a/psychoscript/src/builtin/array.blood
++++ b/psychoscript/src/builtin/array.blood
+@@ -530,6 +530,11 @@
+         vm.heap.objs[id.to_u64()].flags = flags | OBJ_SPARSE
+         return .Some(id)
+     }
++    bi_arr_new_dense(mut vm, n)
++}
++
++/// A fresh dense array of `n` holes.
++priv fn bi_arr_new_dense(mut vm: Vm, n: u64) -> Option<u32> {
+     if !bi_arr_reserve_ok(mut vm, n) { return .None }
+     if !bi_arr_charge(mut vm, bi_arr_bytes(n)) { return .None }
+     let id: u32 = bi_arr_new(mut vm)
+@@ -2690,7 +2695,8 @@
+     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
+     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
+     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
+-    let made: Option<u32> = bi_arr_new_len(mut vm, len)
++    // As big as a dense receiver at once; what a sparse one has is put into a sparse result.
++    let made: Option<u32> = if bi_arr_is_dense(vm, this_val) { bi_arr_new_dense(mut vm, len) } else { bi_arr_new_len(mut vm, len) }
+     if made is .None { return SLOT_UNDEF }
+     let out: u32 = if made is .Some(id) { id } else { 0u32 }
+     bi_arr_pin(mut vm, out)
+@@ -2740,7 +2746,12 @@
+                 break
+             }
+             let mapped: Slot = if res is .Some(x) { x } else { SLOT_UNDEF }
+-            if i < vm.heap.arrays[op].len() { vm.heap.arrays[op][i] = mapped }
++            if i < vm.heap.arrays[op].len() {
++                vm.heap.arrays[op][i] = mapped
++            } else if !bi_arr_put(mut vm, val_obj(out), i, mapped) {
++                ok = false
++                break
++            }
+         }
+         i += 1u64
+     }
+@@ -3399,6 +3410,7 @@
+ @inline
+ priv fn bi_arr_sort_leq(mut vm: Vm, a: Slot, b: Slot, cmp: Slot, numeric: bool, ka: u32, kb: u32, mut call_args: Vec<Slot>, fast_cb: VmFastCb) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+     if !val_is_undef(cmp) {
++        let held: (u64, u64) = vm_held(vm)
+         let res: Option<Slot> = Option.None
+         if fast_cb.valid {
+             res = vm_call_fast2(mut vm, fast_cb, a, b)
+@@ -3420,6 +3432,7 @@
+         }
+         let nx: Option<f64> = ops_to_number(mut vm, r)
+         if !(nx is .Some(_)) { return Option.None }
++        vm_release(mut vm, held)
+         let x: f64 = if nx is .Some(v) { v } else { 0.0 }
+         if std.f64.is_nan(x) { return Option.Some(true) }
+         return Option.Some(x <= 0.0)
+--- a/psychoscript/src/builtin/collections.blood
++++ b/psychoscript/src/builtin/collections.blood
+@@ -742,54 +742,67 @@
+     let target: Slot = val_obj(oid)
+     let src: Slot = bi_col_arg(args, 0u64)
+     if !val_is_nullish(src) {
+-        if !bi_col_fill_map(mut vm, target, src) { return SLOT_UNDEF }
++        if !bi_col_fill(mut vm, target, src) { return SLOT_UNDEF }
+     }
+     target
+ }
+ 
+-/// Adds every `[key, value]` pair of `src` to the Map `target`.
+-priv fn bi_col_fill_map(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+-    let mp: u32 = vm.heap.objs[val_as_id(target).to_u64()].payload
+-    let got: Option<Slot> = iter_get(mut vm, src)
+-    if got is .None { return false }
+-    let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
++/// Adds what `src` yields to a new Map, Set, WeakMap or WeakSet: with its `set` or `add`, which a class that extends it
++/// may have replaced. The built-in one is called without a call.
++priv fn bi_col_fill(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    let id: u32 = val_as_id(target)
++    let kind: u8 = ops_obj_kind(vm, id)
++    let pairs: bool = kind == KIND_MAP || kind == KIND_WEAKMAP
++    let name: str = if pairs { "set" } else { "add" }
++    let adder: Slot = ops_get_prop(mut vm, target, str_intern(mut vm.strs, name), false) ?? return false
++    if !ops_is_callable(vm, adder) {
++        vm_throw_type(mut vm, "'${ops_describe(vm, adder)}' returned for property '${name}' of object '${ops_describe(vm, target)}' is not a function")
++        return false
++    }
++    let (native, op): (u32, u64) = if kind == KIND_MAP { (BI_MAP_PROTO, BI_MP_SET) } else if kind == KIND_SET { (BI_SET_PROTO, BI_SP_ADD) } else if kind == KIND_WEAKMAP { (BI_WEAKMAP_PROTO, BI_WMP_SET) } else { (BI_WEAKSET_PROTO, BI_WSP_ADD) }
++    let own: bool = false
++    if ops_obj_kind(vm, val_as_id(adder)) == KIND_NATIVE {
++        let n: NativeObj = vm.heap.natives[vm.heap.objs[val_as_id(adder).to_u64()].payload.to_u64()]
++        own = n.native_id == native && n.data == op.to_i64()
++    }
++    let table: u32 = vm.heap.objs[id.to_u64()].payload
++    let it: Slot = iter_get(mut vm, src) ?? return false
+     let key0: u32 = str_intern(mut vm.strs, "0")
+     let key1: u32 = str_intern(mut vm.strs, "1")
+-    let done: bool = false
+-    while !done {
+-        let step: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
+-        if step is .None {
++    let held: (u64, u64) = vm_held(vm)
++    while true {
++        vm_release(mut vm, held)
++        let (item, done) = iter_next(mut vm, it, SLOT_UNDEF) ?? return false
++        if done { return true }
++        if !bi_col_fill_one(mut vm, target, table, kind, pairs, own, adder, item, key0, key1) || !vm_check_limits(mut vm, 8u64) {
+             iter_close(mut vm, it)
+             return false
+         }
+-        let (item, finished): (Slot, bool) = if step is .Some(p) { p } else { (SLOT_UNDEF, true) }
+-        if finished {
+-            done = true
+-        } else if !val_is_obj(item) {
+-            iter_close(mut vm, it)
+-            vm_throw_type(mut vm, "new Map(...) expects [key, value] pairs as entry objects.")
++    }
++    true
++}
++
++priv fn bi_col_fill_one(mut vm: Vm, target: Slot, table: u32, kind: u8, pairs: bool, own: bool, adder: Slot, item: Slot, key0: u32, key1: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    let key: Slot = item
++    let value: Slot = SLOT_UNDEF
++    if pairs {
++        if !val_is_obj(item) {
++            vm_throw_type(mut vm, "Iterator value ${ops_describe(vm, item)} is not an entry object")
+             return false
+-        } else {
+-            let first: Option<Slot> = ops_get_prop(mut vm, item, key0, false)
+-            if first is .None {
+-                iter_close(mut vm, it)
+-                return false
+-            }
+-            let second: Option<Slot> = ops_get_prop(mut vm, item, key1, false)
+-            if second is .None {
+-                iter_close(mut vm, it)
+-                return false
+-            }
+-            let k: Slot = bi_col_canon(if first is .Some(v) { v } else { SLOT_UNDEF })
+-            let v: Slot = if second is .Some(x) { x } else { SLOT_UNDEF }
+-            omap_heap_set(mut vm.heap, mp, vm.strs, k, v)
+-            if !vm_check_limits(mut vm, 8u64) {
+-                iter_close(mut vm, it)
+-                return false
+-            }
+         }
++        key = ops_get_prop(mut vm, item, key0, false) ?? return false
++        value = ops_get_prop(mut vm, item, key1, false) ?? return false
+     }
+-    true
++    if own && (kind == KIND_MAP || kind == KIND_SET) {
++        omap_heap_set(mut vm.heap, table, vm.strs, bi_col_canon(key), value)
++        return true
++    }
++    let args: Vec<Slot> = if pairs { [key, value] } else { [key] }
++    if own {
++        let _: Slot = if pairs { bi_col_weakmap_proto(mut vm, BI_WMP_SET, target, args) } else { bi_col_weakset_proto(mut vm, BI_WSP_ADD, target, args) }
++        return !vm.has_exception && !vm.has_fatal
++    }
++    vm_call(mut vm, adder, target, args) is .Some(_)
+ }
+ 
+ /// `Map.prototype.size`.
+@@ -935,7 +948,9 @@
+     let next_hint: u64 = 0u64
+     let step: u64 = 0u64
+     let done: bool = false
++    let held: (u64, u64) = vm_held(vm)
+     while !done {
++        vm_release(mut vm, held)
+         let n: u64 = vm.heap.maps[mi].entries.len()
+         let start: u64 = if !has_last {
+             0u64
+@@ -990,6 +1005,7 @@
+     if !bi_col_check_cb(mut vm, cb, "Map.groupBy") { return SLOT_UNDEF }
+     let oid: u32 = heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32())
+     let mp: u32 = vm.heap.objs[oid.to_u64()].payload
++    vm_hold(mut vm, val_obj(oid))
+     let got: Option<Slot> = iter_get(mut vm, items)
+     if got is .None { return SLOT_UNDEF }
+     let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+@@ -998,12 +1014,11 @@
+     // in place, so the loop never allocates one per item.
+     let call_args: Vec<Slot> = [SLOT_UNDEF, SLOT_UNDEF]
+     let done: bool = false
++    let held: (u64, u64) = vm_held(vm)
+     while !done {
++        vm_release(mut vm, held)
+         let step: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
+-        if step is .None {
+-            iter_close(mut vm, it)
+-            return SLOT_UNDEF
+-        }
++        if step is .None { return SLOT_UNDEF }
+         let (item, finished): (Slot, bool) = if step is .Some(p) { p } else { (SLOT_UNDEF, true) }
+         if finished {
+             done = true
+@@ -1057,35 +1072,11 @@
+     let target: Slot = val_obj(oid)
+     let src: Slot = bi_col_arg(args, 0u64)
+     if !val_is_nullish(src) {
+-        if !bi_col_fill_set(mut vm, target, src) { return SLOT_UNDEF }
++        if !bi_col_fill(mut vm, target, src) { return SLOT_UNDEF }
+     }
+     target
+ }
+ 
+-/// Adds every value of `src` to the Set `target`.
+-priv fn bi_col_fill_set(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+-    let sp: u32 = vm.heap.objs[val_as_id(target).to_u64()].payload
+-    let got: Option<Slot> = iter_get(mut vm, src)
+-    if got is .None { return false }
+-    let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+-    let done: bool = false
+-    while !done {
+-        let value: Option<Slot> = bi_col_step(mut vm, it)
+-        if value is .None {
+-            done = true
+-        } else {
+-            let item: Slot = if value is .Some(v) { v } else { SLOT_UNDEF }
+-            omap_heap_set(mut vm.heap, sp, vm.strs, bi_col_canon(item), SLOT_UNDEF)
+-            if !vm_check_limits(mut vm, 8u64) {
+-                iter_close(mut vm, it)
+-                return false
+-            }
+-        }
+-    }
+-    if vm.has_exception || vm.has_fatal { return false }
+-    true
+-}
+-
+ /// `Set.prototype.size`.
+ priv fn bi_col_set_size(mut vm: Vm, this_val: Slot) -> Slot {
+     let p: Option<u32> = bi_col_set_payload(this_val, vm)
+@@ -1190,7 +1181,9 @@
+     let next_hint: u64 = 0u64
+     let step: u64 = 0u64
+     let done: bool = false
++    let held: (u64, u64) = vm_held(vm)
+     while !done {
++        vm_release(mut vm, held)
+         let n: u64 = vm.heap.maps[mi].entries.len()
+         let start: u64 = if !has_last {
+             0u64
+@@ -1420,62 +1413,11 @@
+     let target: Slot = val_obj(oid)
+     let src: Slot = bi_col_arg(args, 0u64)
+     if !val_is_nullish(src) {
+-        if !bi_col_fill_weakmap(mut vm, target, src) { return SLOT_UNDEF }
++        if !bi_col_fill(mut vm, target, src) { return SLOT_UNDEF }
+     }
+     target
+ }
+ 
+-/// Adds every `[key, value]` pair of `src` to the WeakMap `target`.
+-priv fn bi_col_fill_weakmap(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+-    let mp: u32 = vm.heap.objs[val_as_id(target).to_u64()].payload
+-    let got: Option<Slot> = iter_get(mut vm, src)
+-    if got is .None { return false }
+-    let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+-    let key0: u32 = str_intern(mut vm.strs, "0")
+-    let key1: u32 = str_intern(mut vm.strs, "1")
+-    let done: bool = false
+-    while !done {
+-        let step: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
+-        if step is .None {
+-            iter_close(mut vm, it)
+-            return false
+-        }
+-        let (item, finished): (Slot, bool) = if step is .Some(p) { p } else { (SLOT_UNDEF, true) }
+-        if finished {
+-            done = true
+-        } else if !val_is_obj(item) {
+-            iter_close(mut vm, it)
+-            vm_throw_type(mut vm, "new WeakMap(...) expects [key, value] pairs as entry objects.")
+-            return false
+-        } else {
+-            let first: Option<Slot> = ops_get_prop(mut vm, item, key0, false)
+-            if first is .None {
+-                iter_close(mut vm, it)
+-                return false
+-            }
+-            let second: Option<Slot> = ops_get_prop(mut vm, item, key1, false)
+-            if second is .None {
+-                iter_close(mut vm, it)
+-                return false
+-            }
+-            let k: Slot = if first is .Some(v) { v } else { SLOT_UNDEF }
+-            let v: Slot = if second is .Some(x) { x } else { SLOT_UNDEF }
+-            if !val_is_obj(k) || ops_obj_kind(vm, val_as_id(k)) == KIND_NAMESPACE {
+-                iter_close(mut vm, it)
+-                let desc: str = ops_describe(vm, k)
+-                vm_throw_type(mut vm, "Invalid value used as weak map key: ${desc} cannot be held weakly.")
+-                return false
+-            }
+-            omap_heap_set(mut vm.heap, mp, vm.strs, k, v)
+-            if !vm_check_limits(mut vm, 8u64) {
+-                iter_close(mut vm, it)
+-                return false
+-            }
+-        }
+-    }
+-    true
+-}
+-
+ /// One `WeakMap.prototype` method.
+ priv fn bi_col_weakmap_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+     let name: str = if op == BI_WMP_GET { "WeakMap.prototype.get" } else if op == BI_WMP_HAS { "WeakMap.prototype.has" } else if op == BI_WMP_SET { "WeakMap.prototype.set" } else if op == BI_WMP_DELETE { "WeakMap.prototype.delete" } else if op == BI_WMP_GET_OR_INSERT { "WeakMap.prototype.getOrInsert" } else { "WeakMap.prototype.getOrInsertComputed" }
+@@ -1542,7 +1484,7 @@
+     let target: Slot = val_obj(oid)
+     let src: Slot = bi_col_arg(args, 0u64)
+     if !val_is_nullish(src) {
+-        if !bi_col_fill_weakset(mut vm, target, src) { return SLOT_UNDEF }
++        if !bi_col_fill(mut vm, target, src) { return SLOT_UNDEF }
+     }
+     target
+ }
+@@ -1571,7 +1513,7 @@
+     // is always live. An object target is a raw id the collector never marks: only liveness, as
+     // `deref` rechecks it, decides what it answers.
+     let stored: u32 = if val_is_sym(target) { val_as_id(target) | BI_WR_SYM_TAG } else { val_as_id(target) }
+-    let oid: u32 = heap_alloc_weakref(mut vm.heap, vm.protos.weakref_proto.to_i32(), stored)
++    let oid: u32 = heap_alloc_weakref(mut vm.heap, bi_col_sub_proto(mut vm, vm.protos.weakref_proto).to_i32(), stored)
+     val_obj(oid)
+ }
+ 
+@@ -1607,7 +1549,7 @@
+         vm_throw_type(mut vm, "FinalizationRegistry: cleanup must be callable")
+         return SLOT_UNDEF
+     }
+-    let oid: u32 = heap_alloc_finreg(mut vm.heap, vm.protos.finreg_proto.to_i32())
++    let oid: u32 = heap_alloc_finreg(mut vm.heap, bi_col_sub_proto(mut vm, vm.protos.finreg_proto).to_i32())
+     val_obj(oid)
+ }
+ 
+@@ -1688,36 +1630,6 @@
+     SLOT_UNDEF
+ }
+ 
+-/// Adds every value of `src` to the WeakSet `target`.
+-priv fn bi_col_fill_weakset(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+-    let sp: u32 = vm.heap.objs[val_as_id(target).to_u64()].payload
+-    let got: Option<Slot> = iter_get(mut vm, src)
+-    if got is .None { return false }
+-    let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+-    let done: bool = false
+-    while !done {
+-        let value: Option<Slot> = bi_col_step(mut vm, it)
+-        if value is .None {
+-            done = true
+-        } else {
+-            let item: Slot = if value is .Some(v) { v } else { SLOT_UNDEF }
+-            if !val_is_obj(item) || ops_obj_kind(vm, val_as_id(item)) == KIND_NAMESPACE {
+-                iter_close(mut vm, it)
+-                let desc: str = ops_describe(vm, item)
+-                vm_throw_type(mut vm, "Invalid value used in weak set: ${desc} cannot be held weakly.")
+-                return false
+-            }
+-            omap_heap_set(mut vm.heap, sp, vm.strs, item, SLOT_UNDEF)
+-            if !vm_check_limits(mut vm, 8u64) {
+-                iter_close(mut vm, it)
+-                return false
+-            }
+-        }
+-    }
+-    if vm.has_exception || vm.has_fatal { return false }
+-    true
+-}
+-
+ /// One `WeakSet.prototype` method.
+ priv fn bi_col_weakset_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot {
+     let name: str = if op == BI_WSP_HAS { "WeakSet.prototype.has" } else if op == BI_WSP_ADD { "WeakSet.prototype.add" } else { "WeakSet.prototype.delete" }
+--- a/psychoscript/src/builtin/core.blood
++++ b/psychoscript/src/builtin/core.blood
+@@ -259,7 +259,7 @@
+     vm.heap.objs[op.to_u64()].proto = -1i32
+     let ctor: Slot = bi_core_new_native(mut vm, "Object", BI_OBJECT_CTOR, 0i64, 1u8, true)
+     let cid: u32 = val_as_id(ctor)
+-    bi_core_def(mut vm, cid, "prototype", val_obj(op), 6u8)
++    bi_core_def(mut vm, cid, "prototype", val_obj(op), PROP_FIXED)
+     bi_core_def(mut vm, op, "constructor", ctor, 2u8)
+     vm_define_global(mut vm, "Object", ctor)
+     bi_core_method(mut vm, cid, "keys", BI_OBJECT_STATIC, BI_OS_KEYS.to_i64(), 1u8)
+@@ -330,7 +330,7 @@
+     vm_define_global(mut vm, "eval", eval)
+     let cid: u32 = val_as_id(ctor)
+     vm.heap.objs[cid.to_u64()].proto = fp.to_i32()
+-    bi_core_def(mut vm, cid, "prototype", val_obj(fp), 6u8)
++    bi_core_def(mut vm, cid, "prototype", val_obj(fp), PROP_FIXED)
+     bi_core_def(mut vm, fp, "constructor", ctor, 2u8)
+     vm_define_global(mut vm, "Function", ctor)
+     bi_core_method(mut vm, fp, "toString", BI_FUNCTION_PROTO, BI_FP_TO_STRING.to_i64(), 0u8)
+@@ -363,7 +363,7 @@
+     vm.heap.objs[bp.to_u64()].proto = vm.protos.object_proto.to_i32()
+     let ctor: Slot = bi_core_new_native(mut vm, "Boolean", BI_BOOLEAN_CTOR, 0i64, 1u8, true)
+     let cid: u32 = val_as_id(ctor)
+-    bi_core_def(mut vm, cid, "prototype", val_obj(bp), 6u8)
++    bi_core_def(mut vm, cid, "prototype", val_obj(bp), PROP_FIXED)
+     bi_core_def(mut vm, bp, "constructor", ctor, 2u8)
+     vm_define_global(mut vm, "Boolean", ctor)
+     bi_core_def(mut vm, cid, "length", val_int(1i32), 0u8)
+@@ -380,7 +380,7 @@
+     vm.heap.objs[np.to_u64()].proto = vm.protos.object_proto.to_i32()
+     let ctor: Slot = bi_core_new_native(mut vm, "Number", BI_NUMBER_CTOR, 0i64, 1u8, true)
+     let cid: u32 = val_as_id(ctor)
+-    bi_core_def(mut vm, cid, "prototype", val_obj(np), 6u8)
++    bi_core_def(mut vm, cid, "prototype", val_obj(np), PROP_FIXED)
+     bi_core_def(mut vm, np, "constructor", ctor, 2u8)
+     vm_define_global(mut vm, "Number", ctor)
+     bi_core_def(mut vm, cid, "MAX_SAFE_INTEGER", val_num(9007199254740991.0), 4u8)
+@@ -517,7 +517,7 @@
+     vm.heap.objs[ep.to_u64()].proto = vm.protos.object_proto.to_i32()
+     let ctor: Slot = bi_core_new_native(mut vm, "Error", BI_ERROR_CTOR, BI_EK_ERROR.to_i64(), 1u8, true)
+     let cid: u32 = val_as_id(ctor)
+-    bi_core_def(mut vm, cid, "prototype", val_obj(ep), 6u8)
++    bi_core_def(mut vm, cid, "prototype", val_obj(ep), PROP_FIXED)
+     bi_core_def(mut vm, ep, "constructor", ctor, 2u8)
+     bi_core_def_name(mut vm, ep, "Error", 2u8)
+     let error_atom: u32 = str_intern(mut vm.strs, "Error")
+@@ -560,7 +560,7 @@
+     let ac: Slot = bi_core_new_native(mut vm, "AggregateError", BI_ERROR_CTOR, BI_EK_AGGREGATE.to_i64(), 2u8, true)
+     let acid: u32 = val_as_id(ac)
+     vm.heap.objs[acid.to_u64()].proto = cid.to_i32()
+-    bi_core_def(mut vm, acid, "prototype", val_obj(ap), 6u8)
++    bi_core_def(mut vm, acid, "prototype", val_obj(ap), PROP_FIXED)
+     bi_core_def(mut vm, ap, "constructor", ac, 2u8)
+     bi_core_def_name(mut vm, ap, "AggregateError", 2u8)
+     let agg_atom: u32 = str_intern(mut vm.strs, "AggregateError")
+@@ -579,7 +579,7 @@
+     let ctor: Slot = bi_core_new_native(mut vm, ctor_name, BI_ERROR_CTOR, kind.to_i64(), 1u8, true)
+     let cid: u32 = val_as_id(ctor)
+     vm.heap.objs[cid.to_u64()].proto = parent_ctor.to_i32()
+-    bi_core_def(mut vm, cid, "prototype", val_obj(proto_id), 6u8)
++    bi_core_def(mut vm, cid, "prototype", val_obj(proto_id), PROP_FIXED)
+     bi_core_def(mut vm, proto_id, "constructor", ctor, 2u8)
+     bi_core_def_name(mut vm, proto_id, kind_name, 2u8)
+     let kind_atom: u32 = str_intern(mut vm.strs, kind_name)
+@@ -1217,10 +1217,7 @@
+ }
+ 
+ /// The element list length of an array or arguments object.
+-priv fn bi_core_array_len(vm: Vm, oid: u32) -> u64 {
+-    let idx: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+-    vm.heap.arrays[idx].len()
+-}
++priv fn bi_core_array_len(vm: Vm, oid: u32) -> u64 { ops_arr_len(vm, oid) }
+ 
+ /// Element `i` of an array or arguments object.
+ priv fn bi_core_array_get(vm: Vm, oid: u32, i: u64) -> Slot {
+@@ -2278,11 +2275,13 @@
+     if level == 0u64 { return value }
+     let i: u64 = 0u64
+     while i < vm.heap.objs[oid.to_u64()].props.len() {
+-        let f: u8 = vm.heap.objs[oid.to_u64()].props[i].flags
++        let named: Prop = vm.heap.objs[oid.to_u64()].props[i]
++        i = i + 1u64
++        if named.is_sym && heap_is_private(vm.heap, named.key) { continue }
++        let f: u8 = named.flags
+         let fixed: u8 = f | PROP_FIXED
+         let frozen: u8 = if level == 2u64 && (f & PROP_ACCESSOR) == 0u8 { fixed & 0xFDu8 } else { fixed }
+-        vm.heap.objs[oid.to_u64()].props[i].flags = frozen
+-        i = i + 1u64
++        vm.heap.objs[oid.to_u64()].props[i - 1u64].flags = frozen
+     }
+     value
+ }
+@@ -2326,11 +2325,12 @@
+     let i: u64 = 0u64
+     while i < n {
+         let p: Prop = vm.heap.objs[oid.to_u64()].props[i]
++        i = i + 1u64
++        if p.is_sym && heap_is_private(vm.heap, p.key) { continue }
+         if (p.flags & PROP_FIXED) == 0u8 { return .Some(false) }
+         if frozen && (p.flags & PROP_ACCESSOR) == 0u8 && (p.flags & PROP_WRIT) != 0u8 {
+             return .Some(false)
+         }
+-        i = i + 1u64
+     }
+     .Some(true)
+ }
+@@ -2544,7 +2544,9 @@
+     let existing: Option<Prop> = if val_is_obj(target) {
+         let tid_ex: u32 = val_as_id(target)
+         let own_ex: Option<Prop> = obj_get_own(vm.heap, tid_ex, key, is_sym)
+-        if own_ex is .Some(_) {
++        if own_ex is .Some(own_len) && !is_sym && key == ATOM_LENGTH && vm.heap.objs[tid_ex.to_u64()].kind == KIND_ARRAY {
++            .Some(Prop { key: own_len.key, is_sym: false, val: own_len.val, flags: own_len.flags | PROP_FIXED })
++        } else if own_ex is .Some(_) {
+             own_ex
+         } else if !is_sym && vm.heap.objs[tid_ex.to_u64()].kind == KIND_ARRAY {
+             let ofl_ex: u8 = vm.heap.objs[tid_ex.to_u64()].flags
+@@ -2724,6 +2726,11 @@
+             }
+         }
+         if frozen {
++            // A property with flags of its own passed above. The elements and the length of an array have the array's.
++            let same: bool = prev is .Some(_) || (vm.heap.objs[oi].kind == KIND_ARRAY
++                && flags == (if key == ATOM_LENGTH { PROP_FIXED } else { PROP_FIXED | PROP_ENUM })
++                && ops_strict_eq(vm, value, ops_get_prop(mut vm, target, key, is_sym) ?? SLOT_UNDEF))
++            if same { return true }
+             let kn: str = ops_key_text(vm, key, is_sym)
+             if throws { vm_throw_type(mut vm, "Cannot redefine property: ${kn}") }
+             return false
+@@ -2731,36 +2738,39 @@
+     }
+     if is_sym == false && vm.heap.objs[oi].kind == KIND_ARRAY {
+         if key == ATOM_LENGTH {
+-            if (flags & PROP_ACCESSOR) != 0u8 || (flags & PROP_WRIT) == 0u8 {
+-                vm_throw_type(mut vm, "Making an array's length read-only is not supported; use Object.freeze.")
+-                return false
+-            }
+-            if frozen || sealed {
++            if (flags & PROP_ACCESSOR) == 0u8 && ops_array_len_value(mut vm, value) is .None { return false }
++            let writable: bool = !frozen && !ops_arr_len_fixed(vm, oid)
++            let grows: bool = (flags & PROP_WRIT) != 0u8
++            if (flags & PROP_ACCESSOR) != 0u8 || (flags & PROP_ENUM) != 0u8 || (flags & PROP_FIXED) == 0u8 || (grows && !writable) {
+                 if throws { vm_throw_type(mut vm, "Cannot redefine property: length") }
+                 return false
+             }
+-            return bi_core_set_array_length(mut vm, oid, value)
++            if !bi_core_set_array_length(mut vm, oid, value, throws) { return false }
++            if writable && !grows {
++                // Only a sparse array has a length with an attribute of its own.
++                if !ops_arr_make_sparse(mut vm, oid) { return false }
++                obj_define_prop(mut vm.heap, oid, ATOM_LENGTH, false, val_num(ops_arr_len(vm, oid).to_f64()), 0u8)
++            }
++            return true
+         }
+         if str_parse_array_index(vm.strs, key) is .Some(at) {
+-            if (flags & PROP_ACCESSOR) != 0u8 {
+-                vm_throw_type(mut vm, "Accessor properties are not supported on array elements; store the value or use a plain object.")
++            let i: u64 = at.to_u64()
++            if i >= ops_arr_len(vm, oid) && ops_arr_len_fixed(vm, oid) {
++                if throws { vm_throw_type(mut vm, "Cannot add property ${i}, array length is not writable") }
+                 return false
+             }
+-            let want_w: bool = !frozen
+-            let want_c: bool = !frozen && !sealed
+-            let got_w: bool = (flags & PROP_WRIT) != 0u8
+-            let got_e: bool = (flags & PROP_ENUM) != 0u8
+-            let got_c: bool = (flags & PROP_FIXED) == 0u8
+-            if got_w != want_w || !got_e || got_c != want_c {
+-                vm_throw_type(mut vm, "Array elements share their attributes; only writable, enumerable and configurable equal to the array's are supported.")
+-                return false
++            if !ops_arr_sparse(vm, oid) {
++                if flags == (PROP_ENUM | PROP_WRIT) && !frozen && !sealed {
++                    return ops_set_exotic(mut vm, oid, KIND_ARRAY, target, key, false, value) == OPS_SET_OK
++                }
++                // The elements of a dense array share their attributes. One with its own makes the array sparse.
++                if !ops_arr_make_sparse(mut vm, oid) { return false }
+             }
+-            let idx: u64 = vm.heap.objs[oi].payload.to_u64()
+-            let i: u64 = at.to_u64()
+-            if !ops_arr_sparse(vm, oid) && i < vm.heap.arrays[idx].len() {
+-                vm.heap.arrays[idx][i] = value
+-                return true
++            obj_define_prop(mut vm.heap, oid, key, false, value, flags)
++            if i >= ops_arr_len(vm, oid) {
++                obj_define_prop(mut vm.heap, oid, ATOM_LENGTH, false, val_num((i + 1u64).to_f64()), PROP_WRIT)
+             }
++            return true
+         }
+     }
+     obj_define_prop(mut vm.heap, oid, key, is_sym, value, flags)
+@@ -2772,8 +2782,8 @@
+     true
+ }
+ 
+-/// Sets an array's `length`, truncating or padding with `undefined`.
+-priv fn bi_core_set_array_length(mut vm: Vm, oid: u32, value: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++/// Sets an array's `length` as `Object.defineProperty` does, which says so if it may not change.
++priv fn bi_core_set_array_length(mut vm: Vm, oid: u32, value: Slot, throws: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+     let n: Option<f64> = ops_to_number(mut vm, value)
+     if n is .None { return false }
+     let raw: f64 = if n is .Some(v) { v } else { 0.0 }
+@@ -2784,31 +2794,15 @@
+         return false
+     }
+     let want: u64 = raw.to_u64()
+-    if want > vm.limits.max_array_length {
+-        vm_throw_range(mut vm, "Invalid array length")
++    if want == ops_arr_len(vm, oid) { return true }
++    if (vm.heap.objs[oid.to_u64()].flags & OBJ_FROZEN) != 0u8 || ops_arr_len_fixed(vm, oid) {
++        if throws { vm_throw_type(mut vm, "Cannot redefine property: length") }
+         return false
+     }
+-    let idx: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+-    let cur: u64 = vm.heap.arrays[idx].len()
+-    if want < cur {
+-        vm.heap.arrays[idx].truncate(want)
+-        return true
+-    }
+-    if want > cur {
+-        if vm.limits.has_max_heap_bytes && want > vm.limits.max_heap_bytes / 16u64 {
+-            vm_set_heap_fatal(mut vm)
+-            return false
+-        }
+-        if gc_meter_charge(mut vm.meter, (want - cur) * 8u64) {
+-            if !vm_check_heap_limit(mut vm) { return false }
+-        }
+-    }
+-    let i: u64 = cur
+-    while i < want {
+-        vm.heap.arrays[idx].push(SLOT_UNDEF)
+-        i = i + 1u64
+-    }
+-    true
++    vm.refused_at = NOT_REFUSED
++    let done: bool = ops_set_exotic(mut vm, oid, KIND_ARRAY, val_obj(oid), ATOM_LENGTH, false, val_num(raw)) == OPS_SET_OK
++    if !throws { let _: bool = ops_was_refused(mut vm) }
++    done
+ }
+ 
+ /// Whether `obj` has property `key` anywhere on its chain.
+@@ -2948,7 +2942,7 @@
+     if bi_core_is_indexed(vm, oid) && !is_sym {
+         if okind == KIND_ARRAY && key == ATOM_LENGTH {
+             let n: u64 = bi_core_array_len(vm, oid)
+-            let wr: bool = (vm.heap.objs[oid.to_u64()].flags & OBJ_FROZEN) == 0u8
++            let wr: bool = (vm.heap.objs[oid.to_u64()].flags & OBJ_FROZEN) == 0u8 && !ops_arr_len_fixed(vm, oid)
+             return .Some(.Some(bi_core_data_desc(mut vm, val_num(n.to_f64()), wr, false, false)))
+         }
+         if str_parse_array_index(vm.strs, key) is .Some(at) {
+@@ -4666,7 +4660,9 @@
+         let recv: Slot = if args.len() > 3u64 { bi_core_arg(args, 3u64) } else { target }
+         let k: Option<PropKey> = bi_core_to_key(mut vm, bi_core_arg(args, 1u64))
+         if k is .Some(key) {
++            vm.refused_at = NOT_REFUSED
+             let r: Option<bool> = ops_set_prop_recv(mut vm, target, key.key, key.is_sym, bi_core_arg(args, 2u64), recv)
++            if ops_was_refused(mut vm) { return SLOT_FALSE }
+             if r is .Some(ok) { return val_bool(ok) }
+         }
+         return SLOT_UNDEF
+@@ -4676,7 +4672,9 @@
+         return if r is .Some(v) { val_bool(v) } else { SLOT_UNDEF }
+     }
+     if op == BI_R_DELETE {
++        vm.refused_at = NOT_REFUSED
+         let r: Option<bool> = ops_del_elem(mut vm, bi_core_arg(args, 0u64), bi_core_arg(args, 1u64))
++        if ops_was_refused(mut vm) { return SLOT_FALSE }
+         return if r is .Some(v) { val_bool(v) } else { SLOT_UNDEF }
+     }
+     if op == BI_R_OWN_KEYS {
+--- a/psychoscript/src/builtin/date.blood
++++ b/psychoscript/src/builtin/date.blood
+@@ -62,7 +62,7 @@
+     let pid: u32 = val_as_id(prim)
+     bi_col_def(mut vm, pid, "length", val_int(1i32), 4u8)
+     bi_col_def_name(mut vm, pid, "[Symbol.toPrimitive]", 4u8)
+-    obj_define_prop(mut vm.heap, proto, SYM_TO_PRIMITIVE, true, prim, PROP_WRIT | PROP_FIXED)
++    obj_define_prop(mut vm.heap, proto, SYM_TO_PRIMITIVE, true, prim, 0u8)
+ }
+ 
+ // ---------------------------------------------------------------------------
+--- a/psychoscript/src/builtin/typed.blood
++++ b/psychoscript/src/builtin/typed.blood
+@@ -29,6 +29,8 @@
+ priv const BI_TYPED_AB_IS_VIEW: u32 = 601u32
+ priv const BI_TYPED_AB_BYTE_LENGTH: u32 = 602u32
+ priv const BI_TYPED_AB_SLICE: u32 = 603u32
++priv const BI_TYPED_AB_TRANSFER: u32 = 605u32
++priv const BI_TYPED_AB_DETACHED: u32 = 606u32
+ priv const BI_TYPED_TAG_GET: u32 = 604u32
+ priv const BI_TYPED_DV_CTOR: u32 = 610u32
+ priv const BI_TYPED_DV_GETTER: u32 = 611u32
+@@ -197,7 +199,7 @@
+ 
+ /// Wire a constructor to its prototype object, both ways.
+ priv fn bi_typed_link_ctor(mut vm: Vm, ctor: u32, proto: u32) {
+-    obj_define_prop(mut vm.heap, ctor, ATOM_PROTOTYPE, false, val_obj(proto), PROP_HIDDEN)
++    obj_define_prop(mut vm.heap, ctor, ATOM_PROTOTYPE, false, val_obj(proto), PROP_FIXED)
+     obj_define_prop(mut vm.heap, proto, ATOM_CONSTRUCTOR, false, val_obj(ctor), PROP_HIDDEN)
+ }
+ 
+@@ -544,6 +546,8 @@
+ @inline
+ @overflow(wrap)
+ priv fn bi_typed_store_bits(mut vm: Vm, store_id: u64, at: u64, kind: u8, bits: u64) {
++    // Converting the value may have detached the buffer: then nothing is written.
++    if !bi_typed_fits(vm, store_id, at, obj_elem_size(kind)) { return }
+     if kind == ELEM_F32 || kind == ELEM_I32 || kind == ELEM_U32 {
+         std.bytes.store_u32_le(mut vm.heap.storages[store_id].data.items, at, bits.to_u32())
+         return
+@@ -798,6 +802,8 @@
+ /// store, so the slice-based loads never see a short window.
+ @overflow(wrap)
+ priv fn bi_typed_read_bits(vm: Vm, store_id: u64, at: u64, width: u64, le: bool) -> u64 {
++    // Reading the offset may have detached the buffer.
++    if !bi_typed_fits(vm, store_id, at, width) { return 0u64 }
+     if width == 8u64 {
+         let w: u64 = std.bytes.load_u64_le(vm.heap.storages[store_id].data.view_of(), at)
+         return if le { w } else { w.swap_bytes() }
+@@ -826,6 +832,7 @@
+ /// Write the low `width` bytes of `bits` at `at` in the requested byte order.
+ @overflow(wrap)
+ priv fn bi_typed_write_bits(mut vm: Vm, store_id: u64, at: u64, width: u64, le: bool, bits: u64) {
++    if !bi_typed_fits(vm, store_id, at, width) { return }
+     if width == 8u64 {
+         let v: u64 = if le { bits } else { bi_typed_bswap(bits, 8u64) }
+         std.bytes.store_u64_le(mut vm.heap.storages[store_id].data.items, at, v)
+@@ -1071,6 +1078,10 @@
+                 vm_throw_range(mut vm, "Array buffer allocation failed")
+                 return SLOT_UNDEF
+             }
++            if vm.heap.storages[sid.to_u64()].detached {
++                vm_throw_type(mut vm, "Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer")
++                return SLOT_UNDEF
++            }
+             if !bi_typed_charge(mut vm, want) { return SLOT_UNDEF }
+             let out: Vec<u8> = bi_typed_copy_range(vm, sid.to_u64(), first, last)
+             let pair: (u32, u32) = bi_typed_new_buffer(mut vm, move out)
+@@ -1082,6 +1093,46 @@
+     SLOT_UNDEF
+ }
+ 
++/// `ArrayBuffer.prototype.transfer(newLength)` and `transferToFixedLength`: the bytes move to a new buffer, and this one
++/// has none from then on, nor have its views.
++priv fn bi_typed_ab_transfer(mut vm: Vm, this_val: Slot, args: Vec<Slot>, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    let id: u32 = bi_typed_array_buffer_of(vm, this_val) ?? {
++        vm_throw_type(mut vm, "Method ArrayBuffer.prototype.${name} called on incompatible receiver ${ops_describe(vm, this_val)}")
++        return SLOT_UNDEF
++    }
++    let at: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
++    let len: u64 = vm.heap.storages[at].data.len()
++    if args.len() > 0u64 && !val_is_undef(args[0]) {
++        let wanted: (bool, f64) = bi_typed_arg_number(mut vm, args, 0u64) ?? return SLOT_UNDEF
++        len = bi_typed_to_index(mut vm, wanted.1, "array buffer length") ?? return SLOT_UNDEF
++    }
++    let of_wasm: bool = false
++    for i in 0..vm.heap.wasm_memories.len() { of_wasm = of_wasm || vm.heap.wasm_memories[i].buffer_obj == id }
++    if vm.heap.storages[at].detached || of_wasm {
++        vm_throw_type(mut vm, "Cannot perform ArrayBuffer.prototype.${name} on a detached ArrayBuffer")
++        return SLOT_UNDEF
++    }
++    let had: u64 = vm.heap.storages[at].data.len()
++    if len > vm.limits.max_array_length {
++        vm_throw_range(mut vm, "Array buffer allocation failed")
++        return SLOT_UNDEF
++    }
++    if len > had && !bi_typed_charge(mut vm, len - had) { return SLOT_UNDEF }
++    let bytes: Vec<u8> = std.mem.replace(mut vm.heap.storages[at].data, [])
++    vm.heap.storages[at].detached = true
++    bytes.resize_u8(len, 0u8)
++    val_obj(bi_typed_new_buffer(mut vm, move bytes).1)
++}
++
++/// `ArrayBuffer.prototype.detached`.
++priv fn bi_typed_ab_detached(mut vm: Vm, this_val: Slot) -> Slot {
++    if bi_typed_array_buffer_of(vm, this_val) is .Some(id) {
++        return val_bool(vm.heap.storages[vm.heap.objs[id.to_u64()].payload.to_u64()].detached)
++    }
++    vm_throw_type(mut vm, "Method ArrayBuffer.prototype.detached called on incompatible receiver ${ops_describe(vm, this_val)}")
++    SLOT_UNDEF
++}
++
+ /// The `[Symbol.toStringTag]` getter: its implementation word is the tag's StrId.
+ priv fn bi_typed_tag_get(vm: Vm, data: i64) -> Slot {
+     val_str(data.to_u64().to_u32())
+@@ -1275,6 +1326,10 @@
+         let avail: u64 = avail_bytes - offset
+         let li: Option<(bool, f64)> = bi_typed_arg_integer(mut vm, args, 2u64)
+         if li is .Some(lp) {
++            if vm.heap.storages[sid.to_u64()].detached {
++                vm_throw_type(mut vm, "Cannot perform Construct on a detached ArrayBuffer")
++                return SLOT_UNDEF
++            }
+             let elem_len: u64 = if lp.0 {
+                 let want: f64 = lp.1
+                 if want < 0.0f64 || want > BI_TYPED_MAX_INDEX {
+@@ -1553,9 +1608,11 @@
+ priv fn bi_typed_sort_le(mut vm: Vm, kind: u8, cmp: Slot, has_cmp: bool, a: Slot, b: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+     if !has_cmp { return .Some(bi_typed_default_le(vm, kind, a, b)) }
+     let argv: Vec<Slot> = [a, b]
++    let held: (u64, u64) = vm_held(vm)
+     let res: Option<Slot> = vm_call(mut vm, cmp, SLOT_UNDEF, argv)
+     if res is .Some(r) {
+         let num: Option<f64> = ops_to_number(mut vm, r)
++        vm_release(mut vm, held)
+         if num is .Some(v) {
+             if std.f64.is_nan(v) { return .Some(true) }
+             return .Some(v <= 0.0f64)
+@@ -1764,12 +1821,23 @@
+     if found is .Some(id) {
+         let view_opt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
+         if view_opt is .Some(view) {
+-            return bi_typed_ta_method_view(mut vm, op, this_val, id, view, args)
++            if !bi_typed_attached(mut vm, view, bi_typed_method_name(op)) { return SLOT_UNDEF }
++            let out: Slot = bi_typed_ta_method_view(mut vm, op, this_val, id, view, args)
++            // Reading the arguments of `slice`, `fill` and `copyWithin` may have detached it.
++            if (op == 1u32 || op == 4u32 || op == 10u32) && !vm.has_exception && !bi_typed_attached(mut vm, view, bi_typed_method_name(op)) { return SLOT_UNDEF }
++            return out
+         }
+     }
+     bi_typed_ta_bad_receiver(mut vm, bi_typed_method_name(op), this_val)
+ }
+ 
++/// Whether the buffer of `view` still has its bytes, or a TypeError.
++priv fn bi_typed_attached(mut vm: Vm, view: TypedViewObj, name: str) -> bool {
++    if !vm.heap.storages[view.store_id.to_u64()].detached { return true }
++    vm_throw_type(mut vm, "Cannot perform %TypedArray%.prototype.${name} on a detached ArrayBuffer")
++    false
++}
++
+ /// The body of one `%TypedArray%.prototype` value method.
+ @overflow(wrap)
+ priv fn bi_typed_ta_method_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, view: TypedViewObj, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+@@ -2064,6 +2132,7 @@
+     if found is .Some(id) {
+         let view_opt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
+         if view_opt is .Some(view) {
++            if !bi_typed_attached(mut vm, view, bi_typed_callback_name(op)) { return SLOT_UNDEF }
+             return bi_typed_ta_callback_view(mut vm, op, this_val, id, view, args)
+         }
+     }
+@@ -2318,7 +2387,10 @@
+ /// A typed array's `keys`, `values` or `entries` iterator (`sub` is 0, 1 or 2).
+ priv fn bi_typed_ta_iter(mut vm: Vm, sub: u32, this_val: Slot) -> Slot {
+     let found: Option<u32> = bi_typed_ta_of(vm, this_val)
+-    if found is .Some(_) {
++    if found is .Some(id) {
++        if bi_typed_view_of(vm, id) is .Some(view) {
++            if !bi_typed_attached(mut vm, view, if sub == 0u32 { "keys" } else if sub == 1u32 { "values" } else { "entries" }) { return SLOT_UNDEF }
++        }
+         let it: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_TYPED, this_val)
+         let ii: u64 = vm.heap.objs[it.to_u64()].payload.to_u64()
+         // 0 keys, 1 values, 2 entries; the iterator's own encoding is 0 values, 1 keys.
+@@ -2819,11 +2891,13 @@
+                 if u2 is .Some(url2) {
+                     let m: Option<u32> = bi_typed_chunk_slot(mut vm, opt2, label2)
+                     if m is .Some(mode) {
++                        if !bi_typed_attached(mut vm, view, "setFromBase64") { return SLOT_UNDEF }
+                         return bi_typed_u8_set_from_b64_stream(mut vm, view, s, url2, mode, label2)
+                     }
+                 }
+                 return SLOT_UNDEF
+             }
++            if !bi_typed_attached(mut vm, view, "setFromHex") { return SLOT_UNDEF }
+             return bi_typed_u8_set_from_hex_stream(mut vm, view, s, label2)
+         }
+     }
+@@ -3752,7 +3826,8 @@
+             let ai: u64 = vm.heap.objs[aid.to_u64()].payload.to_u64()
+             let sid: u64 = view.store_id.to_u64()
+             let i: u64 = 0
+-            while i < view.byte_len {
++            let n: u64 = if bi_typed_view_fits(vm, view) { view.byte_len } else { 0u64 }
++            while i < n {
+                 vm.heap.arrays[ai].push(val_num(vm.heap.storages[sid].data[view.byte_offset + i].to_f64()))
+                 i += 1u64
+             }
+@@ -4495,7 +4570,8 @@
+                         cp = 0xfffdu32
+                     }
+                     let width: u64 = bi_typed_scalar_width(cp)
+-                    if written + width > view.elem_len { break }
++                    // Reading the text may have detached the buffer.
++                    if written + width > view.elem_len || !bi_typed_fits(vm, sid2, view.byte_offset + written, width) { break }
+                     bi_typed_store_scalar(mut vm, sid2, view.byte_offset + written, cp)
+                     written = written + width
+                     read = read + take
+@@ -4755,6 +4831,9 @@
+     vm.protos.array_buffer_proto = proto
+     bi_typed_getter(mut vm, proto, "byteLength", BI_TYPED_AB_BYTE_LENGTH, 0i64)
+     bi_typed_method(mut vm, proto, "slice", BI_TYPED_AB_SLICE, 0i64, 2u8)
++    bi_typed_method(mut vm, proto, "transfer", BI_TYPED_AB_TRANSFER, 0i64, 0u8)
++    bi_typed_method(mut vm, proto, "transferToFixedLength", BI_TYPED_AB_TRANSFER, 1i64, 0u8)
++    bi_typed_getter(mut vm, proto, "detached", BI_TYPED_AB_DETACHED, 0i64)
+     bi_typed_tag(mut vm, proto, "ArrayBuffer")
+     let nm: u32 = bi_typed_name(mut vm, "ArrayBuffer")
+     let ctor: u32 = bi_typed_new_native(mut vm, fp, BI_TYPED_AB_CTOR, nm, 1u8, true, 0i64)
+@@ -5062,7 +5141,7 @@
+ /// TextDecoder, 690-693 the base64/hex globals): the hottest families reach their branch in one
+ /// range test, not by walking every id from the top of a fifty-link chain.
+ priv fn bi_typed_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+-    if native_id >= 600u32 && native_id <= 604u32 {
++    if native_id >= 600u32 && native_id <= BI_TYPED_AB_DETACHED {
+         if native_id == BI_TYPED_AB_CTOR {
+             return bi_typed_ab_construct(mut vm, args, is_ctor)
+         }
+@@ -5072,6 +5151,12 @@
+         if native_id == BI_TYPED_AB_BYTE_LENGTH {
+             return bi_typed_ab_byte_length(mut vm, this_val)
+         }
++        if native_id == BI_TYPED_AB_TRANSFER {
++            return bi_typed_ab_transfer(mut vm, this_val, args, if data == 0i64 { "transfer" } else { "transferToFixedLength" })
++        }
++        if native_id == BI_TYPED_AB_DETACHED {
++            return bi_typed_ab_detached(mut vm, this_val)
++        }
+         if native_id == BI_TYPED_AB_SLICE {
+             return bi_typed_ab_slice(mut vm, this_val, args)
+         }
+--- a/psychoscript/src/builtin/wasm.blood
++++ b/psychoscript/src/builtin/wasm.blood
+@@ -433,11 +433,16 @@
+ 
+ /// Counts `bytes` as in use, until the next collection measures it. False if there is no room for them.
+ priv fn wasm_take_room(mut vm: Vm, bytes: u64) -> bool {
+-    if vm.limits.has_max_heap_bytes && (bytes > vm.limits.max_heap_bytes || vm.meter.measured > vm.limits.max_heap_bytes - bytes) { return false }
++    // What was measured last may be garbage by now.
++    if !wasm_has_room(vm, bytes) && (!vm_check_heap_limit(mut vm) || !wasm_has_room(vm, bytes)) { return false }
+     wasm_count_bytes(mut vm, bytes)
+     true
+ }
+ 
++priv fn wasm_has_room(vm: Vm, bytes: u64) -> bool {
++    !vm.limits.has_max_heap_bytes || (bytes <= vm.limits.max_heap_bytes && vm.meter.measured <= vm.limits.max_heap_bytes - bytes)
++}
++
+ /// Counted twice: as in use, and as a reason to collect soon, since what makes room may be garbage already.
+ priv fn wasm_count_bytes(mut vm: Vm, bytes: u64) {
+     vm.meter.measured += bytes
+--- a/psychoscript/src/builtin/web.blood
++++ b/psychoscript/src/builtin/web.blood
+@@ -1922,7 +1922,7 @@
+     let kind_id: u32 = str_intern(mut vm.strs, "TypeError")
+     let proto: i32 = vm.protos.type_error_proto.to_i32()
+     let eid: u32 = heap_alloc_error(mut vm.heap, proto, kind_id, msg_id)
+-    obj_define_prop(mut vm.heap, eid, ATOM_MESSAGE, false, val_str(msg_id), PROP_WRIT | PROP_FIXED)
++    obj_define_prop(mut vm.heap, eid, ATOM_MESSAGE, false, val_str(msg_id), PROP_HIDDEN)
+     vm_capture_stack(mut vm, eid)
+     vm_throw(mut vm, val_obj(eid))
+ }
+--- a/psychoscript/src/compiler/bytecode.blood
++++ b/psychoscript/src/compiler/bytecode.blood
+@@ -108,6 +108,10 @@
+ priv const METHOD_NORMAL: u8 = 0u8
+ priv const METHOD_STATIC: u8 = 1u8
+ priv const METHOD_GET: u8 = 2u8
++/// A private method of the instances: gets its name and home, and goes on the stack instead of the prototype.
++priv const METHOD_DETACHED: u8 = 8u8
++/// The target is an instance, and the method has its name and home.
++priv const METHOD_READY: u8 = 16u8
+ priv const METHOD_SET: u8 = 4u8
+ 
+ // ---------------------------------------------------------------- opcodes
+@@ -404,6 +408,27 @@
+ /// Pop a value and set it as the fresh object literal's prototype: an object or null sets the
+ /// prototype, anything else becomes an own `__proto__` data property, as `{ __proto__: v }` does.
+ priv const OP_DEFINE_PROTO: u8 = 181u8
++/// Push a new private name, `a` with its `#`.
++priv const OP_PRIVATE_NAME: u8 = 182u8
++/// A step `a` (USING_*) of a block with `using`: `[resources] -> [result]`, or `[resources, value] -> [result]` if `b`.
++priv const OP_USING: u8 = 183u8
++
++/// A new list of resources; the one step without an operand.
++priv const USING_NEW: u8 = 0u8
++/// Adds a value of `using` and gives it back.
++priv const USING_SYNC: u8 = 1u8
++/// Adds a value of `await using` and gives it back.
++priv const USING_ASYNC: u8 = 2u8
++/// Keeps an error of the block or of a disposal until all resources are disposed of.
++priv const USING_FAIL: u8 = 3u8
++/// Whether a resource is left.
++priv const USING_MORE: u8 = 4u8
++/// Disposes of the last resource. True if its result must be awaited.
++priv const USING_DISPOSE: u8 = 5u8
++/// What the last disposal returned.
++priv const USING_RESULT: u8 = 6u8
++/// Throws the error that was kept, if any.
++priv const USING_END: u8 = 7u8
+ 
+ // Sub-operation kinds, packed into the `a` operand (or the `kind` bits of it) of the fused
+ // arithmetic, comparison and local-store opcodes.
+@@ -563,7 +588,7 @@
+ // ---------------------------------------------------------------- disassembly
+ 
+ /// The mnemonic of each opcode, indexed by opcode value.
+-priv const BC_OP_NAMES: [str; 182] = [
++priv const BC_OP_NAMES: [str; 184] = [
+     "OP_NOP", "OP_POP", "OP_DUP", "OP_DUP2", "OP_SWAP", "OP_ROT3", "OP_UNDEF", "OP_NULL",
+     "OP_TRUE", "OP_FALSE", "OP_UNINIT", "OP_INT", "OP_CONST", "OP_STR", "OP_BIGINT", "OP_REGEXP",
+     "OP_TEMPLATE",
+@@ -601,13 +626,13 @@
+     "OP_CALL_UPVAL_1", "OP_CALL_LOCAL_1", "OP_MUL_CONST",
+     "OP_LOCAL_MUL_CONST", "OP_YIELD_LOCAL", "OP_ADD_ELEM_LOCAL", "OP_ITER_STEP_PAIR", "OP_ITER_STEP_LOCAL",
+     "OP_ITER_ASYNC_NEXT", "OP_ITER_RESULT", "OP_ITER_ASYNC_CLOSE", "OP_CHECK_OBJ_RESULT",
+-    "OP_NEWTARGET", "OP_DEFINE_PROTO",
++    "OP_NEWTARGET", "OP_DEFINE_PROTO", "OP_PRIVATE_NAME", "OP_USING",
+ ]
+ 
+ /// The disassembly mnemonic for an opcode (`"OP_UNKNOWN"` past the defined range), so a trace or a
+ /// compiler dump reads `OP_JUMP_IF_FALSE` instead of a bare number.
+ priv fn bc_op_name(op: u8) -> str {
+-    if op.to_u32() < 182u32 { BC_OP_NAMES[op.to_u64()] } else { "OP_UNKNOWN" }
++    if op.to_u32() < 183u32 { BC_OP_NAMES[op.to_u64()] } else { "OP_UNKNOWN" }
+ }
+ 
+ /// A readable dump of one prototype: its shape, its captures, then one line per instruction with
+--- a/psychoscript/src/compiler/compiled.blood
++++ b/psychoscript/src/compiler/compiled.blood
+@@ -294,6 +294,7 @@
+         || op == OP_DEFINE_FIELD
+         || op == OP_DEFINE_ACCESSOR
+         || op == OP_CLASS
++        || op == OP_PRIVATE_NAME
+         || op == OP_DEFINE_METHOD
+         || op == OP_DEFINE_CLASS_FIELD
+         || op == OP_THROW_CONST
+--- a/psychoscript/src/compiler.blood
++++ b/psychoscript/src/compiler.blood
+@@ -338,6 +338,8 @@
+     fin_block: u32
+     iter_slot: u32
+     iter_async: bool
++    /// How many locals were in scope where it opened: what its `finally` sees.
++    locals: u32
+ }
+ 
+ /// One function on the compile stack.
+@@ -351,6 +353,8 @@
+     /// Lazy name -> index lookup for large scopes (>64 locals), keeping 65,535-local modules O(N).
+     local_last: Map<u32, u32>
+     use_local_map: bool
++    /// Ranges of locals that are out of scope for the `finally` being compiled at an exit inside their block.
++    hidden: Vec<(u32, u32)>
+     loops: Vec<LoopCtx>
+     tries: Vec<TryCtx>
+     next_slot: u32
+@@ -750,20 +754,34 @@
+ // Identifier resolution
+ // ---------------------------------------------------------------------------
+ 
++/// Whether local `li` of frame `lv` is out of scope for the `finally` being compiled.
++@inline
++priv fn comp_is_hidden(c: Comp, lv: u32, li: u32) -> bool {
++    for range in c.fns[lv].hidden {
++        if li >= range.0 && li < range.1 { return true }
++    }
++    false
++}
++
+ /// Finds `name` from the innermost frame outwards.
+ priv fn comp_find(c: Comp, name: u32) -> RefHit {
+     let level: u32 = c.cur_fn + 1u32
+     while level > 0u32 {
+         let lv: u32 = level - 1u32
++        let scan: bool = false
+         if c.fns[lv].use_local_map {
+             if c.fns[lv].local_last.lookup(name) is .Some(li) {
+-                return RefHit { found: true, level: lv, li: li }
++                if !comp_is_hidden(c, lv, li) { return RefHit { found: true, level: lv, li: li } }
++                scan = true
+             }
+         } else {
++            scan = true
++        }
++        if scan {
+             let i: u32 = c.fns[lv].locals.len().to_u32()
+             while i > 0u32 {
+                 let li: u32 = i - 1u32
+-                if c.fns[lv].locals[li].name == name {
++                if c.fns[lv].locals[li].name == name && !comp_is_hidden(c, lv, li) {
+                     return RefHit { found: true, level: lv, li: li }
+                 }
+                 i = i - 1u32
+@@ -1232,6 +1250,10 @@
+         comp_scan_expr(mut c, a, mut strs, a.exprs[eid].a, mut ns)
+         return
+     }
++    if k == EXPR_USING {
++        if a.exprs[eid].b != AST_NONE { comp_scan_expr(mut c, a, mut strs, a.exprs[eid].b, mut ns) }
++        return
++    }
+     if k == EXPR_BINARY || k == EXPR_LOGICAL {
+         comp_scan_expr(mut c, a, mut strs, a.exprs[eid].a, mut ns)
+         comp_scan_expr(mut c, a, mut strs, a.exprs[eid].b, mut ns)
+@@ -1310,6 +1332,7 @@
+         uses_home: false
+         strict: fn_strict
+         finally_pcs: []
++        hidden: []
+     })
+     c.cur_fn = c.fns.len().to_u32() - 1u32
+     c.cur_proto = pi
+@@ -1362,47 +1385,23 @@
+     comp_throw_msg(mut c, mut strs, OP_THROW_CONST, "Assignment to constant variable.", pos)
+ }
+ 
+-priv fn comp_is_builtin_global(name: str) -> bool {
+-    name == "require" || name == "undefined" || name == "NaN" || name == "Infinity"
+-        || name == "Object" || name == "Function" || name == "Array" || name == "Math"
+-        || name == "JSON" || name == "console" || name == "Promise" || name == "Symbol"
+-        || name == "Iterator" || name == "Number" || name == "BigInt" || name == "String"
+-        || name == "Boolean" || name == "parseInt" || name == "parseFloat" || name == "isFinite"
+-        || name == "isNaN" || name == "Date" || name == "RegExp" || name == "Map" || name == "Set"
+-        || name == "WeakMap" || name == "WeakSet" || name == "URL" || name == "URLSearchParams"
+-        || name == "Headers" || name == "ArrayBuffer" || name == "DataView" || name == "Uint8Array"
+-        || name == "Buffer" || name == "Int8Array" || name == "Uint8ClampedArray" || name == "Int16Array"
+-        || name == "Uint16Array" || name == "Int32Array" || name == "Uint32Array" || name == "Float16Array"
+-        || name == "Float32Array" || name == "Float64Array" || name == "BigInt64Array" || name == "BigUint64Array"
+-        || name == "TextEncoder" || name == "TextDecoder" || name == "encodeURI" || name == "encodeURIComponent"
+-        || name == "decodeURI" || name == "decodeURIComponent" || name == "escape" || name == "unescape"
+-        || name == "atob" || name == "btoa"
+-        || name == "crypto" || name == "structuredClone" || name == "Error" || name == "TypeError"
+-        || name == "RangeError" || name == "SyntaxError" || name == "ReferenceError" || name == "EvalError"
+-        || name == "URIError" || name == "AggregateError"
+-}
+-
+-/// Assignment to an unresolved name: built-in globals fail with TypeError "Cannot assign to constant",
+-/// while any other name reads the global first (throwing ReferenceError "Unknown identifier" if unbound).
+-priv fn comp_throw_undeclared(mut c: Comp, mut strs: StrTable, name: str, pos: u32) {
++/// Loads an unresolved name, or throws a ReferenceError if nothing has it.
++priv fn comp_load_global(mut c: Comp, mut strs: StrTable, name: str, pos: u32) {
++    comp_emit(mut c, OP_GET_GLOBAL, comp_global_index(mut c, str_intern(mut strs, name)), 0u32, pos)
++}
++
++/// Assigns the top of the stack to an unresolved name: a property of the global object, which must have it already.
++priv fn comp_store_global(mut c: Comp, mut strs: StrTable, name: str, pos: u32) {
++    comp_load_global(mut c, mut strs, name, pos)
++    comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
++    comp_load_global(mut c, mut strs, GLOBAL_OBJECT, pos)
++    comp_emit(mut c, OP_SWAP, 0u32, 0u32, pos)
++    comp_emit(mut c, OP_SET_PROP, str_intern(mut strs, name), 0u32, pos)
+     comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+-    if !comp_is_builtin_global(name) {
+-        let gname: u32 = str_intern(mut strs, name)
+-        let gidx: u32 = comp_global_index(mut c, gname)
+-        comp_emit(mut c, OP_GET_GLOBAL, gidx, 0u32, pos)
+-        comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+-    }
+-    comp_throw_msg(mut c, mut strs, OP_THROW_TYPE, "Cannot assign to constant '${name}'.", pos)
+ }
+ 
+ /// The reference's message for a rejected AST node kind, or the generic one.
+ priv fn comp_unsupported_message(name: str) -> str {
+-    if name == "PrivateIdentifier" {
+-        return "Private class members (#name) are not supported. Use a regular property instead."
+-    }
+-    if name == "StaticBlock" {
+-        return "Class static blocks are not supported. Assign static fields instead."
+-    }
+     if name == "MetaProperty" {
+         return "new.target is not supported."
+     }
+@@ -1484,7 +1483,7 @@
+     let nm: u32 = str_intern(mut strs, name)
+     let hit: RefHit = comp_find(c, nm)
+     if hit.found == false {
+-        comp_throw_undeclared(mut c, mut strs, name, pos)
++        comp_store_global(mut c, mut strs, name, pos)
+         return
+     }
+     let lv: LocalVar = c.fns[hit.level].locals[hit.li]
+@@ -1533,7 +1532,8 @@
+     }
+     if k == PAT_ASSIGN {
+         let done: u32 = comp_jump(mut c, OP_JUMP_IF_NOT_UNDEF, pos)
+-        comp_expr(mut c, a, mut strs, a.pats[pid].b)
++        let to: u32 = a.pats[pid].a
++        comp_expr_named(mut c, a, mut strs, a.pats[pid].b, if a.pats[to].kind == PAT_IDENT { a.pats[to].str_val } else { "" })
+         comp_patch_here(mut c, done)
+         comp_bind_pat(mut c, a, mut strs, a.pats[pid].a, mode, fresh)
+         return
+@@ -1565,7 +1565,7 @@
+     comp_emit(mut c, OP_SET_LOCAL, it, 0u32, pos)
+     let f: u32 = c.cur_fn
+     let fin_inst: u32 = comp_jump(mut c, OP_PUSH_FINALLY, pos)
+-    c.fns[f].tries.push(TryCtx { handlers: 1u32, has_finally: false, fin_block: AST_NONE, iter_slot: it, iter_async: false })
++    c.fns[f].tries.push(TryCtx { handlers: 1u32, has_finally: false, fin_block: AST_NONE, iter_slot: it, iter_async: false, locals: c.fns[f].locals.len().to_u32() })
+     let start: u32 = a.pats[pid].a
+     let len: u32 = a.pats[pid].b
+     let i: u32 = 0u32
+@@ -1583,12 +1583,11 @@
+                 comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+                 comp_patch_b_here(mut c, step)
+             } else {
+-                comp_bind_pat(mut c, a, mut strs, el, mode, fresh)
+-                let after: u32 = comp_jump(mut c, OP_JUMP, pos)
++                let got: u32 = comp_jump(mut c, OP_JUMP, pos)
+                 comp_patch_b_here(mut c, step)
+                 comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
++                comp_patch_here(mut c, got)
+                 comp_bind_pat(mut c, a, mut strs, el, mode, fresh)
+-                comp_patch_here(mut c, after)
+             }
+         }
+         i = i + 1u32
+@@ -1709,6 +1708,26 @@
+     slot
+ }
+ 
++/// Whether member `idx` is a private method or accessor.
++priv fn comp_is_private_method(a: AstArena, idx: u32) -> bool {
++    let e: u32 = a.props[idx].key_expr
++    e != AST_NONE && a.exprs[e].kind == EXPR_PRIVATE && a.props[idx].kind != PROP_KIND_FIELD
++}
++
++/// Declares the private names of a class: symbols that no program sees, new ones each time the class is evaluated.
++priv fn comp_private_names(mut c: Comp, a: AstArena, mut strs: StrTable, start: u32, len: u32) {
++    for idx in start..start + len {
++        let e: u32 = a.props[idx].key_expr
++        if e == AST_NONE || a.exprs[e].kind != EXPR_PRIVATE { continue }
++        let name: u32 = str_intern(mut strs, a.exprs[e].str_val)
++        if comp_find_scope(c, comp_scope_start(c), name) != COMP_NONE { continue }
++        let slot: u32 = comp_declare(mut c, name, COMP_LK_IMPLICIT, false, false, true)
++        comp_emit(mut c, OP_PRIVATE_NAME, name, 0u32, a.props[idx].pos)
++        comp_emit(mut c, OP_SET_LOCAL, slot, 0u32, a.props[idx].pos)
++        comp_emit(mut c, OP_NEW_CELL, slot, 0u32, a.props[idx].pos)
++    }
++}
++
+ /// Compiles the hidden initializer function for a class's instance or static fields.
+ priv fn comp_class_fields_fn(mut c: Comp, a: AstArena, mut strs: StrTable, key: u64, start: u32, len: u32, is_static: bool, pos: u32, end_pos: u32) -> u32 {
+     let tag: u32 = if is_static { COMP_TAG_STATIC_32 } else { COMP_TAG_FIELD_32 }
+@@ -1716,16 +1735,29 @@
+     let proto: u32 = comp_fn_begin(mut c, key, init_name, false, false, false, CLASS_NONE, false, pos, end_pos)
+     c.fns[c.cur_fn].strict = true
+     comp_emit(mut c, OP_THIS, 0u32, 0u32, pos)
++    // Private methods are there before the first field.
++    for idx in start..start + len {
++        if is_static || a.props[idx].is_static || !comp_is_private_method(a, idx) { continue }
++        let flags: u32 = METHOD_READY.to_u32()
++        if a.props[idx].kind == PROP_KIND_GET { flags = flags | METHOD_GET.to_u32() }
++        if a.props[idx].kind == PROP_KIND_SET { flags = flags | METHOD_SET.to_u32() }
++        comp_expr(mut c, a, mut strs, a.props[idx].key_expr)
++        comp_load_name(mut c, comp_synth_name(mut strs, tag, idx), a.props[idx].pos)
++        comp_emit(mut c, OP_DEFINE_METHOD_ELEM, 0u32, flags, a.props[idx].pos)
++    }
+     let i: u32 = 0u32
+     while i < len {
+         let idx: u32 = start + i
+-        if a.props[idx].kind == PROP_KIND_FIELD && a.props[idx].is_static == is_static {
++        if a.props[idx].kind == PROP_KIND_FIELD && a.props[idx].is_static == is_static && a.props[idx].shorthand {
++            comp_expr(mut c, a, mut strs, a.props[idx].val_expr)
++            comp_emit(mut c, OP_POP, 0u32, 0u32, a.props[idx].pos)
++        } else if a.props[idx].kind == PROP_KIND_FIELD && a.props[idx].is_static == is_static {
+             if a.props[idx].computed {
+                 let kn: u32 = comp_synth_name(mut strs, tag, idx)
+                 comp_load_name(mut c, kn, a.props[idx].pos)
+             }
+             if a.props[idx].val_expr != AST_NONE {
+-                comp_expr(mut c, a, mut strs, a.props[idx].val_expr)
++                comp_expr_named(mut c, a, mut strs, a.props[idx].val_expr, a.props[idx].key_str)
+             } else {
+                 comp_emit(mut c, OP_UNDEF, 0u32, 0u32, a.props[idx].pos)
+             }
+@@ -1747,22 +1779,13 @@
+ 
+ /// Compiles a class expression or declaration, leaving the class on the stack.
+ priv fn comp_class(mut c: Comp, a: AstArena, mut strs: StrTable, key: u64, name_sid: u32, heritage: u32, ms: u32, ml: u32, pos: u32, end_pos: u32) {
+-    // A class with a member the language refuses throws when its definition runs.
+-    let u: u32 = 0u32
+-    while u < ml {
+-        let idx: u32 = ms + u
+-        if a.props[idx].kind == PROP_KIND_UNSUPPORTED {
+-            comp_throw_unsupported(mut c, mut strs, a.props[idx].key_str, pos)
+-            return
+-        }
+-        u = u + 1u32
+-    }
+     let derived: bool = heritage != AST_NONE
+     if derived { comp_expr(mut c, a, mut strs, heritage) }
+     let has_inner_name: bool = name_sid != ATOM_EMPTY
+     let inner_slot: u32 = COMP_NONE
++    comp_scope_push(mut c, 0u8)
++    comp_private_names(mut c, a, mut strs, ms, ml)
+     if has_inner_name {
+-        comp_scope_push(mut c, 0u8)
+         inner_slot = comp_declare(mut c, name_sid, COMP_LK_CONST, true, true, true)
+         comp_init_uninit(mut c, inner_slot, true)
+     }
+@@ -1775,6 +1798,8 @@
+         if a.props[idx].kind == PROP_KIND_CTOR { ctor_at = idx }
+         if a.props[idx].kind == PROP_KIND_FIELD {
+             if a.props[idx].is_static { has_static = true } else { has_fields = true }
++        } else if comp_is_private_method(a, idx) && !a.props[idx].is_static {
++            has_fields = true
+         }
+         i = i + 1u32
+     }
+@@ -1828,7 +1853,11 @@
+                 if a.props[idx].is_static { flags = flags | METHOD_STATIC.to_u32() }
+                 if a.props[idx].kind == PROP_KIND_GET { flags = flags | METHOD_GET.to_u32() }
+                 if a.props[idx].kind == PROP_KIND_SET { flags = flags | METHOD_SET.to_u32() }
+-                if a.props[idx].computed {
++                if comp_is_private_method(a, idx) && !a.props[idx].is_static {
++                    // Every instance gets it from the initializer.
++                    comp_emit(mut c, OP_DEFINE_METHOD_ELEM, 0u32, flags | METHOD_DETACHED.to_u32(), a.props[idx].pos)
++                    comp_store_field_key(mut c, mut strs, COMP_TAG_FIELD_32, idx, a.props[idx].pos)
++                } else if a.props[idx].computed {
+                     comp_emit(mut c, OP_DEFINE_METHOD_ELEM, 0u32, flags, a.props[idx].pos)
+                 } else {
+                     comp_emit(mut c, OP_DEFINE_METHOD, key_sid, flags, a.props[idx].pos)
+@@ -1850,9 +1879,7 @@
+         comp_emit(mut c, OP_INIT_STATIC, 0u32, 0u32, pos)
+         comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+     }
+-    if has_inner_name {
+-        comp_scope_pop(mut c)
+-    }
++    comp_scope_pop(mut c)
+ }
+ 
+ /// Compiles a class constructor prototype (the written one, or a synthesised one).
+@@ -2865,14 +2892,18 @@
+     let nm: u32 = str_intern(mut strs, text)
+     let hit: RefHit = comp_find(c, nm)
+     if hit.found == false {
+-        comp_expr(mut c, a, mut strs, val)
+-        comp_throw_undeclared(mut c, mut strs, text, pos)
+-        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
++        if op != TOK_EQ { comp_load_global(mut c, mut strs, text, pos) }
++        let end: u32 = if comp_is_logical_assign(op) { comp_jump(mut c, comp_logical_jump(op), pos) } else { COMP_NONE }
++        comp_expr_named(mut c, a, mut strs, val, if op == TOK_EQ || end != COMP_NONE { text } else { "" })
++        if op != TOK_EQ && end == COMP_NONE { comp_emit(mut c, comp_assign_binop(op), 0u32, 0u32, pos) }
++        comp_emit(mut c, OP_DUP, 0u32, 0u32, pos)
++        comp_store_global(mut c, mut strs, text, pos)
++        if end != COMP_NONE { comp_patch_here(mut c, end) }
+         return
+     }
+     let lv: LocalVar = c.fns[hit.level].locals[hit.li]
+     if op == TOK_EQ {
+-        comp_expr(mut c, a, mut strs, val)
++        comp_expr_named(mut c, a, mut strs, val, text)
+         if lv.is_const {
+             comp_throw_const(mut c, mut strs, pos)
+             comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+@@ -2890,7 +2921,7 @@
+     comp_load_hit(mut c, hit, pos)
+     if comp_is_logical_assign(op) {
+         let end: u32 = comp_jump(mut c, comp_logical_jump(op), pos)
+-        comp_expr(mut c, a, mut strs, val)
++        comp_expr_named(mut c, a, mut strs, val, text)
+         if lv.is_const {
+             comp_throw_const(mut c, mut strs, pos)
+             comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+@@ -3044,10 +3075,12 @@
+         let nm: u32 = str_intern(mut strs, a.exprs[target].str_val)
+         let hit: RefHit = comp_find(c, nm)
+         if hit.found == false {
+-            // There is no value to assign yet, and the throw takes one off the stack.
+-            comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+-            comp_throw_undeclared(mut c, mut strs, a.exprs[target].str_val, pos)
+-            comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
++            comp_load_global(mut c, mut strs, a.exprs[target].str_val, pos)
++            if !prefix { comp_emit(mut c, OP_TO_NUMERIC, if inc { 1u32 } else { 2u32 }, 0u32, pos) }
++            if !prefix { comp_emit(mut c, OP_DUP, 0u32, 0u32, pos) }
++            comp_emit(mut c, op, 0u32, 0u32, pos)
++            if prefix { comp_emit(mut c, OP_DUP, 0u32, 0u32, pos) }
++            comp_store_global(mut c, mut strs, a.exprs[target].str_val, pos)
+             return
+         }
+         let lv: LocalVar = c.fns[hit.level].locals[hit.li]
+@@ -3393,7 +3426,7 @@
+             c.fns[hit.level].locals[hit.li].num_ok = false
+             return true
+         }
+-        comp_expr(mut c, a, mut strs, val)
++        comp_expr_named(mut c, a, mut strs, val, a.pats[pat].str_val)
+         comp_emit(mut c, OP_SET_LOCAL, lv.slot, 0u32, pos)
+         let num: bool = val != AST_NONE && a.exprs[val].kind == EXPR_NUM
+         c.fns[hit.level].locals[hit.li].num_ok = num
+@@ -3533,6 +3566,10 @@
+         comp_patch_here(mut c, body)
+     }
+     if a.exprs[target].flag_a {
++        if a.exprs[a.exprs[target].b].kind == EXPR_PRIVATE {
++            comp_set_err(mut c, "Private fields can not be deleted", pos)
++            return
++        }
+         comp_expr(mut c, a, mut strs, a.exprs[target].b)
+         comp_emit(mut c, OP_DEL_ELEM, 0u32, 0u32, pos)
+     } else {
+@@ -3846,7 +3883,7 @@
+     }
+     if a.props[at].computed {
+         if setter {
+-            comp_emit(mut c, OP_DEFINE_ACCESSOR_ELEM, 1u32, 0u32, a.props[at].pos)
++            comp_emit(mut c, OP_DEFINE_ACCESSOR_ELEM, 0u32, 1u32, a.props[at].pos)
+         } else {
+             comp_emit(mut c, OP_DEFINE_ACCESSOR_ELEM, 0u32, 0u32, a.props[at].pos)
+         }
+@@ -3939,6 +3976,21 @@
+         }
+         comp_emit(mut c, OP_NEWTARGET, 0u32, 0u32, pos)
+     }
++    else if k == EXPR_USING {
++        let two: bool = a.exprs[eid].b != AST_NONE
++        if a.exprs[eid].a != AST_NONE { comp_expr(mut c, a, mut strs, a.exprs[eid].a) }
++        if two { comp_expr_named(mut c, a, mut strs, a.exprs[eid].b, a.exprs[eid].str_val) }
++        comp_emit(mut c, OP_USING, a.exprs[eid].op.to_u32(), if two { 1u32 } else { 0u32 }, pos)
++    }
++    else if k == EXPR_PRIVATE {
++        let name: u32 = str_intern(mut strs, a.exprs[eid].str_val)
++        let hit: RefHit = comp_find(c, name)
++        if hit.found {
++            comp_load_hit(mut c, hit, pos)
++        } else {
++            comp_set_err(mut c, "Private field '${a.exprs[eid].str_val}' must be declared in an enclosing class", pos)
++        }
++    }
+     else if k == EXPR_SUPER { comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos) }
+     else { comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos) }
+ }
+@@ -4375,7 +4427,10 @@
+                 }
+             }
+             if t.has_finally {
++                c.fns[f].hidden.push((t.locals, c.fns[f].locals.len().to_u32()))
+                 comp_finally_body(mut c, a, mut strs, t.fin_block)
++                let shown: u64 = c.fns[f].hidden.len() - 1u64
++                c.fns[f].hidden.truncate(shown)
+             }
+         }
+     }
+@@ -5039,7 +5094,7 @@
+ }
+ 
+ /// Binds the parameter list into slots 0..nparams-1.
+-priv fn comp_fn_params(mut c: Comp, a: AstArena, mut strs: StrTable, ps: u32, pl: u32) {
++priv fn comp_fn_params(mut c: Comp, a: AstArena, mut strs: StrTable, ps: u32, pl: u32, is_arrow: bool) {
+     let f: u32 = c.cur_fn
+     let pi: u32 = c.fns[f].proto
+     let rest_pos: u32 = COMP_NONE
+@@ -5060,6 +5115,8 @@
+         c.fns[f].next_slot = n
+     }
+     comp_check_local_cap(mut c, c.fns[f].next_slot, c.fns[f].fn_pos)
++    // Before the defaults, which may use it.
++    if !is_arrow && !c.fns[f].is_program { comp_arguments_local(mut c, mut strs) }
+     let key: u64 = c.fns[f].key
+     let i: u32 = 0u32
+     let length: u32 = 0u32
+@@ -5076,7 +5133,8 @@
+             }
+             if basic { length = length + 1u32 }
+         } else {
+-            basic = false
++            // Only a parameter with a default ends the count.
++            if k == PAT_ASSIGN { basic = false } else if basic { length = length + 1u32 }
+             comp_emit(mut c, OP_GET_LOCAL, i, 0u32, a.pats[pid].pos)
+             comp_declare_pat(mut c, a, mut strs, pid, COMP_LK_PARAM, true, false, true)
+             comp_bind_pat(mut c, a, mut strs, pid, COMP_BIND_DECL, false)
+@@ -5101,13 +5159,10 @@
+         c.fns[f].strict = true
+     }
+     comp_check_params(mut c, a, ps, pl, is_arrow, has_dir)
+-    comp_fn_params(mut c, a, mut strs, ps, pl)
++    comp_fn_params(mut c, a, mut strs, ps, pl, is_arrow)
+     if self_sid != ATOM_EMPTY {
+         comp_self_bind(mut c, self_sid, self_pos)
+     }
+-    if is_arrow == false && c.fns[f].is_program == false {
+-        comp_arguments_local(mut c, mut strs)
+-    }
+     if ctor_kind == CLASS_DERIVED {
+         let slot: u32 = comp_new_tmp(mut c)
+         c.fns[f].this_slot = slot
+@@ -5650,7 +5705,7 @@
+     let fin_inst: u32 = COMP_NONE
+     if is_of && !is_await {
+         fin_inst = comp_jump(mut c, OP_PUSH_FINALLY, pos)
+-        c.fns[f].tries.push(TryCtx { handlers: 1u32, has_finally: false, fin_block: AST_NONE, iter_slot: it, iter_async: false })
++        c.fns[f].tries.push(TryCtx { handlers: 1u32, has_finally: false, fin_block: AST_NONE, iter_slot: it, iter_async: false, locals: c.fns[f].locals.len().to_u32() })
+     }
+     let top: u32 = comp_here(c)
+     let step: u32 = COMP_NONE
+@@ -5659,7 +5714,7 @@
+         comp_emit(mut c, OP_AWAIT, 0u32, 0u32, pos)
+         step = comp_emit_at(mut c, OP_ITER_RESULT, it, COMP_NONE, pos)
+         fin_inst = comp_jump(mut c, OP_PUSH_FINALLY, pos)
+-        c.fns[f].tries.push(TryCtx { handlers: 1u32, has_finally: false, fin_block: AST_NONE, iter_slot: it, iter_async: true })
++        c.fns[f].tries.push(TryCtx { handlers: 1u32, has_finally: false, fin_block: AST_NONE, iter_slot: it, iter_async: true, locals: c.fns[f].locals.len().to_u32() })
+     } else if local_fast {
+         step = comp_emit_at(mut c, OP_ITER_STEP_LOCAL, it | (local_slot << 16u32), COMP_NONE, pos)
+     } else if pair_fast {
+@@ -5885,7 +5940,7 @@
+         cat_inst = comp_jump(mut c, OP_PUSH_CATCH, pos)
+         handlers = handlers + 1u32
+     }
+-    c.fns[f].tries.push(TryCtx { handlers: handlers, has_finally: has_finally, fin_block: fb, iter_slot: COMP_NONE, iter_async: false })
++    c.fns[f].tries.push(TryCtx { handlers: handlers, has_finally: has_finally, fin_block: fb, iter_slot: COMP_NONE, iter_async: false, locals: c.fns[f].locals.len().to_u32() })
+     if has_finally {
+         c.fns[f].finally_pcs.push(fin_inst)
+     }
+--- a/psychoscript/src/parser/expr.blood
++++ b/psychoscript/src/parser/expr.blood
+@@ -98,6 +98,10 @@
+ priv const EXPR_HOLE: u8            = 33u8
+ priv const EXPR_IMPORT_META: u8     = 34u8
+ priv const EXPR_NEWTARGET: u8       = 35u8
++/// `#name`, the key of a computed member or the left side of `in`: loads the class's private name.
++priv const EXPR_PRIVATE: u8         = 36u8
++/// A step of what `using` stands for: `OP_USING` with `op`, on `a` and, unless it is AST_NONE, `b`.
++priv const EXPR_USING: u8           = 37u8
+ 
+ // Stmt kinds
+ priv const STMT_BLOCK: u8       = 0u8
+@@ -159,9 +163,6 @@
+ priv const PROP_KIND_FIELD: u8  = 5u8
+ priv const PROP_KIND_CTOR: u8   = 6u8
+ 
+-/// A class element the language refuses: key_str names it, and the class throws when it runs.
+-priv const PROP_KIND_UNSUPPORTED: u8 = 7u8
+-
+ priv struct ExprNode {
+     kind: u8
+     pos: u32
+@@ -264,6 +265,8 @@
+     in_gen: bool
+     in_loop: u32
+     in_switch: u32
++    /// What the statement list being read declares: nothing, `using` (USING_SYNC) or also `await using` (USING_ASYNC).
++    using: u8 = 0u8
+     allow_in: bool
+     allow_esm: bool = false
+ }
+@@ -689,7 +692,7 @@
+         delegate = true
+     }
+     let arg: u32 = AST_NONE
+-    if delegate || pe_starts_expr(p) {
++    if delegate || (!p.lex.cur.had_newline && pe_starts_expr(p)) {
+         // yield is right-recursive (yield yield 1), so its operand is bounded too.
+         if pe_enter(mut p, pos) == false {
+             arg = pe_bad_expr(mut p, pos)
+@@ -709,7 +712,7 @@
+ priv fn pe_starts_expr(p: Parser) -> bool {
+     let k: u8 = p.lex.cur.kind
+     if k == TOK_EOF || k == TOK_ERROR { return false }
+-    if k == TOK_IDENT || k == TOK_NUM || k == TOK_BIGINT || k == TOK_STR { return true }
++    if k == TOK_IDENT || k == TOK_NUM || k == TOK_BIGINT || k == TOK_STR || k == TOK_PRIVATE { return true }
+     if k == TOK_NO_SUB_TMPL || k == TOK_TMPL_HEAD { return true }
+     if k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE { return true }
+     if k == TOK_SLASH || k == TOK_SLASHEQ { return true }
+@@ -733,7 +736,11 @@
+     // ternary, so it is bounded like every other right-recursive form.
+     if pe_enter(mut p, pos) == false { return test_expr }
+     let _ = pe_take(mut p)
++    // `in` is an operator here even in the head of a `for`.
++    let prev_allow_in: bool = p.allow_in
++    p.allow_in = true
+     let consequent: u32 = pe_parse_assign(mut p)
++    p.allow_in = prev_allow_in
+     let _ = pe_expect(mut p, TOK_COLON)
+     let alternate: u32 = pe_parse_assign(mut p)
+     pe_leave(mut p)
+@@ -875,7 +882,15 @@
+ }
+ 
+ priv fn pe_parse_binary(mut p: Parser, min_prec: u8) -> u32 {
+-    let left: u32 = pe_parse_unary(mut p)
++    let left: u32 = AST_NONE
++    if p.lex.cur.kind == TOK_PRIVATE {
++        left = pe_take_private(mut p)
++        if p.lex.cur.kind != TOK_KW_IN || !p.allow_in || pe_bin_prec(TOK_KW_IN) < min_prec {
++            pe_error(mut p, "Expected 'in' after a private name.", p.lex.cur.start)
++        }
++    } else {
++        left = pe_parse_unary(mut p)
++    }
+     if p.has_err { return left }
+     let group: u8 = pe_logical_group(p, left)
+     loop {
+@@ -1004,10 +1019,9 @@
+         if k == TOK_DOT {
+             let obj_pos: u32 = if expr != AST_NONE { p.arena.exprs[expr].pos } else { p.lex.cur.start }
+             let _ = pe_take(mut p)
+-            let name: str = pe_parse_prop_name(mut p)
+             let n: ExprNode = pe_expr_shell(EXPR_MEMBER, obj_pos)
+             n.a = expr
+-            n.str_val = name
++            pe_parse_member_name(mut p, mut n)
+             n.end_pos = p.lex.cur.start
+             expr = ast_push_expr(mut p.arena, move n)
+         } else if k == TOK_LBRACKET {
+@@ -1046,10 +1060,9 @@
+                 n.end_pos = p.lex.cur.start
+                 expr = ast_push_expr(mut p.arena, move n)
+             } else {
+-                let name: str = pe_parse_prop_name(mut p)
+                 let n: ExprNode = pe_expr_shell(EXPR_OPT_MEMBER, obj_pos)
+                 n.a = expr
+-                n.str_val = name
++                pe_parse_member_name(mut p, mut n)
+                 n.end_pos = p.lex.cur.start
+                 expr = ast_push_expr(mut p.arena, move n)
+             }
+@@ -1080,6 +1093,30 @@
+     return expr
+ }
+ 
++/// The private name at the cursor, as an expression.
++priv fn pe_take_private(mut p: Parser) -> u32 {
++    let t: Token = pe_take(mut p)
++    let n: ExprNode = pe_expr_shell(EXPR_PRIVATE, t.start)
++    n.end_pos = t.end
++    n.str_val = t.str_val
++    ast_push_expr(mut p.arena, move n)
++}
++
++/// The name behind the `.` or `?.` of the member `n`. A private one makes it a computed member.
++priv fn pe_parse_member_name(mut p: Parser, mut n: ExprNode) {
++    if p.lex.cur.kind != TOK_PRIVATE {
++        n.str_val = pe_parse_prop_name(mut p)
++        return
++    }
++    let at: u32 = p.lex.cur.start
++    n.b = pe_take_private(mut p)
++    n.flag_a = true
++    n.op = 1u8
++    if n.a != AST_NONE && p.arena.exprs[n.a].kind == EXPR_SUPER {
++        pe_error(mut p, "Unexpected private field", at)
++    }
++}
++
+ priv fn pe_parse_prop_name(mut p: Parser) -> str {
+     if lex_tok_is_ident_like(p.lex.cur.kind) {
+         let t: Token = pe_take(mut p)
+@@ -1630,10 +1667,9 @@
+         if k == TOK_DOT {
+             let mpos: u32 = if expr != AST_NONE { p.arena.exprs[expr].pos } else { p.lex.cur.start }
+             let _ = pe_take(mut p)
+-            let name: str = pe_parse_prop_name(mut p)
+             let n: ExprNode = pe_expr_shell(EXPR_MEMBER, mpos)
+             n.a = expr
+-            n.str_val = name
++            pe_parse_member_name(mut p, mut n)
+             n.end_pos = p.lex.cur.start
+             expr = ast_push_expr(mut p.arena, move n)
+         } else if k == TOK_LBRACKET {
+--- a/psychoscript/src/parser/lexer.blood
++++ b/psychoscript/src/parser/lexer.blood
+@@ -110,6 +110,8 @@
+ priv const TOK_KW_AWAIT: u8 = 103u8
+ priv const TOK_KW_LET: u8 = 104u8
+ priv const TOK_ERROR: u8 = 105u8
++/// `#name`; its text starts with the `#`, which no other name can.
++priv const TOK_PRIVATE: u8 = 106u8
+ 
+ /// One ECMAScript lexical token.
+ ///
+@@ -1537,6 +1539,14 @@
+         return lex_scan_number(mut lex, start)
+     }
+     if lex_is_ident_start(b) { return lex_scan_ident(mut lex, start) }
++    if b == '#' && start + 1u64 < n && lex_is_ident_start(lex.src.byte(start + 1u64)) {
++        let t: Token = lex_scan_ident(mut lex, start + 1u64)
++        if t.kind == TOK_ERROR { return t }
++        t.kind = TOK_PRIVATE
++        t.start = start.to_u32()
++        t.str_val = "#${t.str_val}"
++        return t
++    }
+     lex_scan_punct(mut lex, start, b)
+ }
+ 
+--- a/psychoscript/src/parser/stmt.blood
++++ b/psychoscript/src/parser/stmt.blood
+@@ -186,7 +186,7 @@
+ 
+ /// Can a token kind begin a class element key? (Used to tell modifiers from member names.)
+ priv fn ps_key_start_kind(k: u8) -> bool {
+-    lex_tok_is_ident_like(k) || k == TOK_STR || k == TOK_NUM || k == TOK_BIGINT || k == TOK_LBRACKET || k == TOK_STAR
++    lex_tok_is_ident_like(k) || k == TOK_STR || k == TOK_NUM || k == TOK_BIGINT || k == TOK_LBRACKET || k == TOK_STAR || k == TOK_PRIVATE
+ }
+ 
+ /// Consume `static`/`async`/`get`/`set` only when a property name follows it.
+@@ -256,6 +256,8 @@
+ 
+ /// Parse statements until `stop` (or end of input) and return a contiguous id_pool slice.
+ priv fn ps_parse_stmt_list(mut p: Parser, stop: u8, top_level: bool) -> (u32, u32) {
++    let outer: u8 = p.using
++    p.using = 0u8
+     let ids: Vec<u32> = []
+     while p.lex.cur.kind != stop && p.lex.cur.kind != TOK_EOF && !p.has_err {
+         let before: u32 = p.lex.cur.start
+@@ -267,6 +269,15 @@
+         }
+         if id != AST_NONE { ids.push(id) }
+     }
++    let using: u8 = p.using
++    p.using = outer
++    if using != 0u8 && !p.has_err {
++        if top_level {
++            pe_error(mut p, "'using' is not supported at the top level: put it in a function or a block.", p.lex.cur.start)
++        } else {
++            ids = us_block(mut p, move ids, using)
++        }
++    }
+     ps_pool_push(mut p, move ids)
+ }
+ 
+@@ -396,11 +407,7 @@
+         return ps_parse_expr_stmt(mut p)
+     }
+     if k == TOK_KW_AWAIT {
+-        let nxt: Token = ps_peek(mut p)
+-        if nxt.kind == TOK_IDENT && nxt.str_val.eq("using") {
+-            ps_skip(mut p)
+-            return ps_parse_var_stmt(mut p, VAR_CONST)
+-        }
++        if us_at_decl(mut p) { return us_parse_decl(mut p) }
+         return ps_parse_expr_stmt(mut p)
+     }
+     if k == TOK_IDENT {
+@@ -409,9 +416,7 @@
+         if p.lex.cur.str_val.eq("async") && nk == TOK_KW_FUNCTION && !nxt.had_newline {
+             return ps_parse_async_func_decl(mut p)
+         }
+-        if p.lex.cur.str_val.eq("using") && (nk == TOK_IDENT || nk == TOK_LBRACE || nk == TOK_LBRACKET) {
+-            return ps_parse_var_stmt(mut p, VAR_CONST)
+-        }
++        if us_at_decl(mut p) { return us_parse_decl(mut p) }
+         if nk == TOK_COLON { return ps_parse_labeled(mut p) }
+     }
+     ps_parse_expr_stmt(mut p)
+@@ -596,7 +601,7 @@
+ /// `{` class elements `}` -> contiguous arena.props slice.
+ ///
+ /// Handles `;`, `constructor`, `static`, `async`, `*`, `get`/`set`, computed keys, methods and
+-/// fields (`x = 1;`, `static x;`). Private `#x` members and `static { ... }` blocks are refused.
++/// fields (`x = 1;`, `static x;`), and `static { ... }` blocks. A private `#x` is a computed key.
+ priv fn ps_parse_class_members(mut p: Parser) -> (u32, u32) {
+     if !ps_at(p, TOK_LBRACE) {
+         pe_error(mut p, "Expected '{'.", ps_pos(p))
+@@ -611,23 +616,17 @@
+             continue
+         }
+         if ps_at(p, TOK_ERROR) {
+-            // The lexer has no `#` token, so `#name` arrives here as a lexer error. The class is
+-            // recorded as refused and throws when its definition runs, as the reference does.
+-            if p.lex.src.byte(mpos.to_u64()) == '#' {
+-                members.push(ps_unsupported_member(PROP_KIND_UNSUPPORTED, "PrivateIdentifier", mpos))
+-                ps_class_skip_body(mut p)
+-            } else {
+-                ps_lex_error(mut p)
+-            }
++            ps_lex_error(mut p)
+             break
+         }
+         let is_static: bool = false
+         if ps_word_is(p, "static") {
+             let sk: u8 = ps_peek_kind(mut p)
+             if sk == TOK_LBRACE {
+-                members.push(ps_unsupported_member(PROP_KIND_UNSUPPORTED, "StaticBlock", mpos))
+-                ps_class_skip_body(mut p)
+-                break
++                ps_skip(mut p)
++                members.push(ps_parse_static_block(mut p, mpos))
++                if p.has_err { break }
++                continue
+             }
+             if ps_key_start_kind(sk) {
+                 ps_skip(mut p)
+@@ -683,6 +682,10 @@
+         node.key_str = key_str
+         node.key_expr = key_expr
+         node.val_expr = val
++        if key_expr != AST_NONE && p.arena.exprs[key_expr].kind == EXPR_PRIVATE {
++            ps_check_private(mut p, members, node)
++            if p.has_err { break }
++        }
+         members.push(node)
+     }
+     if p.has_err { return (0, 0) }
+@@ -699,25 +702,44 @@
+     (start, n)
+ }
+ 
+-/// A refused class element, recorded so the class throws when its definition runs.
+-priv fn ps_unsupported_member(kind: u8, move name: str, pos: u32) -> ObjPropNode {
+-    let node: ObjPropNode = ps_prop_node(kind, pos)
+-    node.key_str = name
++/// `static { ... }`: a static field without a key, whose value is a call of an arrow function with the block's
++/// statements. `shorthand` marks it.
++priv fn ps_parse_static_block(mut p: Parser, pos: u32) -> ObjPropNode {
++    let (body_start, body_len) = ps_parse_func_body(mut p, false, false)
++    let block: ExprNode = ps_expr_node(EXPR_ARROW, pos)
++    block.end_pos = ps_pos(p)
++    block.a = body_len
++    block.c = body_start
++    block.b = p.arena.id_pool.len().to_u32()
++    block.d = 0u32
++    let call: ExprNode = ps_expr_node(EXPR_CALL, pos)
++    call.end_pos = block.end_pos
++    call.a = ps_add_expr(mut p, move block)
++    call.c = p.arena.id_pool.len().to_u32()
++    call.d = 0u32
++    let node: ObjPropNode = ps_prop_node(PROP_KIND_FIELD, pos)
++    node.is_static = true
++    node.shorthand = true
++    node.val_expr = ps_add_expr(mut p, move call)
+     node
+ }
+ 
+-/// Skips the rest of a class body, leaving the parser on the `}` that closes it.
+-priv fn ps_class_skip_body(mut p: Parser) {
+-    let depth: u32 = 0u32
+-    while !ps_at(p, TOK_EOF) {
+-        let k: u8 = p.lex.cur.kind
+-        if k == TOK_LBRACE {
+-            depth = depth + 1u32
+-        } else if k == TOK_RBRACE {
+-            if depth == 0u32 { return }
+-            depth = depth - 1u32
++/// Refuses a private name that the class has already, other than the other half of an accessor.
++priv fn ps_check_private(mut p: Parser, members: Vec<ObjPropNode>, node: ObjPropNode) {
++    let name: str = p.arena.exprs[node.key_expr].str_val.clone()
++    if name == "#constructor" {
++        pe_error(mut p, "Classes may not have a private field named '#constructor'", node.pos)
++        return
++    }
++    for i in 0..members.len() {
++        let e: u32 = members[i].key_expr
++        if e == AST_NONE || p.arena.exprs[e].kind != EXPR_PRIVATE || p.arena.exprs[e].str_val != name { continue }
++        let halves: bool = (members[i].kind == PROP_KIND_GET && node.kind == PROP_KIND_SET)
++            || (members[i].kind == PROP_KIND_SET && node.kind == PROP_KIND_GET)
++        if !halves || members[i].is_static != node.is_static {
++            pe_error(mut p, "Identifier '${name}' has already been declared", node.pos)
++            return
+         }
+-        ps_skip(mut p)
+     }
+ }
+ 
+@@ -734,6 +756,7 @@
+         ps_skip(mut p)
+         return (true, "", e)
+     }
++    if ps_at(p, TOK_PRIVATE) { return (true, "", pe_take_private(mut p)) }
+     if pe_at_lone_str(p) { return (true, "", pe_parse_primary(mut p)) }
+     if ps_at(p, TOK_STR) {
+         let t: Token = ps_take(mut p)
+@@ -825,7 +848,8 @@
+     let test_expr: u32 = ps_paren_expr(mut p)
+     if p.has_err { return AST_NONE }
+     let end_pos: u32 = ps_pos(p)
+-    ps_eat_semi(mut p)
++    // The one statement whose semicolon may be left out on the same line.
++    if ps_at(p, TOK_SEMI) { ps_skip(mut p) }
+     let s: StmtNode = ps_stmt(STMT_DO_WHILE, pos, end_pos)
+     s.a = body
+     s.b = test_expr
+@@ -842,6 +866,7 @@
+         return AST_NONE
+     }
+     ps_skip(mut p)
++    if us_at_decl(mut p) { return us_parse_for(mut p, pos, is_await) }
+     let (init, is_decl) = ps_parse_for_head(mut p)
+     if p.has_err { return AST_NONE }
+     let is_of: bool = ps_word_is(p, "of")
+@@ -887,6 +912,11 @@
+         pe_error(mut p, "Expected ';'.", ps_pos(p))
+         return AST_NONE
+     }
++    ps_parse_for_rest(mut p, pos, init, is_decl)
++}
++
++/// The rest of a `for (;;)` from its first `;` on.
++priv fn ps_parse_for_rest(mut p: Parser, pos: u32, init: u32, is_decl: bool) -> u32 {
+     ps_skip(mut p)
+     let test_expr: u32 = AST_NONE
+     if !ps_at(p, TOK_SEMI) {
+@@ -1004,6 +1034,8 @@
+ 
+ /// The statements of one `case`/`default` clause (stops at the next clause or `}`).
+ priv fn ps_parse_case_body(mut p: Parser) -> (u32, u32) {
++    let outer: u8 = p.using
++    p.using = 0u8
+     let ids: Vec<u32> = []
+     while !ps_at(p, TOK_KW_CASE) && !ps_at(p, TOK_KW_DEFAULT) && !ps_at(p, TOK_RBRACE) && !ps_at(p, TOK_EOF) && !p.has_err {
+         let before: u32 = ps_pos(p)
+@@ -1015,6 +1047,8 @@
+         }
+         if id != AST_NONE { ids.push(id) }
+     }
++    if p.using != 0u8 { pe_error(mut p, "'using' is not allowed directly in a case: put it in a block.", ps_pos(p)) }
++    p.using = outer
+     ps_pool_push(mut p, move ids)
+ }
+ 
+--- a/psychoscript/src/parser/typescript.blood
++++ b/psychoscript/src/parser/typescript.blood
+@@ -1086,7 +1086,7 @@
+ }
+ 
+ priv fn ts_is_class_member_start(k: u8) -> bool {
+-    lex_tok_is_ident_like(k) || k == TOK_LBRACKET || k == TOK_STAR || k == TOK_STR || k == TOK_NUM || k == TOK_BIGINT
++    lex_tok_is_ident_like(k) || k == TOK_PRIVATE || k == TOK_LBRACKET || k == TOK_STAR || k == TOK_STR || k == TOK_NUM || k == TOK_BIGINT
+ }
+ 
+ /// Strips a class declaration or expression starting at `class`.
+@@ -1200,7 +1200,7 @@
+             let _ = ts_advance(mut st)
+             let _ = ts_strip_expr(mut st, false, false)
+             if st.lex.cur.kind == TOK_RBRACKET { let _ = ts_advance(mut st) }
+-        } else if lex_tok_is_ident_like(st.lex.cur.kind) || st.lex.cur.kind == TOK_STR || st.lex.cur.kind == TOK_NUM || st.lex.cur.kind == TOK_BIGINT {
++        } else if lex_tok_is_ident_like(st.lex.cur.kind) || st.lex.cur.kind == TOK_PRIVATE || st.lex.cur.kind == TOK_STR || st.lex.cur.kind == TOK_NUM || st.lex.cur.kind == TOK_BIGINT {
+             if !is_static && st.lex.cur.kind == TOK_IDENT && st.lex.cur.str_val == "constructor" {
+                 is_ctor = true
+             }
+@@ -2390,7 +2390,7 @@
+                 }
+                 ts_restore(mut st, sv)
+             }
+-            if lex_tok_is_ident_like(st.lex.cur.kind) {
++            if lex_tok_is_ident_like(st.lex.cur.kind) || st.lex.cur.kind == TOK_PRIVATE {
+                 let _ = ts_advance(mut st)
+             }
+             continue
+--- a/psychoscript/src/parser/using.blood
++++ b/psychoscript/src/parser/using.blood
+@@ -0,0 +1,235 @@
++namespace ps
++
++// `using` and `await using`. A list of statements with such declarations becomes
++//
++//     const RES = <new list of resources>;
++//     try { ...statements, `using x = v` as `const x = <add v to RES>` }
++//     catch (ERR) { <keep ERR> }
++//     finally {
++//       while (<a resource is left>) try { <dispose of the last one> } catch (ERR) { <keep ERR> }
++//       <throw the error that was kept>
++//     }
++//
++// The steps in <> are EXPR_USING. The names RES and ERR have a space, so no program can write them; the RES of the
++// innermost list is the one in scope.
++priv const US_LIST: str = " using"
++priv const US_ERROR: str = " error"
++
++/// Whether a declaration starts here: `using name` or `await using name`, on one line.
++priv fn us_at_decl(mut p: Parser) -> bool { us_at_word(mut p, false) }
++
++priv fn us_at_word(mut p: Parser, awaited: bool) -> bool {
++    if ps_at(p, TOK_KW_AWAIT) {
++        if !p.in_async { return false }
++        let nxt: Token = ps_peek(mut p)
++        if nxt.kind != TOK_IDENT || nxt.had_newline || !nxt.str_val.eq("using") { return false }
++        let start: u64 = p.lex.cur.start.to_u64()
++        let newline: bool = p.lex.cur.had_newline
++        ps_skip(mut p)
++        let found: bool = us_at_word(mut p, true)
++        lex_rescan_at(mut p.lex, start)
++        p.lex.cur.had_newline = newline
++        return found
++    }
++    if !ps_word_is(p, "using") { return false }
++    let nxt: Token = ps_peek(mut p)
++    // `for (using of list)` is a loop over the variable `using`.
++    nxt.kind == TOK_IDENT && !nxt.had_newline && (awaited || !nxt.str_val.eq("of"))
++}
++
++/// The `using` or `await using` before the names. Notes it for the statement list around it.
++priv fn us_take_word(mut p: Parser) -> u8 {
++    let kind: u8 = if ps_at(p, TOK_KW_AWAIT) { USING_ASYNC } else { USING_SYNC }
++    if kind == USING_ASYNC { ps_skip(mut p) }
++    ps_skip(mut p)
++    if p.using < kind { p.using = kind }
++    kind
++}
++
++/// The names and values of a declaration, as those of a `const`.
++priv fn us_parse_names(mut p: Parser, kind: u8, pos: u32) -> u32 {
++    let (start, len) = ps_parse_var_declarators(mut p)
++    if p.has_err { return AST_NONE }
++    for i in start..start + len {
++        let init: u32 = p.arena.var_decls[i].init
++        if init == AST_NONE {
++            pe_error(mut p, "Missing initializer in using declaration", p.arena.var_decls[i].pos)
++            return AST_NONE
++        }
++        if p.arena.pats[p.arena.var_decls[i].pat].kind != PAT_IDENT {
++            pe_error(mut p, "A using declaration needs a name, not a pattern.", p.arena.var_decls[i].pos)
++            return AST_NONE
++        }
++        let added: u32 = us_step(mut p, kind, init, pos)
++        // What names an anonymous function.
++        p.arena.exprs[added].str_val = p.arena.pats[p.arena.var_decls[i].pat].str_val.clone()
++        p.arena.var_decls[i].init = added
++    }
++    us_const(mut p, start, len, pos)
++}
++
++priv fn us_parse_decl(mut p: Parser) -> u32 {
++    let pos: u32 = ps_pos(p)
++    let kind: u8 = us_take_word(mut p)
++    let decl: u32 = us_parse_names(mut p, kind, pos)
++    if !p.has_err { ps_eat_semi(mut p) }
++    decl
++}
++
++/// A `for` whose head has a declaration; the current token is the first of it.
++/// `for (using x of xs) body` is `for (const NEXT of xs) { using x = NEXT; body }`, and
++/// `for (using x = v; ...) body` is `{ using x = v; for (; ...) body }`.
++priv fn us_parse_for(mut p: Parser, pos: u32, is_await: bool) -> u32 {
++    let outer: u8 = p.using
++    p.using = 0u8
++    let kind: u8 = us_take_word(mut p)
++    if ps_peek(mut p).kind == TOK_IDENT {
++        let name_pos: u32 = ps_pos(p)
++        let name: u32 = pe_parse_pat(mut p, false)
++        if p.has_err { return AST_NONE }
++        if !ps_word_is(p, "of") {
++            pe_error(mut p, "Expected 'of'.", ps_pos(p))
++            return AST_NONE
++        }
++        ps_skip(mut p)
++        let right: u32 = pe_parse_expr(mut p)
++        if p.has_err { return AST_NONE }
++        if !ps_at(p, TOK_RPAREN) {
++            pe_error(mut p, "Expected ')'.", ps_pos(p))
++            return AST_NONE
++        }
++        ps_skip(mut p)
++        p.using = 0u8
++        let body: u32 = ps_loop_body(mut p)
++        p.using = outer
++        if p.has_err { return AST_NONE }
++        let taken: u32 = us_ident(mut p, US_ERROR, name_pos)
++        let init: u32 = us_step(mut p, kind, taken, name_pos)
++        let decl: u32 = us_const_one(mut p, name, init, name_pos)
++        let list: Vec<u32> = us_block(mut p, [decl, body], kind)
++        let each: u32 = us_pat(mut p, US_ERROR, name_pos)
++        let s: StmtNode = ps_stmt(STMT_FOR_OF, pos, ps_pos(p))
++        s.flag_a = is_await
++        s.c = right
++        s.d = us_const_one(mut p, each, AST_NONE, name_pos)
++        s.e = us_block_node(mut p, move list, pos)
++        return ps_add_stmt(mut p, move s)
++    }
++    let prev_allow_in: bool = p.allow_in
++    p.allow_in = false
++    let decl: u32 = us_parse_names(mut p, kind, pos)
++    p.allow_in = prev_allow_in
++    if p.has_err { return AST_NONE }
++    if is_await || !ps_at(p, TOK_SEMI) {
++        pe_error(mut p, "Expected ';'.", ps_pos(p))
++        return AST_NONE
++    }
++    p.using = 0u8
++    let rest: u32 = ps_parse_for_rest(mut p, pos, AST_NONE, false)
++    p.using = outer
++    if p.has_err { return AST_NONE }
++    let list: Vec<u32> = us_block(mut p, [decl, rest], kind)
++    us_block_node(mut p, move list, pos)
++}
++
++/// The statements that `ids`, a list with declarations up to `kind`, stands for.
++priv fn us_block(mut p: Parser, move ids: Vec<u32>, kind: u8) -> Vec<u32> {
++    let pos: u32 = ps_pos(p)
++    let fresh: u32 = us_expr(mut p, USING_NEW, AST_NONE, AST_NONE, pos)
++    let list: u32 = us_pat(mut p, US_LIST, pos)
++    let resources: u32 = us_const_one(mut p, list, fresh, pos)
++
++    let more: u32 = us_step(mut p, USING_MORE, AST_NONE, pos)
++    let dispose: u32 = us_step(mut p, USING_DISPOSE, AST_NONE, pos)
++    let one: u32 = if kind == USING_ASYNC {
++        let wait: ExprNode = ps_expr_node(EXPR_AWAIT, pos)
++        wait.a = us_step(mut p, USING_RESULT, AST_NONE, pos)
++        let waited: u32 = ps_add_expr(mut p, move wait)
++        let s: StmtNode = ps_stmt(STMT_IF, pos, pos)
++        s.a = dispose
++        s.b = us_run(mut p, waited, pos)
++        ps_add_stmt(mut p, move s)
++    } else {
++        us_run(mut p, dispose, pos)
++    }
++    let turn: StmtNode = ps_stmt(STMT_WHILE, pos, pos)
++    turn.a = more
++    turn.b = us_try(mut p, [one], AST_NONE, pos)
++    let loop_id: u32 = ps_add_stmt(mut p, move turn)
++    let end: u32 = us_step(mut p, USING_END, AST_NONE, pos)
++    let last: u32 = us_run(mut p, end, pos)
++    let finally: u32 = us_block_node(mut p, [loop_id, last], pos)
++    let guarded: u32 = us_try(mut p, move ids, finally, pos)
++    [resources, guarded]
++}
++
++/// `try { ids } catch (ERR) { <keep ERR> }`, with `finally` unless that is AST_NONE.
++priv fn us_try(mut p: Parser, move ids: Vec<u32>, finally: u32, pos: u32) -> u32 {
++    let (start, len) = ps_pool_push(mut p, move ids)
++    let error: u32 = us_ident(mut p, US_ERROR, pos)
++    let keep: u32 = us_step(mut p, USING_FAIL, error, pos)
++    let kept: u32 = us_run(mut p, keep, pos)
++    let s: StmtNode = ps_stmt(STMT_TRY, pos, pos)
++    s.flag_a = true
++    s.flag_b = finally != AST_NONE
++    s.a = start
++    s.b = len
++    s.c = us_block_node(mut p, [kept], pos)
++    s.d = us_pat(mut p, US_ERROR, pos)
++    s.e = finally
++    ps_add_stmt(mut p, move s)
++}
++
++/// Step `op` on the resources in scope, with `value` unless that is AST_NONE.
++priv fn us_step(mut p: Parser, op: u8, value: u32, pos: u32) -> u32 {
++    let list: u32 = us_ident(mut p, US_LIST, pos)
++    us_expr(mut p, op, list, value, pos)
++}
++
++priv fn us_expr(mut p: Parser, op: u8, a: u32, b: u32, pos: u32) -> u32 {
++    let n: ExprNode = ps_expr_node(EXPR_USING, pos)
++    n.op = op
++    n.a = a
++    n.b = b
++    ps_add_expr(mut p, move n)
++}
++
++priv fn us_ident(mut p: Parser, name: str, pos: u32) -> u32 {
++    let n: ExprNode = ps_expr_node(EXPR_IDENT, pos)
++    n.str_val = name.clone()
++    ps_add_expr(mut p, move n)
++}
++
++priv fn us_pat(mut p: Parser, name: str, pos: u32) -> u32 {
++    let n: PatNode = pe_pat_shell(PAT_IDENT, pos)
++    n.str_val = name.clone()
++    ast_push_pat(mut p.arena, move n)
++}
++
++priv fn us_run(mut p: Parser, expr: u32, pos: u32) -> u32 {
++    let s: StmtNode = ps_stmt(STMT_EXPR, pos, pos)
++    s.a = expr
++    ps_add_stmt(mut p, move s)
++}
++
++priv fn us_block_node(mut p: Parser, move ids: Vec<u32>, pos: u32) -> u32 {
++    let (start, len) = ps_pool_push(mut p, move ids)
++    let s: StmtNode = ps_stmt(STMT_BLOCK, pos, ps_pos(p))
++    s.a = start
++    s.b = len
++    ps_add_stmt(mut p, move s)
++}
++
++priv fn us_const_one(mut p: Parser, pat: u32, init: u32, pos: u32) -> u32 {
++    let start: u32 = p.arena.var_decls.len().to_u32()
++    p.arena.var_decls.push(VarDeclNode { pos: pos, pat: pat, init: init })
++    us_const(mut p, start, 1u32, pos)
++}
++
++priv fn us_const(mut p: Parser, start: u32, len: u32, pos: u32) -> u32 {
++    let s: StmtNode = ps_stmt(STMT_VAR, pos, ps_pos(p))
++    s.sub_kind = VAR_CONST
++    s.a = start
++    s.b = len
++    ps_add_stmt(mut p, move s)
++}
+--- a/psychoscript/src/vm/heap.blood
++++ b/psychoscript/src/vm/heap.blood
+@@ -1587,6 +1587,13 @@
+     1i32
+ }
+ 
++/// Whether symbol `id` is the private name of a class: only these have no prototype. No list of keys shows them, and
++/// freezing an object leaves what they name as it is.
++@inline
++priv fn heap_is_private(heap: Heap, id: u32) -> bool {
++    id >= SYM_COUNT && heap.objs[id.to_u64()].proto < 0i32
++}
++
+ /// Every own key of object `id`, in definition order. `include_non_enum` keeps properties whose
+ /// `PROP_ENUM` is clear; `include_syms` keeps symbol keys.
+ priv fn obj_own_keys(heap: Heap, id: u32, include_non_enum: bool, include_syms: bool) -> Vec<PropKey> {
+@@ -1596,7 +1603,7 @@
+     while i < n {
+         let p: Prop = heap.objs[id.to_u64()].props[i]
+         let enumerable: bool = (p.flags & PROP_ENUM) != 0u8
+-        if (include_non_enum || enumerable) && (include_syms || !p.is_sym) {
++        if (include_non_enum || enumerable) && (include_syms || !p.is_sym) && !(p.is_sym && heap_is_private(heap, p.key)) {
+             out.push(PropKey {
+                 key: p.key,
+                 is_sym: p.is_sym,
+--- a/psychoscript/src/vm/iter.blood
++++ b/psychoscript/src/vm/iter.blood
+@@ -294,8 +294,13 @@
+             vm_throw_type(mut vm, "Constructor Iterator requires 'new'.")
+             return SLOT_UNDEF
+         }
+-        vm_throw_type(mut vm, "Iterator is abstract; use Iterator.from(...) or a built-in iterator.")
+-        return SLOT_UNDEF
++        // Only a class that extends it can be constructed.
++        if !val_is_obj(vm.pending_new_target) {
++            vm_throw_type(mut vm, "Abstract class Iterator not directly constructable")
++            return SLOT_UNDEF
++        }
++        let proto: u32 = ops_take_new_target_proto(mut vm, vm.protos.iter_proto) ?? return SLOT_UNDEF
++        return val_obj(heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto.to_i32(), 0u32))
+     }
+     if native_id == ITER_NATIVE_FROM { return iter_from(mut vm, args) }
+     if native_id == ITER_NATIVE_MAP { return iter_method_map(mut vm, this_val, args) }
+@@ -881,6 +886,19 @@
+     .Some(!val_is_nullish(m))
+ }
+ 
++/// Whether an object from `root` down to the prototype `id` has an own `key`, which hides that of `id` also when it is
++/// not enumerable.
++priv fn iter_shadowed(vm: Vm, root: u32, id: u32, key: u32) -> bool {
++    let at: u32 = root
++    while at != id {
++        if obj_get_own(vm.heap, at, key, false) is .Some(_) { return true }
++        let next: i32 = vm.heap.objs[at.to_u64()].proto
++        if next < 0i32 { return false }
++        at = next.to_u32()
++    }
++    false
++}
++
+ priv fn iter_for_in_keys(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+     if val_is_lbl(obj) {
+         let pair: (Slot, u32) = lbl_unlabel(vm, obj)
+@@ -932,7 +950,7 @@
+         for k in keys {
+             if k.is_sym { continue }
+             // One object has no key twice: only a prototype can repeat what was seen before it.
+-            if depth > 0u64 && iter_seen_has(vm, seen, k.key) { continue }
++            if depth > 0u64 && (iter_seen_has(vm, seen, k.key) || iter_shadowed(vm, root, id, k.key)) { continue }
+             seen.push(k.key)
+             out.push(k.key)
+         }
+@@ -1297,30 +1315,31 @@
+     iter_make_result(mut vm, v, d)
+ }
+ 
+-/// GetIteratorDirect: `this` must be an object with a callable `next`.
+-priv fn iter_direct_ok(mut vm: Vm, self_val: Slot, name: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+-    if !val_is_obj(self_val) {
+-        vm_throw_type(mut vm, "${name} called on a value that is not an object.")
+-        return false
+-    }
+-    let nxt: Option<Slot> = ops_get_prop(mut vm, self_val, ATOM_NEXT, false)
+-    if nxt is .None { return false }
+-    let f: Slot = if nxt is .Some(x) { x } else { SLOT_UNDEF }
+-    if !ops_is_callable(vm, f) {
+-        vm_throw_type(mut vm, "${name} called on a value whose next is not a function.")
+-        return false
+-    }
+-    true
++/// Whether `this` of an iterator method is an object, or a TypeError.
++priv fn iter_this_ok(mut vm: Vm, this_val: Slot, name: str) -> bool {
++    if val_is_obj(this_val) { return true }
++    vm_throw_type(mut vm, "${name} called on non-object")
++    false
+ }
+ 
+-/// A callback argument, required to be callable.
+-priv fn iter_need_callback(mut vm: Vm, args: Vec<Slot>, name: str) -> Slot {
++/// The callback of an iterator method. Without one, the iterator is closed and a TypeError thrown.
++priv fn iter_need_callback(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+     let cb: Slot = iter_arg(args, 0u64)
+-    if !ops_is_callable(vm, cb) {
+-        vm_throw_type(mut vm, "${name} expects a function callback.")
+-        return SLOT_UNDEF
+-    }
+-    cb
++    if ops_is_callable(vm, cb) { return .Some(cb) }
++    vm_throw_type(mut vm, "${ops_describe(vm, cb)} is not a function")
++    iter_close(mut vm, this_val)
++    .None
++}
++
++/// GetIteratorDirect: a record of `iter` and its `next`, which is read only once.
++priv fn iter_direct(mut vm: Vm, iter: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    let kind: u8 = ops_obj_kind(vm, val_as_id(iter))
++    if kind == KIND_ITER || kind == KIND_GENERATOR { return .Some(iter) }
++    let next: Slot = ops_get_prop(mut vm, iter, ATOM_NEXT, false) ?? return .None
++    let rec: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_CUSTOM, iter)
++    vm.heap.iters[iter_payload(vm, rec)].callback = next
++    vm_hold(mut vm, val_obj(rec))
++    .Some(val_obj(rec))
+ }
+ 
+ /// A lazy helper around `source` (an iterator record) for `op`.
+@@ -1398,44 +1417,48 @@
+ 
+ /// `Iterator.prototype.map`.
+ priv fn iter_method_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+-    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.map") { return SLOT_UNDEF }
+-    let cb: Slot = iter_need_callback(mut vm, args, "Iterator.prototype.map")
+-    if !ops_is_callable(vm, cb) { return SLOT_UNDEF }
+-    iter_new_helper(mut vm, this_val, ITER_HELP_MAP, cb, 0u64)
++    if !iter_this_ok(mut vm, this_val, "Iterator.prototype.map") { return SLOT_UNDEF }
++    let cb: Slot = iter_need_callback(mut vm, this_val, args) ?? return SLOT_UNDEF
++    let source: Slot = iter_direct(mut vm, this_val) ?? return SLOT_UNDEF
++    iter_new_helper(mut vm, source, ITER_HELP_MAP, cb, 0u64)
+ }
+ 
+ /// `Iterator.prototype.filter`.
+ priv fn iter_method_filter(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+-    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.filter") { return SLOT_UNDEF }
+-    let cb: Slot = iter_need_callback(mut vm, args, "Iterator.prototype.filter")
+-    if !ops_is_callable(vm, cb) { return SLOT_UNDEF }
+-    iter_new_helper(mut vm, this_val, ITER_HELP_FILTER, cb, 0u64)
++    if !iter_this_ok(mut vm, this_val, "Iterator.prototype.filter") { return SLOT_UNDEF }
++    let cb: Slot = iter_need_callback(mut vm, this_val, args) ?? return SLOT_UNDEF
++    let source: Slot = iter_direct(mut vm, this_val) ?? return SLOT_UNDEF
++    iter_new_helper(mut vm, source, ITER_HELP_FILTER, cb, 0u64)
+ }
+ 
+ /// `Iterator.prototype.take`.
+ priv fn iter_method_take(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+-    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.take") { return SLOT_UNDEF }
+-    let count: Option<u64> = iter_count_arg(mut vm, args, "take")
+-    if count is .None { return SLOT_UNDEF }
+-    let limit: u64 = if count is .Some(n) { n } else { 0u64 }
+-    iter_new_helper(mut vm, this_val, ITER_HELP_TAKE, SLOT_UNDEF, limit)
++    if !iter_this_ok(mut vm, this_val, "Iterator.prototype.take") { return SLOT_UNDEF }
++    let limit: u64 = iter_count_arg(mut vm, args, "take") ?? {
++        iter_close(mut vm, this_val)
++        return SLOT_UNDEF
++    }
++    let source: Slot = iter_direct(mut vm, this_val) ?? return SLOT_UNDEF
++    iter_new_helper(mut vm, source, ITER_HELP_TAKE, SLOT_UNDEF, limit)
+ }
+ 
+ /// `Iterator.prototype.drop`.
+ priv fn iter_method_drop(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+-    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.drop") { return SLOT_UNDEF }
+-    let count: Option<u64> = iter_count_arg(mut vm, args, "drop")
+-    if count is .None { return SLOT_UNDEF }
+-    let limit: u64 = if count is .Some(n) { n } else { 0u64 }
+-    iter_new_helper(mut vm, this_val, ITER_HELP_DROP, SLOT_UNDEF, limit)
++    if !iter_this_ok(mut vm, this_val, "Iterator.prototype.drop") { return SLOT_UNDEF }
++    let limit: u64 = iter_count_arg(mut vm, args, "drop") ?? {
++        iter_close(mut vm, this_val)
++        return SLOT_UNDEF
++    }
++    let source: Slot = iter_direct(mut vm, this_val) ?? return SLOT_UNDEF
++    iter_new_helper(mut vm, source, ITER_HELP_DROP, SLOT_UNDEF, limit)
+ }
+ 
+ /// `Iterator.prototype.flatMap`.
+ priv fn iter_method_flat_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+-    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.flatMap") { return SLOT_UNDEF }
+-    let cb: Slot = iter_need_callback(mut vm, args, "Iterator.prototype.flatMap")
+-    if !ops_is_callable(vm, cb) { return SLOT_UNDEF }
+-    iter_new_helper(mut vm, this_val, ITER_HELP_FLAT_MAP, cb, 0u64)
++    if !iter_this_ok(mut vm, this_val, "Iterator.prototype.flatMap") { return SLOT_UNDEF }
++    let cb: Slot = iter_need_callback(mut vm, this_val, args) ?? return SLOT_UNDEF
++    let source: Slot = iter_direct(mut vm, this_val) ?? return SLOT_UNDEF
++    iter_new_helper(mut vm, source, ITER_HELP_FLAT_MAP, cb, 0u64)
+ }
+ 
+ /// `Iterator.prototype.toArray`.
+@@ -1445,19 +1468,22 @@
+ /// of running forever), and every element charges the slot it grows the result by. The result is a
+ /// native local while the source steps, so it is held for the whole drain.
+ priv fn iter_method_to_array(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+-    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.toArray") { return SLOT_UNDEF }
++    if !iter_this_ok(mut vm, this_val, "Iterator.prototype.toArray") { return SLOT_UNDEF }
++    let source: Slot = iter_direct(mut vm, this_val) ?? return SLOT_UNDEF
+     let arr: u32 = iter_new_array(mut vm)
+     let keep: u8 = iter_hold(mut vm, arr)
+     let steps: u64 = 0u64
+     let running: bool = true
+     let ok: bool = true
++    let held: (u64, u64) = vm_held(vm)
+     while running {
++        vm_release(mut vm, held)
+         steps += 1u64
+         if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) {
+             running = false
+             ok = false
+         } else {
+-            let step: Option<(Slot, bool)> = iter_next(mut vm, this_val, SLOT_UNDEF)
++            let step: Option<(Slot, bool)> = iter_next(mut vm, source, SLOT_UNDEF)
+             if step is .None {
+                 running = false
+                 ok = false
+@@ -1479,9 +1505,9 @@
+ 
+ /// `Iterator.prototype.reduce`.
+ priv fn iter_method_reduce(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+-    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.reduce") { return SLOT_UNDEF }
+-    let cb: Slot = iter_need_callback(mut vm, args, "Iterator.prototype.reduce")
+-    if !ops_is_callable(vm, cb) { return SLOT_UNDEF }
++    if !iter_this_ok(mut vm, this_val, "Iterator.prototype.reduce") { return SLOT_UNDEF }
++    let cb: Slot = iter_need_callback(mut vm, this_val, args) ?? return SLOT_UNDEF
++    let source: Slot = iter_direct(mut vm, this_val) ?? return SLOT_UNDEF
+     let has: bool = args.len() > 1u64
+     let acc: Slot = if has { args[1u64] } else { SLOT_UNDEF }
+     let index: u64 = 0u64
+@@ -1493,7 +1519,7 @@
+         vm_hold(mut vm, acc)
+         steps += 1u64
+         if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return SLOT_UNDEF }
+-        let step: Option<(Slot, bool)> = iter_next(mut vm, this_val, SLOT_UNDEF)
++        let step: Option<(Slot, bool)> = iter_next(mut vm, source, SLOT_UNDEF)
+         if step is .None { return SLOT_UNDEF }
+         let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+         if d {
+@@ -1522,16 +1548,18 @@
+ 
+ /// `forEach`, `some`, `every` and `find`, which differ only in what ends the loop early.
+ priv fn iter_method_test(mut vm: Vm, this_val: Slot, args: Vec<Slot>, mode: u8, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+-    if !iter_direct_ok(mut vm, this_val, name) { return SLOT_UNDEF }
+-    let cb: Slot = iter_need_callback(mut vm, args, name)
+-    if !ops_is_callable(vm, cb) { return SLOT_UNDEF }
++    if !iter_this_ok(mut vm, this_val, name) { return SLOT_UNDEF }
++    let cb: Slot = iter_need_callback(mut vm, this_val, args) ?? return SLOT_UNDEF
++    let source: Slot = iter_direct(mut vm, this_val) ?? return SLOT_UNDEF
+     let index: u64 = 0u64
+     let steps: u64 = 0u64
+     let running: bool = true
++    let held: (u64, u64) = vm_held(vm)
+     while running {
++        vm_release(mut vm, held)
+         steps += 1u64
+         if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return SLOT_UNDEF }
+-        let step: Option<(Slot, bool)> = iter_next(mut vm, this_val, SLOT_UNDEF)
++        let step: Option<(Slot, bool)> = iter_next(mut vm, source, SLOT_UNDEF)
+         if step is .None { return SLOT_UNDEF }
+         let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+         if d {
+@@ -1796,11 +1824,11 @@
+     let already: bool = vm.heap.iters[p].done
+     vm.heap.iters[p].done = true
+     if !already {
+-        let src: Slot = vm.heap.iters[p].target
+-        if val_is_obj(src) { iter_close(mut vm, src) }
+         let inner: Slot = vm.heap.iters[p].inner_iter
+         if val_is_obj(inner) { iter_close(mut vm, inner) }
+         vm.heap.iters[p].inner_iter = SLOT_UNDEF
++        let src: Slot = vm.heap.iters[p].target
++        if val_is_obj(src) { iter_close(mut vm, src) }
+     }
+     if vm.has_exception { return SLOT_UNDEF }
+     iter_make_result(mut vm, val, true)
+--- a/psychoscript/src/vm/ops.blood
++++ b/psychoscript/src/vm/ops.blood
+@@ -120,6 +120,7 @@
+ /// The function-name base of a symbol key: `[description]`, or empty without one.
+ priv fn vm_sym_fn_name(vm: Vm, id: u32) -> str {
+     let d: Option<str> = vm_sym_desc(vm, id)
++    if heap_is_private(vm.heap, id) { return d ?? "" }
+     if d is .Some(text) { return "[${text}]" }
+     ""
+ }
+@@ -389,6 +390,15 @@
+     true
+ }
+ 
++/// Whether the length of an array is read-only. That of a frozen one is too, which its flags say.
++priv fn ops_arr_len_fixed(vm: Vm, id: u32) -> bool {
++    if !ops_arr_sparse(vm, id) { return false }
++    match obj_get_own(vm.heap, id, ATOM_LENGTH, false) {
++        .Some(p) => (p.flags & PROP_WRIT) == 0u8,
++        .None => false,
++    }
++}
++
+ /// Rewrites a dense array as a sparse one: every present element becomes an own property named by
+ /// its decimal index, the length becomes an own property, and the element list is released.
+ priv fn ops_arr_make_sparse(mut vm: Vm, id: u32) -> bool {
+@@ -696,6 +706,7 @@
+ /// [[Get]] for a computed key: the key converts to a property key, and a canonical index reaches
+ /// the exotic element storage of arrays, arguments objects, typed arrays and strings.
+ priv fn ops_get_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    if ops_is_private(vm, key) { return ops_private_get(mut vm, obj, val_as_id(key)) }
+     if val_is_lbl(obj) || val_is_lbl(key) {
+         let op: (Slot, u32) = lbl_unlabel(vm, obj)
+         let kp: (Slot, u32) = lbl_unlabel(vm, key)
+@@ -1769,9 +1780,24 @@
+ }
+ 
+ /// The TypeError for a write to a non-writable property.
++/// Throws because an object may not be changed that way. `Reflect` answers false instead, see `ops_was_refused`.
++priv fn ops_refuse(mut vm: Vm, message: str) {
++    vm_throw_type(mut vm, message)
++    vm.refused_at = vm.frames.len()
++}
++
++/// Whether the exception is such a refusal of what native code just did, not one from a function of the program that
++/// it called: that ran in a deeper frame. The exception is gone then.
++priv fn ops_was_refused(mut vm: Vm) -> bool {
++    let refused: bool = vm.has_exception && !vm.has_fatal && vm.refused_at == vm.frames.len()
++    vm.refused_at = NOT_REFUSED
++    if refused { vm.has_exception = false }
++    refused
++}
++
+ priv fn ops_throw_readonly(mut vm: Vm, key: u32, is_sym: bool) {
+     let name: str = ops_key_text(vm, key, is_sym)
+-    vm_throw_type(mut vm, "Cannot assign to read only property '${name}'.")
++    ops_refuse(mut vm, "Cannot assign to read only property '${name}'.")
+ }
+ 
+ /// `delete` answered false. Only a proxy's trap does that without throwing, but strict code throws.
+@@ -1785,7 +1811,7 @@
+ priv fn ops_throw_getter_only(mut vm: Vm, key: u32, is_sym: bool, recv: Slot) {
+     let name: str = ops_key_text(vm, key, is_sym)
+     let desc: str = ops_describe(vm, recv)
+-    vm_throw_type(mut vm, "Cannot set property '${name}' of ${desc} which has only a getter.")
++    ops_refuse(mut vm, "Cannot set property '${name}' of ${desc} which has only a getter.")
+ }
+ 
+ /// Runs a property's setter with `recv` as `this`, or reports a getter-only accessor.
+@@ -1826,7 +1852,7 @@
+         }
+     } else {
+         let flags: u8 = vm.heap.objs[id.to_u64()].flags
+-        if (flags & (OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 {
++        if (flags & (OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 || (idx >= ops_arr_len(vm, id) && ops_arr_len_fixed(vm, id)) {
+             ops_throw_readonly(mut vm, k, false)
+             return false
+         }
+@@ -1839,26 +1865,35 @@
+     true
+ }
+ 
+-/// Sets a sparse array's length, dropping the indices at or past it.
++/// Sets a sparse array's length, dropping the indices at or past it: from the end, and only down to one that cannot be
++/// deleted.
+ priv fn ops_sparse_set_len(mut vm: Vm, id: u32, want: u64) -> bool {
+-    obj_define_prop(mut vm.heap, id, ATOM_LENGTH, false, val_num(want.to_f64()), PROP_WRIT)
+-    let doomed: Vec<u32> = Vec.new<u32>()
+-    let n: u64 = vm.heap.objs[id.to_u64()].props.len()
+-    let i: u64 = 0u64
+-    while i < n {
++    if ops_arr_len_fixed(vm, id) {
++        ops_throw_readonly(mut vm, ATOM_LENGTH, false)
++        return false
++    }
++    let len: u64 = want
++    let kept: str = ""
++    let doomed: Vec<(u32, u32)> = []
++    for i in 0..vm.heap.objs[id.to_u64()].props.len() {
+         let p: Prop = vm.heap.objs[id.to_u64()].props[i]
+-        if !p.is_sym {
+-            let at: Option<u32> = str_parse_array_index(vm.strs, p.key)
+-            if at is .Some(x) {
+-                if x.to_u64() >= want { doomed.push(p.key) }
++        if p.is_sym { continue }
++        if str_parse_array_index(vm.strs, p.key) is .Some(at) {
++            if at.to_u64() < want { continue }
++            doomed.push((at, p.key))
++            if (p.flags & PROP_FIXED) != 0u8 && at.to_u64() >= len {
++                len = at.to_u64() + 1u64
++                kept = "${at}"
+             }
+         }
+-        i += 1u64
+     }
+-    for k in doomed {
+-        obj_delete_prop(mut vm.heap, id, k, false)
++    obj_define_prop(mut vm.heap, id, ATOM_LENGTH, false, val_num(len.to_f64()), PROP_WRIT)
++    for (at, key) in doomed {
++        if at.to_u64() >= len { obj_delete_prop(mut vm.heap, id, key, false) }
+     }
+-    true
++    if len == want { return true }
++    ops_refuse(mut vm, "Cannot delete property '${kept}' of [object Array]")
++    false
+ }
+ 
+ /// The array-length check shared by `length` writes on arrays and arguments objects: ToNumber,
+@@ -1897,7 +1932,7 @@
+ }
+ 
+ priv fn ops_array_len_value(mut vm: Vm, val: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+-    let n_opt: Option<f64> = ops_builtin_number(mut vm, val)
++    let n_opt: Option<f64> = ops_to_number(mut vm, val)
+     if n_opt is .None { return .None }
+     let n: f64 = if n_opt is .Some(x) { x } else { 0.0 }
+     let u: u32 = val_to_uint32(n)
+@@ -1922,11 +1957,6 @@
+             if want_opt is .None { return OPS_SET_BAD }
+             let want: u64 = if want_opt is .Some(x) { x } else { 0u64 }
+             let len: u64 = ops_arr_len(vm, id)
+-            // Growing an array adds indices, which a sealed or merely non-extensible array refuses.
+-            if want > len && (vm.heap.objs[id.to_u64()].flags & (OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 {
+-                ops_throw_readonly(mut vm, key, is_sym)
+-                return OPS_SET_BAD
+-            }
+             let now_sparse: bool = sparse || (want > len && want - len > OPS_SPARSE_GAP)
+             if now_sparse && !sparse {
+                 if !ops_arr_make_sparse(mut vm, id) { return OPS_SET_BAD }
+@@ -1946,7 +1976,7 @@
+                 let ofl_a: u8 = vm.heap.objs[id.to_u64()].flags
+                 let has_el_a: bool = if sparse { obj_get_own(vm.heap, id, key, false) is .Some(_) } else { ops_dense_has(vm, id, idx) }
+                 if !has_el_a && (ofl_a & (OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 {
+-                    vm_throw_type(mut vm, "Cannot add property ${x}, object is not extensible.")
++                    ops_refuse(mut vm, "Cannot add property ${x}, object is not extensible.")
+                     return OPS_SET_BAD
+                 }
+                 if (ofl_a & OBJ_FROZEN) != 0u8 {
+@@ -2325,8 +2355,105 @@
+     ops_set_prop(mut vm, target, key, is_sym, val)
+ }
+ 
++// -- private names -------------------------------------------------------------------------
++
++/// A private name: a symbol without a prototype, which only the code of its class can reach. What it names is an own
++/// property of the object itself, also of a proxy or a frozen one.
++priv fn ops_private_name(mut vm: Vm, name: u32) -> Slot {
++    let made: Slot = bi_core_symbol_alloc(mut vm, true, name)
++    if val_is_sym(made) { vm.heap.objs[val_as_id(made).to_u64()].proto = -1i32 }
++    made
++}
++
++@inline
++priv fn ops_is_private(vm: Vm, key: Slot) -> bool {
++    val_is_sym(key) && heap_is_private(vm.heap, val_as_id(key))
++}
++
++/// The private property `key` of `obj`, or a TypeError in the words of V8.
++priv fn ops_private_find(mut vm: Vm, obj: Slot, key: u32, write: bool) -> Option<Prop> {
++    if val_is_obj(obj) {
++        if obj_get_own(vm.heap, val_as_id(obj), key, true) is .Some(p) { return .Some(p) }
++    }
++    let name: str = vm_sym_desc(vm, key) ?? ""
++    let what: str = if write { "write private member ${name} to" } else { "read private member ${name} from" }
++    vm_throw_type(mut vm, "Cannot ${what} an object whose class did not declare it")
++    .None
++}
++
++priv fn ops_private_get(mut vm: Vm, obj: Slot, key: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    let p: Prop = ops_private_find(mut vm, obj, key, false) ?? return .None
++    if (p.flags & PROP_ACCESSOR) != 0u8 && !ops_is_callable(vm, vm.heap.accessors[val_as_id(p.val).to_u64()].get) {
++        let name: str = vm_sym_desc(vm, key) ?? ""
++        vm_throw_type(mut vm, "'${name}' was defined without a getter")
++        return .None
++    }
++    ops_prop_read(mut vm, p, obj)
++}
++
++priv fn ops_private_set(mut vm: Vm, obj: Slot, key: u32, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    let p: Prop = ops_private_find(mut vm, obj, key, true) ?? return false
++    let name: str = vm_sym_desc(vm, key) ?? ""
++    if (p.flags & PROP_ACCESSOR) != 0u8 {
++        let setter: Slot = vm.heap.accessors[val_as_id(p.val).to_u64()].set
++        if !ops_is_callable(vm, setter) {
++            vm_throw_type(mut vm, "'${name}' was defined without a setter")
++            return false
++        }
++        return vm_call(mut vm, setter, obj, [val]) is .Some(_)
++    }
++    if (p.flags & PROP_WRIT) == 0u8 {
++        vm_throw_type(mut vm, "Private method '${name}' is not writable")
++        return false
++    }
++    obj_define_prop(mut vm.heap, val_as_id(obj), key, true, val, p.flags)
++    true
++}
++
++/// Gives `obj` a private property, which it must not have yet.
++priv fn ops_private_add(mut vm: Vm, obj: Slot, key: u32, val: Slot, flags: u8) -> bool {
++    if !val_is_obj(obj) { return false }
++    let oid: u32 = val_as_id(obj)
++    if obj_get_own(vm.heap, oid, key, true) is .Some(_) {
++        let name: str = vm_sym_desc(vm, key) ?? ""
++        vm_throw_type(mut vm, "Cannot initialize ${name} twice on the same object")
++        return false
++    }
++    if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, HEAP_PROPERTY_BYTES) }
++    obj_define_prop(mut vm.heap, oid, key, true, val, flags)
++    true
++}
++
++/// A private method or half of an accessor. One of the instances is only named here, and added by the initializer.
++priv fn ops_define_private_method(mut vm: Vm, target: Slot, key: PropKey, fn_slot: Slot, flags: u8) {
++    let is_get: bool = (flags & METHOD_GET) != 0u8
++    let is_set: bool = (flags & METHOD_SET) != 0u8
++    if (flags & METHOD_READY) == 0u8 {
++        ops_name_function_mode(mut vm, fn_slot, key, if is_get { 1u8 } else if is_set { 2u8 } else { 0u8 })
++    }
++    if (flags & METHOD_DETACHED) != 0u8 || !val_is_obj(target) { return }
++    if !is_get && !is_set {
++        let _: bool = ops_private_add(mut vm, target, key.key, fn_slot, 0u8)
++        return
++    }
++    // The other half comes right after in the same initializer; a third would be a syntax error.
++    if obj_get_own(vm.heap, val_as_id(target), key.key, true) is .Some(p) {
++        if (p.flags & PROP_ACCESSOR) != 0u8 {
++            let at: u64 = val_as_id(p.val).to_u64()
++            let taken: Slot = if is_get { vm.heap.accessors[at].get } else { vm.heap.accessors[at].set }
++            if val_is_undef(taken) {
++                if is_get { vm.heap.accessors[at].get = fn_slot } else { vm.heap.accessors[at].set = fn_slot }
++                return
++            }
++        }
++    }
++    let pair: u32 = heap_alloc_accessor(mut vm.heap, if is_get { fn_slot } else { SLOT_UNDEF }, if is_set { fn_slot } else { SLOT_UNDEF })
++    let _: bool = ops_private_add(mut vm, target, key.key, Slot { raw: pair.to_u64() }, PROP_ACCESSOR)
++}
++
+ /// [[Set]] for a computed key.
+ priv fn ops_set_elem(mut vm: Vm, obj: Slot, key: Slot, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    if ops_is_private(vm, key) { return ops_private_set(mut vm, obj, val_as_id(key), val) }
+     if val_is_lbl(obj) { return ops_set_elem(mut vm, lbl_see_through(vm, obj), key, val) }
+     if val_is_nullish(obj) {
+         ops_throw_nullish_read(mut vm, obj, key)
+@@ -2386,7 +2513,7 @@
+         if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+             if kind == KIND_ARRAY && key == ATOM_LENGTH {
+                 let name: str = ops_key_text(vm, key, is_sym)
+-                vm_throw_type(mut vm, "Cannot delete property '${name}'.")
++                ops_refuse(mut vm, "Cannot delete property '${name}'.")
+                 return .None
+             }
+             let at: Option<u32> = str_parse_array_index(vm.strs, key)
+@@ -2396,7 +2523,7 @@
+                     let r: i32 = obj_delete_prop(mut vm.heap, id, key, false)
+                     if r < 0 {
+                         let name: str = ops_key_text(vm, key, is_sym)
+-                        vm_throw_type(mut vm, "Cannot delete property '${name}'.")
++                        ops_refuse(mut vm, "Cannot delete property '${name}'.")
+                         return .None
+                     }
+                     return .Some(true)
+@@ -2406,19 +2533,19 @@
+                 let flags: u8 = vm.heap.objs[id.to_u64()].flags
+                 if (flags & OBJ_FROZEN) != 0u8 && ops_dense_has(vm, id, idx) {
+                     let name: str = ops_key_text(vm, key, is_sym)
+-                    vm_throw_type(mut vm, "Cannot delete property '${name}'.")
++                    ops_refuse(mut vm, "Cannot delete property '${name}'.")
+                     return .None
+                 }
+                 if (flags & OBJ_SEALED) != 0u8 && ops_dense_has(vm, id, idx) {
+                     let name: str = ops_key_text(vm, key, is_sym)
+-                    vm_throw_type(mut vm, "Cannot delete property '${name}'.")
++                    ops_refuse(mut vm, "Cannot delete property '${name}'.")
+                     return .None
+                 }
+                 if kind == KIND_ARGUMENTS && idx >= ops_args_len(vm, id) {
+                     let r_arg: i32 = obj_delete_prop(mut vm.heap, id, key, false)
+                     if r_arg < 0 {
+                         let name: str = ops_key_text(vm, key, is_sym)
+-                        vm_throw_type(mut vm, "Cannot delete property '${name}'.")
++                        ops_refuse(mut vm, "Cannot delete property '${name}'.")
+                         return .None
+                     }
+                     return .Some(true)
+@@ -2434,7 +2561,7 @@
+                 if view is .Some(v) {
+                     if x.to_u64() < v.elem_len {
+                         let name: str = ops_key_text(vm, key, is_sym)
+-                        vm_throw_type(mut vm, "Cannot delete property '${name}'.")
++                        ops_refuse(mut vm, "Cannot delete property '${name}'.")
+                         return .None
+                     }
+                 }
+@@ -2447,7 +2574,7 @@
+                 if at is .Some(x) {
+                     if x.to_u64() < str_len_utf16(vm.strs, val_as_id(inner)) {
+                         let name: str = ops_key_text(vm, key, is_sym)
+-                        vm_throw_type(mut vm, "Cannot delete property '${name}'.")
++                        ops_refuse(mut vm, "Cannot delete property '${name}'.")
+                         return .None
+                     }
+                 }
+@@ -2457,7 +2584,7 @@
+     let r: i32 = obj_delete_prop(mut vm.heap, id, key, is_sym)
+     if r < 0 {
+         let name: str = ops_key_text(vm, key, is_sym)
+-        vm_throw_type(mut vm, "Cannot delete property '${name}'.")
++        ops_refuse(mut vm, "Cannot delete property '${name}'.")
+         return .None
+     }
+     .Some(true)
+@@ -2691,7 +2818,7 @@
+     while k < nprops {
+         let p: Prop = vm.heap.objs[obj_id.to_u64()].props[k]
+         if p.is_sym {
+-            if include_syms { out.push(PropKey { key: p.key, is_sym: true }) }
++            if include_syms && !heap_is_private(vm.heap, p.key) { out.push(PropKey { key: p.key, is_sym: true }) }
+         } else if !ops_key_is_index(vm, p.key, false) && !(push_length && p.key == ATOM_LENGTH) {
+             let enumerable: bool = (p.flags & PROP_ENUM) != 0u8
+             if include_non_enum || enumerable {
+@@ -2818,7 +2945,7 @@
+             let q: Prop = vm.heap.objs[obj_id.to_u64()].props[m]
+             if q.is_sym {
+                 let enumerable: bool = (q.flags & PROP_ENUM) != 0u8
+-                if include_syms && (include_non_enum || enumerable) { out.push(PropKey { key: q.key, is_sym: true }) }
++                if include_syms && (include_non_enum || enumerable) && !heap_is_private(vm.heap, q.key) { out.push(PropKey { key: q.key, is_sym: true }) }
+             }
+             m += 1u64
+         }
+@@ -3114,6 +3241,7 @@
+ /// The `in` operator: the right side must be an object, the left side becomes a property key, and
+ /// the key is looked up on the object and its prototypes.
+ priv fn ops_in(mut vm: Vm, key: Slot, obj: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    if ops_is_private(vm, key) && val_is_obj(obj) { return .Some(obj_get_own(vm.heap, val_as_id(obj), val_as_id(key), true) is .Some(_)) }
+     if val_is_lbl(obj) { return ops_in(mut vm, key, lbl_see_through(vm, obj)) }
+     if ops_is_proxy(vm, obj) {
+         let pk: Option<PropKey> = ops_to_prop_key(mut vm, key)
+@@ -3365,8 +3493,8 @@
+     }
+     if !vm_check_obj_limit(mut vm) { return .None }
+     let made: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+-    obj_define_prop(mut vm.heap, made, ATOM_CONSTRUCTOR, false, val_obj(cid), PROP_WRIT | PROP_FIXED)
+-    obj_define_prop(mut vm.heap, cid, ATOM_PROTOTYPE, false, val_obj(made), PROP_WRIT)
++    obj_define_prop(mut vm.heap, made, ATOM_CONSTRUCTOR, false, val_obj(cid), PROP_HIDDEN)
++    obj_define_prop(mut vm.heap, cid, ATOM_PROTOTYPE, false, val_obj(made), PROP_WRIT | PROP_FIXED)
+     .Some(made)
+ }
+ 
+@@ -3388,6 +3516,7 @@
+     if nid == BI_TYPED_AB_CTOR { return true }
+     if nid == BI_TYPED_DV_CTOR { return true }
+     if nid == BI_TYPED_BUF_CTOR { return true }
++    if nid == BI_WEAKREF_CTOR || nid == BI_FINREG_CTOR || nid == ITER_NATIVE_CTOR { return true }
+     false
+ }
+ 
+--- a/psychoscript/src/vm/using.blood
++++ b/psychoscript/src/vm/using.blood
+@@ -0,0 +1,79 @@
++namespace ps
++
++// The steps of a block with `using` (see parser/using.blood). The resources are an array only the block can reach:
++// whether an error is kept, that error, what the last disposal returned, and then three slots for each resource: the
++// value, its method, and whether to await what the method returns.
++priv const US_FAILED: u64 = 0u64
++priv const US_KEPT: u64 = 1u64
++priv const US_RETURNED: u64 = 2u64
++priv const US_FIRST: u64 = 3u64
++
++priv fn using_step(mut vm: Vm, op: u8, list: Slot, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    if op == USING_NEW {
++        let made: u32 = bi_core_new_array(mut vm)
++        for v in [SLOT_FALSE, SLOT_UNDEF, SLOT_UNDEF] { bi_core_array_push(mut vm, made, v) }
++        return val_obj(made)
++    }
++    let id: u32 = val_as_id(list)
++    let at: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
++    let n: u64 = vm.heap.arrays[at].len()
++    if op == USING_SYNC || op == USING_ASYNC { return using_add(mut vm, id, value, op == USING_ASYNC) }
++    if op == USING_MORE { return val_bool(n > US_FIRST) }
++    if op == USING_RESULT { return vm.heap.arrays[at][US_RETURNED] }
++    if op == USING_FAIL {
++        let error: Slot = value
++        if val_as_bool(vm.heap.arrays[at][US_FAILED]) { error = using_suppressed(mut vm, value, vm.heap.arrays[at][US_KEPT]) }
++        vm.heap.arrays[at][US_KEPT] = error
++        vm.heap.arrays[at][US_FAILED] = SLOT_TRUE
++        return SLOT_UNDEF
++    }
++    if op == USING_END {
++        if val_as_bool(vm.heap.arrays[at][US_FAILED]) { vm_throw(mut vm, vm.heap.arrays[at][US_KEPT]) }
++        return SLOT_UNDEF
++    }
++    let resource: Slot = vm.heap.arrays[at][n - 3u64]
++    let method: Slot = vm.heap.arrays[at][n - 2u64]
++    let wait: Slot = vm.heap.arrays[at][n - 1u64]
++    vm_hold(mut vm, resource)
++    vm_hold(mut vm, method)
++    vm.heap.arrays[at].truncate(n - 3u64)
++    vm.heap.arrays[at][US_RETURNED] = SLOT_UNDEF
++    if val_is_undef(method) { return SLOT_TRUE }
++    let out: Slot = vm_call(mut vm, method, resource, []) ?? return SLOT_UNDEF
++    if val_as_bool(wait) { vm.heap.arrays[at][US_RETURNED] = out }
++    // The method of `using` that `await using` fell back to is not awaited, but the block still waits a turn.
++    val_bool(val_is_null(wait) || val_as_bool(wait))
++}
++
++/// AddDisposableResource: `null` and `undefined` need no disposal, everything else an object with the method.
++priv fn using_add(mut vm: Vm, id: u32, value: Slot, async: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    let method: Slot = SLOT_UNDEF
++    let wait: Slot = val_bool(async)
++    if val_is_null(value) || val_is_undef(value) {
++        if !async { return value }
++    } else {
++        if !val_is_obj(value) {
++            vm_throw_type(mut vm, "An object is expected with `using` declarations")
++            return SLOT_UNDEF
++        }
++        if async { method = ops_get_prop(mut vm, value, SYM_ASYNC_DISPOSE, true) ?? return SLOT_UNDEF }
++        if val_is_undef(method) || val_is_null(method) {
++            method = ops_get_prop(mut vm, value, SYM_DISPOSE, true) ?? return SLOT_UNDEF
++            if async { wait = SLOT_NULL }
++        }
++        if !ops_is_callable(vm, method) {
++            vm_throw_type(mut vm, if async { "Symbol(Symbol.asyncDispose) is not a function" } else { "Symbol(Symbol.dispose) is not a function" })
++            return SLOT_UNDEF
++        }
++    }
++    for v in [value, method, wait] { bi_core_array_push(mut vm, id, v) }
++    value
++}
++
++/// A `SuppressedError` with both errors. An app that took that class away gets the later one.
++priv fn using_suppressed(mut vm: Vm, error: Slot, suppressed: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    let ctor: Slot = ops_get_prop(mut vm, val_obj(vm.global_obj), str_intern(mut vm.strs, "SuppressedError"), false) ?? return error
++    if !ops_is_callable(vm, ctor) { return error }
++    let text: Slot = val_str(str_intern(mut vm.strs, "An error was suppressed during disposal"))
++    vm_construct(mut vm, ctor, [error, suppressed, text]) ?? error
++}
+--- a/psychoscript/src/vm.blood
++++ b/psychoscript/src/vm.blood
+@@ -242,6 +242,12 @@
+     /// The same for the collector and the heap limit. Native code that walks an iterable checks the
+     /// limits on every element, which must not put these off.
+     last_heap_steps: u64
++    /// How many collections there were, and how many the batch now running has seen. One in a loop inside this one
++    /// spared what this one holds.
++    collections: u64
++    collections_seen: u64
++    /// How many frames there were when `ops_refuse` threw last.
++    refused_at: u64
+     start_ns: u64
+     slice_start_ns: u64
+     rng_state: u64
+@@ -382,6 +388,8 @@
+ /// Instructions between limit and collector checks.
+ priv const FUEL_CHECK_INTERVAL: u64 = 4096u64
+ 
++priv const NOT_REFUSED: u64 = std.u64.MAX
++
+ /// Guard against a microtask queue that keeps replenishing itself forever.
+ priv const VM_MAX_DRAIN_ROUNDS: u64 = 1_000_000u64
+ 
+@@ -562,6 +570,9 @@
+         steps: 0u64
+         last_limit_steps: 0u64
+         last_heap_steps: 0u64
++        collections: 0u64
++        collections_seen: 0u64
++        refused_at: NOT_REFUSED
+         start_ns: 0u64
+         slice_start_ns: 0u64
+         rng_state: seed
+@@ -983,7 +994,8 @@
+     vm_release(mut vm, mark)
+     vm_hold(mut vm, vm_peek(vm))
+     vm_hold(mut vm, vm.program_result)
+-    vm_hold(mut vm, vm.exception)
++    // Only one on its way out: the last one caught stays in `vm.exception` and would pile up here.
++    if vm.has_exception { vm_hold(mut vm, vm.exception) }
+     vm.held_roots = vm_held(vm)
+ }
+ 
+@@ -1657,7 +1669,7 @@
+     let msg_id: u32 = str_intern(mut vm.strs, msg)
+     let proto: i32 = vm_error_proto_for(vm, kind_name)
+     let id: u32 = heap_alloc_error(mut vm.heap, proto, kind_id, msg_id)
+-    obj_define_prop(mut vm.heap, id, ATOM_MESSAGE, false, val_str(msg_id), PROP_WRIT | PROP_FIXED)
++    obj_define_prop(mut vm.heap, id, ATOM_MESSAGE, false, val_str(msg_id), PROP_HIDDEN)
+     vm_capture_stack(mut vm, id)
+     val_obj(id)
+ }
+@@ -3645,7 +3657,7 @@
+     let payload: u64 = vm.heap.objs[fn_id.to_u64()].payload.to_u64()
+     vm.heap.natives[payload].data = data
+     vm_native_props(mut vm, fn_id, name_id, length)
+-    obj_define_prop(mut vm.heap, obj_id, name_id, false, val_obj(fn_id), PROP_WRIT | PROP_FIXED)
++    obj_define_prop(mut vm.heap, obj_id, name_id, false, val_obj(fn_id), PROP_HIDDEN)
+ }
+ 
+ /// One accessor half: a native with `data` bound, or `SLOT_UNDEF` when `native_id` is `0`.
+@@ -3672,7 +3684,7 @@
+     let get_slot: Slot = vm_make_native_half(mut vm, get_name_id, get_native_id, get_data)
+     let set_slot: Slot = vm_make_native_half(mut vm, set_name_id, set_native_id, set_data)
+     let acc: u32 = heap_alloc_accessor(mut vm.heap, get_slot, set_slot)
+-    obj_define_prop(mut vm.heap, obj_id, name_id, false, Slot { raw: acc.to_u64() }, PROP_ACCESSOR | PROP_FIXED)
++    obj_define_prop(mut vm.heap, obj_id, name_id, false, Slot { raw: acc.to_u64() }, PROP_ACCESSOR)
+ }
+ 
+ /// What a bare name that is no binding finds on the global object: what the program put there, or what every object
+@@ -3762,6 +3774,7 @@
+     let roots: Vec<Slot> = vm_collect_roots(vm)
+     let cell_roots: Vec<u32> = vm_collect_cell_roots(vm)
+     let _ = gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, cell_roots, roots)
++    vm.collections += 1u64
+     vm.free_cells.clear()
+     for i in 0..vm.cells.len() {
+         if vm.gc.cell_marked[i] != GC_WHITE { continue }
+@@ -4383,6 +4396,9 @@
+ @inline
+ priv fn vm_fuel_settle(mut vm: Vm, fuel_batch: u32, fuel: u32) -> (u32, u32) {
+     vm.steps += (fuel_batch - fuel).to_u64()
++    // What was popped is held until the batch ends, and so few instructions can make a lot: end it once a
++    // collection is due, or was made while this batch held on.
++    if vm.collections != vm.collections_seen || gc_meter_needs_collection(vm.meter, vm_live_objs(vm) + vm_live_strs(vm)) { return (1u32, 1u32) }
+     let nb: u32 = vm_fuel_batch(vm)
+     // Never reset `fuel` back up to 4096 across cold ops/calls: keep the remaining
+     // countdown ticking to 0 so timeout, GC and heap-limit checks always fire on schedule.
+@@ -4961,7 +4977,7 @@
+                 vm.protos.gen_proto.to_i32()
+             }
+             let gproto: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, gparent, 0u32)
+-            obj_define_prop(mut vm.heap, id, ATOM_PROTOTYPE, false, val_obj(gproto), PROP_WRIT)
++            obj_define_prop(mut vm.heap, id, ATOM_PROTOTYPE, false, val_obj(gproto), PROP_WRIT | PROP_FIXED)
+         }
+         if vm.program.protos[proto_id.to_u64()].home && fi < vm.frames.len() {
+             let cidx: u32 = vm.frames[fi].closure_idx
+@@ -5252,6 +5268,8 @@
+     let fuel_batch: u32 = vm_fuel_batch(vm)
+     let fuel: u32 = fuel_batch
+     let heap_round: u64 = vm.steps >> 16u64
++    let seen_before: u64 = vm.collections_seen
++    vm.collections_seen = vm.collections
+     // The three Float32 views the last element accesses touched, and the generator the last
+     // `OP_ITER_STEP` stepped into, kept in this loop's own registers. Every entry is dropped
+     // wherever program code, a collection or a buffer operation can run behind the loop's back.
+@@ -5339,6 +5357,7 @@
+                 break
+             }
+             vm_gc_if_needed(mut vm)
++            vm.collections_seen = vm.collections
+             vm.last_heap_steps = vm.steps
+             if vm.has_fatal {
+                 fuel = fuel_batch
+@@ -5592,7 +5611,7 @@
+                 // `ReferenceError`, with the same name and the same text.
+                 if !vm.has_exception && !vm.has_fatal {
+                     let nm: str = str_get_utf8(vm.strs, name_id)
+-                    vm_throw_ref(mut vm, "Unknown identifier '${nm}'.")
++                    vm_throw_ref(mut vm, "${nm} is not defined")
+                 }
+             }
+             29u8 => { // OP_THIS
+@@ -8574,6 +8593,7 @@
+     // The instructions run since the last settle are charged here, so every exit from the loop
+     // leaves `vm.steps` exact: the count a step limit, a snapshot or a host callback sees.
+     vm.steps += (fuel_batch - fuel).to_u64()
++    vm.collections_seen = seen_before
+     // A loop short enough never to spend a batch of its own - the inner `for` of a nested kernel, a
+     // walk whose every turn returns before 4096 instructions - is entered and left again and again
+     // from a native, and each entry used to restart the batch. Once a whole interval of steps has
+@@ -9615,7 +9635,11 @@
+                     ops_name_function(mut vm, value, k)
+                 }
+             }
+-            vm_define_data_key(mut vm, obj, k, value)
++            if ops_is_private(vm, key) {
++                let _: bool = ops_private_add(mut vm, obj, k.key, value, PROP_WRIT)
++            } else {
++                vm_define_data_key(mut vm, obj, k, value)
++            }
+             vm_stack_note_home(mut vm, value, obj)
+         }
+     } else if op == OP_DEFINE_ACCESSOR {
+@@ -9646,6 +9670,17 @@
+         } else {
+             vm.stack.push(vm.frames[fi].ctor_obj)
+         }
++    } else if op == OP_PRIVATE_NAME {
++        vm.stack.push(ops_private_name(mut vm, a))
++    } else if op == OP_USING {
++        let value: Slot = if b == 1u32 { vm_pop(mut vm) } else { SLOT_UNDEF }
++        let list: Slot = if a.to_u8() == USING_NEW { SLOT_UNDEF } else { vm_pop(mut vm) }
++        let mark: (u64, u64) = vm_held(vm)
++        vm_hold(mut vm, list)
++        vm_hold(mut vm, value)
++        let out: Slot = using_step(mut vm, a.to_u8(), list, value)
++        vm_release(mut vm, mark)
++        vm.stack.push(out)
+     } else if op == OP_DEFINE_PROTO {
+         // `{ __proto__: v }`: an object or null becomes the fresh literal's prototype, anything
+         // else has no effect. The object is fresh, so neither a cycle nor a frozen target is
+@@ -9694,12 +9729,18 @@
+         let fn_slot: Slot = vm_pop(mut vm)
+         let key: Slot = vm_pop(mut vm)
+         let target: Slot = vm_pop(mut vm)
++        let flags: u8 = b.to_u8()
+         let out: Option<PropKey> = ops_to_prop_key(mut vm, key)
+         if out is .Some(k) {
+-            ops_define_method(mut vm, target, k, fn_slot, b.to_u8())
++            if ops_is_private(vm, key) {
++                ops_define_private_method(mut vm, target, k, fn_slot, flags)
++            } else {
++                ops_define_method(mut vm, target, k, fn_slot, flags)
++            }
+         }
+-        vm_note_method_home(mut vm, target, fn_slot, b.to_u8())
++        if (flags & METHOD_READY) == 0u8 { vm_note_method_home(mut vm, target, fn_slot, flags) }
+         vm.stack.push(target)
++        if (flags & METHOD_DETACHED) != 0u8 { vm.stack.push(fn_slot) }
+     } else if op == OP_SET_FIELDS {
+         let fn_slot: Slot = vm_pop(mut vm)
+         let cls: Slot = vm_pop(mut vm)

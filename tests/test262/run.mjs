@@ -43,7 +43,7 @@ const outOfScope = (path, meta, code) => {
   if (path.startsWith("intl402/") || path.startsWith("staging/")) return path.split("/")[0];
   if (meta.features.has("cross-realm") || /\$262\.(createRealm|evalScript|agent|AbstractModuleSource)|\$262\.IsHTMLDDA/.test(code)) return "a second realm";
   if (meta.features.has("dynamic-import") || meta.features.has("import.meta")) return "modules: BLADE links them itself";
-  if (/\b(eval|Function|FunctionConstructor|GeneratorFunction|AsyncFunction|AsyncGeneratorFunction)\s*\(/.test(code)) return "code from strings, which Workers refuse";
+  if (path.includes("/eval-code/") || /\(0, eval\)/.test(code) || /\b(eval|Function|FunctionConstructor|GeneratorFunction|AsyncFunction|AsyncGeneratorFunction)\s*\(/.test(code)) return "code from strings, which Workers refuse";
   for (const f of meta.features) {
     if (proposals.has(f)) return "proposals V8 does not ship";
     if (absent.has(f)) return f;
@@ -86,10 +86,14 @@ const $262 = { global: globalThis, gc() {}, detachArrayBuffer(buffer) { buffer.t
 _defineGlobals({ print, $262 });
 `;
 
+/** The test, called with the global object as `this` if it uses that at its top: these are scripts, and an app never is. */
+const body = (meta, text) => (/\bthis\b/.test(meta.code) && !meta.negative && !meta.flags.has("async") ? `(function () {${text}\n}).call(globalThis);` : text);
+
 const program = (meta, text) => [
   '"use strict";', `(() => {${language}${host}})();`,
   include("assert.js"), failures, ...(meta.flags.has("async") ? [include("doneprintHandle.js")] : []),
-  ...meta.includes.map(include), text,
+  // The last value of a program is handed to its host, which takes no functions.
+  ...meta.includes.map(include), body(meta, text), "void 0;",
 ].join("\n");
 
 /** One evaluator process, started again when a program ends it. */

@@ -455,6 +455,49 @@ def test_endless_iterable(work):
         stop_clean(p)
 
 
+def test_garbage_in_one_turn(work):
+    """What a turn makes and drops does not count towards the memory limit, wherever it was made."""
+    app, log = os.path.join(work, "garbage-app"), os.path.join(work, "garbage.log")
+    loops = {
+        "buffers": "for (let i = 0; i < 100; i++) new Uint8Array(1e6).slice();",
+        "arrays": "for (let i = 0; i < 200; i++) list.slice();",
+        "objects": "for (let i = 0; i < 20; i++) list.map((x) => ({ x }));",
+        "caught-errors": "list.forEach(() => { try { throw { a: [1, 2, 3, 4] }; } catch {} });" * 6,
+        "comparators": "for (let i = 0; i < 2; i++) list.slice().sort((a, b) => ({ pad: [1, 2, 3, 4], valueOf: () => a - b }));",
+        "iterator-helpers": "for (let i = 0; i < 6; i++) list.values().map((x) => ({ x, pad: [1, 2, 3, 4] })).forEach((o) => ({ o }));",
+        "maps": "const m = new Map(list.map((x) => [x, x])); for (let i = 0; i < 6; i++) m.forEach((x) => ({ x, pad: [1, 2, 3, 4] }));",
+    }
+    os.makedirs(app)
+    with open(os.path.join(app, "wrangler.json"), "w") as f:
+        json.dump({"main": "worker.js"}, f)
+    with open(os.path.join(app, "worker.js"), "w") as f:
+        f.write("const list = Array.from({ length: 50000 }, (_, i) => i);\nconst loops = {\n")
+        for name, code in loops.items():
+            f.write(f'  "{name}"() {{ {code} }},\n')
+        f.write("""};
+export default {
+  fetch(req) {
+    loops[new URL(req.url).pathname.slice(1)]?.();
+    return new Response("ok");
+  },
+};
+""")
+    with open(log, "w") as f:
+        p = subprocess.Popen(
+            [BLADE, "serve", app, "--port", str(PORT), "--data", os.path.join(work, "garbage-data"), "--cells", "1"],
+            stdout=subprocess.DEVNULL, stderr=f,
+        )
+    try:
+        assert wait_up(p, f"http://127.0.0.1:{PORT}/")
+        for name in loops:
+            code, _ = get(f"/{name}")
+            with open(log) as f:
+                said = f.read()
+            check(f"garbage of one turn: {name}", code == 200, said)
+    finally:
+        stop_clean(p)
+
+
 def test_alarm_on_a_full_disk(work):
     """An alarm that moves later in a turn that cannot be saved still runs when it was due."""
     app, disk = os.path.join(work, "alarm-app"), os.path.join(work, "small")
@@ -499,6 +542,7 @@ def main():
         test_disk_limits(work)
         test_long_sql_and_regex(work)
         test_endless_iterable(work)
+        test_garbage_in_one_turn(work)
         test_alarm_on_a_full_disk(work)
     raise SystemExit(bad != 0)
 

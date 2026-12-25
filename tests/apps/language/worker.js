@@ -3,14 +3,16 @@
 // also when the object was saved and loaded in between.
 import { DurableObject } from "cloudflare:workers";
 import * as arrays from "./arrays.js";
+import * as callbacks from "./callbacks.js";
 import * as classes from "./classes.js";
 import * as intl from "./intl.js";
 import * as proxies from "./proxies.js";
 import * as symbols from "./symbols.js";
+import * as syntax from "./syntax.js";
 import * as unicode from "./unicode.js";
 import * as values from "./values.js";
 
-const FILES = { arrays, classes, intl, proxies, symbols, unicode, values };
+const FILES = { arrays, callbacks, classes, intl, proxies, symbols, syntax, unicode, values };
 
 const run = async (test) => {
   try {
@@ -24,7 +26,10 @@ const run = async (test) => {
 const all = async (field, test) => {
   const results = {};
   for (const [file, { [field]: entries }] of Object.entries(FILES)) {
-    for (const [name, entry] of Object.entries(entries)) results[file + ": " + name] = await run(() => test(entry, file + name));
+    for (const [name, entry] of Object.entries(entries)) {
+      await new Promise((done) => setTimeout(done)); // Together they take longer than one turn may.
+      results[file + ": " + name] = await run(() => test(entry, file + name));
+    }
   }
   return results;
 };

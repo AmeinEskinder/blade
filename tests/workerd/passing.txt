@@ -21,6 +21,7 @@ Request props
 Response.json, redirect, clone
 Set methods
 Symbol()
+Symbol.dispose, using
 TransformStream
 Uint8Array.toBase64
 WeakMap/WeakSet
@@ -234,6 +235,7 @@ pipe-through-chain
 pipe-through-locked
 pipe-to-abort
 pipe-to-error
+private fields
 queueMicrotask, scheduler.wait
 queues-ack
 queues-retry-all
@@ -278,6 +280,7 @@ response-status
 response-websocket
 rpc-dispose-extra-legacy/scheduled
 rpc-dispose-extra/scheduled
+rpc-dispose-extra/scheduled-using
 rpc-dispose-legacy/after
 rpc-dispose-legacy/pending
 rpc-dispose-legacy/scheduled
@@ -287,8 +290,11 @@ rpc-dispose/entrypoint-local
 rpc-dispose/entrypoint-svc
 rpc-dispose/pending
 rpc-dispose/scheduled
+rpc-dispose/scheduled-using
+rpc-dispose/using
 sparse/holes, defineProperty
 sse
+static blocks
 string-chunks
 tee, from
 tee-a-then-b
