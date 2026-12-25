@@ -170,12 +170,20 @@ export const checks = [
     same(entries[0][1], [{ $: "Map" }]);
   }],
 
+  ["functions travel by RPC and cannot be cloned", async (web) => {
+    const value = { a: [0, 1, { b: (x) => x + 1 }] };
+    using echoed = await web.echo(value);
+    eq(await echoed.a[2].b(5), 6);
+    using fn = await web.makeFn();
+    eq(await fn(), undefined);
+    await throwsName(() => structuredClone(value), "DataCloneError");
+  }],
+
   ["uncloneables name what and where", async (web) => {
     // RPC arguments travel as one array, so every path starts with the argument index.
-    const e1 = await throwsName(() => web.echo({ a: [0, 1, { b: () => {} }] }), "TypeError", "$[0].a[2].b");
-    assert(e1.message.indexOf("function") >= 0, "names functions");
     // Only the well-known symbols exist; one of them stands in for any symbol value.
-    await throwsName(() => web.echo({ s: Symbol.iterator }), "TypeError", "$[0].s");
+    const e1 = await throwsName(() => web.echo({ a: [0, 1, { b: Symbol.iterator }] }), "TypeError", "$[0].a[2].b");
+    assert(e1.message.includes("symbol"), "names symbols");
     await throwsName(() => web.echo({ p: Promise.resolve() }), "TypeError", "$[0].p");
     class Foo {
       constructor() {
@@ -184,8 +192,7 @@ export const checks = [
     }
     const e4 = await throwsName(() => web.echo({ f: new Foo() }), "TypeError", "$[0].f");
     assert(e4.message.indexOf("Foo") >= 0, "names the class");
-    await throwsName(() => web.echo([new Map([[1, new Set([() => {}])]])]), "TypeError", "$[0][0][0]");
-    await throwsName(() => web.makeFn(), "TypeError", "$");
+    await throwsName(() => web.echo([new Map([[1, new Set([Symbol.iterator])]])]), "TypeError", "$[0][0][0]");
   }],
 
   ["hostile input never does worse than throw", async (web) => {

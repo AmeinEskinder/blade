@@ -1,0 +1,63 @@
+Let the optional RPC encoder see functions and plain objects too. A service
+stub can be either. Without the hook the format of stored values stays the same.
+
+--- a/bless/pkg/bless/src/lib/clone_text.blood
++++ b/bless/pkg/bless/src/lib/clone_text.blood
+@@ -30,7 +30,7 @@
+
+ /// Marks what is there more than once. False if something threw.
+ priv fn clone_count(mut vm: Vm, mut w: CloneWriter, value: Slot, depth: u32) -> bool needs { Js } {
+-    if !val_is_obj(value) || js_is_function(vm, value) { return true }
++    if !val_is_obj(value) || (js_is_function(vm, value) && !js_is_function(vm, w.special)) { return true }
+     let id = val_as_id(value)
+     if w.shared.lookup(id) is .Some(_) { w.shared.insert(id, true); return true }
+     w.shared.insert(id, false)
+@@ -136,7 +136,7 @@
+     if val_is_bool(value) { w.out.push_str(if value == SLOT_TRUE { "true" } else { "false" }); return true }
+     if val_is_undef(value) { w.out.push_str("{\"$$\":\"undefined\"}"); return true }
+     if val_is_big(value) { w.out.push_str("{\"$$\":\"bigint\",\"v\":\"${big_to_str(vm.heap.bigints[val_as_id(value).to_u64()], 10)}\"}"); return true }
+-    if !val_is_obj(value) || js_is_function(vm, value) { return clone_refuse(mut vm, w, if val_is_sym(value) { "a symbol" } else { "a function" }) }
++    if !val_is_obj(value) || (js_is_function(vm, value) && !js_is_function(vm, w.special)) { return clone_refuse(mut vm, w, if val_is_sym(value) { "a symbol" } else { "a function" }) }
+     let id = val_as_id(value)
+     if w.shared.lookup(id) != .Some(true) { return clone_write_object(mut vm, mut w, value) }
+     if w.numbers.lookup(id) is .Some(number) { w.out.push_str("{\"$$\":\"ref\",\"id\":${number}}"); return true }
+@@ -236,7 +236,14 @@
+         w.out.push_str("]}")
+         return true
+     }
+-    if !(clone_is_plain(mut vm, value) ?? return false) { return clone_write_special(mut vm, mut w, value) }
++    if js_is_function(vm, w.special) {
++        let node = js_call(mut vm, w.special, SLOT_UNDEF, [value]) ?? return false
++        if val_is_obj(node) { return clone_write_special(mut vm, mut w, node) }
++    }
++    if js_is_function(vm, value) || !(clone_is_plain(mut vm, value) ?? return false) {
++        let name = clone_class_name(mut vm, value) ?? return false
++        return clone_refuse(mut vm, w, "a ${name}")
++    }
+     let is_wrapped = obj_get_own(vm.heap, id, js_key(mut vm, "$$"), false) is .Some(_)
+     if is_wrapped { clone_node(mut w, "object") }
+     let keys = clone_keys(mut vm, id) ?? return false
+@@ -260,18 +267,11 @@
+     true
+ }
+
+-priv fn clone_write_special(mut vm: Vm, mut w: CloneWriter, value: Slot) -> bool needs { Js } {
+-    if js_is_function(vm, w.special) {
+-        let node = js_call(mut vm, w.special, SLOT_UNDEF, [value]) ?? return false
+-        if val_is_obj(node) {
+-            let text = bi_json_stringify_value(mut vm, node, SLOT_UNDEF, false, [], false, "", MAX_JSON_DEPTH, true) ?? return false
+-            if str_ascii_bytes(vm.strs, text) is .None { w.is_ascii = false }
+-            w.out.push_str(str_get_utf8(vm.strs, text))
+-            return true
+-        }
+-    }
+-    let name = clone_class_name(mut vm, value) ?? return false
+-    clone_refuse(mut vm, w, "a ${name}")
++priv fn clone_write_special(mut vm: Vm, mut w: CloneWriter, node: Slot) -> bool needs { Js } {
++    let text = bi_json_stringify_value(mut vm, node, SLOT_UNDEF, false, [], false, "", MAX_JSON_DEPTH, true) ?? return false
++    if str_ascii_bytes(vm.strs, text) is .None { w.is_ascii = false }
++    w.out.push_str(str_get_utf8(vm.strs, text))
++    true
+ }
+
+ /// What its constructor is called, or its tag.

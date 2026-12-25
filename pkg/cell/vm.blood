@@ -175,6 +175,19 @@ priv fn Host.send(mut h: Host, args: [std.json.Value], lent: Option<Vec<u8>>) ->
         fail HostError { message: "The message is too large: 1 MiB, and 32 KiB of headers, is the most" }
     }
     let head = try { std.json.Value.parse(text)? } catch { _ => fail HostError { message: "Bad frame" } }
+    if head.get_view("streams") is .Some(_) || head.get_view("caps") is .Some(_) {
+        // A VM has only the low 32 bits. Truncating a longer number could give two
+        // attachments the same number on the link and cost the whole cell its port.
+        if !wire.valid_attachments(head) { fail HostError { message: "Bad RPC attachments" } }
+        for key in ["streams", "caps"] {
+            for n in wire.attachments(head, key) {
+                if n > 0xffff_ffff { fail HostError { message: "Bad RPC handle" } }
+            }
+        }
+        if head.get_view("body") is .Some(body) && body.as_u64() is .Some(n) && n > 0xffff_ffff {
+            fail HostError { message: "Bad RPC body" }
+        }
+    }
     let size = payload.len() + text.len()
     h.post(.Send { head, payload }, size)?
 }

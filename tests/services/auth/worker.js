@@ -1,4 +1,4 @@
-import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import { DurableObject, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
 
 export class Vault extends DurableObject {
   async record(action) {
@@ -28,7 +28,26 @@ export class Plain {
   read() { return "private"; }
 }
 
+class Session extends RpcTarget {
+  constructor(role) { super(); this.role = role; }
+  n = 0;
+  step() { return [this.role, ++this.n]; }
+}
+
 export class Admin extends WorkerEntrypoint {
+  open() { return new Session(this.ctx.props.role); }
+  async use(stub, local, callback) {
+    await callback(1);
+    const n = await stub.add();
+    await callback(2);
+    return [stub.name, String(stub.id), n, await (await stub.fetch("http://auth/")).json(), await local.who()];
+  }
+  transform(stream) {
+    return stream.pipeThrough(new TransformStream({
+      transform(bytes, out) { out.enqueue(bytes.fill(bytes[0] + 1)); },
+    }));
+  }
+  binding() { return this.ctx.exports.Admin({ props: { role: "returned" } }); }
   async role() {
     const role = this.ctx.props.role;
     this.ctx.props.role = "changed";

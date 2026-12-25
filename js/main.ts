@@ -360,19 +360,34 @@ const _alarm = async (): Promise<void> => {
 // Those of `_object`.
 let _ownRpcNames: Set<string> | null = null;
 const _serve = async (head: FrameHead, payload: string): Promise<void> => {
+  // A release can follow the request before even its last argument has arrived.
+  const owner = head.kind === "cap-rpc" && typeof head.cap === "number" ? _capExports.get(head.cap) : undefined;
+  if (owner) owner.refs++;
+  let rpc: RpcValue | undefined;
   try {
+    if (head.kind === "rpc" || head.kind === "cap-rpc") rpc = await _rpcDecode(head, payload);
     while (_gate !== null) await _gate;
+    const args = rpc?.value;
+    if (rpc && !Array.isArray(args)) throw new TypeError("Invalid RPC arguments");
+    if (head.kind === "cap-rpc") {
+      if (!owner || !Array.isArray(args)) throw new Error("The RPC target is gone");
+      const result = await _invokeCap(owner.value, head, args);
+      try { return _rpcEncode({ t: "res", id: head.id }, result); }
+      finally {
+        // A forwarded answer has given the caller its own share of every handle.
+        if (_capStubs.has(owner.value)) _disposeResult(result);
+      }
+    }
     if (_object !== null) {
       const object = _object as unknown as Record<string, ObjectMethod>;
       if (head.kind === "http") {
         if (typeof object.fetch !== "function") throw new Error("The Durable Object has no fetch handler");
         return await _serveHttp(head, payload, (request) => object.fetch(request) as Promise<Response>);
       }
-      const args = _decode(await _textOf(head, payload)) as unknown[];
       if (!(_object instanceof DurableObject)) throw new TypeError(_NO_DO_RPC);
       const names = _ownRpcNames ??= new Set(_rpcNames(_object.constructor as unknown as ObjectClass));
-      if (head.kind !== "rpc" || !names.has(head.method as string)) throw new TypeError("The Durable Object has no method " + head.method);
-      return _answer(head, await object[head.method as string](...args));
+      if (!Array.isArray(args) || !names.has(head.method as string)) throw new TypeError("The Durable Object has no method " + head.method);
+      return _rpcEncode({ t: "res", id: head.id }, await object[head.method as string](...args));
     }
 
     const name = typeof head.entrypoint === "string" ? head.entrypoint : "";
@@ -384,13 +399,12 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
       }
     }
     const ctx = _workerContext(typeof head.props === "string" ? _decode(head.props) : {});
-    if (head.kind === "rpc") {
-      const args = _decode(await _textOf(head, payload)) as unknown[];
+    if (Array.isArray(args)) {
       if (!_entrypointRpcNames(exported).includes(head.method as string)) {
         throw new TypeError(`The RPC receiver does not implement the method "${head.method as string}".`);
       }
       const instance = new (exported as new (ctx: WorkerContext, env: Env) => Record<string, ObjectMethod>)(ctx, _env);
-      return _answer(head, await instance[head.method as string](...args));
+      return _rpcEncode({ t: "res", id: head.id }, await instance[head.method as string](...args));
     }
     const target = _workerHandlers(exported, ctx);
     const who = name ? "Entrypoint " + name : "The main module";
@@ -398,23 +412,27 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
       if (typeof target?.fetch !== "function") throw new Error(who + " has no fetch handler");
       return await _serveHttp(head, payload, (request) => target.fetch!(request, _env, ctx) as Promise<Response>);
     }
-    const args = _decode(await _textOf(head, payload)) as unknown[];
-    if (head.kind === "event") return _answer(head, await _WORKER_EVENTS[head.method as string](target, ctx, ...args));
-    if (head.kind === "queue") return _answer(head, await _serviceQueue(target, ctx, ...(args as [string, QueueMessage[]])));
+    const eventArgs = _decode(await _textOf(head, payload)) as unknown[];
+    if (head.kind === "event") return _answer(head, await _WORKER_EVENTS[head.method as string](target, ctx, ...eventArgs));
+    if (head.kind === "queue") return _answer(head, await _serviceQueue(target, ctx, ...(eventArgs as [string, QueueMessage[]])));
     if (head.kind !== "scheduled" || typeof target?.scheduled !== "function") throw new Error(who + " has no scheduled handler");
-    const [cron, scheduledTime] = args;
+    const [cron, scheduledTime] = eventArgs;
     let noRetry = false;
     await target.scheduled({ cron, scheduledTime, type: "scheduled", noRetry() { noRetry = true; } }, _env, ctx);
     _answer(head, _hasExtraHandlers() ? { outcome: "ok", noRetry } : undefined);
   } catch (e) {
     console.error("Uncaught", e);
     _send({ t: "res", id: head.id, error: _failure(e) });
+  } finally {
+    rpc?.dispose();
+    if (owner) _dropRef(owner);
   }
 };
 const _answer = ({ id }: FrameHead, value: unknown): void => { _sendText({ t: "res", id }, _encode(value)); };
 
 type DeliverHandler = (head: FrameHead, payload: string) => unknown;
 const _DELIVER: Record<string, DeliverHandler> = {
+  "cap-release": _releaseCap, "cap-end": ({ cap }) => { if (typeof cap === "number") _capImports.delete(cap); },
   boot: _boot, req: _serve, alarm: _alarm, timer: _fireTimer, res: _answered,
   data: _received, end: _ended, starttls: ({ sid }) => _tcpHandleStartTls(sid as number), credit: _credited, cancel: _cancelled,
   "ws-open": _socketOpened, "ws-msg": _socketMessage, "ws-close": _socketClosed,

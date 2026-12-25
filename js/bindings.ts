@@ -17,7 +17,7 @@ interface ServiceOptions {
 const _makeServiceStub = (to: string, entrypoint: string, props?: unknown) => {
   const service: ServiceOptions = { entrypoint };
   if (props !== undefined) service.props = _encode(props);
-  const send = async (kind: "rpc" | "scheduled" | "queue", method: string, args: unknown[]): Promise<unknown> => {
+  const send = async (kind: "scheduled" | "queue", method: string, args: unknown[]): Promise<unknown> => {
     const { head, payload } = await _call((id) => {
       _sendText({ t: "req", id, to, kind, method, ...service }, _encode(args));
     });
@@ -48,7 +48,8 @@ const _makeServiceStub = (to: string, entrypoint: string, props?: unknown) => {
     };
     Object.assign(stub, { queue });
   }
-  return _rpcProxy(stub, (method, args) => _disposableCall(() => send("rpc", method, args), canceled));
+  return _bindingStub(_rpcProxy(stub, (method, args) => _rpcCall({ kind: "rpc", to, method, ...service }, args)),
+    { $: "service", to, ...service });
 };
 
 const _BINDINGS: Record<string, (value: never) => unknown> = {

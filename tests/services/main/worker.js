@@ -6,6 +6,10 @@ export class Order extends DurableObject {
   }
 }
 
+export class Who extends WorkerEntrypoint {
+  who() { return [this.env.ROLE, this.ctx.props.name]; }
+}
+
 export default class extends WorkerEntrypoint {
   async callback(who) {
     return `${this.env.ROLE}:ack:${who}`;
@@ -116,6 +120,32 @@ export default class extends WorkerEntrypoint {
       if (res.headers.get("x-from") !== "auth" || !text.startsWith("chunk-0;") || !text.endsWith("chunk-7;")) {
         throw new Error("bad stream response: " + text);
       }
+    });
+
+    await check("service RPC transforms 3 MiB as it arrives", async () => {
+      let i = 0;
+      const body = new ReadableStream({
+        type: "bytes",
+        pull(c) { if (i === 48) c.close(); else c.enqueue(new Uint8Array(65536).fill(i++)); },
+      });
+      const back = await this.env.ADMIN.transform(body);
+      let count = 0;
+      for await (const part of back) {
+        if (part.length !== 65536 || part[0] !== ++count || part[65535] !== count) throw new Error("bad piece");
+      }
+      if (count !== 48) throw new Error("short stream");
+    });
+
+    await check("stubs, callbacks and sessions cross Workers", async () => {
+      const obj = this.env.REMOTE.getByName("passed");
+      const local = this.ctx.exports.Who({ props: { name: "guest" } });
+      const calls = [];
+      const [name, id, n, data, who] = await this.env.ADMIN.use(obj, local, (step) => calls.push(step));
+      const returned = await this.env.ADMIN.binding();
+      using session = await returned.open();
+      const got = [name, id, data, who, calls, await session.step(), await session.step()];
+      const want = ["passed", String(obj.id), ["auth", "passed", n, {}], ["gateway", "guest"], [1, 2], ["returned", 1], ["returned", 2]];
+      if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(JSON.stringify(got));
     });
 
     await check("scheduled via service binding", async () => {

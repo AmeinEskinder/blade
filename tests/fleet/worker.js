@@ -1,7 +1,20 @@
 // For tests/fleet.py: `/METHOD/NAME/ARGUMENT` calls an object, from whichever node is asked.
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, RpcTarget } from "cloudflare:workers";
+
+class Session extends RpcTarget {
+  #n = 0;
+  step(n) { return this.#n += n; }
+}
 
 export class Thing extends DurableObject {
+  open() { return new Session(); }
+  transform(stream) {
+    return stream.pipeThrough(new TransformStream({
+      transform(chunk, controller) { controller.enqueue(chunk.fill(42)); },
+    }));
+  }
+  async use(other, fn) { return [other.name, await other.list(), await fn(2), await fn(3)]; }
+
   constructor(ctx, env) {
     super(ctx, env);
     this.memory = 0;
@@ -59,6 +72,13 @@ export default {
     if (method === "download") return new Response((await env.FILES.get(name)).body);
     const thing = env.THING.getByName(name);
     if (method === "fetch") return thing.fetch(request);
+    if (method === "transform") return new Response(await thing.transform(request.body));
+    if (method === "session") {
+      let n = 0;
+      using session = await thing.open();
+      const used = await thing.use(env.THING.getByName("one"), (step) => n += step);
+      return Response.json([await session.step(3), await session.step(7), used, n]);
+    }
     return new Response(String(await thing[method](argument)));
   },
 };

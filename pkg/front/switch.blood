@@ -35,6 +35,11 @@ priv struct Request { from: u64, from_id: u64, to: u64 }
 @derive(Copy)
 priv struct Stream { from: u64, from_sid: u64, to: u64, credit: u64 }
 
+/// A handle follows the link it came on, through as many switches as the call crossed.
+/// At the last switch `from` is the shard of the VM that exported it.
+@derive(Copy)
+priv struct Capability { from: u64, own: u64, to: u64 }
+
 /// A stream by the number its sender gave it.
 @derive(Copy, Eq, Hash)
 priv struct Sender { port: u64, sid: u64 }
@@ -76,6 +81,8 @@ pub struct Switch {
     requests: Map<u64, Request>
     streams: Map<u64, Stream>
     senders: Map<Sender, u64>
+    caps: Map<u64, Capability>
+    exports: Map<Sender, u64>
     /// The client, or the node it is connected to, of each open WebSocket, by the socket's name.
     sockets: Map<str, u64>
     /// Frames to deliver, in order.
@@ -86,6 +93,7 @@ pub fn Switch.new(cells: u64, fetch_ok: bool, connect_ok: bool, replicated: bool
     Switch {
         links: [Link.new(MAX_HELD_MS) for _ in 0..=wire.fleet_port(cells)], cells, egress: fetch_ok || connect_ok, fetch_ok, connect_ok, replicated, routes: Map.new<str, u64>(), turn: 0, last_number: 0,
         requests: Map.new<u64, Request>(), streams: Map.new<u64, Stream>(), senders: Map.new<Sender, u64>(),
+        caps: Map.new<u64, Capability>(), exports: Map.new<Sender, u64>(),
         sockets: Map.new<str, u64>(), out: std.VecDeque.new<Routed>(),
     }
 }
@@ -161,6 +169,11 @@ pub fn Switch.drop_port(mut s: Switch, port: u64, now_ms: u64) {
             if stream.from != port { s.say(stream.from, "{\"t\":\"cancel\",\"sid\":${stream.from_sid}}", now_ms) }
         }
     }
+    for number in s.caps.keys() {
+        if s.caps.lookup(number) is .Some(cap) && (cap.from == port || cap.to == port) {
+            s.drop_cap(number, cap, cap.from != port, cap.to != port, now_ms)
+        }
+    }
     for ws in s.sockets.keys() {
         let client = s.sockets.lookup(ws) ?? port
         let owner = s.owner(ws) ?? port
@@ -182,6 +195,7 @@ pub fn Switch.close_socket(mut s: Switch, port: u64, ws: str, code: u64, reason:
 /// Takes one frame `port` sent. What it causes is in `out` afterwards.
 pub fn Switch.accept(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) fails { Violation } {
     let t = f.text("t") ?? ""
+    if (t == "req" || t == "res") && !wire.valid_attachments(f.head) { fail Violation {} }
     if t == "req" { s.request(port, move f, now_ms)? }
     else if t == "res" { s.answer(port, move f, now_ms)? }
     else if t == "data" || t == "end" || t == "starttls" {
@@ -189,6 +203,14 @@ pub fn Switch.accept(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) 
         s.body(port, move f, t == "end", now_ms)?
     }
     else if t == "credit" || t == "cancel" { s.reader(port, move f, t == "cancel", now_ms)? }
+    else if t == "cap-release" || t == "cap-end" {
+        let .Some(id) = f.number("cap") else { fail Violation {} }
+        let release = t == "cap-release"
+        let number = if release { id } else { s.exports.lookup(Sender { port, sid: id }) ?? return }
+        let cap = s.caps.lookup(number) ?? return
+        if release && cap.to != port { return }
+        s.drop_cap(number, cap, release, !release, now_ms)
+    }
     else if t == "ws-msg" || t == "ws-close" { s.socket(port, move f, t == "ws-close", now_ms)? }
     else if t == "ws-open" && s.is_node(port) { s.open_remote_socket(port, move f, now_ms)? }
     else if t == "moved" && s.is_node(port) { s.moved(port, f) }
@@ -202,6 +224,11 @@ pub fn Switch.accept(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) 
 /// The port a request from `from` is for, or why it cannot go anywhere.
 priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64) -> Result<u64, str> {
     let .Some(to) = f.head.get_view("to") else { return .Err(wire.NO_OBJECT) }
+    if f.text("kind") == .Some("cap-rpc") {
+        let cap = s.caps.lookup(f.number("cap") ?? 0) ?? return .Err("The RPC target is gone")
+        if cap.to != from || (cap.from >= s.cells && !s.is_node(cap.from)) { return .Err("Invalid RPC capability") }
+        return .Ok(cap.from)
+    }
     // Another node has a worker and a way out of its own.
     if s.is_node(from) && !to.is_object() { return .Err(wire.NO_OBJECT) }
     let target = to.as_str() ?? ""
@@ -239,7 +266,7 @@ priv fn Switch.request(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64
         .Err(why) => {
             let name = if f.text("kind") == .Some("tcp") { "Error" } else { "TypeError" }
             s.refuse(port, id, name, why, now_ms)
-            if f.number("body") is .Some(sid) { s.say(port, "{\"t\":\"cancel\",\"sid\":${sid}}", now_ms) }
+            s.discard(port, f, now_ms)
         },
     }
 }
@@ -251,7 +278,7 @@ priv fn Switch.answer(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64)
     if request is .Some(r) && r.to != port { fail Violation {} }
     let .Some(r) = request else {
         // Whoever asked is gone, and with it the reader of a body and the client of a socket.
-        if f.number("body") is .Some(sid) { s.say(port, "{\"t\":\"cancel\",\"sid\":${sid}}", now_ms) }
+        s.discard(port, f, now_ms)
         if ws is .Some(name) && s.owner(name) is .Some(owner) { s.close_socket(owner, name, 1006, "", now_ms) }
         return
     }
@@ -268,6 +295,7 @@ priv fn Switch.answer(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64)
     // One name is one connection: a program could return the same one twice.
     let owner: Option<u64> = if s.sockets.contains(name) { .None } else { s.owner(name) }
     let .Some(owner_port) = owner else {
+        s.discard(port, f, now_ms)
         s.refuse(r.from, r.from_id, "TypeError", "The WebSocket is already in use", now_ms)
         return
     }
@@ -276,19 +304,41 @@ priv fn Switch.answer(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64)
     s.say(owner_port, "{\"t\":\"ws-open\",\"ws\":${std.json.encode<str>(name)}}", now_ms)
 }
 
-/// Sends a request or an answer on, under the number the receiver knows it by, and starts the
-/// stream it announces.
+/// Nobody took the value, so nobody will read its streams or release its handles.
+priv fn Switch.discard(mut s: Switch, port: u64, f: wire.Frame, now_ms: u64) {
+    if f.number("body") is .Some(sid) { s.say(port, "{\"t\":\"cancel\",\"sid\":${sid}}", now_ms) }
+    for sid in wire.attachments(f.head, "streams") { s.say(port, "{\"t\":\"cancel\",\"sid\":${sid}}", now_ms) }
+    for cap in wire.attachments(f.head, "caps") { s.say(port, "{\"t\":\"cap-release\",\"cap\":${cap}}", now_ms) }
+}
+
+priv fn Switch.drop_cap(mut s: Switch, number: u64, cap: Capability, release: bool, end: bool, now_ms: u64) {
+    let _ = s.caps.remove(number)
+    let _ = s.exports.remove(Sender { port: cap.from, sid: cap.own })
+    if release { s.say(cap.from, "{\"t\":\"cap-release\",\"cap\":${cap.own}}", now_ms) }
+    if end { s.say(cap.to, "{\"t\":\"cap-end\",\"cap\":${number}}", now_ms) }
+}
+
+/// Sends a request or an answer on, under the numbers the receiver knows.
 priv fn Switch.pass(mut s: Switch, from: u64, to: u64, id: u64, move f: wire.Frame, now_ms: u64) {
     let head = wire.renumber(f.head, "id", id)
-    if f.number("body") is .Some(sid) {
-        let sender = Sender { port: from, sid }
-        // A number that is in use already starts over: its first stream can only have been a mistake.
-        if s.senders.lookup(sender) is .Some(old) && s.streams.lookup(old) is .Some(stream) { s.break_stream(old, stream, now_ms) }
-        s.last_number += 1
-        s.senders.insert(sender, s.last_number)
-        s.streams.insert(s.last_number, Stream { from, from_sid: sid, to, credit: wire.STREAM_CREDIT })
-        head = wire.renumber(head, "body", s.last_number)
+    if f.text("kind") == .Some("cap-rpc") && s.caps.lookup(f.number("cap") ?? 0) is .Some(cap) {
+        head = wire.renumber(head, "cap", cap.own)
     }
+    if f.number("body") is .Some(sid) { head = wire.renumber(head, "body", s.start_stream(from, to, sid, now_ms)) }
+    let streams = wire.attachments(f.head, "streams")
+    for sid in mut streams { sid = s.start_stream(from, to, sid, now_ms) }
+    if !streams.is_empty() { head = wire.renumber_list(head, "streams", streams) }
+    let caps = wire.attachments(f.head, "caps")
+    for number in mut caps {
+        let own = number
+        let sender = Sender { port: from, sid: own }
+        if s.exports.lookup(sender) is .Some(old) && s.caps.lookup(old) is .Some(cap) { s.drop_cap(old, cap, false, true, now_ms) }
+        s.last_number += 1
+        s.exports.insert(sender, s.last_number)
+        s.caps.insert(s.last_number, Capability { from, own, to })
+        number = s.last_number
+    }
+    if !caps.is_empty() { head = wire.renumber_list(head, "caps", caps) }
     let payload: Vec<u8> = f.payload
     s.send(to, wire.Frame { head, payload }, now_ms)
 }
@@ -296,6 +346,16 @@ priv fn Switch.pass(mut s: Switch, from: u64, to: u64, id: u64, move f: wire.Fra
 // ---------------------------------------------------------------------------
 // Streams
 // ---------------------------------------------------------------------------
+
+priv fn Switch.start_stream(mut s: Switch, from: u64, to: u64, sid: u64, now_ms: u64) -> u64 {
+    let sender = Sender { port: from, sid }
+    // A number that is in use already starts over: its first stream can only have been a mistake.
+    if s.senders.lookup(sender) is .Some(old) && s.streams.lookup(old) is .Some(stream) { s.break_stream(old, stream, now_ms) }
+    s.last_number += 1
+    s.senders.insert(sender, s.last_number)
+    s.streams.insert(s.last_number, Stream { from, from_sid: sid, to, credit: wire.STREAM_CREDIT })
+    s.last_number
+}
 
 priv fn Switch.forget_stream(mut s: Switch, number: u64, stream: Stream) {
     let _ = s.streams.remove(number)

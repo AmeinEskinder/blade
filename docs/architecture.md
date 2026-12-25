@@ -147,7 +147,7 @@ stream that was open then fails.
 
 ## Hibernation
 
-An object with nothing outstanding (no request, call, timer or stream, and no WebSocket taken with `accept()`) is
+An object with nothing outstanding (no request, call, timer, stream or RPC handle, and no WebSocket taken with `accept()`) is
 hibernated after ten idle seconds: its VM, memory included, is saved in its own SQLite file and dropped. It is saved as
 its difference from the VM it was a copy of (`pkg/delta`), usually a few kilobytes. The next message resumes it without running the constructor. The first write afterwards
 deletes the snapshot in the same transaction, so a crash can lose memory but never pair old memory with newer storage. A snapshot loads only in the
@@ -263,19 +263,33 @@ A process ends when its link closes. Without a bucket a cell first hibernates wh
 The sender of a `req` picks `id`, unique among its own unanswered requests on that link. Each direction of a link has
 its own numbers. `front` gives a request it passes on an id of its own.
 
-`to` is `"worker"`, `"service:<name>"`, `"net"` or `{cls, obj, name}`: the class, the hex id, and the name the id was
+`to` is `"worker"`, `"service:<name>"`, `"net"`, `"cap"` or `{cls, obj, name}`: the class, the hex id, and the name the id was
 made from or `null`. A call through `ctx.exports` goes to the Worker of the calling VM, also from one of its objects.
 
-A request to a Worker may carry `props`, encoded as for RPC. The binding takes a copy when it is made, and every
+A request to a Worker may carry `props`, a structured clone. The binding takes a copy when it is made, and every
 call gets a fresh copy as `ctx.props`, or an empty object without it.
 
 | `kind` | `req` fields | `res` fields |
 |---|---|---|
 | `http` | `url`, `method`, `headers`: `[[name, value]]`, `body`, optional `entrypoint` | `status`, `headers`, `body`, `ws` with status 101 |
 | `rpc` | `method`, optional `entrypoint`; payload: the encoded argument list, or `body` when it is over 1 MiB | the encoded value, likewise |
+| `cap-rpc` | `to` is `"cap"`, `cap` the handle, `method` the name or `null` to call the function itself, `get` to read a property | as for `rpc` |
 | `scheduled` | optional `entrypoint`; payload: `[cron, scheduledTime]` | `undefined` |
 | `queue` | optional `entrypoint`, payload `[queue, messages]` from a service binding | the handler's acknowledgements and retries |
 | `event` | `method`: `"queue"` or `"scheduled"`; payload as for `rpc`. Only from `$Queue` or `$Cron`, to `"worker"` or `"service:<name>"` | as for `rpc` |
+
+A stub of an object travels as its address, one of a service as the Worker, entrypoint and copy of its props.
+A function or an instance of `RpcTarget` stays in the VM that made it. What goes in the `req` or `res` is a handle
+in `caps`, a list of at most 32. The value in the payload says where in the list to look.
+
+Each `front` gives the handle a number of its own and keeps the way back. A call on it takes that way, even between
+nodes. Only the receiver can make one. This reaches the very cell a Worker ran in, and there the high bits of the
+number name the VM, as for a stream. Even another VM of the same object cannot take its place.
+
+The receiver gives the handle back with `cap-release` and its number in `cap`. For an argument this is when the call
+ends, for an answer when the program calls `[Symbol.dispose]()`, also by way of `using`. A `dup()` keeps a share of
+its own. Until the last share goes back the VM stays in memory. If it dies, `cap-end` with the same field tells the
+receiver. A link that breaks does both for everything that passed through it.
 
 ### Bodies and streams
 
@@ -283,13 +297,19 @@ call gets a fresh copy as `ctx.props`, or an empty object without it.
 The sender of the body picks the number, unique among its own open streams on that link, each direction again having
 its own numbers.
 
+An RPC argument or answer can itself hold streams, also as the bodies of `Request` and `Response`. Their numbers go
+in `streams`, up to 32, beside `body` even when the value is large enough to need a stream of its own. As with `caps`,
+the payload names each by its place in the list. Each has its own credit. Bytes go as they are. In a stream of
+values each chunk is a structured clone with its length in bytes first, a big-endian `u32`. A set high bit means
+the chunk is the bytes of a `Uint8Array` instead.
+
 | `t` | From | Fields | Meaning |
 |---|---|---|---|
 | `data` | body's sender | `sid` | The payload, 1 byte to 64 KiB, is the next piece |
 | `starttls` | either end of a socket | `sid`, `serverName` | From here on the stream is inside TLS |
 | `end` | body's sender | `sid`, `error`: message, if it broke off | No more pieces |
 | `credit` | body's receiver | `sid`, `bytes` | That many more bytes may be sent |
-| `cancel` | body's receiver | `sid` | Nobody reads the rest; send nothing more, not even `end` |
+| `cancel` | body's receiver | `sid`, optional `reason` | Nobody reads the rest; send nothing more, not even `end` |
 
 A stream starts with a credit of 256 KiB. The receiver grants more as it consumes. A sender that exceeds it has its
 stream broken off. One that has less credit than its next piece needs waits, rather than send part of it: otherwise

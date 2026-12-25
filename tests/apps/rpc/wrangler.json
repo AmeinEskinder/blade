@@ -1,0 +1,5 @@
+{
+  "name": "rpc",
+  "main": "worker.js",
+  "durable_objects": { "bindings": [{ "name": "OBJECT", "class_name": "Receiver" }] }
+}

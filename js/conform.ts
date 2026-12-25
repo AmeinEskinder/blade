@@ -13,6 +13,8 @@ declare const state: DurableObjectState;
 const checkState: Pick<CF.DurableObjectState, "id" | "props" | "exports" | "waitUntil"> = state;
 declare const context: WorkerContext;
 const checkContext: Pick<CF.ExecutionContext, "props" | "exports" | "waitUntil" | "passThroughOnException"> = context;
+declare const objectStub: ReturnType<typeof _makeStub>;
+const checkObjectStub: Pick<CF.DurableObjectStub, "id" | "name"> = objectStub;
 const checkScheduler: typeof CF.scheduler = scheduler;
 const checkSetInterval: typeof CF.setInterval = setInterval;
 const checkSetTimeout: typeof CF.setTimeout = setTimeout;
@@ -20,7 +22,7 @@ const checkStructuredClone: typeof CF.structuredClone = structuredClone;
 
 // Reports the checks as one suite: every line above is used here.
 export const conformance: unknown[] = [
-  checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkDurableObjectId, checkState, checkContext, checkScheduler,
+  checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkDurableObjectId, checkState, checkContext, checkObjectStub, checkScheduler,
   checkSetInterval, checkSetTimeout, checkStructuredClone,
 ];
 
@@ -62,6 +64,8 @@ export const conformance: unknown[] = [
 // ReadableStream: chunks are unknown; readable lacks [Symbol.asyncIterator] at the type level.
 // Request: no cf/credentials/integrity/mode; signal is always an AbortSignal.
 // Response: no extra init fields; webSocket is BLADE's own.
+// RpcStub: no nominal brand or static mapping of the target's methods and getters.
+// RpcTarget: lacks Cloudflare's nominal type brand.
 // ScheduledController: cron/scheduledTime are unknown; no CF base fields.
 // SqlStorageCursor: Cloudflare's is generic; rows are unknown.
 // TextDecoder: missing encoding/fatal/ignoreBOM; label/options loosely typed.

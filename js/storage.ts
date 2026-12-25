@@ -77,6 +77,13 @@ interface KvListOptions {
   limit?: unknown;
   reverse?: unknown;
 }
+const _storeValue = (value: unknown): string => {
+  try { return _encode(value); }
+  catch (e) {
+    if (e instanceof TypeError && e.message.startsWith("Cannot clone ")) throw new DOMException(e.message, "DataCloneError");
+    throw e;
+  }
+};
 const _kv = {
   get(key: unknown): unknown {
     const s = __blade_kv("get", _key(key));
@@ -84,7 +91,7 @@ const _kv = {
   },
   put(key: unknown, value: unknown): void {
     if (value === undefined) throw new TypeError("put() called with undefined value.");
-    __blade_kv("put", _key(key), _encode(value));
+    __blade_kv("put", _key(key), _storeValue(value));
   },
   delete: (key: unknown): boolean => __blade_kv("delete", _key(key)),
   list(options?: KvListOptions): Map<string, unknown> {
@@ -162,7 +169,7 @@ const _putValue = (hasArgs: boolean, key: unknown, value: unknown, options?: unk
   const strKey = String(key);
   _checkDict(options, "put", "DurableObjectStorage", 3, "PutOptions");
   if (value === undefined) throw new TypeError("put() called with undefined value.");
-  __blade_kv("put", strKey, _encode(value));
+  __blade_kv("put", strKey, _storeValue(value));
 };
 
 // Track the enclosing transaction via the VM async context so sibling transactions serialize

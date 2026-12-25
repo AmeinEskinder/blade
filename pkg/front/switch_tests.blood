@@ -1,0 +1,77 @@
+namespace front
+
+priv fn frame(head: str) -> wire.Frame {
+    wire.Frame { head: std.json.Value.parse(head) ?? std.json.object().finish(), payload: [] }
+}
+
+test "a long RPC value and its streams have separate credits, and lose their reader together" {
+    let s = Switch.new(2, false, false, false)
+    s.set_ready(0)
+    s.set_ready(1)
+    s.accept(0, frame(r#"{"t":"req","kind":"rpc","id":43,"to":"worker","body":70,"streams":[71,72]}"#), 0)?
+    let .Some(call) = s.out.pop_front() else { assert false; return }
+    assert call.port == 1
+    let ids = wire.attachments(call.frame.head, "streams")
+    assert ids.len() == 2 && ids[0] != ids[1] && ids[0] != 71 && ids[1] != 72
+    assert call.frame.number("body") != .Some(ids[0]) && s.streams.len() == 3
+    let piece = frame(r#"{"t":"data","sid":72}"#)
+    piece.payload = [5u8, 6]
+    s.accept(0, move piece, 0)?
+    let .Some(data) = s.out.pop_front() else { assert false; return }
+    assert data.frame.number("sid") == .Some(ids[1])
+    assert s.streams.lookup(ids[1]) is .Some(stream) && stream.credit == wire.STREAM_CREDIT - 2
+    assert s.streams.lookup(ids[0]) is .Some(other) && other.credit == wire.STREAM_CREDIT
+    s.accept(1, frame("{\"t\":\"credit\",\"sid\":${ids[1]},\"bytes\":2}"), 0)?
+    let .Some(credit) = s.out.pop_front() else { assert false; return }
+    assert credit.port == 0 && credit.frame.number("sid") == .Some(72)
+    s.drop_port(1, 0)
+    assert s.streams.is_empty() && s.senders.is_empty()
+    let cancelled = Set.new<u64>()
+    while s.out.pop_front() is .Some(out) {
+        if out.frame.text("t") == .Some("cancel") { cancelled.insert(out.frame.number("sid") ?? 0) }
+    }
+    assert cancelled.len() == 3 && cancelled.contains(70) && cancelled.contains(71) && cancelled.contains(72)
+}
+
+test "a refusal and an answer too late give back every attachment" {
+    let s = Switch.new(1, false, false, false)
+    s.set_ready(0)
+    s.accept(0, frame(r#"{"t":"req","id":1,"to":"none","body":5,"streams":[6,7],"caps":[8]}"#), 0)?
+    s.accept(0, frame(r#"{"t":"res","id":42,"streams":[9,10],"caps":[11]}"#), 0)?
+    let cancelled: Vec<u64> = []
+    let released: Vec<u64> = []
+    while s.out.pop_front() is .Some(out) {
+        if out.frame.text("t") == .Some("cancel") { cancelled.push(out.frame.number("sid") ?? 0) }
+        if out.frame.text("t") == .Some("cap-release") { released.push(out.frame.number("cap") ?? 0) }
+    }
+    assert cancelled == [5u64, 6, 7, 9, 10] && released == [8u64, 11]
+    assert s.streams.is_empty() && s.caps.is_empty()
+}
+
+test "a capability pins the exporting shard and only its receiver can call or release it" {
+    let s = Switch.new(3, false, false, false)
+    for port in 0..3 { s.set_ready(port) }
+    s.accept(2, frame(r#"{"t":"req","id":1,"to":"worker","kind":"rpc","caps":[42]}"#), 0)?
+    let .Some(call) = s.out.pop_front() else { assert false; return }
+    let cap = wire.attachments(call.frame.head, "caps")[0]
+    let use_cap = "{\"t\":\"req\",\"id\":2,\"kind\":\"cap-rpc\",\"to\":\"cap\",\"cap\":${cap}}"
+    s.accept(0, frame(use_cap), 0)?
+    let .Some(refusal) = s.out.pop_front() else { assert false; return }
+    assert refusal.port == 0 && refusal.frame.head.get_view("error") is .Some(_)
+    s.accept(1, frame(use_cap), 0)?
+    let .Some(invoke) = s.out.pop_front() else { assert false; return }
+    assert invoke.port == 2 && invoke.frame.number("cap") == .Some(42)
+    // A forged port cannot pick egress or an arbitrary index in place of the shard.
+    s.caps.insert(cap, Capability { from: 999, own: 42, to: 1 })
+    s.accept(1, frame(use_cap), 0)?
+    let .Some(bad) = s.out.pop_front() else { assert false; return }
+    assert bad.port == 1 && bad.frame.head.get_view("error") is .Some(_)
+    s.caps.insert(cap, Capability { from: 2, own: 42, to: 1 })
+    s.drop_port(1, 0)
+    assert s.caps.is_empty() && s.exports.is_empty()
+    let released = false
+    while s.out.pop_front() is .Some(out) {
+        if out.port == 2 && out.frame.text("t") == .Some("cap-release") && out.frame.number("cap") == .Some(42) { released = true }
+    }
+    assert released
+}

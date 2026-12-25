@@ -10,6 +10,8 @@ const _CREDIT = 262144;
 /// A frame head from the cell process: `t` names it, the rest depends on `t`.
 interface FrameHead {
   t: string;
+  streams?: number[];
+  caps?: number[];
   [key: string]: unknown;
 }
 
@@ -56,10 +58,9 @@ const _sendBody = (head: FrameHead, body: Uint8Array | string | ReadableStream |
   if (bytes instanceof Uint8Array && bytes.length <= _INLINE) return _send({ ...head, body: true }, bytes);
   const sid = ++_lastId;
   _send({ ...head, body: sid });
-  _pump(sid, bytes instanceof Uint8Array ? ReadableStream.from([bytes]) : bytes);
+  _pump(sid, (bytes instanceof Uint8Array ? ReadableStream.from([bytes]) : bytes).getReader());
 };
-const _pump = async (sid: number, stream: ReadableStream): Promise<void> => {
-  const reader = stream.getReader();
+const _pump = async (sid: number, reader: ReadableStreamDefaultReader, values = false): Promise<void> => {
   const out: OutgoingBody = { credit: _CREDIT, cancelled: false, wake: null, reader };
   _outgoing.set(sid, out);
   try {
@@ -67,8 +68,8 @@ const _pump = async (sid: number, stream: ReadableStream): Promise<void> => {
       const { done, value } = await reader.read();
       if (out.cancelled) return;
       if (done) return _send({ t: "end", sid });
-      if (!ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer)) throw new TypeError("This ReadableStream did not return bytes.");
-      const bytes = _view(value);
+      const bytes = values ? _valuePiece(value) : ArrayBuffer.isView(value) || value instanceof ArrayBuffer ? _view(value) : null;
+      if (!bytes) throw new TypeError("This ReadableStream did not return bytes.");
       for (let at = 0; at < bytes.length;) {
         const n = Math.min(_PIECE, bytes.length - at);
         // Sending less than that would make the credit come back in ever smaller amounts.
@@ -82,7 +83,10 @@ const _pump = async (sid: number, stream: ReadableStream): Promise<void> => {
       }
     }
   } catch (e) {
-    if (!out.cancelled) _send({ t: "end", sid, error: _failure(e).message });
+    if (!out.cancelled) {
+      _send({ t: "end", sid, error: _failure(e).message.slice(0, 4096) });
+      reader.cancel(e).catch(() => {});
+    }
   } finally {
     _outgoing.delete(sid);
   }
@@ -93,12 +97,16 @@ const _credited = ({ sid, bytes }: FrameHead): void => {
   out.credit += bytes as number;
   out.wake?.();
 };
-const _cancelled = ({ sid }: FrameHead): void => {
+const _cancelled = ({ sid, reason }: FrameHead): void => {
   const out = _outgoing.get(sid as number);
   if (!out) { _tcpHandleCancel(sid as number); return; }
   out.cancelled = true;
   out.wake?.();
-  out.reader.cancel(new Error("The reader went away")).catch(() => {});
+  let why: unknown = new Error("The reader went away");
+  if (typeof reason === "string") {
+    try { why = _decode(reason); } catch { /* Even a malformed reason ends the stream. */ }
+  }
+  out.reader.cancel(why).catch(() => {});
 };
 
 // Bodies on their way in. Credit is returned as the program reads, so an unread body stops its
@@ -110,7 +118,7 @@ interface IncomingBody {
   wake: ((value?: unknown) => void) | null;
 }
 const _incoming = new Map<number, IncomingBody>();
-const _receive = (sid: number): ReadableStream => {
+const _receive = (sid: number): ReadableStream<Uint8Array> => {
   const body: IncomingBody = { pieces: [], ended: false, error: null, wake: null };
   _incoming.set(sid, body);
   return new ReadableStream({
@@ -127,8 +135,13 @@ const _receive = (sid: number): ReadableStream => {
         _closeBytes(controller);
       }
     },
-    cancel() {
-      if (_incoming.delete(sid)) _send({ t: "cancel", sid });
+    cancel(reason) {
+      if (!_incoming.delete(sid)) return;
+      body.ended = true;
+      body.wake?.();
+      let text;
+      try { text = _encode(reason); } catch { /* The other end can still stop. */ }
+      _send({ t: "cancel", sid, reason: text && text.length <= 4096 ? text : undefined });
     },
   }, { highWaterMark: 0 });
 };

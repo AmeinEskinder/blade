@@ -14,7 +14,7 @@ interface DurableObjectCtx {
 type ObjectClass = new (ctx: DurableObjectCtx, env: Env) => DurableObject;
 
 /// Where an RPC goes: the class, the hex id, and the name the id was made from or null.
-interface RpcTarget {
+interface ObjectAddress {
   cls: string;
   obj: string;
   name: string | null;
@@ -74,7 +74,7 @@ const _disposableCall = (run: () => Promise<unknown>, cancelMessage: string): Pr
   queueMicrotask(() => {
     if (settled) return;
     run().then(
-      (v) => { settled = true; resolve(v); },
+      (v) => { if (settled) return _disposeResult(v); settled = true; resolve(v); },
       (e) => { settled = true; reject(e); },
     );
   });
@@ -90,12 +90,8 @@ const _disposableCall = (run: () => Promise<unknown>, cancelMessage: string): Pr
   });
 };
 
-const _rpcSend = async (to: RpcTarget, method: string, args: unknown[]): Promise<unknown> => {
-  const { head, payload } = await _call((id) => { _sendText({ t: "req", id, to, kind: "rpc", method }, _encode(args)); });
-  return _decode(await _textOf(head, payload));
-};
-const _rpc = (to: RpcTarget, method: string, args: unknown[]): Promise<unknown> =>
-  _disposableCall(() => _rpcSend(to, method, args), "The RPC call was canceled because its promise was disposed.");
+const _rpc = (to: ObjectAddress, method: string, args: unknown[]): Promise<unknown> =>
+  _rpcCall({ kind: "rpc", to, method }, args);
 
 interface RpcStub {
   id: DurableObjectId;
@@ -117,18 +113,19 @@ const _rpcProxy = <T extends object>(stub: T, call: (method: string, args: unkno
   });
 
 const _makeStub = (cls: string, id: DurableObjectId, names: string[] | null | undefined): RpcStub => {
-  const to: RpcTarget = { cls, obj: id._hex, name: id.name ?? null };
+  const to: ObjectAddress = { cls, obj: id._hex, name: id.name ?? null };
   const stub: RpcStub = {
     id,
     name: id.name,
     fetch: async (input: string | Request, init?: RequestInit): Promise<Response> =>
       _fetch(to, input instanceof Request && init === undefined ? input : new Request(input, init)),
   };
-  if (names === undefined) return _rpcProxy(stub, (method, args) => _rpc(to, method, args));
-  if (names === null) return _rpcProxy(stub, () => { throw new TypeError(_NO_DO_RPC); });
+  const binding = { $: "objectStub", ...to };
+  if (names === undefined) return _bindingStub(_rpcProxy(stub, (method, args) => _rpc(to, method, args)), binding);
+  if (names === null) return _bindingStub(_rpcProxy(stub, () => { throw new TypeError(_NO_DO_RPC); }), binding);
   // One method per method of the class it points at: a Proxy would run a trap for every call.
   for (const name of names) (stub as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>)[name] = (...args: unknown[]): Promise<unknown> => _rpc(to, name, args);
-  return stub;
+  return _bindingStub(stub, binding);
 };
 
 const _idFromName = (cls: string, name: string): DurableObjectId => new DurableObjectId(__blade_id(cls, name), name);
