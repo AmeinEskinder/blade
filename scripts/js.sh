@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # In dependency order: a class must come after the one it extends.
-runtime=(wasm web clone streams base form subtle wire websocket sockets http cache storage object workers bindings stores kv r2 d1 queue scheduled context intl main)
+runtime=(wasm web clone web-streams streams base form subtle wire websocket sockets http cache storage object workers bindings stores kv r2 d1 queue scheduled context intl main)
 system=(system/classes system/queue system/schedule system/cron system/blobs system/kv system/r2 system/d1 system/start)
 # The node: modules, as app.blood's node_source names them: one constant per module, so that a
 # program holds only the modules it imports. Files under internal/ are shared pieces that no app
@@ -31,7 +31,9 @@ constant() {
     local name=$1
     shift
     echo "priv const $name: str = r####\""
-    for file in "$@"; do cat "js/$file.ts"; done
+    for file in "$@"; do
+        if [[ $file == web-streams ]]; then cat vendor/web-streams/streams.js; else cat "js/$file.ts"; fi
+    done
     echo '"####'
 }
 {

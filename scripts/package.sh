@@ -15,7 +15,7 @@ trap 'rm -rf "$stage"' EXIT
 cp bin/blade LICENSE "$stage/"
 blood=$(dirname "$(realpath "$(command -v blood)")")
 # Everything that is linked into the binary.
-for part in "PsychoScript:vendor/psychoscript/LICENSE" "Blood:$blood/LICENSE" "Blood's own parts:$blood/THIRD-PARTY-NOTICES.md" \
+for part in "PsychoScript:vendor/psychoscript/LICENSE" "web-streams-polyfill:vendor/web-streams/LICENSE" "Blood:$blood/LICENSE" "Blood's own parts:$blood/THIRD-PARTY-NOTICES.md" \
     "Unicode data:$blood/UNICODE-LICENSE.txt" "musl:/usr/share/doc/musl-dev/copyright"; do
     printf '==== %s\n\n' "${part%%:*}"
     cat "${part#*:}"

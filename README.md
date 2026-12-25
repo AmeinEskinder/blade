@@ -161,7 +161,7 @@ more per object in memory.
   reach their servers.
 - **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
   `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`; `waitUntil`, also after the answer;
-  streamed bodies both ways; `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`); WebSockets,
+  streamed bodies both ways, also into buffers of your own (`mode: "byob"`); `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`); WebSockets,
   incoming, in pairs, and outgoing under the same allowlist as `fetch`; timers; `fetch` and `cloudflare:sockets`, each
   with an allowlist; `crypto.subtle` (digests, HMAC, AES-GCM, HKDF, PBKDF2, ECDSA, Ed25519, verifying RSA signatures);
   `FormData` and `Blob`; `structuredClone`; `reportError`; the whole `console`; `caches`, in the memory of one VM.
@@ -226,5 +226,5 @@ directory was inside the app. Service bindings are his too.
 
 ## License
 
-[Apache-2.0](LICENSE). The build fetches PsychoScript (MIT) and Blood packages under their own licenses, and changes
-PsychoScript and `bsqlite` with [these patches](patches).
+[Apache-2.0](LICENSE). The build fetches PsychoScript (MIT), web-streams-polyfill (MIT) and Blood packages under their own
+licenses, and changes them with [these patches](patches).

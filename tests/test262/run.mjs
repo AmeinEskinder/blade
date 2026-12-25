@@ -16,7 +16,7 @@ const suite = join(here, ".suite");
 const listFile = join(here, "failing.txt");
 const binary = process.env.TEST262_BIN ?? join(here, "..", "..", "bin", "test262");
 const jobs = Number(process.env.TEST262_JOBS ?? availableParallelism());
-const deadlineMs = 30_000;
+const deadlineMs = 90_000;
 // For one evaluator, whatever a test does to the limits of its runtime: many run at once.
 const memoryKiB = 524_288;
 

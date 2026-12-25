@@ -15,6 +15,9 @@ interface TextDecoderOptions {
 }
 declare class TextDecoder {
   constructor(label?: string, options?: TextDecoderOptions);
+  readonly encoding: string;
+  readonly fatal: boolean;
+  readonly ignoreBOM: boolean;
   decode(input?: ArrayBuffer | ArrayBufferView, options?: { stream?: boolean }): string;
 }
 declare class URL {
@@ -147,7 +150,7 @@ declare function __blade_compress(
   operation: "open" | "push" | "finish" | "close",
   a?: string,
   b?: string,
-): number | string | boolean | { e: string; m: string } | null;
+): number | boolean | { d: string; m: boolean } | { e: string; m: string };
 
 /// A line of the tables of `Intl`, js/intl/data.txt; whether there is such a table if `key` is empty.
 /// With the table `=sort` the sort key of `text` for a collator, and with `=cut` where its characters, words or sentences end.

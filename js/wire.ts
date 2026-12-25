@@ -113,16 +113,17 @@ const _receive = (sid: number): ReadableStream => {
   const body: IncomingBody = { pieces: [], ended: false, error: null, wake: null };
   _incoming.set(sid, body);
   return new ReadableStream({
+    type: "bytes",
     async pull(controller) {
       if (body.pieces.length === 0 && !body.ended) await new Promise((resolve) => { body.wake = resolve; });
-    if (body.pieces.length > 0) {
-      const piece = body.pieces.shift() as Uint8Array;
-      controller.enqueue(piece);
-        if (!body.ended) _send({ t: "credit", sid, bytes: piece.length });
+      if (body.pieces.length > 0) {
+        const piece = body.pieces.shift() as Uint8Array<ArrayBuffer>, bytes = piece.length;
+        controller.enqueue(piece);
+        if (!body.ended) _send({ t: "credit", sid, bytes });
       } else if (body.error !== null) {
         controller.error(new TypeError(body.error));
       } else {
-        controller.close();
+        _closeBytes(controller);
       }
     },
     cancel() {

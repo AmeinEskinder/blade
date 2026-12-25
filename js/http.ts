@@ -86,7 +86,7 @@ const _initBody = (target: Body, body: unknown, headers: Headers, forceStream: b
   let type: string | null = null;
   if (typeof body === "string") { state.data = body; type = "text/plain;charset=UTF-8"; }
   else if (body instanceof ReadableStream) {
-    if (body._rs.disturbed) throw new TypeError("This ReadableStream is disturbed (has already been read from), and cannot be used as a body.");
+    if (_disturbed(body)) throw new TypeError("This ReadableStream is disturbed (has already been read from), and cannot be used as a body.");
     if (body.locked) throw new TypeError(_STREAM_LOCKED_MSG);
     state.data = body;
   }
@@ -94,7 +94,7 @@ const _initBody = (target: Body, body: unknown, headers: Headers, forceStream: b
   else if (body instanceof Blob) { state.data = body._bytes; type = body.type || null; }
   else if (body instanceof FormData) [state.data, type] = _encodeForm(body);
   else if (body instanceof URLSearchParams) { state.data = body.toString(); type = "application/x-www-form-urlencoded;charset=UTF-8"; }
-  else if (_isIterableBody(body)) { state.data = ReadableStream.from(body); }
+  else if (_isIterableBody(body)) { state.data = ReadableStream.from(body as Iterable<unknown>); }
   else { state.data = String(body); type = "text/plain;charset=UTF-8"; }
   if (type !== null && !headers.has("content-type")) headers.set("content-type", type);
   return state;
@@ -108,7 +108,7 @@ const _bodyStateOf = (target: Body): BodyState => {
 
 const _takeBody = (target: Body): BodyData => {
   const state = _bodyStateOf(target);
-  if (state.used || (state.data instanceof ReadableStream && state.data._rs.disturbed)) {
+  if (state.used || (state.data instanceof ReadableStream && _disturbed(state.data))) {
     throw new TypeError(_BODY_USED_MSG);
   }
   if (state.data instanceof ReadableStream && state.data.locked) {
@@ -120,7 +120,7 @@ const _takeBody = (target: Body): BodyData => {
 
 const _splitBody = (target: Body): BodyData => {
   const state = _bodyStateOf(target);
-  if (state.used || (state.data instanceof ReadableStream && (state.data._rs.disturbed || state.data.locked))) {
+  if (state.used || (state.data instanceof ReadableStream && (_disturbed(state.data) || state.data.locked))) {
     throw new TypeError(_STREAM_LOCKED_MSG);
   }
   if (!(state.data instanceof ReadableStream)) return state.data;
@@ -136,18 +136,18 @@ class Body {
   }
   get bodyUsed(): boolean {
     const state = _bodyStateOf(this);
-    return state.used || (state.data instanceof ReadableStream && state.data._rs.disturbed);
+    return state.used || (state.data instanceof ReadableStream && _disturbed(state.data));
   }
   get body(): ReadableStream | null {
     const state = _bodyStateOf(this);
     if (state.data instanceof ReadableStream) return state.data;
     if (state.data === null) {
       if (!state.forceStream) return null;
-      state.data = ReadableStream.from([]);
+      state.data = _bytesStream(new Uint8Array(0));
       return state.data;
     }
-    const bytes = _utf8(state.data);
-    state.data = ReadableStream.from(bytes.length > 0 ? [bytes] : []);
+    // A blob's bytes stay the blob's.
+    state.data = _bytesStream(_utf8(state.data).slice());
     return state.data;
   }
   async bytes(): Promise<Uint8Array> {
@@ -277,7 +277,7 @@ class Request extends Body {
     }
     if (!hasOwnBody && bodySource !== null) {
       const fs = _bodyStateOf(bodySource);
-      if (fs.used || (fs.data instanceof ReadableStream && fs.data._rs.disturbed)) {
+      if (fs.used || (fs.data instanceof ReadableStream && _disturbed(fs.data))) {
         throw new TypeError("Cannot reconstruct a Request with a used body.");
       }
       if (fs.data instanceof ReadableStream && fs.data.locked) {
@@ -420,7 +420,7 @@ const _fetch = async (to: RpcTarget | string, request: Request, entrypoint?: str
   const s = _reqStateOf(request);
   const { url, method, redirect, signal } = s;
   const bs = _bodyStateOf(request);
-  if (bs.used || (bs.data instanceof ReadableStream && bs.data._rs.disturbed)) {
+  if (bs.used || (bs.data instanceof ReadableStream && _disturbed(bs.data))) {
     throw new TypeError("Cannot reconstruct a Request with a used body.");
   }
   const body = _takeBody(request);

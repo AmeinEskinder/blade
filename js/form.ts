@@ -49,7 +49,7 @@ class Blob {
     part._bytes = this._bytes.subarray(spanStart, Math.max(spanStart, spanEnd));
     return part;
   }
-  stream(): ReadableStream { return ReadableStream.from(this.size > 0 ? [this._bytes.slice()] : []); }
+  stream(): ReadableStream { return _bytesStream(this._bytes.slice()); }
   async bytes(): Promise<Uint8Array> { return this._bytes.slice(); }
   async arrayBuffer(): Promise<ArrayBuffer> { return this._bytes.slice().buffer; }
   async text(): Promise<string> { return new TextDecoder().decode(this._bytes); }

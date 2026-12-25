@@ -59,8 +59,7 @@ export default {
     for (const [group, checks] of groups) {
       for (const [name, fn] of checks) {
         try {
-          await fn(web);
-          results[group + ": " + name] = "ok";
+          results[group + ": " + name] = await Promise.race([fn(web).then(() => "ok"), scheduler.wait(3000).then(() => "never ends")]);
         } catch (e) {
           results[group + ": " + name] = String((e && e.stack) || e);
         }

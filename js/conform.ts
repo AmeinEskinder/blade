@@ -54,7 +54,7 @@ export const conformance: unknown[] = [
 // Queue: no metrics; send/sendBatch take unknown bodies and loose options.
 // R2Bucket: head/get/list/put/multipart shapes differ; custom metadata and ranges are loosely typed.
 // R2Object: checksums lack toJSON; httpMetadata/customMetadata are loose records.
-// ReadableStream: chunks are unknown; no BYOB readers; readable lacks [Symbol.asyncIterator] at the type level.
+// ReadableStream: chunks are unknown; readable lacks [Symbol.asyncIterator] at the type level.
 // Request: no cf/credentials/integrity/mode; signal is always an AbortSignal.
 // Response: no extra init fields; webSocket is BLADE's own.
 // ScheduledController: cron/scheduledTime are unknown; no CF base fields.

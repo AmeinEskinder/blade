@@ -175,36 +175,35 @@ const bindingChecks = {
     return bad.join("; ") || null;
   },
 
+  // Each callback runs in the context of what led to it, as in workerd: of the operation that finds the stream idle,
+  // else of the one that the stream is still working on, or of whoever made it.
   async streams() {
-    const seen = [];
-    const ts = new TransformStream({
-      transform(chunk, ctl) {
-        seen.push("transform:" + als.getStore());
-        ctl.enqueue(chunk);
-      },
-    });
-    // No high-water mark: nothing pulls until a read waits, so the read inside the
-    // run below owns the pull.
-    const rs = new ReadableStream(
-      {
-        pull(c) {
-          seen.push("pull:" + als.getStore());
-          c.enqueue("y");
-          c.close();
-        },
-      },
-      { highWaterMark: 0 },
-    );
-    await als.run("st", async () => {
-      const w = ts.writable.getWriter();
-      const r = ts.readable.getReader();
-      const reading = r.read();
-      await w.write("x");
-      await reading;
-      const rr = rs.getReader();
-      await rr.read();
-    });
-    return is("streams", seen, ["transform:st", "pull:st"]);
+    const trace = async (settled) => {
+      const seen = [], see = (what) => { seen.push(`${what}:${als.getStore()}`); };
+      const [ts, rs, ws] = als.run("make", () => [
+        new TransformStream({ start() { see("start"); }, transform(chunk, c) { see("transform"); c.enqueue(chunk); }, flush() { see("flush"); } }),
+        new ReadableStream({ pull(c) { see("pull"); c.enqueue("y"); }, cancel() { see("cancel"); } }, { highWaterMark: 0 }),
+        new WritableStream({ write() { see("write"); }, close() { see("close"); } }),
+      ]);
+      if (settled) await scheduler.wait(5);
+      const into = ts.writable.getWriter(), from = ts.readable.getReader(), reader = rs.getReader(), writer = ws.getWriter();
+      als.run("t1", () => into.write("x"));
+      als.run("t2", () => into.write("x"));
+      await from.read();
+      await from.read();
+      als.run("tc", () => into.close());
+      await from.read();
+      await als.run("r1", () => reader.read());
+      await Promise.all([als.run("r2", () => reader.read()), als.run("r3", () => reader.read())]);
+      await als.run("rc", () => reader.cancel());
+      als.run("w1", () => writer.write(1));
+      als.run("w2", () => writer.write(1));
+      await als.run("wc", () => writer.close());
+      return seen;
+    };
+    const rest = ["pull:r1", "pull:r2", "pull:r2", "cancel:rc", "write:w1", "write:w1", "close:w1"];
+    return is("fresh", await trace(false), ["start:make", "transform:make", "transform:make", "flush:make", ...rest])
+      ?? is("settled", await trace(true), ["start:make", "transform:t1", "transform:t1", "flush:t1", ...rest]);
   },
 
   // waitUntil work keeps the context of the event that scheduled it.

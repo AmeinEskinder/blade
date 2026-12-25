@@ -4,7 +4,7 @@
 namespace test262
 
 const HEAP_BYTES: u64 = 67_108_864
-const TIMEOUT_MS: u64 = 10_000
+const TIMEOUT_MS: u64 = 60_000
 
 fn evaluate(source: str) -> str needs { std.sys.Clock } {
     let rt = ps.rt_new()

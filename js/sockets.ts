@@ -189,17 +189,18 @@ const _tcpEndTx = (st: TcpState): void => {
 
 const _tcpMakeReadable = (st: TcpState, rx: TcpRxTarget): ReadableStream =>
   new ReadableStream({
+    type: "bytes",
     async pull(controller) {
       for (;;) {
         if (rx.pieces.length > 0) {
-          const piece = rx.pieces.shift() as Uint8Array;
+          const piece = rx.pieces.shift() as Uint8Array<ArrayBuffer>, bytes = piece.length;
           controller.enqueue(piece);
-          if (!rx.ended && !rx.cancelled && !st.closedSettled) _send({ t: "credit", sid: st.rxSid, bytes: piece.length });
+          if (!rx.ended && !rx.cancelled && !st.closedSettled) _send({ t: "credit", sid: st.rxSid, bytes });
           return;
         }
         if (rx.ended) {
           if (rx.error !== null) controller.error(new Error(rx.error));
-          else controller.close();
+          else _closeBytes(controller);
           return;
         }
         await new Promise((resolve) => { rx.wake = resolve; });

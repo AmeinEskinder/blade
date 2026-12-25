@@ -138,23 +138,53 @@ export const checks = [
     });
     const r = s.getReader();
     await throws(() => s.getReader(), TypeError);
-    await throws(() => s.getReader({ mode: "byob" }), TypeError, "BYOB");
+    await throws(() => new ReadableStream().getReader({ mode: "byob" }), TypeError, "BYOB");
     await throws(() => s.getReader({ mode: "x" }), TypeError);
     r.releaseLock();
     await throws(() => r.read(), TypeError, "released");
     r.releaseLock();
   }],
 
-  ["releaseLock with a pending read throws", async () => {
+  ["releaseLock ends a pending read", async () => {
     const s = new ReadableStream({});
     const r = s.getReader();
     const p = r.read();
-    // Observed so a deviating engine cannot fail the whole run with an unhandled rejection.
-    p.then(undefined, () => {});
-    await throws(() => r.releaseLock(), TypeError);
-    await r.cancel();
-    same(await p, { value: undefined, done: true });
     r.releaseLock();
+    await throws(() => p, TypeError, "released");
+    assert(!s.locked, "unlocked");
+  }],
+  ["a pull that hands out its chunk later is not repeated", async () => {
+    let pulls = 0, ctrl;
+    const s = new ReadableStream({ start(c) { ctrl = c; }, pull() { pulls++; } });
+    const r = s.getReader(), first = r.read();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    eq(pulls, 1);
+    ctrl.enqueue("late");
+    eq((await first).value, "late");
+    ctrl.close();
+    assert((await r.read()).done, "closed");
+  }],
+  ["readers with buffers of their own", async () => {
+    let n = 0;
+    const s = new ReadableStream({
+      type: "bytes",
+      pull(c) {
+        const view = c.byobRequest?.view;
+        if (n++ > 0) { c.close(); c.byobRequest?.respond(0); return; }
+        view.set([7, 8]);
+        c.byobRequest.respond(2);
+      },
+    });
+    const r = s.getReader({ mode: "byob" });
+    same([...(await r.read(new Uint8Array(4))).value], [7, 8]);
+    assert((await r.read(new Uint8Array(4))).done, "closed");
+    const pair = new IdentityTransformStream(), w = pair.writable.getWriter();
+    w.write(new Uint8Array([1, 2, 3]));
+    w.close();
+    const own = pair.readable.getReader({ mode: "byob" });
+    same([...(await own.read(new Uint8Array(2))).value], [1, 2]);
+    same([...(await own.read(new Uint8Array(2))).value], [3]);
+    assert((await own.read(new Uint8Array(2))).done, "closed");
   }],
 
   ["writer backpressure and ordering", async () => {
@@ -273,8 +303,10 @@ export const checks = [
     });
     const wr = t.writable.getWriter();
     const rd = t.readable.getReader();
+    // Without a reader the transformer has nowhere to put what it makes, and waits.
+    const read = rd.read();
     await throws(() => wr.write("a"), Error, "bad map");
-    await throws(() => rd.read(), Error, "bad map");
+    await throws(() => read, Error, "bad map");
     wr.releaseLock();
     rd.releaseLock();
   }],
@@ -396,11 +428,11 @@ export const checks = [
       },
     });
     const [a, b] = src.tee();
+    // As in Workers this does not wait for the other branch, which the standard says it does.
     await a.cancel("no-a");
     eq(cancelled, null);
     await b.cancel("no-b");
-    // workerd passes the last branch's cancel reason rather than a composite array.
-    eq(cancelled, "no-b");
+    same(cancelled, ["no-a", "no-b"]);
   }],
 
   ["tee errors reach both branches", async () => {
@@ -418,19 +450,13 @@ export const checks = [
     rb.releaseLock();
   }],
 
-  ["tee clones chunks between branches", async () => {
-    const src = ReadableStream.from([{ x: 1 }]);
-    const [a, b] = src.tee();
-    const ra = a.getReader();
-    const rb = b.getReader();
-    const va = (await ra.read()).value;
-    const vb = (await rb.read()).value;
-    same(va, vb);
-    assert(va !== vb, "copies, not aliases");
-    va.x = 2;
-    eq(vb.x, 1);
-    ra.releaseLock();
-    rb.releaseLock();
+  ["tee copies bytes and shares other chunks", async () => {
+    const both = async (stream) => (await Promise.all(stream.tee().map((branch) => branch.getReader().read()))).map((r) => r.value);
+    const [x, y] = await both(ReadableStream.from([{ x: 1 }]));
+    assert(x === y, "shared");
+    const [p, q] = await both(new Response(new Uint8Array([1, 2])).body);
+    p[0] = 9;
+    same([...q], [1, 2]);
   }],
 
   ["async iterator collects and early exit cancels", async () => {
@@ -544,7 +570,7 @@ export const checks = [
     await rb.read();
     rb.releaseLock();
     await throws(() => new CountQueuingStrategy(), TypeError);
-    await throws(() => new CountQueuingStrategy({ highWaterMark: -1 }), RangeError);
+    await throws(() => new ReadableStream({}, new CountQueuingStrategy({ highWaterMark: -1 })), RangeError);
   }],
 
   ["encoder and decoder streams round-trip split text", async () => {
@@ -591,6 +617,13 @@ export const checks = [
     wr.releaseLock();
   }],
 
+  ["what is no bytes ends both sides of a byte pair", async () => {
+    for (const pair of [new IdentityTransformStream(), new FixedLengthStream(3), new CompressionStream("gzip")]) {
+      const read = pair.readable.getReader().read();
+      await throws(() => pair.writable.getWriter().write(5), TypeError, "byte stream");
+      await throws(() => read, TypeError, "byte stream");
+    }
+  }],
   ["fixed length takes exactly its bytes", async () => {
     const f = new FixedLengthStream(4);
     const wr = f.writable.getWriter();
@@ -606,8 +639,7 @@ export const checks = [
     wr.releaseLock();
     const over = new FixedLengthStream(1);
     const wo = over.writable.getWriter();
-    await wo.write(new Uint8Array([1, 2]));
-    await throws(() => wo.write(new Uint8Array([3])), TypeError);
+    await throws(() => wo.write(new Uint8Array([1, 2])), TypeError);
     wo.releaseLock();
     const under = new FixedLengthStream(2);
     const wu = under.writable.getWriter();
@@ -644,9 +676,9 @@ export const checks = [
     // Null-prototype cancel/abort reasons must convert without throwing TypeError.
     const csNull = new CompressionStream("gzip");
     const rNull = csNull.readable.getReader();
-    const pendingRead = rNull.read().then(() => "resolved", (e) => e instanceof Error);
+    const pendingRead = rNull.read();
     await rNull.cancel(Object.create(null));
-    eq(await pendingRead, true);
+    assert((await pendingRead).done, "over");
     const dsNull = new DecompressionStream("gzip");
     const wNull = dsNull.writable.getWriter();
     await wNull.abort(Object.create(null));

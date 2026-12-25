@@ -64,8 +64,9 @@ class _BlobStore extends DurableObject {
   _read(blobs: BlobRef[], offset: number, length: number): ReadableStream {
     let next = 0;
     return new ReadableStream({
+      type: "bytes",
       pull: (controller) => {
-        if (length === 0) return controller.close();
+        if (length === 0) return _closeBytes(controller);
         while (offset >= blobs[next].size) offset -= blobs[next++].size;
         const [chunk] = this._sql("SELECT at, bytes FROM chunks WHERE blob = ? AND at <= ? ORDER BY at DESC LIMIT 1", blobs[next].id, offset);
         if (!chunk) throw new Error("The value was replaced too long ago to read on");
