@@ -1,6 +1,0 @@
-/// `wasm`: pure WebAssembly decoder, validator, bytecode translator and resumable interpreter.
-Package {
-    name: "wasm"
-    caps: []
-    deps: []
-}

@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startWorkerd } from "../../scripts/intl/workerd.mjs";
+import { startWorkerd } from "../../vendor/veia/scripts/intl/workerd.mjs";
 
 /// In a hundred.
 const LIMITS = {
@@ -18,7 +18,8 @@ const PORT = Number(process.env.INTL_PORT ?? 8950);
 const [only, count = "2000", shown = only ? "20" : "0"] = process.argv.slice(2);
 
 const here = new URL(".", import.meta.url);
-const { ask, stop } = await startWorkerd(new URL("worker.js", here), 1, PORT + 1);
+const { ask, stop } = await startWorkerd(new URL("worker.js", here), 1, PORT + 1,
+  new URL("../workerd/node_modules/@cloudflare/workerd-linux-64/bin/workerd", here).pathname);
 const data = await mkdtemp(join(tmpdir(), "intl-"));
 const blade = spawn(new URL("../../bin/blade", here).pathname, ["serve", here.pathname, "--port", `${PORT}`, "--data", data], { stdio: ["ignore", "ignore", "inherit"] });
 const askBlade = async (question) => {

@@ -1,6 +1,6 @@
 // The names a program sees beyond the VM's own.
 _defineGlobals({
-  console, crypto, performance, fetch, Request, Response, Blob, File, FormData, CryptoKey, caches, Cache, CacheStorage,
+  console, crypto, performance, fetch, Request, Response, Body, Blob, File, FormData, CryptoKey, caches, Cache, CacheStorage,
   WebSocket, WebSocketPair, WebSocketRequestResponsePair,
   setTimeout, setInterval, clearTimeout, clearInterval, scheduler, queueMicrotask,
   Event, EventTarget, CustomEvent, MessageEvent, CloseEvent, ErrorEvent, DOMException, AbortController, AbortSignal,

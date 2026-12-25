@@ -3,10 +3,9 @@
 <p align="center"><b>B</b>lood <b>L</b>ang <b>A</b>ctor <b>D</b>urable <b>E</b>xecution</p>
 
 A runtime for Durable Objects, written in [Blood](https://blood-lang.org). Programs run in
-[PsychoScript](https://github.com/anomalyco/psychoscript), a JavaScript interpreter. There is no V8, JavaScriptCore or
-Bun.
+[Veia](https://github.com/ryuzcorp/veia), a JavaScript interpreter in Blood too. There is no V8, JavaScriptCore or Bun.
 
-**Proof of concept.** Blood calls itself early pre-alpha and PsychoScript's Blood port is young. Programs are jailed and
+**Proof of concept.** Blood calls itself early pre-alpha and Veia is young. Programs are jailed and
 limited, but nobody has audited any of it: run only code you trust, and don't put it on the internet.
 
 ## Install
@@ -211,12 +210,13 @@ npm --prefix tests/workerd ci --ignore-scripts && node tests/workerd/run.mjs    
 `tests/workerd/` runs the same programs on BLADE and on Cloudflare's workerd. The cases in `passing.txt` must give the
 same answers, and after a fix `run.mjs --update` adds those that now do. `node tests/node/check.mjs` does it for the
 `node:` modules, with Node as the third, `tests/sql/run.py PORT SEED SEEDS` compares random queries
-with SQLite, and `tests/wasm/run.sh` runs the tests of the WebAssembly specification. `tests/test262/run.sh` runs the
-official tests of the language (test262) and `tests/wpt/run.sh` those of the web platform: what still fails is in their
-`failing.txt`, which may only get shorter.
+with SQLite, and `tests/wpt/run.sh` runs the official tests of the web platform: what still fails is in its
+`failing.txt`, which may only get shorter. The language, WebAssembly and `Intl` are tested in Veia.
 
-`js/` is the part of the runtime that is not Blood: TypeScript that PsychoScript strips the types from when a cell
-starts. `npm ci && npm run check` checks them. `js/conform.ts` lists what does not have Cloudflare's types yet.
+What a program sees of the language, the web and Node is mostly Veia's: change it there, then set `veia_commit` in
+`scripts/deps.sh`. `VEIA=../veia ./scripts/build.sh` takes that commit from a checkout before it is pushed.
+
+`js/` is what BLADE adds to that runtime: TypeScript that Veia strips the types from when a cell starts. `npm ci && npm run check` checks them. `js/conform.ts` lists what does not have Cloudflare's types yet.
 
 To release, set `VERSION` in `pkg/blade/main.blood`, land it on `main` and push the tag `vVERSION`. CI builds, tests and
 publishes.
@@ -229,5 +229,5 @@ directory was inside the app. Service bindings are his too.
 
 ## License
 
-[Apache-2.0](LICENSE). The build fetches PsychoScript, web-streams-polyfill and urlpattern-polyfill (all MIT) and Blood
-packages under their own licenses, and changes them with [these patches](patches).
+[Apache-2.0](LICENSE). The build fetches Veia, which has parts of PsychoScript, web-streams-polyfill and urlpattern-polyfill
+(all MIT), and Blood packages under their own licenses. It changes `bsqlite` with [these patches](patches).

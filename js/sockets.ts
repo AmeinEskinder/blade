@@ -64,7 +64,7 @@ const _tcpRx = new Map<number, TcpState>();
 const _tcpReleaseHold = (st: TcpState): void => {
   if (st.holdReleased) return;
   st.holdReleased = true;
-  __blade_hold(false);
+  __veia_hold(false);
 };
 
 const _tcpSettleClose = (st: TcpState, err?: Error): void => {
@@ -382,7 +382,7 @@ class Socket {
 
 const _connect = (address: string | SocketAddressInput, options?: SocketOptionsInput): Socket => {
   // Rejects in global scope with workerd's exact error, and prevents DO hibernation while open.
-  __blade_hold(true);
+  __veia_hold(true);
   let addr: { hostname: string; port: number };
   let secure: "off" | "on" | "starttls";
   let allowHalfOpen: boolean;
@@ -395,7 +395,7 @@ const _connect = (address: string | SocketAddressInput, options?: SocketOptionsI
     secure = rawSecure;
     allowHalfOpen = Boolean(options?.allowHalfOpen);
   } catch (e) {
-    __blade_hold(false);
+    __veia_hold(false);
     throw e;
   }
   const openedD = Promise.withResolvers<SocketInfoData>();

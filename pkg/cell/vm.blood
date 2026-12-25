@@ -13,7 +13,7 @@ priv const MAX_LOG_LINES: u64 = 1000
 /// Bytes one turn may queue for sending.
 priv const MAX_OUTBOX_BYTES: u64 = 33_554_432
 
-/// PsychoScript never calls a `cb_fn` below 4096 as a pointer. Nothing here is a pointer either:
+/// Veia never calls a `cb_fn` below 4096 as a pointer. Nothing here is a pointer either:
 /// `HostOs.invoke` tells the functions apart by `user_data`.
 priv const HOST_CB: u64 = 4096
 priv const FN_SQL: u64 = 1
@@ -334,14 +334,14 @@ priv fn new_runtime() -> ps.Runtime needs { std.sys.Clock } {
     ps.rt_register_host_fn(mut rt, "__blade_alarm", 2, sync, HOST_CB, FN_ALARM)
     ps.rt_register_host_fn(mut rt, "__blade_savepoint", 1, sync, HOST_CB, FN_SAVEPOINT)
     ps.rt_register_host_fn(mut rt, "__blade_id", 2, sync, HOST_CB, FN_ID)
-    ps.rt_register_host_fn(mut rt, "__blade_random", 1, sync, HOST_CB, FN_RANDOM)
-    ps.rt_register_host_fn(mut rt, "__blade_log", 2, sync, HOST_CB, FN_LOG)
+    ps.rt_register_host_fn(mut rt, "__veia_random", 1, sync, HOST_CB, FN_RANDOM)
+    ps.rt_register_host_fn(mut rt, "__veia_log", 2, sync, HOST_CB, FN_LOG)
     ps.rt_register_host_fn(mut rt, "__blade_send", 2, sync, HOST_CB, FN_SEND)
-    ps.rt_register_host_fn(mut rt, "__blade_timer", 2, sync, HOST_CB, FN_TIMER)
-    ps.rt_register_host_fn(mut rt, "__blade_hold", 1, sync, HOST_CB, FN_HOLD)
-    ps.rt_register_host_fn(mut rt, "__blade_crypto", 7, sync, HOST_CB, FN_CRYPTO)
-    ps.rt_register_host_fn(mut rt, "__blade_compress", 4, sync, HOST_CB, FN_COMPRESS)
-    ps.rt_register_host_fn(mut rt, "__blade_intl", 3, sync, HOST_CB, FN_INTL)
+    ps.rt_register_host_fn(mut rt, "__veia_timer", 2, sync, HOST_CB, FN_TIMER)
+    ps.rt_register_host_fn(mut rt, "__veia_hold", 1, sync, HOST_CB, FN_HOLD)
+    ps.rt_register_host_fn(mut rt, "__veia_crypto", 7, sync, HOST_CB, FN_CRYPTO)
+    ps.rt_register_host_fn(mut rt, "__veia_compress", 4, sync, HOST_CB, FN_COMPRESS)
+    ps.rt_register_host_fn(mut rt, "__veia_intl", 3, sync, HOST_CB, FN_INTL)
     rt
 }
 

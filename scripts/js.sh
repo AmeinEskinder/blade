@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Embeds js/ in the binary: Blood has no way to include a file, so this writes js.blood. After scripts/deps.sh.
+# Embeds js/ and the runtime of Veia in the binary: Blood has no way to include a file, so this writes js.blood.
+# After scripts/deps.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -32,15 +33,18 @@ constant() {
     shift
     echo "priv const $name: str = r####\""
     for file in "$@"; do
-        if [[ $file == *-polyfill ]]; then cat "vendor/$file/library.js"; else cat "js/$file.ts"; fi
+        case $file in
+            *-polyfill) cat "vendor/veia/js/lib/$file/library.js" ;;
+            *) if [[ -e js/$file.ts ]]; then cat "js/$file.ts"; else cat "vendor/veia/js/$file.ts"; fi ;;
+        esac
     done
     echo '"####'
 }
 {
-    echo '/// Written by scripts/js.sh from js/. Do not edit.'
+    echo '/// Written by scripts/js.sh. Do not edit.'
     echo 'namespace cell'
     echo
-    echo '/// Which PsychoScript this is, with our patches.'
+    echo '/// Which engine this is.'
     echo "priv const ENGINE_PIN: str = \"$(sha256sum <vendor/.pin | cut -c1-16)\""
     echo
     echo '/// What every VM of an app starts with, before the modules of the program.'
@@ -57,14 +61,4 @@ constant() {
 # An unchanged file keeps its time stamp and its place in the compiler's cache.
 cmp -s "$new" "$out" || cp "$new" "$out"
 
-{
-    echo '/// Written by scripts/js.sh from js/intl/data.txt. Do not edit.'
-    echo 'namespace intl'
-    echo
-    echo '/// Which data this is: a program that has used it starts anew with another.'
-    echo "pub const DATA_PIN: str = \"$(sha256sum <js/intl/data.txt | cut -c1-16)\""
-    printf 'priv const DATA: str = "'
-    awk 'NR > 1 { printf "\\n" } { sub("\t", "\\t"); printf "%s", $0 }' js/intl/data.txt
-    echo '"'
-} >"$new"
-cmp -s "$new" pkg/intl/data.blood || cp "$new" pkg/intl/data.blood
+./vendor/veia/scripts/intl/data.sh

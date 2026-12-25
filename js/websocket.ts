@@ -149,13 +149,13 @@ const _outboundSocket = (name: string, url: string, protocol: string): WebSocket
 const _wsHold = (s: SocketState): void => {
   if (!s.held && s.remote && s.mode === "events") {
     s.held = true;
-    __blade_hold(true);
+    __veia_hold(true);
   }
 };
 const _wsRelease = (s: SocketState): void => {
   if (s.held) {
     s.held = false;
-    __blade_hold(false);
+    __veia_hold(false);
   }
 };
 

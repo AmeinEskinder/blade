@@ -86,8 +86,8 @@ priv fn Binary.binds(b: Binary) -> Vec<str> {
 }
 
 /// A process in its jail: no files but the binary and `binds`, no other processes in sight, no
-/// capabilities, and only the system calls of its role. PsychoScript already denies programs all of
-/// it; this is what remains if PsychoScript or Blood has a hole.
+/// capabilities, and only the system calls of its role. Veia already denies programs all of
+/// it; this is what remains if Veia or Blood has a hole.
 priv struct Jailed {
     role: Role
     memory: u64

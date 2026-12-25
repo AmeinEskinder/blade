@@ -109,7 +109,7 @@ no links and nothing larger than 16 MiB, once every process of the jail has ende
 
 ## WebAssembly
 
-`pkg/wasm` checks the `.wasm` files an app imports when a cell starts, and a bad one keeps `blade` from starting, like a
+Veia's `pkg/wasm` checks the `.wasm` files an app imports when a cell starts, and a bad one keeps `blade` from starting, like a
 syntax error. It turns them into code for an interpreter. Compiled modules never change: they are beside the program,
 and lent with it. A module in the heap of a VM is a number, and the program's build covers the bytes.
 
@@ -126,13 +126,13 @@ throws when it is used: packages import some that they rarely need. They are Jav
 nothing from outside the VM that a program does not have. `AsyncLocalStorage` needs the engine: every promise reaction
 carries the context of the code that made it. An event starts without one.
 
-The web's streams are web-streams-polyfill, which follows the standard's algorithms step by step. `js/streams.ts` adds what
+The web's streams are web-streams-polyfill, which follows the standard's algorithms step by step. Veia's `js/streams.ts` adds what
 only Workers have. `URLPattern` is a library too. The engine's `URL` follows the standard's parser, and the official tests
 of the web (`tests/wpt/`) judge all of it.
 
-`crypto.subtle` is in two halves: `js/keys.ts` and `js/subtle.ts` know keys, formats and which error comes when, and
-`pkg/crypto` computes. What Blood's library lacks is there: AES by blocks, without tables that a key could be read from by
-timing, and what RSA puts around a message. RSA itself is Blood's, from the inside of its `tls` (`vendor/rsa`).
+`crypto.subtle` is in two halves, both in Veia: `js/keys.ts` and `js/subtle.ts` know keys, formats and which error comes
+when, and `pkg/crypto` computes. What Blood's library lacks is there: AES by blocks, without tables that a key could be read from by
+timing, and what RSA puts around a message. RSA itself is Blood's, from the inside of its `tls` (`pkg/rsa`).
 
 `node:stream` follows Node's own algorithm, because packages count on the order of its events, but `process.nextTick` is
 a microtask, as in workerd. `tests/node/` compares that order on Node, workerd and BLADE.
@@ -368,11 +368,7 @@ flowchart TD
 | `pkg/delta` | Bytes as their differences from others |
 | `pkg/ltx` | Reading and writing LTX files. No capabilities |
 | `pkg/storage` | An object's SQLite file, with its alarm and snapshot. `capture.blood` takes changes out of SQLite's log |
-| `pkg/compress` | gzip and deflate in pieces, for `CompressionStream`. No capabilities |
-| `pkg/crypto` | The arithmetic of `crypto.subtle` |
 | `pkg/egress` | `egress.blood` the link and the threads, `fetch.blood` one request, `tcp.blood` the sockets, `hosts.blood` which hosts and addresses are allowed |
-| `pkg/wasm` | WebAssembly: reads, checks and runs modules. Needs nothing from outside |
-| `pkg/intl` | What `Intl` knows: `intl.blood` finds single lines in the packed tables of `js/intl/data.txt`, `collate.blood` makes sort keys, `segment.blood` cuts text into characters, words and sentences. A cell has the tables, a VM never holds one |
-| `js/` | The runtime every VM starts with, in `js/node/` the `node:` modules, in `js/intl/` the classes of `Intl`, each loaded at its first use, with their data, which `scripts/intl/build.mjs` reads out of workerd, and in `js/system/` the built-in objects. `scripts/js.sh` embeds them in `pkg/cell` |
-| `vendor/` | PsychoScript with what it needs, `bsqlite`, `rsa`, web-streams-polyfill and urlpattern-polyfill. Not in the repository: `scripts/deps.sh` fetches the pinned sources and applies `patches/`, where each patch says why it is needed |
+| `js/` | What BLADE adds to Veia's runtime: requests, sockets, storage and bindings, and in `js/system/` the built-in objects. `scripts/js.sh` puts both together and embeds them in `pkg/cell` |
+| `vendor/` | [Veia](https://github.com/ryuzcorp/veia), the JavaScript engine with the web's interfaces, `Intl` and the `node:` modules, and `bsqlite`. Not in the repository: `scripts/deps.sh` fetches the pinned sources and applies `patches/`, where each patch says why it is needed |
 | `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves, `fleet.py` runs several nodes on `fleet/s3.py`, an S3 server in memory, `escape.py` tries to leave the jails, `npm/` uses packages from npm, `workerd/` runs the same programs on workerd and compares the answers, `node/` does so for the `node:` modules, on Node too, `intl/` asks workerd and BLADE random questions about `Intl`, and `sql/` compares random queries with SQLite |

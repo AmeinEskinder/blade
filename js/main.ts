@@ -36,7 +36,6 @@ interface NodeProcessModule {
 }
 
 type ModuleFactory = ((module: { exports: unknown }, exports: unknown, require: (name: string) => unknown) => void) | number;
-type ModuleRequire = (name: string) => unknown;
 // The modules of Node that BLADE does not have. Packages import some that they need for a few of their functions, or on
 // Node alone, so one loads: what it is asked for is there, and throws when it is used.
 const _NODE_MISSING = new Set((
