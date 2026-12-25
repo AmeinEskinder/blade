@@ -6,9 +6,9 @@ const _viewClasses: Record<string, new (buffer: ArrayBuffer) => ArrayBufferView>
   Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array,
   Float32Array, Float64Array, BigInt64Array, BigUint64Array, DataView,
 };
-const _errorClasses: Record<string, (message: string) => Error> = {
+const _errorClasses: Record<string, (message?: string) => Error> = {
   Error, TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError,
-  AggregateError: function (message: string): Error { return new AggregateError([], message); },
+  AggregateError: function (message?: string): Error { return new AggregateError([], message); },
 };
 
 const _classOf = (v: object): string => Object.prototype.toString.call(v).slice(8, -1);
@@ -30,7 +30,7 @@ const _encode = (value: unknown): string => {
     shared.set(v, false);
     if (Array.isArray(v) || v instanceof Set) for (const x of v) visit(x);
     else if (v instanceof Map) for (const [k, x] of v) { visit(k); visit(x); }
-    else if (v instanceof Error) for (const k of _errorDetails(v)) visit((v as unknown as Record<string, unknown>)[k]);
+    else if (v instanceof Error && !(v instanceof DOMException)) for (const k of _errorDetails(v)) visit((v as unknown as Record<string, unknown>)[k]);
     else if (_isPlain(v)) for (const k of Object.keys(v)) visit((v as unknown as Record<string, unknown>)[k]);
   };
   visit(value);
@@ -67,6 +67,7 @@ const _encode = (value: unknown): string => {
     if (v instanceof Set) return { $: "Set", v: [...v].map(child) };
     if (v instanceof ArrayBuffer) return { $: "ArrayBuffer", v: new Uint8Array(v).toBase64() };
     if (ArrayBuffer.isView(v)) return { $: _classOf(v), v: _view(v).toBase64() };
+    if (v instanceof DOMException) return { $: "DOMException", v: [v.name, v.message] };
     if (v instanceof Error) return { $: "Error", v: [String(v.name), String(v.message), entries(v, _errorDetails(v))] };
     if (!_isPlain(v)) return refuse("a " + (((v as { constructor?: unknown }).constructor as { name?: unknown } | undefined)?.name || _classOf(v)));
     const out = entries(v, Object.keys(v));
@@ -105,6 +106,7 @@ const _decode = (text: string): unknown => {
       : kind === "Map" ? new Map<unknown, unknown>()
       : kind === "Set" ? new Set<unknown>()
       : kind === "ArrayBuffer" ? bytes(v as string)
+      : kind === "DOMException" ? new DOMException((v as [string, string])[1], (v as [string, string])[0])
       : kind === "Error" ? _makeError((v as [string, string])[0], (v as [string, string])[1])
       : Object.hasOwn(_viewClasses, kind as string) ? new _viewClasses[kind as string](bytes(v as string)) : undefined;
     if (made === undefined) throw new TypeError("Malformed structured clone data");
@@ -130,7 +132,7 @@ const _decode = (text: string): unknown => {
   return decode(JSON.parse(text));
 };
 
-const _makeError = (name: string, message: string): Error => {
+const _makeError = (name: string, message?: string): Error => {
   const error = Object.hasOwn(_errorClasses, name) ? _errorClasses[name](message) : new Error(message);
   if (error.name !== name) error.name = name;
   return error;

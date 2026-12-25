@@ -59,9 +59,9 @@ _setTag(TextEncoderStream.prototype, "TextEncoderStream");
 /// Decodes bytes to strings, keeping a partial sequence for the next chunk.
 class TextDecoderStream {
   #pair: StreamPair;
-  #decoder: TextDecoder;
+  #decoder: _TextDecoder;
   constructor(label?: string, options?: TextDecoderOptions) {
-    const decoder = new TextDecoder(label, options);
+    const decoder = new _TextDecoder(label, options);
     this.#decoder = decoder;
     this.#pair = new TransformStream<unknown, string>({
       transform(chunk, controller) {

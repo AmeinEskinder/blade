@@ -80,6 +80,7 @@ const crypto: {
   getRandomValues: <T extends ArrayBufferView>(view: T) => T;
   randomUUID: () => string;
   subtle?: SubtleCrypto;
+  DigestStream?: typeof DigestStream;
 } = {
   getRandomValues<T extends ArrayBufferView>(view: T): T {
     const bytes = _view(view);

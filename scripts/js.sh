@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # In dependency order: a class must come after the one it extends.
-runtime=(wasm web clone web-streams streams base form subtle wire websocket sockets http cache storage object workers bindings stores kv r2 d1 queue scheduled context intl main)
+runtime=(wasm web clone base encoding web-streams-polyfill streams form subtle wire websocket sockets http cache storage object workers bindings stores kv r2 d1 queue scheduled context intl main)
 system=(system/classes system/queue system/schedule system/cron system/blobs system/kv system/r2 system/d1 system/start)
 # The node: modules, as app.blood's node_source names them: one constant per module, so that a
 # program holds only the modules it imports. Files under internal/ are shared pieces that no app
@@ -32,7 +32,7 @@ constant() {
     shift
     echo "priv const $name: str = r####\""
     for file in "$@"; do
-        if [[ $file == web-streams ]]; then cat vendor/web-streams/streams.js; else cat "js/$file.ts"; fi
+        if [[ $file == *-polyfill ]]; then cat "vendor/$file/library.js"; else cat "js/$file.ts"; fi
     done
     echo '"####'
 }
@@ -44,7 +44,7 @@ constant() {
     echo "priv const ENGINE_PIN: str = \"$(sha256sum <vendor/.pin | cut -c1-16)\""
     echo
     echo '/// What every VM of an app starts with, before the modules of the program.'
-    constant RUNTIME_JS open "${runtime[@]}" language global close
+    constant RUNTIME_JS open "${runtime[@]}" language urlpattern-polyfill global messages close
     echo
     echo '/// The program of the built-in objects, up to the call that starts it.'
     constant SYSTEM_JS "${runtime[@]}" "${system[@]}"

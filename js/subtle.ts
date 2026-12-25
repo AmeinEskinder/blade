@@ -297,3 +297,34 @@ class SubtleCrypto {
 }
 _setTag(SubtleCrypto.prototype, "SubtleCrypto");
 crypto.subtle = Object.create(SubtleCrypto.prototype) as SubtleCrypto;
+
+/// Not a standard one either: the digest of everything that is written to it.
+class DigestStream extends WritableStream {
+  #digest: Promise<ArrayBufferLike>;
+  #bytesWritten = 0;
+  constructor(algorithm: unknown, strategy?: QueuingStrategy) {
+    const { promise, resolve, reject } = Promise.withResolvers<ArrayBufferLike>();
+    promise.catch(() => {});
+    const name = String((algorithm as KeyAlgorithm)?.name ?? algorithm).toUpperCase(), pieces: Uint8Array[] = [];
+    const hash = name === "MD5" ? name : _hash({ hash: name });
+    super({
+      write: (chunk) => {
+        if (typeof chunk !== "string" && !(chunk instanceof ArrayBuffer) && !ArrayBuffer.isView(chunk)) {
+          const error = new TypeError("DigestStream is a byte stream but received an object of non-ArrayBuffer/ArrayBufferView/string type on its writable side.");
+          reject(error);
+          throw error;
+        }
+        const piece = _chunkBytes(chunk);
+        pieces.push(piece);
+        this.#bytesWritten += piece.length;
+      },
+      close() { resolve((_crypto("digest", _join(pieces), hash) as Uint8Array).buffer); },
+      abort(reason) { reject(reason); },
+    }, strategy);
+    this.#digest = promise;
+  }
+  get digest(): Promise<ArrayBufferLike> { return this.#digest; }
+  get bytesWritten(): bigint { return BigInt(this.#bytesWritten); }
+}
+_setTag(DigestStream.prototype, "DigestStream");
+crypto.DigestStream = DigestStream;

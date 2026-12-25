@@ -252,4 +252,53 @@ export const checks = [
     eq(performance.timeOrigin, 0);
     eq(performance.now(), Date.now());
   }],
+  // The official tests (tests/wpt) say more about these; here is what those leave out.
+  ["a deep value cannot take the cell with it", async (web) => {
+    let deep = [];
+    for (let i = 0; i < 1500; i++) deep = i % 2 ? [deep] : { deep };
+    let clone = structuredClone(deep), n = 0;
+    while (clone.deep ?? clone[0]) { clone = clone.deep ?? clone[0]; n++; }
+    eq(n, 1500);
+    for (let i = 0; i < 100_000; i++) deep = [deep];
+    await throws(() => structuredClone(deep), RangeError);
+  }],
+  ["a clone of what plain data is not", async () => {
+    same(structuredClone({ get a() { return [1]; }, b: new (class { c = 2; })() }), { a: [1], b: { c: 2 } });
+    const failure = structuredClone(new DOMException("why", "AbortError"));
+    assert(failure instanceof DOMException && failure.code === 20, "a DOMException");
+    const file = structuredClone(new File(["ab"], "a.txt", { type: "text/plain" }));
+    same([file.name, file.type, await file.text()], ["a.txt", "text/plain", "ab"]);
+    const buffer = new ArrayBuffer(4), view = new Uint8Array(buffer).fill(3);
+    const { copy } = structuredClone({ copy: view }, { transfer: [buffer] });
+    same([[...copy], view.length, buffer.detached], [[3, 3, 3, 3], 0, true]);
+    await throws(() => structuredClone(new URL("http://a/")), DOMException, 'type "URL"');
+  }],
+  ["message channels", async () => {
+    const { port1, port2 } = new MessageChannel(), seen = [];
+    const done = new Promise((resolve) => {
+      port2.onmessage = ({ data, ports }) => {
+        seen.push(data);
+        if (ports.length > 0) { ports[0].postMessage("through the port that came"); resolve(); }
+      };
+    });
+    const own = new MessageChannel(), back = new Promise((resolve) => { own.port1.onmessage = ({ data }) => resolve(data); });
+    port1.postMessage({ a: new Date(5) });
+    port1.postMessage("port", [own.port2]);
+    seen.push("posted");
+    await done;
+    same(seen, ["posted", { a: new Date(5) }, "port"]);
+    eq(await back, "through the port that came");
+  }],
+  ["a digest of a stream", async () => {
+    const stream = new crypto.DigestStream("SHA-256");
+    await new Response("abc").body.pipeTo(stream);
+    eq(new Uint8Array(await stream.digest).toHex(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    eq(String(stream.bytesWritten), "3");
+  }],
+  ["addresses that try to hide", async () => {
+    for (const [given, host] of [["http://0x7f.1/", "127.0.0.1"], ["http://2130706433/", "127.0.0.1"], ["http://017700000001", "127.0.0.1"], ["http://%31%32%37.0.0.1", "127.0.0.1"],
+      ["http://127。0。0。1", "127.0.0.1"], ["http://[0:0:0:0:0:ffff:127.0.0.1]", "[::ffff:7f00:1]"], ["http:\\\\user@evil.example\\@good.example/", "evil.example"], ["http://LOCALHOST./", "localhost."]]) {
+      eq(new URL(given).hostname, host);
+    }
+  }],
 ];

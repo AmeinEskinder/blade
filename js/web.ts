@@ -14,7 +14,7 @@ type EventListener = EventListenerFn | EventListenerObject;
 /// Queues `fn` after the current work, before any timer or I/O.
 const queueMicrotask = (fn: TimerFn): void => {
   if (typeof fn !== "function") throw new TypeError("queueMicrotask requires a function");
-  Promise.resolve().then(fn);
+  Promise.resolve().then(() => fn());
 };
 
 /// What happened: its type names it, its target is where it is going.
@@ -66,6 +66,13 @@ class Event {
   get defaultPrevented(): boolean { return this._defaultPrevented; }
   /// The path the event is taking; with no tree above the target it holds only the target.
   composedPath(): (EventTarget | null)[] { return this._target === null ? [] : [this._target]; }
+  /// Only the platform's own events could be trusted, and none is dispatched through here.
+  get isTrusted(): boolean { return false; }
+  get srcElement(): EventTarget | null { return this._target; }
+  get returnValue(): boolean { return !this._defaultPrevented; }
+  set returnValue(value: unknown) { if (!value) this.preventDefault(); }
+  get cancelBubble(): boolean { return this._stopProp; }
+  set cancelBubble(value: unknown) { if (value) this._stopProp = true; }
   /// Marks the event handled; only a cancelable event can be prevented.
   preventDefault(): void { if (this._cancelable) this._defaultPrevented = true; }
   /// Keeps the event from any listener after the current one runs.
@@ -354,14 +361,16 @@ class EventTarget {
 /// The legacy numeric codes, on the constructor for `DOMException.X` and on the
 /// prototype so instances answer them too.
 const _DOM_CODE_NAMES: [string, number, string][] = [
+  // Three that no exception has any more.
+  ["", 2, "DOMSTRING_SIZE_ERR"], ["", 6, "NO_DATA_ALLOWED_ERR"], ["", 16, "VALIDATION_ERR"],
   ["IndexSizeError", 1, "INDEX_SIZE_ERR"], ["HierarchyRequestError", 3, "HIERARCHY_REQUEST_ERR"],
   ["WrongDocumentError", 4, "WRONG_DOCUMENT_ERR"], ["InvalidCharacterError", 5, "INVALID_CHARACTER_ERR"],
-  ["NoDataAllowedError", 6, "NO_DATA_ALLOWED_ERR"], ["NoModificationAllowedError", 7, "NO_MODIFICATION_ALLOWED_ERR"],
+  ["NoModificationAllowedError", 7, "NO_MODIFICATION_ALLOWED_ERR"],
   ["NotFoundError", 8, "NOT_FOUND_ERR"], ["NotSupportedError", 9, "NOT_SUPPORTED_ERR"],
   ["InUseAttributeError", 10, "INUSE_ATTRIBUTE_ERR"], ["InvalidStateError", 11, "INVALID_STATE_ERR"],
   ["SyntaxError", 12, "SYNTAX_ERR"], ["InvalidModificationError", 13, "INVALID_MODIFICATION_ERR"],
   ["NamespaceError", 14, "NAMESPACE_ERR"], ["InvalidAccessError", 15, "INVALID_ACCESS_ERR"],
-  ["ValidationError", 16, "VALIDATION_ERR"], ["TypeMismatchError", 17, "TYPE_MISMATCH_ERR"],
+  ["TypeMismatchError", 17, "TYPE_MISMATCH_ERR"],
   ["SecurityError", 18, "SECURITY_ERR"], ["NetworkError", 19, "NETWORK_ERR"],
   ["AbortError", 20, "ABORT_ERR"], ["URLMismatchError", 21, "URL_MISMATCH_ERR"],
   ["QuotaExceededError", 22, "QUOTA_EXCEEDED_ERR"], ["TimeoutError", 23, "TIMEOUT_ERR"],
@@ -370,56 +379,6 @@ const _DOM_CODE_NAMES: [string, number, string][] = [
 
 /// A platform failure with a name the program can switch on and a legacy code.
 class DOMException extends Error {
-  declare static INDEX_SIZE_ERR: number;
-  declare static DOMSTRING_SIZE_ERR: number;
-  declare static HIERARCHY_REQUEST_ERR: number;
-  declare static WRONG_DOCUMENT_ERR: number;
-  declare static INVALID_CHARACTER_ERR: number;
-  declare static NO_DATA_ALLOWED_ERR: number;
-  declare static NO_MODIFICATION_ALLOWED_ERR: number;
-  declare static NOT_FOUND_ERR: number;
-  declare static NOT_SUPPORTED_ERR: number;
-  declare static INUSE_ATTRIBUTE_ERR: number;
-  declare static INVALID_STATE_ERR: number;
-  declare static SYNTAX_ERR: number;
-  declare static INVALID_MODIFICATION_ERR: number;
-  declare static NAMESPACE_ERR: number;
-  declare static INVALID_ACCESS_ERR: number;
-  declare static VALIDATION_ERR: number;
-  declare static TYPE_MISMATCH_ERR: number;
-  declare static SECURITY_ERR: number;
-  declare static NETWORK_ERR: number;
-  declare static ABORT_ERR: number;
-  declare static URL_MISMATCH_ERR: number;
-  declare static QUOTA_EXCEEDED_ERR: number;
-  declare static TIMEOUT_ERR: number;
-  declare static INVALID_NODE_TYPE_ERR: number;
-  declare static DATA_CLONE_ERR: number;
-  declare INDEX_SIZE_ERR: number;
-  declare DOMSTRING_SIZE_ERR: number;
-  declare HIERARCHY_REQUEST_ERR: number;
-  declare WRONG_DOCUMENT_ERR: number;
-  declare INVALID_CHARACTER_ERR: number;
-  declare NO_DATA_ALLOWED_ERR: number;
-  declare NO_MODIFICATION_ALLOWED_ERR: number;
-  declare NOT_FOUND_ERR: number;
-  declare NOT_SUPPORTED_ERR: number;
-  declare INUSE_ATTRIBUTE_ERR: number;
-  declare INVALID_STATE_ERR: number;
-  declare SYNTAX_ERR: number;
-  declare INVALID_MODIFICATION_ERR: number;
-  declare NAMESPACE_ERR: number;
-  declare INVALID_ACCESS_ERR: number;
-  declare VALIDATION_ERR: number;
-  declare TYPE_MISMATCH_ERR: number;
-  declare SECURITY_ERR: number;
-  declare NETWORK_ERR: number;
-  declare ABORT_ERR: number;
-  declare URL_MISMATCH_ERR: number;
-  declare QUOTA_EXCEEDED_ERR: number;
-  declare TIMEOUT_ERR: number;
-  declare INVALID_NODE_TYPE_ERR: number;
-  declare DATA_CLONE_ERR: number;
   declare code: number;
   declare [Symbol.toStringTag]: string;
   constructor(message?: unknown, name?: unknown) {
@@ -434,56 +393,9 @@ class DOMException extends Error {
     }
   }
 }
-DOMException.INDEX_SIZE_ERR = 1;
-DOMException.DOMSTRING_SIZE_ERR = 2;
-DOMException.HIERARCHY_REQUEST_ERR = 3;
-DOMException.WRONG_DOCUMENT_ERR = 4;
-DOMException.INVALID_CHARACTER_ERR = 5;
-DOMException.NO_DATA_ALLOWED_ERR = 6;
-DOMException.NO_MODIFICATION_ALLOWED_ERR = 7;
-DOMException.NOT_FOUND_ERR = 8;
-DOMException.NOT_SUPPORTED_ERR = 9;
-DOMException.INUSE_ATTRIBUTE_ERR = 10;
-DOMException.INVALID_STATE_ERR = 11;
-DOMException.SYNTAX_ERR = 12;
-DOMException.INVALID_MODIFICATION_ERR = 13;
-DOMException.NAMESPACE_ERR = 14;
-DOMException.INVALID_ACCESS_ERR = 15;
-DOMException.VALIDATION_ERR = 16;
-DOMException.TYPE_MISMATCH_ERR = 17;
-DOMException.SECURITY_ERR = 18;
-DOMException.NETWORK_ERR = 19;
-DOMException.ABORT_ERR = 20;
-DOMException.URL_MISMATCH_ERR = 21;
-DOMException.QUOTA_EXCEEDED_ERR = 22;
-DOMException.TIMEOUT_ERR = 23;
-DOMException.INVALID_NODE_TYPE_ERR = 24;
-DOMException.DATA_CLONE_ERR = 25;
-DOMException.prototype.INDEX_SIZE_ERR = 1;
-DOMException.prototype.DOMSTRING_SIZE_ERR = 2;
-DOMException.prototype.HIERARCHY_REQUEST_ERR = 3;
-DOMException.prototype.WRONG_DOCUMENT_ERR = 4;
-DOMException.prototype.INVALID_CHARACTER_ERR = 5;
-DOMException.prototype.NO_DATA_ALLOWED_ERR = 6;
-DOMException.prototype.NO_MODIFICATION_ALLOWED_ERR = 7;
-DOMException.prototype.NOT_FOUND_ERR = 8;
-DOMException.prototype.NOT_SUPPORTED_ERR = 9;
-DOMException.prototype.INUSE_ATTRIBUTE_ERR = 10;
-DOMException.prototype.INVALID_STATE_ERR = 11;
-DOMException.prototype.SYNTAX_ERR = 12;
-DOMException.prototype.INVALID_MODIFICATION_ERR = 13;
-DOMException.prototype.NAMESPACE_ERR = 14;
-DOMException.prototype.INVALID_ACCESS_ERR = 15;
-DOMException.prototype.VALIDATION_ERR = 16;
-DOMException.prototype.TYPE_MISMATCH_ERR = 17;
-DOMException.prototype.SECURITY_ERR = 18;
-DOMException.prototype.NETWORK_ERR = 19;
-DOMException.prototype.ABORT_ERR = 20;
-DOMException.prototype.URL_MISMATCH_ERR = 21;
-DOMException.prototype.QUOTA_EXCEEDED_ERR = 22;
-DOMException.prototype.TIMEOUT_ERR = 23;
-DOMException.prototype.INVALID_NODE_TYPE_ERR = 24;
-DOMException.prototype.DATA_CLONE_ERR = 25;
+for (const [, code, constant] of _DOM_CODE_NAMES) {
+  for (const holder of [DOMException, DOMException.prototype]) Object.defineProperty(holder, constant, { value: code, enumerable: true });
+}
 
 /// A cancellation: aborted once, with a reason, telling its listeners through "abort".
 interface AbortState {

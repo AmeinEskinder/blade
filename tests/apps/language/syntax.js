@@ -61,6 +61,9 @@ export const checks = {
   "DisposableStack": () => { const log = []; const stack = new DisposableStack(); stack.use(disposable(log, "a")); stack.adopt(3, (v) => log.push(v)); stack.defer(() => log.push("d")); const moved = stack.move(); moved.dispose(); moved.dispose(); return stack.disposed && moved.disposed && same(log, ["d", 3, "a"]) && throws(ReferenceError, () => stack.defer(() => {})); },
   "AsyncDisposableStack": async () => { const log = []; { await using stack = new AsyncDisposableStack(); stack.defer(async () => { await 0; log.push(1); }); stack.use(disposable(log, 2)); } return same(log, [2, 1]); },
   "new line and accessors of arrays": () => { const a = [1, 2]; Object.defineProperty(a, 1, { get: () => 7, configurable: true, enumerable: true }); Object.defineProperty(a, "length", { writable: false }); return a[1] === 7 && a.map((x) => x).join() === "1,7" && throws(TypeError, () => a.push(1)) && throws(TypeError, () => { a.length = 0; }) && Array.isArray(a); },
+  "async arrows after a line break": async () => { const f = (g) => g(2); return await f(
+    async x => x + 1) === 3; },
+  "JSON.parse of an object": () => JSON.parse({ toString: () => "[1]" })[0] === 1 && throws(SyntaxError, () => JSON.parse({ a: 1 })),
   "Reflect answers false": () => { const o = Object.freeze({ a: 1 }); return !Reflect.set(o, "a", 2) && !Reflect.deleteProperty(o, "a") && !Reflect.defineProperty(o, "b", { value: 1 }) && throws(TypeError, () => { o.a = 2; }) && Reflect.set({}, "a", 1); },
 };
 

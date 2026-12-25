@@ -1,5 +1,6 @@
-// The classes of vendor/web-streams, as js/ sees them: names of the runtime that `scripts/js.sh` joins them into.
-import type * as Web from "../vendor/web-streams/types/ponyfill.d.mts";
+// The classes of vendor/, as js/ sees them: names of the runtime that `scripts/js.sh` joins them into.
+import type * as Web from "../vendor/web-streams-polyfill/types/ponyfill.d.mts";
+import type * as Pattern from "../vendor/urlpattern-polyfill/dist/types.d.ts";
 
 declare global {
   type QueuingStrategy = Web.QueuingStrategy<unknown>;
@@ -16,4 +17,5 @@ declare global {
   const WritableStreamDefaultWriter: typeof Web.WritableStreamDefaultWriter;
   const CountQueuingStrategy: typeof Web.CountQueuingStrategy;
   const ByteLengthQueuingStrategy: typeof Web.ByteLengthQueuingStrategy;
+  const URLPattern: typeof Pattern.URLPattern;
 }

@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # Stages the pinned sources that Blood cannot fetch as packages: PsychoScript lives below its
 # repository root, and its own `regex` dependency must be a member of the same workspace. `bsqlite` is
-# here to be patched. The web's streams are a finished library.
+# here to be patched. Two of the web's interfaces are finished libraries.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ps_commit=430022e57b26604c9ea329e3c05abd0f8b3e83ba
 blood_commit=0d07ddcf89721ce27cff19f8a346029fc0f28937 # v0.0.22
-streams=web-streams-polyfill-4.5.1.tgz
-streams_sha512=a45995fc6f0af6e296dc8df1c77beaa4a60b05eafb2b5c197a3e6e53aeb386d8f31b56df13a7be38737186619bf54b177be81e5f8fe59ddc490e0b3bc1b60ef6
+# Libraries in JavaScript: package, version, file, checksum.
+libraries=(
+    "web-streams-polyfill 4.5.1 dist/ponyfill.mjs a45995fc6f0af6e296dc8df1c77beaa4a60b05eafb2b5c197a3e6e53aeb386d8f31b56df13a7be38737186619bf54b177be81e5f8fe59ddc490e0b3bc1b60ef6"
+    "urlpattern-polyfill 10.1.0 dist/urlpattern.js 2068caa7fa3434bdc1b28d4fca661444227130f3407ff20b3a97a774ff5fe41e9ed6b4c981d8223af81fa13f15c4201d63e5a2b1bf6e84668925fdf267657d9f"
+)
 
-pin="$ps_commit $blood_commit $streams_sha512 $(cat patches/* | sha256sum)"
+pin="$ps_commit $blood_commit ${libraries[*]} $(cat patches/* | sha256sum)"
 
 if [[ -f vendor/.pin && "$(cat vendor/.pin)" == "$pin" ]]; then exit 0; fi
 
@@ -35,14 +38,19 @@ git -C "$stage/lang" archive "$blood_commit" pkg/regex pkg/verify pkg/bsqlite | 
 rm -rf vendor/bsqlite/cabi
 # Their batches name files from the root of the workspace.
 sed -i 's|"pkg/|"vendor/|g' vendor/regex/package.blood vendor/verify/package.blood
-curl -fsSL "https://registry.npmjs.org/web-streams-polyfill/-/$streams" -o "$stage/$streams"
-echo "$streams_sha512  $stage/$streams" | sha512sum -c --quiet
-mkdir vendor/web-streams
-tar -xzf "$stage/$streams" -C vendor/web-streams --strip-components=1 package/LICENSE package/dist/ponyfill.mjs package/types/ponyfill.d.mts
-# Its classes, as names of the runtime that this becomes a part of.
-sed -E -f patches/web-streams.sed -e 's/\bexport\{([A-Za-z,]*)\};?$/return{\1}})();/' vendor/web-streams/dist/ponyfill.mjs >"$stage/streams.js"
-names=$(sed -nE 's/.*return\{([A-Za-z,]*)\}\}\)\(\);$/\1/p' "$stage/streams.js")
-{ echo "const{$names}=(()=>{"; cat "$stage/streams.js"; } >vendor/web-streams/streams.js
-rm -r vendor/web-streams/dist
+for library in "${libraries[@]}"; do
+    read -r name version file sha512 <<<"$library"
+    curl -fsSL "https://registry.npmjs.org/$name/-/$name-$version.tgz" -o "$stage/$name.tgz"
+    echo "$sha512  $stage/$name.tgz" | sha512sum -c --quiet
+    mkdir "vendor/$name"
+    tar -xzf "$stage/$name.tgz" -C "vendor/$name" --strip-components=1
+    # What it exports, as names of the runtime that it becomes a part of.
+    exports=$(sed -nE '$s/.*\bexport ?\{([^}]*)\};?$/\1/p' "vendor/$name/$file" | sed -E 's/(\w+) as (\w+)/\2:\1/g')
+    {
+        echo "const{$(sed -E 's/:\w+//g' <<<"$exports")}=(()=>{"
+        sed -E -f patches/web-streams.sed -e '$s/\bexport ?\{[^}]*\};?$//' "vendor/$name/$file"
+        echo "return{$exports}})();"
+    } >"vendor/$name/library.js"
+done
 for patch in patches/*.patch; do patch -s --no-backup-if-mismatch -d vendor -p1 <"$patch"; done
 echo "$pin" > vendor/.pin

@@ -13,6 +13,7 @@ Headers getSetCookie
 IdentityTransformStream, FixedLength
 Intl.DateTimeFormat
 Iterator helpers
+MessageChannel
 Object.groupBy, structuredClone
 Object.setPrototypeOf
 Promise.withResolvers, try
@@ -23,7 +24,9 @@ Response.json, redirect, clone
 Set methods
 Symbol()
 Symbol.dispose, using
+TextDecoder latin1/utf-16
 TransformStream
+URLPattern
 Uint8Array.toBase64
 WeakMap/WeakSet
 WeakRef
@@ -63,6 +66,7 @@ chunk-shadow-response-tight
 class WorkerEntrypoint default
 clone-both
 clone-consumed
+clone-genuine-host-objects
 clone-wasm-module
 cloudflare:sockets connect
 codegen-eval
@@ -281,12 +285,14 @@ tee-of-tee
 text-decoder-stream
 text-encoder-stream
 thenable await
+timingSafeEqual, DigestStream
 toLocaleString
 transform-backpressure
 transform-error
 transform-flush-cancel-drain
 transform-order
 url-canparse
+url-idna
 url-relative
 websocket-send-copy
 writable-abort-throw-order

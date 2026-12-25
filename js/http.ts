@@ -467,8 +467,29 @@ const _responseOf = (head: FrameHead, payload: string): Response => {
   s.redirected = head.redirected === true;
   return response;
 };
+/// What a `data:` URL says itself.
+const _fetchData = (url: string): Response => {
+  const found = /^data:([^,]*),(.*)$/s.exec(url.split("#", 1)[0]);
+  if (found === null) throw new TypeError("Fetch API cannot load: " + url);
+  let type = found[1].trim();
+  const base64 = /; *base64$/i.test(type);
+  if (base64) type = type.replace(/; *base64$/i, "");
+  if (type.startsWith(";")) type = "text/plain" + type;
+  // Escapes stand for bytes, not for characters.
+  let body: Uint8Array = _utf8(found[2].replace(/[\u0080-\uffff]+/g, encodeURIComponent));
+  if (body.includes(37)) {
+    body = Uint8Array.from(found[2].replace(/%([0-9a-f]{2})|[^]/gi, (one, hex?: string) => hex === undefined ? one : String.fromCharCode(parseInt(hex, 16))), (c) => c.charCodeAt(0));
+  }
+  if (base64) {
+    try { body = Uint8Array.from(_plainAtob(String.fromCharCode(...body)), (c) => c.charCodeAt(0)); } catch { throw new TypeError("Invalid data URL"); }
+  }
+  const response = new Response(body, { headers: { "content-type": /^[^;]+\//.test(type) ? _blobContentType(type) : "text/plain;charset=US-ASCII" } });
+  _resStateOf(response).url = url;
+  return response;
+};
 const fetch = async (input: string | Request, init?: RequestInit): Promise<Response> => {
   const request = input instanceof Request && init === undefined ? input : new Request(input, init);
+  if (request.url.startsWith("data:")) return _fetchData(request.url);
   if (!/^https?:/.test(request.url)) throw new TypeError("fetch needs an http or https URL");
   return _fetch("net", request);
 };
