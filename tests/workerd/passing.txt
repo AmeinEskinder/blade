@@ -84,6 +84,7 @@ compression-response-cancel-releases-slot
 compression-trailing-bytes
 compression-truncated-close
 console methods
+d1-bind-types
 d1-exec-errors
 d1-exec-lines
 d1-exec-unicode

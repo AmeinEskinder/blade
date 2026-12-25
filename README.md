@@ -142,7 +142,7 @@ after a move); and deploying the app through the bucket.
 
 A VM gets 1 second without an `await`, and 64 MB of memory. An SQL statement that takes 0.9 seconds and a regular
 expression that searches too long fail with an error that the program can catch. On a laptop: 0.2 ms for a call to an
-object that writes a row, 2 ms to create an object, 4 ms to wake one, 60 MB/s into R2. A cell takes 30 MB, and 0.7 MB
+object that writes a row, 2 ms to create an object, 4 ms to wake one, 60 MB/s into R2. A cell takes 30 MB, and 0.9 MB
 more per object in memory.
 
 ## Works

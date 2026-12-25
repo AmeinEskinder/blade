@@ -113,7 +113,14 @@ priv fn node_source(name: str) -> Option<str> {
     if name == "node:crypto" { return .Some(NODE_CRYPTO_JS.clone()) }
     if name == "node:diagnostics_channel" { return .Some(NODE_DIAGNOSTICS_CHANNEL_JS.clone()) }
     if name == "node:events" { return .Some(NODE_EVENTS_JS.clone()) }
-    if name == "node:internal/assert" { return .Some(NODE_INTERNAL_ASSERT_JS.clone()) }
+    if name == "node:internal/assert_error" { return .Some(NODE_INTERNAL_ASSERT_ERROR_JS.clone()) }
+    if name == "node:internal/buffer" { return .Some(NODE_INTERNAL_BUFFER_JS.clone()) }
+    if name == "node:internal/buffer_bytes" { return .Some(NODE_INTERNAL_BUFFER_BYTES_JS.clone()) }
+    if name == "node:internal/codes" { return .Some(NODE_INTERNAL_CODES_JS.clone()) }
+    if name == "node:internal/host" { return .Some(NODE_INTERNAL_HOST_JS.clone()) }
+    if name == "node:internal/querystring" { return .Some(NODE_INTERNAL_QUERYSTRING_JS.clone()) }
+    if name == "node:internal/system" { return .Some(NODE_INTERNAL_SYSTEM_JS.clone()) }
+    if name == "node:internal/url" { return .Some(NODE_INTERNAL_URL_JS.clone()) }
     if name == "node:internal/callable" { return .Some(NODE_INTERNAL_CALLABLE_JS.clone()) }
     if name == "node:internal/equal" { return .Some(NODE_INTERNAL_EQUAL_JS.clone()) }
     if name == "node:internal/errors" { return .Some(NODE_INTERNAL_ERRORS_JS.clone()) }

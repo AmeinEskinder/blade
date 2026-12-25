@@ -175,12 +175,14 @@ async function main() {
         if (a !== c && !(name === "node" && loose.has(`${group}.${key}`))) console.log(`META-DIFF ${group}.${key}:\n  ${name}=${a}\n  workerd=${c}`);
       }
     };
-    if (b !== w) report("blade", b);
     const strip = (json, keys) => {
       const o = JSON.parse(json);
       for (const k of keys) delete o[k];
       return JSON.stringify(o);
     };
+    // The texts of a failed assertion are Node's own.
+    const texts = group === "assert" ? ["message", "strictIs"] : [];
+    if (strip(b, texts) !== strip(w, texts)) report("blade", b);
     if (strip(n, [...loose].filter((k) => k.startsWith(group + ".")).map((k) => k.slice(group.length + 1))) !== strip(w, [...loose].filter((k) => k.startsWith(group + ".")).map((k) => k.slice(group.length + 1)))) {
       report("node", n);
     }

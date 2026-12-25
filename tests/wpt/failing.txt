@@ -20,8 +20,6 @@ FileAPI/blob/Blob-constructor.any.js	Passing 123 for options should throw
 FileAPI/blob/Blob-constructor.any.js	Passing 123.4 for options should throw
 FileAPI/blob/Blob-constructor.any.js	Passing non-objects, Dates and RegExps for blobParts should throw a TypeError.
 FileAPI/blob/Blob-constructor.any.js	Passing true for options should throw
-FileAPI/blob/Blob-constructor.any.js	blobParts not an object: string
-FileAPI/blob/Blob-constructor.any.js	blobParts not an object: string with String.prototype[Symbol.iterator]
 FileAPI/blob/Blob-constructor.any.js	options properties should be accessed in lexicographic order.
 FileAPI/blob/Blob-slice.any.js	null type Blob slice
 FileAPI/blob/Blob-textStream.any.js	Blob.textStream() basic functionality
@@ -41,7 +39,6 @@ FileAPI/file/File-constructor-endings.any.js	Invalid "endings" value: 0
 FileAPI/file/File-constructor-endings.any.js	Invalid "endings" value: null
 FileAPI/file/File-constructor-endings.any.js	Invalid "endings" value: {}
 FileAPI/file/File-constructor-endings.any.js	The "endings" options property is used
-FileAPI/file/File-constructor.any.js	Invalid bits argument: "hello"
 FileAPI/file/File-constructor.any.js	Invalid bits argument: null
 FileAPI/file/File-constructor.any.js	Invalid property bag: "abc"
 FileAPI/file/File-constructor.any.js	Invalid property bag: 123
