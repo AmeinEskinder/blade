@@ -1,0 +1,450 @@
+A faster interpreter, for programs whose heap has a limit above all.
+
+- vm/quick.blood: `===`, bit operations, captured variables, loop heads, `??`, `&&`, `||` and `finally` of plain values run
+  in the interpreter's loop. Each was a call that also emptied what the loop had remembered.
+- A collection says how many bytes it leaves behind. The heap was walked a second time for that.
+- The loop measures the heap when the room that was left could have been used up. It did so every 65,536 instructions,
+  however large the heap was.
+- A regular expression is matched with its program where the cache has it, instead of moving it out and back in.
+
+--- a/psychoscript/src/builtin/regexp.blood
++++ b/psychoscript/src/builtin/regexp.blood
+@@ -963,6 +963,19 @@
+     false
+ }
+ 
++/// Where the matcher of a pattern is in the cache. Matching with it there saves moving it out and back in.
++priv fn bi_re_cached_at(vm: Vm, pattern_id: u32, flags: u8) -> Option<u64> {
++    if !str_entry_ok(vm.strs, pattern_id) { return .None }
++    let pattern: [u8] = str_utf8_view(vm.strs, pattern_id)
++    let key_flags: u8 = flags & BI_RE_COMPILE_FLAGS
++    let i: u64 = vm.re_cache.len()
++    while i > 0u64 {
++        i -= 1u64
++        if vm.re_cache[i].mode == BI_RE_MODE_CAP && vm.re_cache[i].flags == key_flags && std.bytes.of_str(vm.re_cache[i].pattern) == pattern { return .Some(i) }
++    }
++    .None
++}
++
+ // Removes and returns the matching cached matcher (scanning from MRU tail), writing its estimated
+ // retained bytes into out_est.
+ priv fn bi_re_take_cached(mut vm: Vm, pattern: str, flags: u8, mode: u8, mut out_est: u64) -> Option<regex.PcreMatcher> {
+@@ -1367,6 +1380,15 @@
+     let pat_id: u32 = vm.heap.regexps[pidx].pattern
+     let flags: u8 = vm.heap.regexps[pidx].flags
+     if start_u16 > str_len_utf16(vm.strs, hay_id) { return .None }
++    let capped: bool = vm.limits.has_timeout_ms
++    let pos: StrPos = bi_re_known_pos(vm.strs, hay_id)
++    if str_entry_ok(vm.strs, hay_id) && bi_re_cached_at(vm, pat_id, flags) is .Some(at) {
++        let is_ascii: bool = str_entry_ascii(vm.strs, hay_id)
++        if !is_ascii { str_flatten_wide(mut vm.strs, hay_id) }
++        let found: Option<u64> = bi_re_test_bytes(vm.re_cache[at].matcher, flags, str_utf8_view(vm.strs, hay_id), mut pos, is_ascii, start_u16, capped)?
++        vm.strs.re_pos = pos
++        return found
++    }
+     let source: str = str_get_utf8(vm.strs, pat_id)
+     let mode: u8 = BI_RE_MODE_CAP
+     let est: u64 = std.u64.MAX
+@@ -1374,8 +1396,6 @@
+         .Some(v) => v,
+         .None => return .None,
+     }
+-    let capped: bool = vm.limits.has_timeout_ms
+-    let pos: StrPos = bi_re_known_pos(vm.strs, hay_id)
+     let res: Option<u64> = if !str_entry_ok(vm.strs, hay_id) {
+         let empty: [u8; 0] = []
+         bi_re_test_bytes(m, flags, empty, mut pos, true, start_u16, capped)?
+@@ -1398,27 +1418,28 @@
+     let flags: u8 = vm.heap.regexps[pidx].flags
+     let total: u64 = str_len_utf16(vm.strs, hay_id)
+     if start_u16 > total { return .None }
+-    let source: str = str_get_utf8(vm.strs, pat_id)
+-    let mode: u8 = BI_RE_MODE_CAP
+-    let est: u64 = std.u64.MAX
+-    let m: regex.PcreMatcher = match bi_re_acquire_src(mut vm, source, flags, true, mut mode, mut est) {
+-        .Some(v) => v,
+-        .None => return .None,
+-    }
+     let want_indices: bool = (flags & BI_RE_FLAG_D) != 0u8
+     let capped: bool = vm.limits.has_timeout_ms
+     let pos: StrPos = bi_re_known_pos(vm.strs, hay_id)
+-    let raw_hit_opt: Option<BiReRawHit> = if !str_entry_ok(vm.strs, hay_id) {
+-        let empty: [u8; 0] = []
+-        bi_re_run_bytes(m, flags, empty, mut pos, true, start_u16, want_indices, capped)?
++    let has_text: bool = str_entry_ok(vm.strs, hay_id)
++    let is_ascii: bool = !has_text || str_entry_ascii(vm.strs, hay_id)
++    if !is_ascii { str_flatten_wide(mut vm.strs, hay_id) }
++    let raw_hit_opt: Option<BiReRawHit> = if has_text && bi_re_cached_at(vm, pat_id, flags) is .Some(at) {
++        bi_re_run_bytes(vm.re_cache[at].matcher, flags, str_utf8_view(vm.strs, hay_id), mut pos, is_ascii, start_u16, want_indices, capped)?
+     } else {
+-        let is_ascii: bool = str_entry_ascii(vm.strs, hay_id)
+-        if !is_ascii { str_flatten_wide(mut vm.strs, hay_id) }
+-        let hay_d: [u8] = str_utf8_view(vm.strs, hay_id)
+-        bi_re_run_bytes(m, flags, hay_d, mut pos, is_ascii, start_u16, want_indices, capped)?
++        let source: str = str_get_utf8(vm.strs, pat_id)
++        let mode: u8 = BI_RE_MODE_CAP
++        let est: u64 = std.u64.MAX
++        let m: regex.PcreMatcher = match bi_re_acquire_src(mut vm, source, flags, true, mut mode, mut est) {
++            .Some(v) => v,
++            .None => return .None,
++        }
++        let empty: [u8; 0] = []
++        let hit: Option<BiReRawHit> = bi_re_run_bytes(m, flags, if has_text { str_utf8_view(vm.strs, hay_id) } else { empty[0..0] }, mut pos, is_ascii, start_u16, want_indices, capped)?
++        bi_re_put_cached(mut vm, source, flags, mode, est, move m)
++        hit
+     }
+     vm.strs.re_pos = pos
+-    bi_re_put_cached(mut vm, source, flags, mode, est, move m)
+     let hit: BiReRawHit = match raw_hit_opt {
+         .Some(v) => v,
+         .None => return .None,
+--- a/psychoscript/src/vm/gc.blood
++++ b/psychoscript/src/vm/gc.blood
+@@ -94,6 +94,9 @@
+     str_base_len: u32
+     /// Whether this collection frees names, see `gc_sweep_strs`.
+     sweep_names: bool
++    /// Whether the next collection says in `bytes` what it leaves behind.
++    counts_bytes: bool
++    bytes: u64
+     cell_marked: Vec<u8>
+     live_objs: u64
+     peak_objs: u64
+@@ -133,6 +136,8 @@
+         str_marked
+         str_base_len: 0u32
+         sweep_names: false
++        counts_bytes: false
++        bytes: 0u64
+         cell_marked
+         live_objs: 0u64
+         peak_objs: 0u64
+@@ -167,6 +172,8 @@
+     gc_weak_sweep(mut heap, gc)
+     let freed: u64 = gc_sweep_objs(mut gc, mut heap, stores)
+     heap_find_free_slots(mut heap, stores)
++    // Before names are marked that nothing but the table of names holds.
++    if gc.counts_bytes { gc.bytes = gc_marked_bytes(gc, heap, strs) }
+     gc_sweep_strs(mut gc, mut strs)
+     let live: u64 = gc.live_objs
+     if live > gc.peak_objs { gc.peak_objs = live }
+@@ -202,7 +209,13 @@
+         gc_mark_slot(mut marks, mut grey, mut big_marks, big_count, r)
+     }
+     gc_ephemerons(mut marks, heap, mut grey, cells, big_count, mut big_marks)
+-    let total: u64 = log_bytes
++    gc_add_saturating(log_bytes, gc_marked_bytes(marks, heap, strs))
++}
++
++/// The bytes of everything that `marks` has marked, and of all bigints.
++priv fn gc_marked_bytes(marks: GcState, heap: Heap, strs: StrTable) -> u64 {
++    let big_count: u64 = heap.bigints.len()
++    let total: u64 = 0u64
+     let counted: Vec<u32> = []
+     // Built-ins count zero whether they are below the watermark or pinned above it, so the cheap
+     // index compare comes first and the arena reads are left to the user objects behind it.
+@@ -336,6 +349,8 @@
+         str_marked: gc_str_marks(strs)
+         str_base_len: strs.base_len
+         sweep_names: false
++        counts_bytes: false
++        bytes: 0u64
+         // `GC_WHITE` is zero, so a zeroed vector is an unmarked cell arena.
+         cell_marked: gc_zeroes(cells.len())
+         live_objs: 0u64
+--- a/psychoscript/src/vm/quick.blood
++++ b/psychoscript/src/vm/quick.blood
+@@ -0,0 +1,142 @@
++/// Instructions that the interpreter's loop does itself although it has no arm of its own for them: what they do
++/// with plain values needs no program code, no message and no object, and so nothing that the loop holds in its
++/// registers goes stale. False leaves the instruction as it was, for `vm_exec_cold`.
++namespace ps
++
++@inline
++priv fn vm_quick(mut vm: Vm, ins: Inst, fi: u64, base: u64, mut pc: u64) -> bool {
++    match ins.op {
++        81u8 => { // OP_STRICT_EQ
++            let n = vm.stack.len()
++            if n < 2u64 { return false }
++            let (x, y): (Slot, Slot) = (vm.stack[n - 2u64], vm.stack[n - 1u64])
++            if val_is_lbl(x) || val_is_lbl(y) { return false }
++            let same = ops_strict_eq(vm, x, y)
++            vm.stack[n - 2u64] = val_bool(same)
++            vm.stack.truncate(n - 1u64)
++        }
++        82u8 => { // OP_STRICT_NE
++            let n = vm.stack.len()
++            if n < 2u64 { return false }
++            let (x, y): (Slot, Slot) = (vm.stack[n - 2u64], vm.stack[n - 1u64])
++            if val_is_lbl(x) || val_is_lbl(y) { return false }
++            let same = ops_strict_eq(vm, x, y)
++            vm.stack[n - 2u64] = val_bool(!same)
++            vm.stack.truncate(n - 1u64)
++        }
++        73u8 | 74u8 | 75u8 | 76u8 | 77u8 | 78u8 => { // OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_SHL, OP_SHR, OP_USHR
++            let n = vm.stack.len()
++            if n < 2u64 { return false }
++            let (x, y): (Slot, Slot) = (vm.stack[n - 2u64], vm.stack[n - 1u64])
++            if !val_is_num(x) || !val_is_num(y) { return false }
++            vm.stack[n - 2u64] = vm_quick_bits(ins.op, val_as_num(x), val_as_num(y))
++            vm.stack.truncate(n - 1u64)
++        }
++        100u8 => { // OP_FOR_LOOP_LT
++            let n = vm.stack.len()
++            let slot = base + ins.a.to_u64()
++            if n < 1u64 || slot >= n - 1u64 { return false }
++            let (at, bound): (Slot, Slot) = (vm.stack[slot], vm.stack[n - 1u64])
++            if !val_is_num(at) || !val_is_num(bound) { return false }
++            vm.stack.truncate(n - 1u64)
++            if !(val_as_num(at) < val_as_num(bound)) { pc = ins.b.to_u64() }
++        }
++        21u8 => { // OP_GET_CELL
++            let slot = base + ins.a.to_u64()
++            if slot >= vm.stack.len() { return false }
++            let cell = vm_cell_id(vm.stack[slot]).to_u64()
++            if cell >= vm.cells.len() { return false }
++            vm.stack.push(vm.cells[cell])
++        }
++        23u8 => { // OP_GET_CELL_CHK
++            let slot = base + ins.a.to_u64()
++            if slot >= vm.stack.len() { return false }
++            let cell = vm_cell_id(vm.stack[slot]).to_u64()
++            if cell >= vm.cells.len() || val_is_uninit(vm.cells[cell]) { return false }
++            vm.stack.push(vm.cells[cell])
++        }
++        22u8 => { // OP_SET_CELL
++            let slot = base + ins.a.to_u64()
++            let n = vm.stack.len()
++            if n < 1u64 || slot >= n - 1u64 { return false }
++            let cell = vm_cell_id(vm.stack[slot]).to_u64()
++            if cell >= vm.cells.len() { return false }
++            vm.cells[cell] = vm.stack[n - 1u64]
++            vm.stack.truncate(n - 1u64)
++        }
++        20u8 => { // OP_NEW_CELL
++            let slot = base + ins.a.to_u64()
++            if slot >= vm.stack.len() { return false }
++            let cell = vm_new_cell(mut vm, vm.stack[slot])
++            vm.stack[slot] = val_u32(cell)
++        }
++        26u8 => { // OP_GET_UPVAL_CHK
++            let cell = vm_frame_upval(vm, fi, ins.a).to_u64()
++            if cell >= vm.cells.len() || val_is_uninit(vm.cells[cell]) { return false }
++            vm.stack.push(vm.cells[cell])
++        }
++        94u8 => { // OP_TO_NUMERIC
++            let n = vm.stack.len()
++            if n < 1u64 || !val_is_num(vm.stack[n - 1u64]) { return false }
++        }
++        92u8 => { // OP_INC
++            let n = vm.stack.len()
++            if n < 1u64 || !val_is_num(vm.stack[n - 1u64]) { return false }
++            vm.stack[n - 1u64] = val_num(val_as_num(vm.stack[n - 1u64]) + 1.0)
++        }
++        93u8 => { // OP_DEC
++            let n = vm.stack.len()
++            if n < 1u64 || !val_is_num(vm.stack[n - 1u64]) { return false }
++            vm.stack[n - 1u64] = val_num(val_as_num(vm.stack[n - 1u64]) - 1.0)
++        }
++        109u8 => { // OP_JUMP_IF_TRUE_KEEP
++            let n = vm.stack.len()
++            if n < 1u64 || val_is_lbl(vm.stack[n - 1u64]) { return false }
++            if ops_truthy(vm, vm.stack[n - 1u64]) { pc = ins.a.to_u64() } else { vm.stack.truncate(n - 1u64) }
++        }
++        108u8 => { // OP_JUMP_IF_FALSE_KEEP
++            let n = vm.stack.len()
++            if n < 1u64 || val_is_lbl(vm.stack[n - 1u64]) { return false }
++            if !ops_truthy(vm, vm.stack[n - 1u64]) { pc = ins.a.to_u64() } else { vm.stack.truncate(n - 1u64) }
++        }
++        110u8 => { // OP_JUMP_IF_NOT_NULLISH_KEEP
++            let n = vm.stack.len()
++            if n < 1u64 || val_is_lbl(vm.stack[n - 1u64]) { return false }
++            if !val_is_nullish(vm.stack[n - 1u64]) { pc = ins.a.to_u64() } else { vm.stack.truncate(n - 1u64) }
++        }
++        4u8 => { // OP_SWAP
++            let n = vm.stack.len()
++            if n < 2u64 { return false }
++            let top = vm.stack[n - 1u64]
++            vm.stack[n - 1u64] = vm.stack[n - 2u64]
++            vm.stack[n - 2u64] = top
++        }
++        10u8 => { // OP_UNINIT
++            vm.stack.push(SLOT_UNINIT)
++        }
++        129u8 => { // OP_PUSH_FINALLY
++            vm.handlers.push(Handler { pc: ins.a, sp: vm.stack.len().to_u32(), is_finally: true, frame_idx: fi.to_u32() })
++        }
++        130u8 => { // OP_POP_TRY
++            let count = vm.handlers.len()
++            if count > vm.frames[fi].hbase.to_u64() { vm.handlers.truncate(count - 1u64) }
++        }
++        _ => return false
++    }
++    true
++}
++
++@inline
++@overflow(wrap)
++priv fn vm_quick_bits(op: u8, x: f64, y: f64) -> Slot {
++    let (a, b): (u32, u32) = (val_to_uint32(x), val_to_uint32(y))
++    let bits: u32 = match op {
++        73u8 => a & b
++        74u8 => a | b
++        75u8 => a ^ b
++        76u8 => a << (b & 31u32)
++        77u8 => (a.to_i32() >> (b & 31u32).to_i32()).to_u32()
++        _ => { return val_u32(a >> (b & 31u32)) }
++    }
++    val_int(bits.to_i32())
++}
+--- a/psychoscript/src/vm/value.blood
++++ b/psychoscript/src/vm/value.blood
+@@ -169,7 +169,9 @@
+ /// residue even when |x| >= 2^53.
+ @overflow(wrap)
+ priv fn val_to_uint32(x: f64) -> u32 {
+-    if std.f64.is_nan(x) || std.f64.is_infinite(x) {
++    if x > -9007199254740992.0 && x < 9007199254740992.0 {
++        (x.to_i64().to_u64() & PAYLOAD_MASK32).to_u32()
++    } else if std.f64.is_nan(x) || std.f64.is_infinite(x) {
+         0u32
+     } else {
+         let t: f64 = x.trunc()
+--- a/psychoscript/src/vm.blood
++++ b/psychoscript/src/vm.blood
+@@ -242,6 +242,8 @@
+     /// The same for the collector and the heap limit. Native code that walks an iterable checks the
+     /// limits on every element, which must not put these off.
+     last_heap_steps: u64
++    /// Instructions until the loop measures the heap, see `vm_plan_heap_check`.
++    heap_check_in: u64
+     /// How many collections there were, and how many the batch now running has seen. One in a loop inside this one
+     /// spared what this one holds.
+     collections: u64
+@@ -387,6 +389,9 @@
+ 
+ /// Instructions between limit and collector checks.
+ priv const FUEL_CHECK_INTERVAL: u64 = 4096u64
++priv const STEP_BYTES: u64 = 64u64
++priv const HEAP_CHECK_LEAST: u64 = 65536u64
++priv const HEAP_CHECK_MOST: u64 = 1048576u64
+ 
+ priv const NOT_REFUSED: u64 = std.u64.MAX
+ 
+@@ -570,6 +575,7 @@
+         steps: 0u64
+         last_limit_steps: 0u64
+         last_heap_steps: 0u64
++        heap_check_in: HEAP_CHECK_LEAST
+         collections: 0u64
+         collections_seen: 0u64
+         refused_at: NOT_REFUSED
+@@ -4223,29 +4229,46 @@
+     if !gc_meter_needs_collection(vm.meter, vm_live_objs(vm) + vm_live_strs(vm)) {
+         return
+     }
++    vm.gc.counts_bytes = vm.limits.has_max_heap_bytes
+     vm_collect(mut vm)
++    vm.gc.counts_bytes = false
+     // A pending promise the collector just freed would otherwise leave the incremental counter
+     // high forever; the walk here is already linear, so recalibrating costs nothing extra.
+     let recount: u64 = prom_pending_recount(vm)
+     vm.pending_promises = recount
+-    // Without a `maxHeapBytes` budget nothing reads what the heap measures to: the second root
+-    // walk, the byte measure and the comparison exist only to decide that one fatal diagnostic, so
+-    // the collection is recorded with no measured size and the walk the collector just did is the
+-    // last one. With a budget the full measurement stays exactly as it was.
++    // Without a `maxHeapBytes` budget nothing reads what the heap measures to.
+     if !vm.limits.has_max_heap_bytes {
+         let _: bool = gc_meter_record(mut vm.meter, 0u64, vm.heap.objs.len(), str_total_len(vm.strs))
+         return
+     }
+-    let again: Vec<Slot> = vm_collect_roots(vm)
+     let queued: u64 = vm_job_queue_bytes(vm)
+     let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
+-    let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, vm_collect_cell_roots(vm), again, vm.log_bytes + queued + lbytes)
++    let measured: u64 = gc_add_saturating(vm.gc.bytes, vm.log_bytes + queued + lbytes)
+     let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), str_total_len(vm.strs))
++    vm_plan_heap_check(mut vm)
+     if over {
+         vm_set_heap_fatal(mut vm)
+     }
+ }
+ 
++/// When the loop measures the heap again without being asked: arrays and objects also grow without a word to the
++/// meter, but no instruction adds more than `STEP_BYTES`, and until the room that is left could be used up there is
++/// nothing to find. Walking the heap at a fixed pace made a program slower the more it held.
++priv fn vm_plan_heap_check(mut vm: Vm) {
++    let limit: u64 = vm.limits.max_heap_bytes
++    let room: u64 = if vm.meter.measured < limit { limit - vm.meter.measured } else { 0u64 }
++    vm.heap_check_in = std.num.max(HEAP_CHECK_LEAST, std.num.min(room / STEP_BYTES, HEAP_CHECK_MOST))
++}
++
++/// Measures the heap if `steps` more instructions were as many as `vm_plan_heap_check` allows.
++priv fn vm_heap_check_after(mut vm: Vm, steps: u64) -> bool {
++    if vm.heap_check_in > steps {
++        vm.heap_check_in -= steps
++        return true
++    }
++    vm_check_heap_limit(mut vm)
++}
++
+ /// Collects and measures if a whole interval of steps has gone by without. For the ends of loops
+ /// that native code enters again and again: everything it holds is a root there.
+ @inline
+@@ -4310,6 +4333,7 @@
+     let roots: Vec<Slot> = vm_collect_roots(vm)
+     let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, vm_collect_cell_roots(vm), roots, log_bytes)
+     let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), str_total_len(vm.strs))
++    vm_plan_heap_check(mut vm)
+     if over || measured > vm.limits.max_heap_bytes {
+         vm_set_heap_fatal(mut vm)
+         return false
+@@ -5270,7 +5294,6 @@
+     let frame_dirty: bool = true
+     let fuel_batch: u32 = vm_fuel_batch(vm)
+     let fuel: u32 = fuel_batch
+-    let heap_round: u64 = vm.steps >> 16u64
+     let seen_before: u64 = vm.collections_seen
+     vm.collections_seen = vm.collections
+     // The three Float32 views the last element accesses touched, and the generator the last
+@@ -5366,13 +5389,9 @@
+                 fuel = fuel_batch
+                 break
+             }
+-            let round: u64 = vm.steps >> 16u64
+-            if round != heap_round {
+-                heap_round = round
+-                if !vm_check_heap_limit(mut vm) {
+-                    fuel = fuel_batch
+-                    break
+-                }
++            if !vm_heap_check_after(mut vm, fuel_batch.to_u64()) {
++                fuel = fuel_batch
++                break
+             }
+             fuel_batch = vm_fuel_batch(vm)
+             fuel = fuel_batch
+@@ -8558,6 +8577,7 @@
+             }
+             // ---------------------------------------------------------------- everything else
+             _ => {
++                if vm_quick(mut vm, ins, fi, base, mut pc) { continue }
+                 // One call keeps this loop's frame and registers its own. Settling the batch first
+                 // means a helper that runs program code (or a host call that reads the step
+                 // counter) sees the exact number of instructions executed so far.
+@@ -8608,11 +8628,10 @@
+         // A new session call or a restored snapshot reset the counter: the watermark resets with it.
+         vm.last_limit_steps = vm.steps
+     }
+-    if vm.steps - vm.last_limit_steps >= FUEL_CHECK_INTERVAL {
++    let since: u64 = vm.steps - vm.last_limit_steps
++    if since >= FUEL_CHECK_INTERVAL {
+         let _: bool = vm_check_limits(mut vm, 0u64)
+-        if !vm.has_fatal && (vm.steps >> 16u64) != heap_round {
+-            let _: bool = vm_check_heap_limit(mut vm)
+-        }
++        if !vm.has_fatal { let _: bool = vm_heap_check_after(mut vm, since) }
+     }
+     if !vm.has_fatal { vm_heap_catch_up(mut vm) }
+ }

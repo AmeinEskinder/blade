@@ -21,7 +21,7 @@ const directories = [
 // Of those, what Workers do not have.
 const absent = ["FileAPI/fileReader", "FileAPI/reading-data-section/filereader", "FileAPI/url/", "WebCryptoAPI/modern-algos/"];
 // One file is one request, and so one turn, which gets a second. These want more.
-const heavy = /generateKey\/successes_RSA|\/pbkdf2|console-log-large-array|encodeInto-tail-unmodified|mime-types\/parsing/;
+const heavy = /generateKey\/successes_RSA|\/wrapKey_unwrapKey|\/pbkdf2|console-log-large-array|encodeInto-tail-unmodified|mime-types\/parsing/;
 const args = process.argv.slice(2);
 if (args.includes("--directories")) {
   console.log(["LICENSE.md", "resources/testharness.js", "resources/webidl2/lib/webidl2.js", "resources/idlharness.js", "common/", "interfaces/", "fetch/api/resources/", ...directories.map((d) => `${d}/`)].map((d) => `/${d}`).join("\n"));
