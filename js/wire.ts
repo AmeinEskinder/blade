@@ -1,6 +1,7 @@
 // Frames to and from the cell process; docs/architecture.md has their meaning. A frame leaves
 // only after the turn that sent it has committed.
 
+const { makeError: _makeError } = __ps_lib("clone") as { makeError(name: string, message: string): Error };
 // The largest body sent with its head instead of as a stream, and the largest piece of a stream.
 const _INLINE = 1048576;
 const _PIECE = 65536;

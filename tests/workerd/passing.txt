@@ -142,7 +142,6 @@ fetch-request-redirect-propagation
 fetch-self
 file-basics
 fixed-length
-formdata-basics
 generators
 getters and setters
 globalThis
@@ -163,6 +162,7 @@ incoming-empty
 incoming-get-bodyless
 incoming-get-framed
 incoming-instanceof
+incoming-request
 internals-own-keys
 issue-blob-body-content-type
 issue-file-last-modified
@@ -262,6 +262,7 @@ request-method
 request-null-body-read
 request-signal-abort
 res-body-used
+resizable ArrayBuffer
 response-defaults
 response-error-immutable
 response-status

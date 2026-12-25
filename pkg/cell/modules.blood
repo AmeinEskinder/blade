@@ -113,6 +113,7 @@ priv fn node_source(name: str) -> Option<str> {
     if name == "node:crypto" { return .Some(NODE_CRYPTO_JS.clone()) }
     if name == "node:diagnostics_channel" { return .Some(NODE_DIAGNOSTICS_CHANNEL_JS.clone()) }
     if name == "node:events" { return .Some(NODE_EVENTS_JS.clone()) }
+    if name == "node:internal/addresses" { return .Some(NODE_INTERNAL_ADDRESSES_JS.clone()) }
     if name == "node:internal/assert_error" { return .Some(NODE_INTERNAL_ASSERT_ERROR_JS.clone()) }
     if name == "node:internal/buffer" { return .Some(NODE_INTERNAL_BUFFER_JS.clone()) }
     if name == "node:internal/codes" { return .Some(NODE_INTERNAL_CODES_JS.clone()) }
@@ -215,7 +216,6 @@ priv fn link_modules(dir: str, main: str, node: config.Node) -> (str, Vec<WasmAs
         if !lowered.ok { fail config.AppError { message: "${file}: ${lowered.error}" } }
         out.push("${std.json.encode<str>(file)}: (module, exports, __outer) => {\nconst __names = {")
         for dep in lowered.deps {
-            if file.starts_with("node:") && dep.specifier == "node:internal/timers" { continue }
             if dep.specifier == "cloudflare:workers" || dep.specifier == "cloudflare:sockets" { continue }
             let target = try { resolve_module(file, dep.specifier, node)? } catch { e => {
                 if dep.is_dynamic { continue }

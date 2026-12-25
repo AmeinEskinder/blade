@@ -41,3 +41,35 @@ declare function __blade_savepoint(op: "begin" | "release" | "rollback"): null;
 declare function __blade_id(cls: string, name: string): string;
 /// Sends one frame on the cell's link: the payload, then the head as JSON.
 declare function __blade_send(body: Uint8Array | string | null, head: string): void;
+
+/// Ambient type declarations for `cloudflare:sockets`, implemented in `js/sockets.ts`.
+declare module "cloudflare:sockets" {
+  export interface SocketAddress {
+    hostname: string;
+    port: number;
+  }
+  export interface SocketOptions {
+    secureTransport?: "off" | "on" | "starttls";
+    allowHalfOpen?: boolean;
+    highWaterMark?: number | bigint;
+  }
+  export interface TlsOptions {
+    expectedServerHostname?: string;
+  }
+  export interface SocketInfo {
+    remoteAddress?: string;
+    localAddress?: string;
+  }
+  export interface Socket {
+    readonly readable: ReadableStream;
+    readonly writable: WritableStream;
+    readonly opened: Promise<SocketInfo>;
+    readonly closed: Promise<void>;
+    readonly upgraded: boolean;
+    readonly secureTransport: "off" | "on" | "starttls";
+    readonly protocol: "tcp";
+    close(): Promise<void>;
+    startTls(options?: TlsOptions): Socket;
+  }
+  export function connect(address: string | SocketAddress, options?: SocketOptions): Socket;
+}

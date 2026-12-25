@@ -152,11 +152,11 @@ check_app "context keeps" keep
 stop; start tests/apps/context
 check_app "context kept" kept
 
-echo "# language, after memory was saved and loaded"
-fresh tests/apps/language
-check_app "language keeps" keep
-stop; start tests/apps/language
-check_app "language kept" kept
+echo "# values of the language, after memory was saved and loaded"
+fresh tests/apps/kept
+check_app "values keep" keep
+stop; start tests/apps/kept
+check_app "values kept" kept
 
 echo "# wasm, after memory was saved and loaded"
 fresh tests/apps/wasm

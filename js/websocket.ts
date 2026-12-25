@@ -401,7 +401,7 @@ class WebSocket extends EventTarget {
     const s = _wsState(this);
     if (s.mode === "sent") return;
     if (s.released) {
-      const len = typeof data === "string" ? _utf8(data).length : (data instanceof Blob ? data._bytes.length : _view(data as ArrayBuffer | ArrayBufferView).length);
+      const len = typeof data === "string" ? _utf8(data).length : (data instanceof Blob ? _blobBytes(data).length : _view(data as ArrayBuffer | ArrayBufferView).length);
       s.bufferedAmount += len;
       return;
     }
@@ -416,7 +416,7 @@ class WebSocket extends EventTarget {
       payload = data as string;
       size = payload.length;
     } else if (data instanceof Blob) {
-      payload = data._bytes.slice();
+      payload = _blobBytes(data).slice();
       size = payload.length;
     } else {
       payload = _view(data as ArrayBuffer | ArrayBufferView).slice();

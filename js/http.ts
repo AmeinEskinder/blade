@@ -91,7 +91,7 @@ const _initBody = (target: Body, body: unknown, headers: Headers, forceStream: b
     state.data = body;
   }
   else if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) state.data = _view(body).slice();
-  else if (body instanceof Blob) { state.data = body._bytes; type = body.type || null; }
+  else if (body instanceof Blob) { state.data = _blobBytes(body); type = body.type || null; }
   else if (body instanceof FormData) [state.data, type] = _encodeForm(body);
   else if (body instanceof URLSearchParams) { state.data = body.toString(); type = "application/x-www-form-urlencoded;charset=UTF-8"; }
   else if (_isIterableBody(body)) { state.data = ReadableStream.from(body as Iterable<unknown>); }
@@ -129,6 +129,8 @@ const _splitBody = (target: Body): BodyData => {
   return copy;
 };
 
+_cancelBranchesAlone();
+
 class Body {
   declare [Symbol.toStringTag]: string;
   constructor() {
@@ -164,9 +166,7 @@ class Body {
   async blob(): Promise<Blob> {
     const bytes = await this.bytes();
     const raw = (this as unknown as Request).headers.get("content-type") ?? "";
-    const blob = new Blob([bytes]);
-    _blobTypes.set(blob, _blobContentType(raw));
-    return blob;
+    return _blobOf(bytes, _blobContentType(raw));
   }
   async formData(): Promise<FormData> {
     return _parseForm((this as unknown as Request).headers.get("content-type") ?? "", await this.bytes());
@@ -481,7 +481,7 @@ const _fetchData = (url: string): Response => {
     body = Uint8Array.from(found[2].replace(/%([0-9a-f]{2})|[^]/gi, (one, hex?: string) => hex === undefined ? one : String.fromCharCode(parseInt(hex, 16))), (c) => c.charCodeAt(0));
   }
   if (base64) {
-    try { body = Uint8Array.from(_plainAtob(String.fromCharCode(...body)), (c) => c.charCodeAt(0)); } catch { throw new TypeError("Invalid data URL"); }
+    try { body = Uint8Array.from(atob(String.fromCharCode(...body)), (c) => c.charCodeAt(0)); } catch { throw new TypeError("Invalid data URL"); }
   }
   const response = new Response(body, { headers: { "content-type": /^[^;]+\//.test(type) ? _blobContentType(type) : "text/plain;charset=US-ASCII" } });
   _resStateOf(response).url = url;

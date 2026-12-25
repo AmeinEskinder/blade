@@ -1,5 +1,8 @@
 // Loads the program and hands it the messages the cell process delivers.
 
+/// The WebAssembly module that came with the program at this place.
+const { moduleAt: _moduleAt } = __ps_lib("wasm") as { moduleAt(index: number): object };
+
 // Who this VM is, as WebSocket names begin: "<class>/<id>" or "@/<shard>".
 let _self: string | null = null;
 let _app: Record<string, unknown> | null = null;
@@ -71,7 +74,6 @@ const _require = (modules: Record<string, ModuleFactory>, node: AppConfig["node"
     "cloudflare:workers": { exports: _WORKERS_MODULE },
     "cloudflare:sockets": { exports: _SOCKETS_MODULE },
     "node:async_hooks": { exports: _ASYNC_HOOKS_MODULE },
-    "node:internal/timers": { exports: { setTimeout, setInterval, clearTimeout } },
   };
   const require = (given: string): unknown => {
     // `process/` is `process`, see `node_short` in pkg/cell.
@@ -88,7 +90,7 @@ const _require = (modules: Record<string, ModuleFactory>, node: AppConfig["node"
       const module = (loaded[name] = { exports: {} });
       const entry = modules[name];
       if (typeof entry === "number") {
-        module.exports = { __esModule: true, default: _wasmModule(entry) };
+        module.exports = { __esModule: true, default: _moduleAt(entry) };
       } else {
         entry(module, module.exports, require);
         // The `process.env` workerd populates for compatibility dates from 2025-04-01 on. Assign into
