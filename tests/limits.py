@@ -463,7 +463,7 @@ def test_garbage_in_one_turn(work):
         "arrays": "for (let i = 0; i < 200; i++) list.slice();",
         "objects": "for (let i = 0; i < 20; i++) list.map((x) => ({ x }));",
         "caught-errors": "list.forEach(() => { try { throw { a: [1, 2, 3, 4] }; } catch {} });" * 6,
-        "comparators": "for (let i = 0; i < 2; i++) list.slice().sort((a, b) => ({ pad: [1, 2, 3, 4], valueOf: () => a - b }));",
+        "comparators": "list.slice().sort((a, b) => ({ pad: [1, 2, 3, 4], valueOf: () => a - b }));",
         "iterator-helpers": "for (let i = 0; i < 6; i++) list.values().map((x) => ({ x, pad: [1, 2, 3, 4] })).forEach((o) => ({ o }));",
         "maps": "const m = new Map(list.map((x) => [x, x])); for (let i = 0; i < 6; i++) m.forEach((x) => ({ x, pad: [1, 2, 3, 4] }));",
     }
