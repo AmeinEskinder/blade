@@ -45,6 +45,7 @@ const _cloneAny = (root: unknown, known: Map<object, object>): unknown => {
       const buffer = clone(v.buffer) as ArrayBuffer, kind = _viewClasses[_classOf(v)];
       return keep(new (kind as new (b: ArrayBuffer, at: number, n: number) => ArrayBufferView)(buffer, v.byteOffset, v instanceof DataView ? v.byteLength : (v as Uint8Array).length));
     }
+    if (v instanceof CryptoKey) return keep(_copyKey(v));
     if (v instanceof DOMException) return keep(new DOMException(v.message, v.name));
     if (v instanceof Error) {
       const { name } = v, message = Object.getOwnPropertyDescriptor(v, "message");

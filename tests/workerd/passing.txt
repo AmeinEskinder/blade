@@ -1,8 +1,11 @@
+AES-CBC, AES-CTR
+AES-KW wrap
 AbortSignal.timeout, any
 Array new methods
 BYOB reader
 CompressionStream
 Date time zones
+ECDH, X25519
 ECDSA, Ed25519, HMAC, HKDF
 Error.captureStackTrace
 EventTarget, CustomEvent
@@ -18,6 +21,8 @@ Object.groupBy, structuredClone
 Object.setPrototypeOf
 Promise.withResolvers, try
 Proxy
+RSA sign
+RSA-OAEP
 Reflect
 Request props
 Response.json, redirect, clone

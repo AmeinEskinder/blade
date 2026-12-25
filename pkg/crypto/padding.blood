@@ -1,0 +1,159 @@
+/// What goes around a message before RSA's arithmetic gets it (RFC 8017).
+namespace crypto
+
+/// The start of a digest's DER, up to its bytes.
+priv fn digest_info(hash: str) -> Option<Vec<u8>> {
+    let sha2: [u8] = match hash {
+        "SHA-1" => return .Some([0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14]),
+        "SHA-256" => [1, 32],
+        "SHA-384" => [2, 48],
+        "SHA-512" => [3, 64],
+        _ => return .None,
+    }
+    .Some([0x30, 0x11 + sha2[1], 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, sha2[0], 0x05, 0x00, 0x04, sha2[1]])
+}
+
+priv fn pkcs1_block(hash: str, message: [u8], len: u64) -> Option<Vec<u8>> {
+    let info = digest_info(hash)?
+    info.append_copy(digest(hash, message)?)
+    if len < info.len() + 11 { return .None }
+    let out: Vec<u8> = [0, 1]
+    for _ in 0..len - info.len() - 3 { out.push(255) }
+    out.push(0)
+    out.append_copy(info)
+    .Some(out)
+}
+
+/// Mixes `out` with a mask that is made from `seed`.
+priv fn mask(hash: str, seed: [u8], mut out: [u8]) -> Option<()> {
+    let count: u32 = 0
+    let at: u64 = 0
+    while at < out.len() {
+        let from = seed.to_vec()
+        for shift in [24u32, 16, 8, 0] { from.push(((count >> shift) & 255).to_u8()) }
+        for byte in digest(hash, from)? {
+            if at < out.len() { out[at] = out[at] ^ byte }
+            at += 1
+        }
+        count += 1
+    }
+    .Some(())
+}
+
+/// The bits of a modulus, less one: a signature's block must be a smaller number.
+priv fn block_bits(n: [u8]) -> Option<u64> {
+    if n.len() == 0 || n[0] == 0 { return .None }
+    let bits = 8 * n.len() - 1
+    let top = n[0].to_u64()
+    while top < 128 { top = top << 1; bits -= 1 }
+    .Some(bits)
+}
+
+/// The block of a probabilistic signature for `n`. Its salt is random.
+priv fn pss_block(hash: str, message: [u8], n: [u8], salt: [u8]) -> Option<Vec<u8>> {
+    let bits = block_bits(n)?
+    let len = (bits + 7) / 8
+    let sum = pss_sum(hash, message, salt)?
+    if len < sum.len() + salt.len() + 2 { return .None }
+    let out: Vec<u8> = []
+    for _ in 0..len - salt.len() - sum.len() - 2 { out.push(0) }
+    out.push(1)
+    out.append_copy(salt.to_vec())
+    mask(hash, sum, mut out)?
+    out[0] = out[0] & (255u64 >> (8 * len - bits)).to_u8()
+    out.append_copy(sum)
+    out.push(0xbc)
+    if len == n.len() { return .Some(out) }
+    let longer: Vec<u8> = [0]
+    longer.append_copy(out)
+    .Some(longer)
+}
+
+priv fn pss_sum(hash: str, message: [u8], salt: [u8]) -> Option<Vec<u8>> {
+    let all: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    all.append_copy(digest(hash, message)?)
+    all.append_copy(salt.to_vec())
+    digest(hash, all)
+}
+
+priv fn is_pss_block(hash: str, message: [u8], n: [u8], salt_len: u64, block: [u8]) -> Option<bool> {
+    let bits = block_bits(n)?
+    let len = (bits + 7) / 8
+    let sum_len = digest(hash, [])?.len()
+    if len < sum_len + salt_len + 2 { return .Some(false) }
+    let at = block.len() - 1 - sum_len
+    // The salt is inside: with it, the whole block can be made again.
+    let hidden = block[block.len() - len..at].to_vec()
+    mask(hash, block[at..at + sum_len], mut hidden)?
+    let salt = hidden[hidden.len() - salt_len..].to_vec()
+    .Some(std.crypto.ct_eq(pss_block(hash, message, n, salt)?, block))
+}
+
+/// The block that hides a message (OAEP). `seed` is random, and as long as a digest.
+priv fn oaep_block(hash: str, label: [u8], seed: [u8], message: [u8], len: u64) -> Option<Vec<u8>> {
+    let size = seed.len()
+    let about = digest(hash, label)?
+    if size != about.len() || len < 2 * size + 2 || message.len() > len - 2 * size - 2 { return .None }
+    let data = about
+    for _ in 0..len - message.len() - 2 * size - 2 { data.push(0) }
+    data.push(1)
+    data.append_copy(message.to_vec())
+    mask(hash, seed, mut data)?
+    let hidden = seed.to_vec()
+    mask(hash, data, mut hidden)?
+    let out: Vec<u8> = [0]
+    out.append_copy(hidden)
+    out.append_copy(data)
+    .Some(out)
+}
+
+/// The message in such a block. What is wrong with a block must not show, not even by the time it takes.
+priv fn oaep_message(hash: str, label: [u8], block: [u8]) -> Option<Vec<u8>> {
+    let about = digest(hash, label)?
+    let size = about.len()
+    if block.len() < 2 * size + 2 { return .None }
+    let seed = block[1..1 + size].to_vec()
+    let data = block[1 + size..].to_vec()
+    mask(hash, data, mut seed)?
+    mask(hash, seed, mut data)?
+    let (wrong, looking, start): (u64, u64, u64) = (block[0].to_u64(), 1, 0)
+    for i in 0..size { wrong = wrong | (about[i] ^ data[i]).to_u64() }
+    for i in size..data.len() {
+        let byte = data[i].to_u64()
+        let is_one = std.crypto.ct_is_zero_u64(byte ^ 1)
+        let is_zero = std.crypto.ct_is_zero_u64(byte)
+        start = start | (0u64.wrapping_sub(looking & is_one) & (i + 1))
+        wrong = wrong | (looking & (is_one ^ 1) & (is_zero ^ 1))
+        looking = looking & (is_one ^ 1)
+    }
+    if (wrong | looking) != 0 { return .None }
+    .Some(data[start..].to_vec())
+}
+
+// ---------------------------------------------------------------------------
+// Operations
+// ---------------------------------------------------------------------------
+
+/// `key` is from `rsa.packed`, `blind` 32 random bytes.
+priv fn rsa_sign(key: [u8], n: [u8], scheme: str, hash: str, salt: [u8], blind: [u8], message: [u8]) -> Option<Vec<u8>> {
+    let block = if scheme == "PSS" { pss_block(hash, message, n, salt)? } else { pkcs1_block(hash, message, n.len())? }
+    rsa.private_op(key, block, array32(blind)?)
+}
+
+priv fn is_rsa_signed(n: [u8], e: [u8], scheme: str, hash: str, salt_len: u64, signature: [u8], message: [u8]) -> Option<bool> {
+    let .Some(block) = rsa.public_op(n, e, signature) else { return .Some(false) }
+    if scheme == "PSS" { return is_pss_block(hash, message, n, salt_len, block) }
+    .Some(std.crypto.ct_eq(pkcs1_block(hash, message, n.len())?, block))
+}
+
+/// The numbers of a new key one after another, each behind its length in two bytes.
+priv fn rsa_generate(bits: u64, seed: [u8]) -> Option<Vec<u8>> {
+    let key = rsa.generate(bits, array32(seed)?)?
+    let out: Vec<u8> = []
+    for number in [key.n, key.e, key.d, key.p, key.q, key.dp, key.dq, key.q_inv] {
+        out.push((number.len() >> 8).to_u8())
+        out.push((number.len() & 255).to_u8())
+        out.append_copy(number)
+    }
+    .Some(out)
+}

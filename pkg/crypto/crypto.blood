@@ -52,15 +52,31 @@ priv fn answer(operation: str, a: Args, message: [u8]) -> Option<Computed> {
         "digest" => .Some(.Bytes(digest(a.text(0), message)?)),
         "hmac" => .Some(.Bytes(hmac(a.text(0), a.bytes(1)?, message)?)),
         "equal" => .Some(.Is(std.crypto.ct_eq(message, a.bytes(0)?))),
-        "seal" => .Some(.Bytes(aes_gcm(true, a.bytes(0)?, a.bytes(1)?, a.bytes(2)?, message)?)),
-        "open" => .Some(.Bytes(aes_gcm(false, a.bytes(0)?, a.bytes(1)?, a.bytes(2)?, message)?)),
+        "seal" => .Some(.Bytes(gcm_seal(a.bytes(0)?, a.bytes(1)?, a.bytes(2)?, tag_len(a.number(3))?, message)?)),
+        "open" => .Some(.Bytes(gcm_open(a.bytes(0)?, a.bytes(1)?, a.bytes(2)?, tag_len(a.number(3))?, message)?)),
+        "sealCbc" => .Some(.Bytes(cbc_seal(a.bytes(0)?, a.bytes(1)?, message)?)),
+        "openCbc" => .Some(.Bytes(cbc_open(a.bytes(0)?, a.bytes(1)?, message)?)),
+        "ctr" => .Some(.Bytes(ctr(a.bytes(0)?, a.bytes(1)?, a.number(2), message)?)),
+        "wrap" => .Some(.Bytes(wrap(a.bytes(0)?, message)?)),
+        "unwrap" => .Some(.Bytes(unwrap(a.bytes(0)?, message)?)),
         "hkdf" => .Some(.Bytes(hkdf(a.text(0), message, a.bytes(1)?, a.bytes(2)?, a.number(3))?)),
         "pbkdf2" => .Some(.Bytes(pbkdf2(a.text(0), message, a.bytes(1)?, a.number(2), a.number(3))?)),
         "public" => .Some(.Bytes(public_key(a.text(0), a.bytes(1)?)?)),
         "isPublic" => .Some(.Is(is_public_key(a.text(0), message))),
         "sign" => .Some(.Bytes(sign(a.text(0), a.bytes(1)?, a.text(2), message)?)),
         "verify" => .Some(.Is(is_signed(a.text(0), a.bytes(1)?, a.text(2), a.bytes(3)?, message)?)),
-        "verifyRsa" => .Some(.Is(is_rsa_signed(a.bytes(0)?, a.bytes(1)?, a.text(2), a.bytes(3)?, message)?)),
+        "shared" => .Some(.Bytes(shared_secret(a.text(0), a.bytes(1)?, message)?)),
+        "newRsa" => .Some(.Bytes(rsa_generate(a.number(0), a.bytes(1)?)?)),
+        "packRsa" => .Some(.Bytes(rsa.packed(rsa.Numbers {
+            n: a.bytes(0)?, e: a.bytes(1)?, d: a.bytes(2)?, p: a.bytes(3)?, q: a.bytes(4)?, dp: a.bytes(5)?, dq: a.bytes(6)?, q_inv: a.bytes(7)?,
+        })?)),
+        "signRsa" => .Some(.Bytes(rsa_sign(a.bytes(0)?, a.bytes(1)?, a.text(2), a.text(3), a.bytes(4)?, a.bytes(5)?, message)?)),
+        "verifyRsa" => .Some(.Is(is_rsa_signed(a.bytes(0)?, a.bytes(1)?, a.text(2), a.text(3), a.number(4), a.bytes(5)?, message)?)),
+        "sealRsa" => {
+            let (n, e) = (a.bytes(0)?, a.bytes(1)?)
+            .Some(.Bytes(rsa.public_op(n, e, oaep_block(a.text(2), a.bytes(3)?, a.bytes(4)?, message, n.len())?)?))
+        }
+        "openRsa" => .Some(.Bytes(oaep_message(a.text(1), a.bytes(2)?, rsa.private_op(a.bytes(0)?, message, array32(a.bytes(3)?)?)?)?)),
         _ => .None,
     }
 }
@@ -86,10 +102,9 @@ priv fn hmac(hash: str, key: [u8], message: [u8]) -> Option<Vec<u8>> {
     }
 }
 
-priv fn aes_gcm(seal: bool, key: [u8], iv: [u8], extra: [u8], message: [u8]) -> Option<Vec<u8>> {
-    let out = std.bytes.Bytes.new()
-    let done = if seal { try std.crypto.aes_gcm_seal(key, iv, extra, message, mut out) } else { try std.crypto.aes_gcm_open(key, iv, extra, message, mut out) }
-    if done is .Ok(_) { .Some(out.view_of().to_vec()) } else { .None }
+/// A tag's bytes, for the lengths that the standard allows.
+priv fn tag_len(bits: u64) -> Option<u64> {
+    match bits { 32 | 64 | 96 | 104 | 112 | 120 | 128 => .Some(bits / 8), _ => .None }
 }
 
 // ---------------------------------------------------------------------------
@@ -116,17 +131,29 @@ priv fn hkdf(hash: str, secret: [u8], salt: [u8], info: [u8], length: u64) -> Op
 priv fn pbkdf2(hash: str, password: [u8], salt: [u8], rounds: u64, length: u64) -> Option<Vec<u8>> {
     let hash_len = digest(hash, [])?.len()
     if rounds == 0 || rounds > MAX_ROUNDS || length > hash_len * (MAX_ROUNDS / rounds) { return .None }
+    // The library has all but SHA-384.
+    let bytes = Vec.filled(length, 0u8)
+    let done = match hash {
+        "SHA-1" => try std.crypto.pbkdf2_hmac_sha1_into(password, salt, rounds.to_u32(), mut bytes),
+        "SHA-256" => try std.crypto.pbkdf2_hmac_sha256_into(password, salt, rounds.to_u32(), mut bytes),
+        "SHA-512" => try std.crypto.pbkdf2_hmac_sha512_into(password, salt, rounds.to_u32(), mut bytes),
+        _ => return pbkdf2_sha384(password, salt, rounds, length),
+    }
+    if done is .Ok(_) { .Some(bytes) } else { .None }
+}
+
+priv fn pbkdf2_sha384(password: [u8], salt: [u8], rounds: u64, length: u64) -> Option<Vec<u8>> {
     let out = std.bytes.Bytes.new()
     let count: u32 = 0
     while out.len() < length {
         count += 1
         let first = salt.to_vec()
         for shift in [24u32, 16, 8, 0] { first.push(((count >> shift) & 255).to_u8()) }
-        let round = hmac(hash, password, first)?
+        let round = hmac("SHA-384", password, first)?
         let block = round.clone()
         for _ in 1..rounds {
-            round = hmac(hash, password, round)?
-            for i in 0..hash_len { block[i] = block[i] ^ round[i] }
+            round = hmac("SHA-384", password, round)?
+            for i in 0u64..48 { block[i] = block[i] ^ round[i] }
         }
         out.push_bytes(block)
     }
@@ -166,6 +193,7 @@ priv fn public_key(curve: str, secret: [u8]) -> Option<Vec<u8>> {
     let out = std.bytes.Bytes.new()
     match curve {
         "Ed25519" => out.push_bytes(std.crypto.ed25519_public(array32(secret)?)),
+        "X25519" => out.push_bytes(std.crypto.x25519_public(array32(secret)?)),
         "P-256" => tls.p256_public(p256_secret(secret)?, mut out),
         "P-384" => tls.p384_public(p384_secret(secret)?, mut out),
         _ => return .None,
@@ -175,7 +203,7 @@ priv fn public_key(curve: str, secret: [u8]) -> Option<Vec<u8>> {
 
 priv fn is_public_key(curve: str, key: [u8]) -> bool {
     match curve {
-        "Ed25519" => key.len() == 32,
+        "Ed25519" | "X25519" => key.len() == 32,
         "P-256" => key.len() == 65 && tls.ec_point_valid(.P256, key),
         "P-384" => key.len() == 97 && tls.ec_point_valid(.P384, key),
         _ => false,
@@ -199,12 +227,25 @@ priv fn is_signed(curve: str, key: [u8], hash: str, signature: [u8], message: [u
     .Some(try { tls.ecdsa_verify(if curve == "P-256" { .P256 } else { .P384 }, key, sum, der_signature(signature))?; true } catch { tls.BadSignature => false })
 }
 
-priv fn is_rsa_signed(n: [u8], e: [u8], hash: str, signature: [u8], message: [u8]) -> Option<bool> {
-    let alg: tls.HashAlg = match hash { "SHA-256" => .Sha256, "SHA-384" => .Sha384, "SHA-512" => .Sha512, _ => return .None }
-    if !tls.rsa_key_ok(n, e) { return .None }
-    if signature.len() != n.len() { return .Some(false) }
-    let sum = digest(hash, message)?
-    .Some(try { tls.rsa_pkcs1_verify(n, e, alg, sum, signature)?; true } catch { tls.BadSignature => false })
+/// What two parties can both compute from their own secret and the other's public key.
+priv fn shared_secret(curve: str, secret: [u8], peer: [u8]) -> Option<Vec<u8>> {
+    if !is_public_key(curve, peer) { return .None }
+    match curve {
+        "X25519" => try { .Some(std.crypto.x25519_shared(array32(secret)?, array32(peer)?)?.to_vec()) } catch { std.crypto.X25519Error.LowOrderPoint => .None },
+        "P-256" => try {
+            let key = tls.p256_shared(p256_secret(secret)?, peer)?
+            let bytes = key.expose().to_vec()
+            key.wipe()
+            .Some(bytes)
+        } catch { tls.BadKeyShare => .None },
+        "P-384" => try {
+            let key = tls.p384_shared(p384_secret(secret)?, peer)?
+            let bytes = key.expose().to_vec()
+            key.wipe()
+            .Some(bytes)
+        } catch { tls.BadKeyShare => .None },
+        _ => .None,
+    }
 }
 
 /// An ECDSA signature is two numbers. `crypto.subtle` writes them side by side at full length, the

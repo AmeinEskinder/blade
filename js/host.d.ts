@@ -65,6 +65,7 @@ interface Uint8ArrayBase64Options {
 }
 interface Uint8ArrayConstructor {
   fromBase64(input: string, options?: Uint8ArrayBase64Options): Uint8Array;
+  fromHex(input: string): Uint8Array;
 }
 interface Uint8Array {
   toBase64(options?: Uint8ArrayBase64Options): string;

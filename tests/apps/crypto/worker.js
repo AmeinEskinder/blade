@@ -55,9 +55,9 @@ const checks = {
       () => subtle.decrypt(algorithm, key, flipped(sealed, -1)),
       () => subtle.decrypt({ ...algorithm, additionalData: utf8("other") }, key, sealed),
       () => subtle.decrypt(algorithm, key, new Uint8Array(3)),
-      () => subtle.encrypt({ ...algorithm, iv: new Uint8Array(16) }, key, MESSAGE),
-      () => subtle.encrypt({ ...algorithm, tagLength: 96 }, key, MESSAGE),
-    )], [vectors.sealed, base64(MESSAGE), ["OperationError", "OperationError", "OperationError", "OperationError", "NotSupportedError"]]);
+      () => subtle.encrypt({ ...algorithm, iv: new Uint8Array(0) }, key, MESSAGE),
+      () => subtle.encrypt({ ...algorithm, tagLength: 97 }, key, MESSAGE),
+    )], [vectors.sealed, base64(MESSAGE), Array(5).fill("OperationError")]);
   },
   async "signatures, with keys in every format"() {
     for (const name of ["P-256", "P-384", "Ed25519"]) {
@@ -120,12 +120,26 @@ const checks = {
         await subtle.verify(sig, key, new Uint8Array(3), MESSAGE), key.algorithm.modulusLength, (await subtle.exportKey("jwk", key)).n === jwk.n);
     }
     // An even modulus, a tiny one, and the exponent 1.
-    for (const bad of [{ n: jwk.n.slice(0, -1) + "A" }, { n: "Aw" }, { e: "AQ" }]) {
-      const key = await subtle.importKey("jwk", { ...jwk, ...bad }, alg, true, ["verify"]);
-      got.push((await thrown(() => subtle.verify(sig, key, bytes(signature), MESSAGE)))[0]);
-    }
+    const even = await subtle.importKey("jwk", { ...jwk, n: jwk.n.slice(0, -1) + "A" }, alg, true, ["verify"]);
+    got.push(await subtle.verify(sig, even, bytes(signature), MESSAGE));
+    got.push(...await thrown(...[{ n: "Aw" }, { e: "AQ" }].map((bad) => () => subtle.importKey("jwk", { ...jwk, ...bad }, alg, true, ["verify"]))));
     const each = [true, false, false, 2048, true];
-    return equal(got, [...each, ...each, "OperationError", "OperationError", "OperationError"]);
+    return equal(got, [...each, ...each, false, "NotSupportedError", "NotSupportedError"]);
+  },
+  async "new RSA keys"() {
+    const rsa = { modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" };
+    const got = [];
+    for (const name of ["RSASSA-PKCS1-v1_5", "RSA-PSS"]) {
+      const { privateKey, publicKey } = await subtle.generateKey({ ...rsa, name }, true, ["sign", "verify"]);
+      const again = await subtle.importKey("pkcs8", await subtle.exportKey("pkcs8", privateKey), { name, hash: "SHA-256" }, false, ["sign"]);
+      const using = { name, saltLength: 32 }, signature = new Uint8Array(await subtle.sign(using, again, MESSAGE));
+      got.push(signature.length, await subtle.verify(using, publicKey, signature, MESSAGE), await subtle.verify(using, publicKey, flipped(signature, 9), MESSAGE));
+    }
+    const { privateKey, publicKey } = await subtle.generateKey({ ...rsa, name: "RSA-OAEP" }, false, ["wrapKey", "unwrapKey"]);
+    const secret = await subtle.generateKey({ name: "AES-CBC", length: 192 }, true, ["encrypt"]), iv = new Uint8Array(16);
+    const back = await subtle.unwrapKey("raw", await subtle.wrapKey("raw", secret, publicKey, "RSA-OAEP"), privateKey, "RSA-OAEP", "AES-CBC", false, ["decrypt"]);
+    got.push(base64(await subtle.decrypt({ name: "AES-CBC", iv }, back, await subtle.encrypt({ name: "AES-CBC", iv }, secret, MESSAGE))));
+    return equal(got, [256, true, false, 256, true, false, base64(MESSAGE)]);
   },
   async "refusals"() {
     const { alg, spki, pkcs8, jwk } = vectors["P-256"];
@@ -154,14 +168,14 @@ const checks = {
       () => subtle.generateKey({ name: "ECDSA", namedCurve: "P-521" }, true, ["sign"]),
       () => crypto.subtle.timingSafeEqual(MESSAGE, new Uint8Array(1)),
     ), ["NotSupportedError", "TypeError", "InvalidAccessError", "InvalidAccessError", "InvalidAccessError", "TypeError", "SyntaxError",
-      "SyntaxError", "NotSupportedError", "DataError", "DataError", "DataError", "DataError", "DataError", "DataError", "DataError",
+      "SyntaxError", "DataError", "DataError", "DataError", "DataError", "DataError", "DataError", "DataError", "DataError",
       "DataError", "NotSupportedError", "TypeError"]);
   },
   async "too much work for one call"() {
     const key = await subtle.importKey("raw", MESSAGE, "PBKDF2", false, ["deriveBits"]);
     const derive = (iterations, bits) => () => subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: MESSAGE, iterations }, key, bits);
     return equal(await thrown(derive(100001, 256), derive(100000, 1024), derive(0, 256), derive(1, 0), derive(1, 1e15), derive(1e300, 256)),
-      ["NotSupportedError", "OperationError", "OperationError", "OperationError", "OperationError", "NotSupportedError"]);
+      ["NotSupportedError", "OperationError", "OperationError", "nothing", "TypeError", "TypeError"]);
   },
   async "timingSafeEqual"() {
     return equal([subtle.timingSafeEqual(MESSAGE, utf8("hello")), subtle.timingSafeEqual(MESSAGE, utf8("hellp"))], [true, false]);
