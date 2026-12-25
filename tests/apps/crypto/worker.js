@@ -8,6 +8,8 @@ const base64 = (data) => new Uint8Array(data).toBase64();
 const MESSAGE = utf8("hello");
 
 const equal = (got, want) => JSON.stringify(got) === JSON.stringify(want) ? "ok" : "got " + JSON.stringify(got);
+// Finding the primes of a key takes a random time, and a turn has only a second.
+const nextTurn = () => scheduler.wait(1);
 // The names of what each of these throws.
 const thrown = (...runs) => Promise.all(runs.map(async (run) => { try { await run(); } catch (e) { return e.name; } return "nothing"; }));
 const flipped = (data, at) => { const copy = new Uint8Array(data).slice(); copy[at < 0 ? copy.length + at : at] ^= 1; return copy; };
@@ -131,11 +133,13 @@ const checks = {
     const got = [];
     for (const name of ["RSASSA-PKCS1-v1_5", "RSA-PSS"]) {
       const { privateKey, publicKey } = await subtle.generateKey({ ...rsa, name }, true, ["sign", "verify"]);
+      await nextTurn();
       const again = await subtle.importKey("pkcs8", await subtle.exportKey("pkcs8", privateKey), { name, hash: "SHA-256" }, false, ["sign"]);
       const using = { name, saltLength: 32 }, signature = new Uint8Array(await subtle.sign(using, again, MESSAGE));
       got.push(signature.length, await subtle.verify(using, publicKey, signature, MESSAGE), await subtle.verify(using, publicKey, flipped(signature, 9), MESSAGE));
     }
     const { privateKey, publicKey } = await subtle.generateKey({ ...rsa, name: "RSA-OAEP" }, false, ["wrapKey", "unwrapKey"]);
+    await nextTurn();
     const secret = await subtle.generateKey({ name: "AES-CBC", length: 192 }, true, ["encrypt"]), iv = new Uint8Array(16);
     const back = await subtle.unwrapKey("raw", await subtle.wrapKey("raw", secret, publicKey, "RSA-OAEP"), privateKey, "RSA-OAEP", "AES-CBC", false, ["decrypt"]);
     got.push(base64(await subtle.decrypt({ name: "AES-CBC", iv }, back, await subtle.encrypt({ name: "AES-CBC", iv }, secret, MESSAGE))));
@@ -194,6 +198,7 @@ export default {
     const results = {};
     for (const [name, check] of Object.entries(checks)) {
       try { results[name] = await check(); } catch (e) { results[name] = String(e.stack ?? e); }
+      await nextTurn();
     }
     return Response.json(results);
   },
