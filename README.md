@@ -163,8 +163,9 @@ more per object in memory.
   `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`; `waitUntil`, also after the answer;
   streamed bodies both ways, also into buffers of your own (`mode: "byob"`); `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`); WebSockets,
   incoming, in pairs, and outgoing under the same allowlist as `fetch`; timers; `fetch` and `cloudflare:sockets`, each
-  with an allowlist; `crypto.subtle` (digests, HMAC, AES-GCM, HKDF, PBKDF2, ECDSA, Ed25519, verifying RSA signatures);
-  `FormData` and `Blob`; `structuredClone`; `reportError`; the whole `console`; `caches`, in the memory of one VM.
+  with an allowlist, and `data:` URLs; all of `crypto.subtle` but P-521, with `DigestStream`; `URL` and `URLPattern`;
+  `TextDecoder` for UTF-8, UTF-16 and the encodings of one byte per character; `FormData` and `Blob`; `structuredClone`;
+  `MessageChannel`; `reportError`; the whole `console`; `caches`, in the memory of one VM.
 - **Durable Objects:** RPC with everything a structured clone can carry; `sql.exec`, `kv` and async storage,
   `transaction` and `transactionSync`; alarms; hibernating WebSockets with tags, attachments and automatic answers.
 - **KV:** metadata, expiry, listing by prefix. **R2:** ranges, conditions, multipart uploads, MD5. **D1:** `batch`, `exec`,
@@ -191,7 +192,8 @@ more per object in memory.
 - RPC with functions, stubs or streams as arguments.
 - Config for anything else: assets, AI, `define`, environments, limits, Durable Objects of
   another Worker (`script_name`), `props` and cron triggers of a bound service, most compatibility flags.
-- `crypto.subtle`: AES-CBC, 192-bit keys, an AES-GCM `iv` that does not have 12 bytes, ECDH, signing with RSA.
+- `crypto.subtle`: P-521, and RSA with less than 2048 bits or another public exponent than 65537.
+- `TextDecoder` for Chinese, Japanese and Korean encodings other than Unicode.
 - R2's SHA checksums and `ssecKey`. `ignoreSearch` and `ignoreVary` of `caches`.
 
 ## Build
@@ -210,7 +212,8 @@ npm --prefix tests/workerd ci --ignore-scripts && node tests/workerd/run.mjs    
 same answers, and after a fix `run.mjs --update` adds those that now do. `node tests/node/check.mjs` does it for the
 `node:` modules, with Node as the third, `tests/sql/run.py PORT SEED SEEDS` compares random queries
 with SQLite, and `tests/wasm/run.sh` runs the tests of the WebAssembly specification. `tests/test262/run.sh` runs the
-official tests of the language (test262): what still fails is in `failing.txt`, which may only get shorter.
+official tests of the language (test262) and `tests/wpt/run.sh` those of the web platform: what still fails is in their
+`failing.txt`, which may only get shorter.
 
 `js/` is the part of the runtime that is not Blood: TypeScript that PsychoScript strips the types from when a cell
 starts. `npm ci && npm run check` checks them. `js/conform.ts` lists what does not have Cloudflare's types yet.
@@ -226,5 +229,5 @@ directory was inside the app. Service bindings are his too.
 
 ## License
 
-[Apache-2.0](LICENSE). The build fetches PsychoScript (MIT), web-streams-polyfill (MIT) and Blood packages under their own
-licenses, and changes them with [these patches](patches).
+[Apache-2.0](LICENSE). The build fetches PsychoScript, web-streams-polyfill and urlpattern-polyfill (all MIT) and Blood
+packages under their own licenses, and changes them with [these patches](patches).

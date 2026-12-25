@@ -10,3 +10,5 @@ node_modules/
 tests/sql/.sqlite/
 tests/wasm/.suite/
 tests/test262/.suite
+tests/wpt/.suite
+tests/wpt/.fetch.*

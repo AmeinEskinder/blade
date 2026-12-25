@@ -127,7 +127,12 @@ nothing from outside the VM that a program does not have. `AsyncLocalStorage` ne
 carries the context of the code that made it. An event starts without one.
 
 The web's streams are web-streams-polyfill, which follows the standard's algorithms step by step. `js/streams.ts` adds what
-only Workers have.
+only Workers have. `URLPattern` is a library too. The engine's `URL` follows the standard's parser, and the official tests
+of the web (`tests/wpt/`) judge all of it.
+
+`crypto.subtle` is in two halves: `js/keys.ts` and `js/subtle.ts` know keys, formats and which error comes when, and
+`pkg/crypto` computes. What Blood's library lacks is there: AES by blocks, without tables that a key could be read from by
+timing, and what RSA puts around a message. RSA itself is Blood's, from the inside of its `tls` (`vendor/rsa`).
 
 `node:stream` follows Node's own algorithm, because packages count on the order of its events, but `process.nextTick` is
 a microtask, as in workerd. `tests/node/` compares that order on Node, workerd and BLADE.
@@ -369,5 +374,5 @@ flowchart TD
 | `pkg/wasm` | WebAssembly: reads, checks and runs modules. Needs nothing from outside |
 | `pkg/intl` | What `Intl` knows: `intl.blood` finds single lines in the packed tables of `js/intl/data.txt`, `collate.blood` makes sort keys, `segment.blood` cuts text into characters, words and sentences. A cell has the tables, a VM never holds one |
 | `js/` | The runtime every VM starts with, in `js/node/` the `node:` modules, in `js/intl/` the classes of `Intl`, each loaded at its first use, with their data, which `scripts/intl/build.mjs` reads out of workerd, and in `js/system/` the built-in objects. `scripts/js.sh` embeds them in `pkg/cell` |
-| `vendor/` | PsychoScript with what it needs, `bsqlite` and web-streams-polyfill. Not in the repository: `scripts/deps.sh` fetches the pinned sources and applies `patches/`, where each patch says why it is needed |
+| `vendor/` | PsychoScript with what it needs, `bsqlite`, `rsa`, web-streams-polyfill and urlpattern-polyfill. Not in the repository: `scripts/deps.sh` fetches the pinned sources and applies `patches/`, where each patch says why it is needed |
 | `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves, `fleet.py` runs several nodes on `fleet/s3.py`, an S3 server in memory, `escape.py` tries to leave the jails, `npm/` uses packages from npm, `workerd/` runs the same programs on workerd and compares the answers, `node/` does so for the `node:` modules, on Node too, `intl/` asks workerd and BLADE random questions about `Intl`, and `sql/` compares random queries with SQLite |
