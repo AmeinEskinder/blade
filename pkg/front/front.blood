@@ -152,7 +152,7 @@ priv fn Front.take_from_process(mut f: Front, i: u64, port: u64, frame: wire.Fra
         return false
     }
     if is_fleet && f.take_from_fleet(t, frame) { return true }
-    if port < f.cells && f.switch.replicated && (t == "commit" || t == "lost") {
+    if port < f.cells && f.switch.replicated && (t == "commit" || t == "lost" || t == "hydrate") {
         // Only of its own objects.
         if wire.partition_of(frame.text("obj") ?? "") % f.cells != port {
             f.stop_process(port, "sent a frame that makes no sense")?

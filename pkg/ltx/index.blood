@@ -1,0 +1,102 @@
+/// Reading a file out of order. Its checksum can only be checked after the last page.
+namespace ltx
+
+/// Enough of the end to learn where the index begins.
+pub const FOOTER_BYTES: u64 = 8 + TRAILER_BYTES
+
+pub fn read_header(bytes: [u8]) -> Header fails { Corrupt } {
+    if bytes.len() != HEADER_BYTES { fail Corrupt { why: "the header is cut off" } }
+    let r = std.bytes.Reader.new(bytes)
+    if (r.u32_be() ?? 0) != MAGIC { fail Corrupt { why: "this is not an LTX file" } }
+    if (r.u32_be() ?? 0) != NO_DATABASE_CHECKSUM { fail Corrupt { why: "the file has flags that are not supported" } }
+    let page_size = r.u32_be() ?? 0
+    let pages = r.u32_be() ?? 0
+    let min = r.u64_be() ?? 0
+    let max = r.u64_be() ?? 0
+    let timestamp_ms = (r.u64_be() ?? 0).to_i64()
+    if !valid_page_size(page_size) || min == 0 || min > max { fail Corrupt { why: "the header makes no sense" } }
+    Header { page_size, pages, min, max, timestamp_ms }
+}
+
+/// The offset of the six zero bytes before the index, given the file's length and its last bytes.
+pub fn index_start(size: u64, tail: [u8]) -> u64 fails { Corrupt } {
+    let bad = Corrupt { why: "the index length is wrong" }
+    if size < HEADER_BYTES + PAGES_END_BYTES + FOOTER_BYTES || tail.len() < FOOTER_BYTES || tail.len() > size { fail bad }
+    let r = std.bytes.Reader.new(tail[tail.len() - FOOTER_BYTES..tail.len()])
+    let n = r.u64_be() ?? 0
+    if n == 0 || n > size - HEADER_BYTES - PAGES_END_BYTES - FOOTER_BYTES { fail bad }
+    size - PAGES_END_BYTES - n - FOOTER_BYTES
+}
+
+pub struct Index {
+    pub header: Header
+    pub places: Vec<Place>
+    crc: Crc
+    end: Vec<u8>
+    sum: u64
+}
+
+/// `tail` includes the end of the pages, the index and the trailer. Every byte between the
+/// header and the end of the pages must belong to exactly one frame.
+pub fn read_index(head: [u8], size: u64, tail: [u8]) -> Index fails { Corrupt } {
+    let h = read_header(head)?
+    let start = index_start(size, tail)?
+    let bad = Corrupt { why: "the index does not match the pages" }
+    if size - start > tail.len() { fail bad }
+    let bytes = tail[tail.len() - (size - start)..tail.len()]
+    let r = std.bytes.Reader.new(bytes[0..bytes.len() - FOOTER_BYTES])
+    if (r.u32_be() ?? 1) != 0 || (r.u16_be() ?? 1) != 0 { fail bad }
+    let places: Vec<Place> = []
+    let next = HEADER_BYTES
+    let last: u64 = 0
+    loop {
+        let n = read_varint(mut r)? ?? fail bad
+        if n == 0 { break }
+        let offset = read_varint(mut r)? ?? fail bad
+        let len = read_varint(mut r)? ?? fail bad
+        if n <= last || n > h.pages.to_u64() || n == lock_page(h.page_size).to_u64() || offset != next ||
+            len <= PAGE_HEAD_BYTES || len > PAGE_HEAD_BYTES + lz4.compress_bound(h.page_size.to_u64()) || len > start - next { fail bad }
+        places.push(Place { number: n.to_u32(), offset, size: len })
+        last = n
+        next += len
+    }
+    if next != start || r.pos() != bytes.len() - FOOTER_BYTES { fail bad }
+    let trailer = std.bytes.Reader.new(bytes[bytes.len() - TRAILER_BYTES..bytes.len()])
+    if (trailer.u64_be() ?? 1) != 0 { fail bad }
+    let sum = trailer.u64_be() ?? 0
+    if sum & CHECKSUM_FLAG == 0 { fail bad }
+    let crc = Crc.new()
+    crc.update(head)
+    Index { header: h, places, crc, end: bytes[0..bytes.len() - 8].to_vec(), sum }
+}
+
+priv fn decode_block(block: [u8], page_size: u32) -> Vec<u8> fails { Corrupt } {
+    let size = page_size.to_u64()
+    let data: Vec<u8> = Vec.with_capacity_u8(size)
+    data.resize_u8(size, 0)
+    let got = lz4.decompress_block_slice(block, mut data.slice_mut(0, size)) ?? 0
+    if got != size { fail Corrupt { why: "a page cannot be decompressed" } }
+    data
+}
+
+/// One whole frame, including its ten-byte header.
+pub fn decode_page(h: Header, place: Place, frame: [u8]) -> Vec<u8> fails { Corrupt } {
+    let bad = Corrupt { why: "a page does not match the index" }
+    if !valid_page_size(h.page_size) || place.number == 0 || place.number > h.pages || place.number == lock_page(h.page_size) ||
+        frame.len() != place.size || place.size <= PAGE_HEAD_BYTES || place.size > PAGE_HEAD_BYTES + lz4.compress_bound(h.page_size.to_u64()) { fail bad }
+    let r = std.bytes.Reader.new(frame)
+    if (r.u32_be() ?? 0) != place.number || (r.u16_be() ?? 0) != SIZED_BLOCK || (r.u32_be() ?? 0).to_u64() != place.size - PAGE_HEAD_BYTES { fail bad }
+    decode_block(frame[PAGE_HEAD_BYTES..place.size], h.page_size)?
+}
+
+/// Counts a page toward the checksum. Call once per frame, in file order.
+pub fn Index.count(mut index: Index, frame: [u8], data: [u8]) requires frame.len() >= PAGE_HEAD_BYTES {
+    index.crc.update(frame[0..PAGE_HEAD_BYTES])
+    index.crc.update(data)
+}
+
+pub fn Index.check(index: Index) fails { Corrupt } {
+    let crc = index.crc
+    crc.update(index.end)
+    if crc.sum() != index.sum { fail Corrupt { why: "the checksum is wrong" } }
+}

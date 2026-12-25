@@ -1,0 +1,88 @@
+namespace storage
+
+/// Instead of a bucket, a copy of the complete file. Record every page we had to ask for.
+priv layer PageProvider.Copy(original: Vec<u8>, asked: std.sync.Shared<std.sync.Mutex<Vec<u64>>>): bsqlite.PageProvider needs { std.sys.Fs } {
+    fn ensure(key: str, page: u64) -> u64 {
+        asked.with_mutex(|mut pages: Vec<u64>| {
+            for n in pages { assert n != page }
+            pages.push(page)
+        })
+        let .Ok(fd) = move (try std.sys.Fs.open(key, .ReadWrite)) else { return 0 }
+        defer std.sys.Fs.close_quiet(move fd)
+        let at = (page - 1) * 4096
+        if (std.sys.Fs.write_at(fd, at, original[at..at + 4096]) ?? 0) != 4096 { return 0 }
+        page
+    }
+}
+
+test "a partial database asks once per missing page and keeps new writes in the log across close" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let path = "/tmp/blade-pages-${std.sys.Clock.now()}.sqlite"
+        let s = Store.open(path, .None, true)?
+        let made = try {
+            let _ = s.db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, label TEXT, v BLOB)")?
+            let _ = s.db.exec("BEGIN")?
+            for i in 1..=64 { let _ = s.db.exec("INSERT INTO t VALUES (${i}, 'old', zeroblob(3000))")? }
+            let _ = s.db.exec("COMMIT")?
+        }
+        Store.close(move s)
+        made?
+        let original = std.sys.Fs.read(path)?
+        let pages = original.len() / 4096
+        assert pages > 64
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        let cut = try {
+            std.sys.Fs.truncate(fd, 4096)?
+            std.sys.Fs.truncate(fd, original.len())?
+        }
+        std.sys.Fs.close(move fd)?
+        cut?
+        let files = std.sync.Shared.new_mutex<bsqlite.PagedFiles>(bsqlite.PagedFiles.new())
+        let asked = std.sync.Shared.new_mutex<Vec<u64>>([])
+        files.with_mutex(|mut f: bsqlite.PagedFiles| { f.add(path, path, 4096, pages, 1) })
+        let read: Option<()> = try {
+            provide { PageProvider.Copy(original, asked) } {
+                provide { bsqlite.PagedFs(files) } {
+                    // A read across two page boundaries needs only the two missing pages.
+                    let handle = std.sys.Fs.open(path, .Read)?
+                    let got = std.bytes.Bytes.new()
+                    let n = try std.sys.Fs.read_at(handle, 4095, 4098, mut got)
+                    std.sys.Fs.close(move handle)?
+                    assert n? == 4098 && got.view_of() == original[4095..8193]
+                    asked.with_mutex(|mut seen: Vec<u64>| {
+                        assert seen.len() == 2 && seen[0] == 2 && seen[1] == 3
+                    })
+                    let db = Store.open_partial(path, .None)?
+                    for n in [63u64, 2, 63] {
+                        assert said(mut db, "SELECT label FROM t WHERE k=${n}").contains("\"old\"")
+                    }
+                    assert said(mut db, "UPDATE t SET label='new' WHERE k=63").contains("\"w\":1")
+                    let wrote = try db.commit()
+                    Store.close(move db)
+                    wrote?
+                    assert log_size(path) > 0
+                    let again = Store.open_partial(path, .None)?
+                    assert said(mut again, "SELECT label FROM t WHERE k=63").contains("\"new\"")
+                    assert said(mut again, "SELECT label FROM t WHERE k=2").contains("\"old\"")
+                    Store.close(move again)
+                }
+            }
+        }
+        asked.with_mutex(|mut seen: Vec<u64>| {
+            assert seen.len() >= 3 && seen.len() < 12
+            for n in seen { assert n > 1 && n <= pages }
+        })
+        std.sync.Shared.release_mutex(move files)
+        std.sync.Shared.release_mutex(move asked)
+        assert read.is_some()
+        // Finish the original copy after the write, just as fleet would.
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        let done = try std.sys.Fs.write_at(fd, 0, original)
+        std.sys.Fs.close(move fd)?
+        assert done? == original.len()
+        let whole = Store.open(path, .None, true)?
+        assert said(mut whole, "SELECT label FROM t WHERE k=63").contains("\"new\"")
+        Store.close(move whole)
+        std.sys.Fs.remove(path)?
+    }
+}

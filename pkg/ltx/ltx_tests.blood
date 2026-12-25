@@ -240,3 +240,44 @@ test "the output can be written away in pieces" {
     let (_, pages) = decode_all(whole.view_of())?
     check_pages(pages, [prng(512, 1), prng(512, 2), prng(512, 3)], 1)
 }
+
+test "the end of a change locates any page without the pages before it" {
+    let file = std.bytes.Bytes.new()
+    let h = Header { page_size: 512, pages: 50000, min: 5, max: 9, timestamp_ms: 1 }
+    let e = Encoder.new(h, mut file)
+    for n in [2u32, 500u32, 50000u32] { e.page(n, prng(512, n.to_u64()), mut file) }
+    e.finish(mut file)
+    let bytes = file.view_of()
+    let at = index_start(file.len(), bytes[file.len() - FOOTER_BYTES..file.len()])?
+    let index = read_index(bytes[0..HEADER_BYTES], file.len(), bytes[at..file.len()])?
+    assert index.header.min == 5 && index.header.max == 9 && index.places.len() == 3
+    for i in 0..index.places.len() {
+        let p = index.places[i]
+        let frame = bytes[p.offset..p.offset + p.size]
+        let data = decode_page(index.header, p, frame)?
+        assert data.view_of() == prng(512, p.number.to_u64()).view_of()
+        index.count(frame, data)
+    }
+    index.check()?
+}
+
+test "a cut or lying index and a damaged frame fail" {
+    let file = split_file()
+    let bytes = file.view_of()
+    let head = bytes[0..HEADER_BYTES]
+    let start = index_start(file.len(), bytes)?
+    let index = read_index(head, file.len(), bytes)?
+    assert (try read_index(head, file.len(), bytes[start + 1..file.len()])).is_err()
+    for pos in [start, start + 6, start + 7, start + 8, file.len() - FOOTER_BYTES - 1, file.len() - FOOTER_BYTES] {
+        let bad = bytes.to_vec()
+        bad[pos] ^= 128
+        assert (try read_index(head, file.len(), bad)).is_err()
+    }
+    let p = index.places[0]
+    for pos in [3u64, 5u64, 9u64, 10u64] {
+        let bad = bytes[p.offset..p.offset + p.size].to_vec()
+        bad[pos] ^= 255
+        assert (try decode_page(index.header, p, bad)).is_err()
+    }
+    assert (try index.check()).is_err()
+}

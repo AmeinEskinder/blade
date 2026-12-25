@@ -72,6 +72,8 @@ pub struct Cell {
     /// The objects this node owns, by `class/id`. Empty without a bucket.
     replicas: Map<str, Replica>
     link: view std.os.Fd
+    inbox: view std.sync.Shared<std.sync.Mutex<Inbox>>
+    pages: view std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>
     /// The Worker VMs (`0..c.workers()`), then the open objects (`vms[c.workers() + i]` runs over `Host.stores[i]`).
     vms: Vec<Vm>
     next_serial: u64
@@ -103,7 +105,7 @@ bundle VmServices = { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock
 bundle CellServices = { VmServices, std.sys.Fs, std.sys.Net, std.sys.Stdio }
 
 priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
-priv fn mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+pub fn mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
 pub fn Vm.name(vm: Vm) -> str { "${vm.cls}/${vm.obj}" }
 pub fn Cell.workers(c: Cell) -> u64 { c.app.programs.len() }
@@ -137,7 +139,7 @@ priv fn Cell.by_serial(c: Cell, serial: u64) -> Option<u64> {
 // ---------------------------------------------------------------------------
 
 /// Sends a frame. A failure means `front` is gone, which the next read reports.
-priv fn send_frame(link: std.os.Fd, head: str, payload: [u8]) needs { std.sys.Net } {
+pub fn send_frame(link: std.os.Fd, head: str, payload: [u8]) needs { std.sys.Net } {
     let _ = try std.sys.Net.send(link, wire.encode(head, payload))
 }
 
@@ -434,6 +436,8 @@ priv fn Cell.handle(mut c: Cell, f: wire.Frame) needs { CellServices } {
         c.handle_socket(f, t)
     } else if t == "own" {
         c.own(f)
+    } else if t == "complete" {
+        c.complete(f)
     } else if t == "stored" || t == "durable" {
         c.settle(f)
     } else if t == "lost" {
@@ -653,7 +657,12 @@ priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u6
     let exists = std.sys.Fs.exists(path) ?? false
     let is_full = std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool { h.disk.used >= h.disk.max_bytes })
     if !exists && is_full { return .Err("Storage could not be opened: ${storage.FULL}") }
-    let store = match move (try storage.Store.open(path, if name.is_empty() { .None } else { .Some(name.clone()) }, c.replicated)) {
+    let given: Option<str> = if name.is_empty() { .None } else { .Some(name.clone()) }
+    let partial = c.replicas.get_view("${cls}/${id}") is .Some(r) && r.partial
+    let opened = try {
+        if partial { storage.Store.open_partial(path, given)? } else { storage.Store.open(path, given, c.replicated)? }
+    }
+    let store = match move opened {
         .Ok(s) => s,
         .Err(e) => return .Err("Storage could not be opened: ${bsqlite.error_text(e)}"),
     }
@@ -904,22 +913,20 @@ priv fn Cell.sleep_ns(c: Cell) -> u64 needs { std.sys.Clock } {
 }
 
 /// Runs until the link closes.
-priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { CellServices, std.sys.Poll } fails { wire.BadFrame, std.sys.IoError } {
+priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { CellServices, std.sys.Poll } fails { std.sys.IoError } {
     std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(c.link), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
-    let input = std.bytes.Bytes.new()
-    let inbox: std.VecDeque<wire.Frame> = std.VecDeque.new<wire.Frame>()
     let events: Vec<std.sys.PollEvent> = []
     while true {
         events.clear()
-        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if inbox.is_empty() { c.sleep_ns() } else { 0 }))?
+        let empty = c.inbox.with_mutex(|mut i: Inbox| -> bool { i.waiting.is_empty() })
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if empty { c.sleep_ns() } else { 0 }))?
         if !events.is_empty() {
-            if std.sys.Net.recv_upto(c.link, mut input, READ_BYTES)? == 0 { return }
-            while wire.next(mut input)? is .Some(f) {
-                // Between turns, however long the queue: it says this process is alive.
-                if f.text("t") == .Some("ping") { c.send("{\"t\":\"pong\"}", []) } else { inbox.push_back(move f) }
-            }
+            let end = c.inbox.with_mutex(|mut i: Inbox| -> Option<Option<u64>> { try i.read(c.link, "", 0) })
+            let .Some(reply) = end else { fail std.sys.io_of(std.os.EIO, "link") }
+            if reply is .Some(_) { return }
         }
-        if inbox.pop_front() is .Some(f) { c.handle(f) }
+        let next = c.inbox.with_mutex(|mut i: Inbox| -> Option<wire.Frame> { i.waiting.pop_front() })
+        if next is .Some(f) { c.handle(f) }
         c.run_due()
         c.sweep()
     }
@@ -1017,6 +1024,8 @@ priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64, 
         }
     }
     let host = std.sync.Shared.new_mutex<Host>(Host.new(move index, cells, disk))
+    let inbox = std.sync.Shared.new_mutex<Inbox>(Inbox { input: std.bytes.Bytes.new(), waiting: std.VecDeque.new<wire.Frame>() })
+    let pages = std.sync.Shared.new_mutex<bsqlite.PagedFiles>(bsqlite.PagedFiles.new())
     let ran = try {
         opened?
         provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
@@ -1025,7 +1034,7 @@ priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64, 
                 let worker_codes: Vec<Option<ps.Program>> = []
                 for _ in 0..num_workers { worker_codes.push(.None) }
                 let c = Cell {
-                    host, app, data: data.clone(), shard, replicated, replicas: Map.new<str, Replica>(), link, vms: [], next_serial: 0,
+                    host, app, data: data.clone(), shard, replicated, replicas: Map.new<str, Replica>(), link, inbox, pages, vms: [], next_serial: 0,
                     worker_programs, system_program: .None, worker_codes, system_code: .None, owed: Map.new<u64, u64>(),
                     receiving: Map.new<u64, u64>(), timers: std.BTreeSet.new<Timer>(),
                     alarms: Map.new<str, i64>(), alarm_order: std.BTreeSet.new<Alarm>(),
@@ -1041,10 +1050,14 @@ priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64, 
                 }
                 c.send("{\"t\":\"ready\"}", [])
                 c.start_cron()
-                c.serve()?
+                if replicated {
+                    provide { PageProvider.Link(link, inbox), bsqlite.PagedFs(pages), HostOs(host) } { c.serve()? }
+                } else { c.serve()? }
             }
         }
     }
+    std.sync.Shared.release_mutex(move inbox)
+    std.sync.Shared.release_mutex(move pages)
     std.sync.Shared.release_mutex_with<Host>(move host) { move h => Host.close(move h) }
     locks.drain_with() { move fd => std.sys.Fs.close_quiet(move fd) }
     ran?

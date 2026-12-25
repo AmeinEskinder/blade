@@ -59,16 +59,7 @@ priv fn Decoder.take(mut d: Decoder, mut input: std.bytes.Bytes, count: u64) {
 
 priv fn Decoder.read_header(mut d: Decoder, mut input: std.bytes.Bytes) -> bool fails { Corrupt } {
     if input.len() < HEADER_BYTES { return false }
-    let r = std.bytes.Reader.new(input)
-    if (r.u32_be() ?? 0) != MAGIC { fail Corrupt { why: "this is not an LTX file" } }
-    if (r.u32_be() ?? 0) != NO_DATABASE_CHECKSUM { fail Corrupt { why: "the file has flags that are not supported" } }
-    let page_size = r.u32_be() ?? 0
-    let pages = r.u32_be() ?? 0
-    let min = r.u64_be() ?? 0
-    let max = r.u64_be() ?? 0
-    let timestamp_ms = (r.u64_be() ?? 0).to_i64()
-    if !valid_page_size(page_size) || min == 0 || min > max { fail Corrupt { why: "the header makes no sense" } }
-    d.header = .Some(Header { page_size, pages, min, max, timestamp_ms })
+    d.header = .Some(read_header(input.view_of()[0..HEADER_BYTES])?)
     d.take(mut input, HEADER_BYTES)
     d.part = .Page
     true
@@ -87,10 +78,7 @@ priv fn Decoder.read_page(mut d: Decoder, mut input: std.bytes.Bytes) -> Option<
     if length > lz4.compress_bound(h.page_size.to_u64()) { fail Corrupt { why: "a page is too large" } }
     let size = PAGE_HEAD_BYTES + length
     if input.len() < size { return .None }
-    let data: Vec<u8> = Vec.with_capacity_u8(h.page_size.to_u64())
-    data.resize_u8(h.page_size.to_u64(), 0)
-    let got = lz4.decompress_block_slice(input.view_of()[PAGE_HEAD_BYTES..size], mut data.slice_mut(0, h.page_size.to_u64())) ?? 0
-    if got != h.page_size.to_u64() { fail Corrupt { why: "a page cannot be decompressed" } }
+    let data = decode_block(input.view_of()[PAGE_HEAD_BYTES..size], h.page_size)?
     d.crc.update(input.view_of()[0..PAGE_HEAD_BYTES])
     d.crc.update(data)
     input.consume(size)

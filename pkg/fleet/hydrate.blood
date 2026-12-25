@@ -1,0 +1,200 @@
+/// Taking over a large database. Nothing in the cell can reach the bucket. It sees a file
+/// of the right size, and asks for a page before it reads it for the first time.
+namespace fleet
+
+priv const TAIL_BYTES: u64 = 8192
+priv const INDEX_BATCH: u64 = 8_388_608
+priv const READ_AHEAD: u64 = 8
+priv const BATCH_BYTES: u64 = 262_144
+
+/// A one-based piece number, or zero when the page is already here (including holes).
+@derive(Copy)
+priv struct Source { piece: u32 = 0, at: u32 = 0 }
+
+pub struct Hydration {
+    pages: u64
+    size: u64
+    ready: u64
+    sources: Vec<Source>
+    indexes: Vec<ltx.Index>
+    /// Where the background read resumes, in file order for the checksum.
+    piece: u64 = 0
+    next: u64 = 0
+}
+
+/// A listing gives the exact size. A short tail usually holds the whole index.
+priv fn index_of(b: bucket.Bucket, key: str, p: Piece) -> Option<ltx.Index> needs { FleetServices } fails { ltx.Corrupt, bucket.Unavailable } {
+    if p.size <= ltx.HEADER_BYTES + ltx.FOOTER_BYTES { fail ltx.Corrupt { why: "the file is cut off" } }
+    let head = b.get_range(key, 0, ltx.HEADER_BYTES)? ?? return .None
+    let h = ltx.read_header(head)?
+    if h.min != p.from || h.max != p.to { fail ltx.Corrupt { why: "the change has the wrong name" } }
+    let from = p.size - std.num.min(TAIL_BYTES, ltx.FOOTER_BYTES + p.size / 128)
+    let tail = b.get_range(key, from, p.size)? ?? return .None
+    let start = ltx.index_start(p.size, tail)?
+    if start >= from { return .Some(ltx.read_index(head, p.size, tail)?) }
+    let bytes = std.bytes.Bytes.new()
+    let at = start
+    while at < from {
+        let end = at + std.num.min(INDEX_BATCH, from - at)
+        let part = b.get_range(key, at, end)? ?? return .None
+        bytes.push_bytes(part)
+        at = end
+    }
+    bytes.push_bytes(tail)
+    .Some(ltx.read_index(head, p.size, bytes.view_of())?)
+}
+
+priv enum Indexed { Found { index: ltx.Index }, Gone, Damaged { why: str }, Unavailable { why: str } }
+
+/// A page's last mention wins. A truncation also erases every earlier version past it,
+/// even if a later change grows the database again.
+priv fn page_map(move indexes: Vec<ltx.Index>) -> Hydration fails { BadChanges } requires !indexes.is_empty() {
+    let last = indexes[indexes.len() - 1].header
+    let pages = last.pages.to_u64()
+    if pages == 0 || pages == std.u32.MAX.to_u64() { fail BadChanges { why: "invalid database size" } }
+    let sources = std.Vec.filled<Source>(pages + 1, Source {})
+    let limit = pages
+    for step in 0..indexes.len() {
+        let i = indexes.len() - 1 - step
+        let h = indexes[i].header
+        if h.page_size != last.page_size { fail BadChanges { why: "the page size changed" } }
+        limit = std.num.min(limit, h.pages.to_u64())
+        for at in 0..indexes[i].places.len() {
+            let n = indexes[i].places[at].number.to_u64()
+            if n > limit { break }
+            if sources[n].piece == 0 { sources[n] = Source { piece: (i + 1).to_u32(), at: at.to_u32() } }
+        }
+    }
+    if sources[1].piece == 0 { fail BadChanges { why: "the database has no first page" } }
+    Hydration { pages, size: last.page_size.to_u64(), ready: 0, sources, indexes }
+}
+
+/// Returns `None` if a merge took one of the files away.
+pub fn Fleet.start_copy(f: Fleet, o: ObjectId, owner: Owner, pieces: [Piece]) -> Option<Hydration> needs { FleetServices } fails { BadChanges, bucket.Unavailable, std.sys.IoError } {
+    let indexes: Vec<ltx.Index> = []
+    while indexes.len() < pieces.len() {
+        let first = indexes.len()
+        let count = std.num.min(FETCHES_AT_ONCE, pieces.len() - first)
+        let fetched = std.tasks.run_workers<Indexed>(count, |i: u64| -> Indexed {
+            let p = pieces[first + i]
+            try {
+                let index = index_of(f.bucket, change_key(o, owner.base, p), p)? ?? return Indexed.Gone
+                Indexed.Found { index }
+            } catch {
+                ltx.Corrupt { why } => Indexed.Damaged { why },
+                bucket.Unavailable { why } => Indexed.Unavailable { why },
+            }
+        })
+        for one in move fetched {
+            match move one {
+                .Found { index } => indexes.push(move index),
+                .Gone => return .None,
+                .Damaged { why } => fail BadChanges { why },
+                .Unavailable { why } => fail bucket.Unavailable { why },
+            }
+        }
+    }
+    let copy = page_map(move indexes)?
+    let db = std.sys.Fs.open(wire.local_file(f.data, o.cls, o.id, owner.epoch), .Truncate)?
+    defer std.sys.Fs.close_quiet(move db)
+    std.sys.Fs.truncate(db, copy.pages * copy.size)?
+    // The catalog and the roots of _blade_meta and _blade_kv normally fit here.
+    while copy.ready < std.num.min(copy.pages, 4) {
+        let n = copy.ready + 1
+        copy.ready = copy.fault(f.bucket, o, owner.base, pieces, db, n)? ?? return .None
+    }
+    .Some(copy)
+}
+
+/// Reads a run of frames with one GET. Even a superseded page counts for the checksum,
+/// but only the latest version of a page that is still missing reaches the main file.
+priv fn Hydration.read(mut copy: Hydration, b: bucket.Bucket, key: str, db: std.os.Fd, piece: u64, first: u64, end: u64, background: bool) -> bool needs { FleetServices } fails { BadChanges, bucket.Unavailable, std.sys.IoError } {
+    let from = copy.indexes[piece].places[first].offset
+    let last = copy.indexes[piece].places[end - 1]
+    let bytes = b.get_range(key, from, last.offset + last.size)? ?? return false
+    for i in first..end {
+        let p = copy.indexes[piece].places[i]
+        let n = p.number.to_u64()
+        let at = p.offset - from
+        let frame = bytes[at..at + p.size]
+        let data = try { ltx.decode_page(copy.indexes[piece].header, p, frame)? } catch { ltx.Corrupt { why } => fail BadChanges { why } }
+        if background { copy.indexes[piece].count(frame, data) }
+        if n <= copy.pages && copy.sources[n].piece.to_u64() == piece + 1 {
+            if std.sys.Fs.write_at(db, (n - 1) * copy.size, data)? != copy.size { fail BadChanges { why: "short write of a page" } }
+            copy.sources[n] = Source {}
+        }
+    }
+    true
+}
+
+/// Returns the last consecutive page filled. A page left out of the first change is zero.
+priv fn Hydration.fault(mut copy: Hydration, b: bucket.Bucket, o: ObjectId, base: u64, pieces: [Piece], db: std.os.Fd, page: u64) -> Option<u64> needs { FleetServices } fails { BadChanges, bucket.Unavailable, std.sys.IoError } {
+    if page > copy.pages { fail BadChanges { why: "a page is past the end of the database" } }
+    let source = copy.sources[page]
+    let last = page
+    while last < copy.pages && last - page + 1 < READ_AHEAD {
+        let next = copy.sources[last + 1]
+        if next.piece != source.piece || (source.piece != 0 && next.at.to_u64() != source.at.to_u64() + last + 1 - page) { break }
+        last += 1
+    }
+    if source.piece != 0 {
+        let piece = source.piece.to_u64() - 1
+        let at = source.at.to_u64()
+        if !copy.read(b, change_key(o, base, pieces[piece]), db, piece, at, at + last + 1 - page, false)? { return .None }
+    }
+    .Some(last)
+}
+
+/// One background batch, then give any waiting commit or fault its turn.
+priv fn Hydration.advance(mut copy: Hydration, b: bucket.Bucket, o: ObjectId, base: u64, pieces: [Piece], db: std.os.Fd) -> bool needs { FleetServices } fails { BadChanges, bucket.Unavailable, std.sys.IoError } {
+    let i = copy.piece
+    let end = copy.next
+    let bytes: u64 = 0
+    while end < copy.indexes[i].places.len() && bytes < BATCH_BYTES {
+        bytes += copy.indexes[i].places[end].size
+        end += 1
+    }
+    if end > copy.next && !copy.read(b, change_key(o, base, pieces[i]), db, i, copy.next, end, true)? {
+        fail BadChanges { why: "a change disappeared during the copy" }
+    }
+    copy.next = end
+    if end == copy.indexes[i].places.len() {
+        try { copy.indexes[i].check()? } catch { ltx.Corrupt { why } => fail BadChanges { why } }
+        copy.piece += 1
+        copy.next = 0
+    }
+    copy.piece == copy.indexes.len()
+}
+
+pub fn Fleet.hydrate(f: Fleet, o: ObjectId, move mine: Owned, page: u64) -> Option<Owned> needs { FleetServices } {
+    let epoch = mine.epoch
+    let last = page
+    if std.mem.replace(mut mine.partial, .None) is .Some(copy) {
+        let done = try {
+            let db = std.sys.Fs.open(wire.local_file(f.data, o.cls, o.id, epoch), .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move db)
+            if page == 0 { copy.advance(f.bucket, o, mine.base, mine.pieces, db)? } else {
+                last = copy.fault(f.bucket, o, mine.base, mine.pieces, db, page)? ?? fail BadChanges { why: "a change disappeared during the copy" }
+                false
+            }
+        } catch {
+            BadChanges { why } => return f.give_up(o, mine, why),
+            bucket.Unavailable { why } => return f.give_up(o, mine, why),
+            std.sys.IoError { path, .. } => return f.give_up(o, mine, "I/O error ${path}"),
+        }
+        if done {
+            f.send("{\"t\":\"complete\",${o.fields()},\"epoch\":${epoch}}")
+            if merge_start(mine.pieces) is .Some(_) { f.enqueue(o, .Merge) }
+        } else {
+            mine.partial = .Some(move copy)
+            if page == 0 { f.enqueue(o, .Hydrate { epoch, page: 0 }) }
+        }
+    }
+    // A request sent just before completion still needs its own answer.
+    if page != 0 { f.say_hydrated(o, epoch, page, last) }
+    .Some(mine)
+}
+
+pub fn Fleet.say_hydrated(f: Fleet, o: ObjectId, epoch: u64, page: u64, last: u64) needs { std.sys.Net } {
+    f.send("{\"t\":\"hydrated\",${o.fields()},\"epoch\":${epoch},\"page\":${page},\"last\":${last}}")
+}

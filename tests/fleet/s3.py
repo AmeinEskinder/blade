@@ -2,14 +2,16 @@
 """An S3 server in memory. It takes any bucket name and any signature. Usage: s3.py PORT
 
 POST /_control takes {"delay_ms": N, "fail": N, "down": BOOL}: how long every request takes, how
-many of the next ones get a 503, and whether connections close without an answer."""
+many of the next ones get a 503, and whether connections close without an answer. range_delay_ms
+and range_fail apply only to ranges. ignore_range answers the next N ranges with the whole file."""
 
-import hashlib, json, sys, time, threading
+import hashlib, json, re, sys, time, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qsl, quote, unquote
 
 STORE, UPLOADS, COUNTS = {}, {}, {}
-CONTROL = {"delay_ms": 0, "fail": 0, "down": False, "rewrite": {}}
+LTX = {"ranges": 0, "whole": 0, "bytes": 0}
+CONTROL = {"delay_ms": 0, "fail": 0, "down": False, "rewrite": {}, "range_delay_ms": 0, "range_fail": 0, "ignore_range": 0}
 LOCK, SEQ = threading.Lock(), [0]
 def etag(data): return '"%s"' % hashlib.md5(data).hexdigest()
 def err(code, msg): return "<Error><Code>%s</Code><Message>%s</Message></Error>" % (code, msg)
@@ -66,14 +68,16 @@ class H(BaseHTTPRequestHandler):
 
     def control(self, body):
         if self.command == "GET":
-            with LOCK: r = {"requests": dict(COUNTS), "keys": sorted(STORE)}
+            with LOCK:
+                r = {"requests": dict(COUNTS), "keys": sorted(STORE), "ltx": dict(LTX),
+                     "sizes": {k: len(v) for k, v in STORE.items() if k.endswith(".ltx")}}
             return self.send(200, json.dumps(r))
         try:
             cmd = json.loads(body or b"{}")
         except ValueError:
             return self.send(400, "bad control")
         with LOCK:
-            for k in ("delay_ms", "fail"):
+            for k in ("delay_ms", "fail", "range_delay_ms", "range_fail", "ignore_range"):
                 if k in cmd: CONTROL[k] = int(cmd[k])
             if "down" in cmd:
                 CONTROL["down"] = bool(cmd["down"])
@@ -114,7 +118,33 @@ class H(BaseHTTPRequestHandler):
         if self.command == "GET" and "/nodes/" in f"/{key}":
             for old, new in rewrite.items():
                 data = data.replace(old.encode(), new.encode())
-        self.send(200, data, {"ETag": tag})
+        headers = {"ETag": tag, "Accept-Ranges": "bytes"}
+        status = 200
+        if self.command == "GET":
+            value = self.headers.get("Range", "")
+            with LOCK:
+                delay = CONTROL["range_delay_ms"]
+                fail = value and CONTROL["range_fail"] > 0
+                if fail: CONTROL["range_fail"] -= 1
+                elif value and CONTROL["ignore_range"] > 0:
+                    CONTROL["ignore_range"] -= 1
+                    value = ""
+            if value and delay: time.sleep(delay / 1000)
+            if fail: return self.send(503, "slow down")
+            match = re.fullmatch(r"bytes=([0-9]+)-([0-9]+)", value, re.I)
+            if match:
+                first, last = map(int, match.groups())
+                if first <= last:
+                    if first >= len(data):
+                        return self.send(416, b"", {"Content-Range": f"bytes */{len(data)}"})
+                    last = min(last, len(data) - 1)
+                    headers["Content-Range"] = f"bytes {first}-{last}/{len(data)}"
+                    status, data = 206, data[first:last + 1]
+            if key.endswith(".ltx"):
+                with LOCK:
+                    LTX["ranges" if status == 206 else "whole"] += 1
+                    LTX["bytes"] += len(data)
+        self.send(status, data, headers)
 
     def delete(self, key, q):
         with LOCK:
@@ -130,13 +160,11 @@ class H(BaseHTTPRequestHandler):
         try: maxn = min(int(q.get("max-keys", "1000")), 1000)
         except ValueError: maxn = 1000
         with LOCK:
-            names = sorted(k for k in STORE if k.startswith(prefix) and k > start)
+            names = sorted((k, len(v)) for k, v in STORE.items() if k.startswith(prefix) and k > start)
         more, names = len(names) > maxn, names[:maxn]
         out = ['<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>',
                "<IsTruncated>%s</IsTruncated>" % ("true" if more else "false")]
-        for k in names:
-            with LOCK:
-                size = len(STORE[k])
+        for k, size in names:
             shown = quote(k, safe="-_.~/") if urlenc else k.replace("&", "&amp;").replace("<", "&lt;")
             out.append("<Contents><Key>%s</Key><Size>%d</Size></Contents>" % (shown, size))
         self.send(200, "".join(out) + "</ListBucketResult>")

@@ -5,10 +5,13 @@ namespace fleet
 pub enum Job {
     /// Says at `port` where the object is, after taking it over if nobody has it.
     Locate { port: u64 },
-    /// Makes this node's epoch the one that holds the database.
-    Adopt,
+    /// Copy one remote file, or, after the last, point the ownership record at this epoch.
+    /// A page request can run between two such copies.
+    Adopt { epoch: u64, piece: Option<Piece> },
     /// Uploads change `number`, which a cell has written.
     Commit { epoch: u64, number: u64, alarm: Option<i64> },
+    /// One page and its neighbours, or the next background batch for page zero.
+    Hydrate { epoch: u64, page: u64 },
     /// Makes one of many small changes.
     Merge,
     /// Another node has the object, which this one owned in `epoch`.
@@ -22,6 +25,7 @@ pub enum Job {
 pub struct Piece {
     from: u64
     to: u64
+    size: u64 = 0
     /// Which size it counts as.
     level: u64
     /// Whether it is on this disk too.
@@ -38,6 +42,7 @@ pub struct Owned {
     /// The database, oldest change first. Each begins where the one before ends.
     pieces: Vec<Piece>
     hint: Option<Hint>
+    partial: Option<Hydration> = .None
 }
 
 pub struct Jobs {
@@ -80,7 +85,8 @@ pub fn Fleet.enqueue(f: Fleet, o: ObjectId, move job: Job) {
     let first = f.objects.with(|mut objects: Map<str, Jobs>| -> bool {
         let jobs = objects.remove(key) ?? Jobs { waiting: std.VecDeque.new<Job>(), busy: false, owned: .None, unchecked: .None, checking: false }
         let first = !jobs.busy
-        jobs.waiting.push_back(move job)
+        if job is .Hydrate { page, .. } && page != 0 { jobs.waiting.push_front(move job) }
+        else { jobs.waiting.push_back(move job) }
         jobs.busy = true
         objects.insert(key.clone(), jobs)
         first
@@ -125,12 +131,12 @@ priv fn Fleet.do_next(f: Fleet, o: ObjectId) needs { FleetServices } {
         objects.insert(key.clone(), jobs)
         match job { .Some(job) => .Some((job, owned)), .None => .None }
     })
-    let .Some((job, owned)) = next else { return }
+    let .Some((job, owned)) = move next else { return }
     let after = f.do_job(o, move job, move owned)
     let more = f.objects.with(|mut objects: Map<str, Jobs>| -> bool {
         let jobs = objects.remove(key) ?? return false
         let more = !jobs.waiting.is_empty()
-        jobs.owned = after
+        jobs.owned = std.mem.replace(mut after, .None)
         jobs.busy = more
         if more || jobs.checking || jobs.owned is .Some(_) { objects.insert(key.clone(), jobs) }
         more
@@ -190,22 +196,32 @@ priv fn Fleet.still_owns(f: Fleet, o: ObjectId, epoch: u64, etag: str) -> bool n
 /// Does one job. Returns what the node has of the object afterwards.
 priv fn Fleet.do_job(f: Fleet, o: ObjectId, move job: Job, move owned: Option<Owned>) -> Option<Owned> needs { FleetServices } {
     match job {
-        .Locate { port } => match owned {
+        .Locate { port } => match move owned {
             .Some(mine) => {
                 f.say_here(o, port, mine)
                 .Some(mine)
             },
             .None => f.locate(o, port),
         },
-        .Adopt | .Merge => match owned { .Some(mine) => f.keep_trying(o, mine, job), .None => .None },
-        .Commit { epoch, .. } => match owned {
-            .Some(mine) => if mine.epoch == epoch { f.keep_trying(o, mine, job) } else { .Some(mine) },
+        .Hydrate { epoch, page } => {
+            if move owned is .Some(mine) {
+                if epoch == mine.epoch { return f.hydrate(o, move mine, page) }
+                // A late fault must not evict the route to a newer epoch.
+                if page != 0 { f.say_hydrated(o, epoch, page, 0) }
+                return .Some(mine)
+            }
+            if page != 0 { f.say_lost(o, epoch) }
+            .None
+        },
+        .Adopt { .. } | .Merge => match move owned { .Some(mine) => f.keep_trying(o, move mine, job), .None => .None },
+        .Commit { epoch, .. } => match move owned {
+            .Some(mine) => if mine.epoch == epoch { f.keep_trying(o, move mine, job) } else { .Some(mine) },
             .None => {
                 f.say_lost(o, epoch)
                 .None
             },
         },
-        .Lose { epoch } => match owned {
+        .Lose { epoch } => match move owned {
             .Some(mine) => if mine.epoch == epoch { f.give_up(o, mine, "another node has it now") } else { .Some(mine) },
             .None => .None,
         },
@@ -219,7 +235,13 @@ priv fn Fleet.do_job(f: Fleet, o: ObjectId, move job: Job, move owned: Option<Ow
 /// Does a job that changes the object in the bucket.
 priv fn Fleet.attempt(f: Fleet, o: ObjectId, mine: Owned, job: Job) -> Owned needs { FleetServices } fails { Lost, BadChanges, bucket.Unavailable, std.sys.IoError } {
     match job {
-        .Adopt => f.adopt(o, mine)?,
+        .Adopt { piece, .. } => match piece {
+            .Some(p) => {
+                f.copy_piece(o, mine, p)?
+                mine.clone()
+            },
+            .None => f.adopt(o, mine)?,
+        },
         .Merge => f.merge(o, mine)?,
         .Commit { number, alarm, .. } => f.commit(o, mine, number, alarm)?,
         _ => mine.clone(),
@@ -231,7 +253,13 @@ priv enum Tried { Done { after: Owned }, Again, GivenUp { why: str } }
 
 /// Does `job` until the bucket has answered. What cannot be done at all costs the node the object:
 /// whoever takes it over starts from what the bucket has.
-priv fn Fleet.keep_trying(f: Fleet, o: ObjectId, mine: Owned, job: Job) -> Option<Owned> needs { FleetServices } {
+priv fn Fleet.keep_trying(f: Fleet, o: ObjectId, move mine: Owned, job: Job) -> Option<Owned> needs { FleetServices } {
+    // A cell may have gone away during Locate, with Forget and a new Locate ahead of this job.
+    if job is .Adopt { epoch, .. } && epoch != mine.epoch { return .Some(mine) }
+    // Merging would retire the files that the page map names. A commit only appends.
+    if job is .Merge && (mine.base != mine.epoch || mine.partial is .Some(_)) { return .Some(mine) }
+    // Never clone a database's page map for a change to its ownership record or its log.
+    let partial = std.mem.replace(mut mine.partial, .None)
     loop {
         let tried = try { Tried.Done { after: f.attempt(o, mine, job)? } } catch {
             bucket.Unavailable { .. } => Tried.Again,
@@ -239,8 +267,11 @@ priv fn Fleet.keep_trying(f: Fleet, o: ObjectId, mine: Owned, job: Job) -> Optio
             BadChanges { why } => Tried.GivenUp { why },
             std.sys.IoError { path, .. } => Tried.GivenUp { why: "I/O error ${path}" },
         }
-        match tried {
-            .Done { after } => return .Some(after),
+        match move tried {
+            .Done { after } => {
+                after.partial = move partial
+                return .Some(after)
+            },
             .Again => {
                 f.check_lease()
                 pause(RETRY_MS)
@@ -250,7 +281,7 @@ priv fn Fleet.keep_trying(f: Fleet, o: ObjectId, mine: Owned, job: Job) -> Optio
     }
 }
 
-priv fn Fleet.give_up(f: Fleet, o: ObjectId, mine: Owned, why: str) -> Option<Owned> needs { FleetServices } {
+pub fn Fleet.give_up(f: Fleet, o: ObjectId, mine: Owned, why: str) -> Option<Owned> needs { FleetServices } {
     std.sys.Stdio.eprintln("[blade] gave up ${o.key()}: ${why}")
     f.say_lost(o, mine.epoch)
     f.remove_files(o, mine)
@@ -262,7 +293,11 @@ priv fn Fleet.say_lost(f: Fleet, o: ObjectId, epoch: u64) needs { std.sys.Net } 
 }
 
 priv fn Fleet.say_here(f: Fleet, o: ObjectId, port: u64, mine: Owned) needs { std.sys.Net } {
-    f.send("{\"t\":\"here\",\"port\":${port},${o.fields()},\"epoch\":${mine.epoch},\"last\":${mine.last()}}")
+    let more = match mine.partial {
+        .Some(copy) => ",\"pages\":${copy.pages},\"size\":${copy.size},\"ready\":${copy.ready}",
+        .None => "",
+    }
+    f.send("{\"t\":\"here\",\"port\":${port},${o.fields()},\"epoch\":${mine.epoch},\"last\":${mine.last()}${more}}")
 }
 
 /// Finds the object's owner, or becomes it, and says so at `port`.
@@ -272,11 +307,15 @@ priv fn Fleet.locate(f: Fleet, o: ObjectId, port: u64) -> Option<Owned> needs { 
         BadChanges { why } => Result.Err(why),
         std.sys.IoError { path, .. } => Result.Err("I/O error ${path}"),
     }
-    match found {
+    match move found {
         .Ok(.Here { mine }) => {
             // Before the cell hears of the object, so that it comes before what the cell commits.
-            if mine.base != mine.epoch { f.enqueue(o, .Adopt) }
+            if mine.base != mine.epoch {
+                for p in mine.pieces { if !p.kept { f.enqueue(o, .Adopt { epoch: mine.epoch, piece: .Some(p) }) } }
+                f.enqueue(o, .Adopt { epoch: mine.epoch, piece: .None })
+            }
             f.say_here(o, port, mine)
+            if mine.partial is .Some(_) { f.enqueue(o, .Hydrate { epoch: mine.epoch, page: 0 }) }
             .Some(mine)
         },
         .Ok(.There { node, address }) => {

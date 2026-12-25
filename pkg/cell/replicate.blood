@@ -9,6 +9,7 @@ namespace cell
 priv struct Replica {
     /// Every time a node takes an object over, its epoch goes up. The local files are named by it.
     epoch: u64
+    partial: bool
     /// The number of the last change written to a file.
     captured: u64
     /// The number of the last change that is in the bucket.
@@ -37,7 +38,29 @@ pub fn Cell.own(mut c: Cell, f: wire.Frame) {
     // Told twice: what this cell knows of it is newer.
     if c.replicas.get_view(key) is .Some(r) && r.epoch == epoch { return }
     let last = f.number("last") ?? 0
-    c.replicas.insert(key, Replica { epoch, captured: last, stored: last, durable: last })
+    let count = f.number("pages") ?? 0
+    if count > 0 {
+        let path = wire.local_file(c.data, f.text("cls") ?? "", f.text("obj") ?? "", epoch)
+        c.pages.with_mutex(|mut files: bsqlite.PagedFiles| {
+            files.add(path, page_key(f), f.number("size") ?? 0, count, f.number("ready") ?? 0)
+        })
+    }
+    c.replicas.insert(key, Replica { epoch, partial: count > 0, captured: last, stored: last, durable: last })
+}
+
+/// The last write of the background copy precedes this frame. Only now may SQLite checkpoint.
+pub fn Cell.complete(mut c: Cell, f: wire.Frame) {
+    let cls = f.text("cls") ?? ""
+    let id = f.text("obj") ?? ""
+    let key = "${cls}/${id}"
+    let r = c.replicas.lookup(key) ?? return
+    if !r.partial || f.number("epoch") != .Some(r.epoch) { return }
+    let path = wire.local_file(c.data, cls, id, r.epoch)
+    c.pages.with_mutex(|mut files: bsqlite.PagedFiles| { files.done(path) })
+    c.replicas.insert(key.clone(), Replica { partial: false, ..r })
+    let at = c.place_of(key) ?? return
+    let workers = c.workers()
+    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.stores[at - workers].hydrated() })
 }
 
 /// The change that has to be in the bucket before `vms[at]` may say anything, if one does. Starts
@@ -112,6 +135,7 @@ pub fn Cell.lose(mut c: Cell, key: str, why: str) needs { std.sys.Fs, std.sys.Ne
     if c.place_of(key) is .Some(at) { c.stop_vm(at, why) }
     let slash = key.find("/") ?? 0
     let path = wire.local_file(c.data, key[0..slash], key[slash + 1..key.len()], r.epoch)
+    if r.partial { c.pages.with_mutex(|mut files: bsqlite.PagedFiles| { files.done(path) }) }
     // An open file goes once it is closed. What stays behind is never read again.
     let freed: u64 = 0
     for file in [path.clone(), "${path}-wal", "${path}-shm"] {

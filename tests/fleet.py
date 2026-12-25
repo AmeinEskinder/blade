@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Runs several nodes on one bucket and takes them away in every way."""
-import json, os, signal, socket, struct, threading, time
+import json, os, signal, socket, sqlite3, struct, threading, time
+from pathlib import Path
 from nodes import ENDPOINT, Node, bucket, in_background, run, took
 from websocket import Socket
 
@@ -14,6 +15,50 @@ def check(name, got, want=True):
     else:
         failed = True
         print(f"FAIL  fleet: {name}\n      got:  {got!r:.300}\n      want: {want!r:.300}", flush=True)
+
+
+def hydration():
+    if ENDPOINT: return
+    a, b, c = Node(1), Node(2), Node(3)
+    check("a large table", [a.get(f"fill/large/{i}") for i in range(12)], ["ok"] * 12)
+    a.stop()
+    before = bucket()
+    total = sum(before["sizes"].values())
+    check("several megabytes in the bucket", total > 8_000_000)
+    # Leave time for a write before the background copy finishes.
+    bucket(range_delay_ms=12)
+    check("an indexed read after a move", b.get("row/large/2800"), "row2800")
+    first = bucket()["ltx"]
+    read = first["bytes"] - before["ltx"]["bytes"]
+    check(f"only ranges for the first read ({read} of {total} bytes)",
+          first["ranges"] > before["ltx"]["ranges"] and first["whole"] == before["ltx"]["whole"]
+          and 0 < read < total // 6)
+    check("a write while pages are still missing", b.get("change/large/2800"), "changed")
+    check("the write did not wait for the copy", bucket()["ltx"]["bytes"] - before["ltx"]["bytes"] < total)
+    b.crash()
+    whole_before = bucket()["ltx"]["whole"]
+    bucket(range_delay_ms=0, range_fail=1, ignore_range=1)
+    check("a second move keeps the write", c.get("row/large/2800"), "changed")
+    check("a retry and a server that ignores Range", bucket()["ltx"]["whole"], whole_before + 1)
+    # Read only the main file, without asking the pager for any of the missing pages.
+    end = time.monotonic() + 15
+    whole = False
+    while time.monotonic() < end and not whole:
+        time.sleep(0.1)
+        for path in Path(c.data).glob("**/Thing/*.sqlite"):
+            try:
+                db = sqlite3.connect(path.as_uri() + "?immutable=1", uri=True)
+                try:
+                    whole = (db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+                             and db.execute("SELECT count(*) FROM pages").fetchone() == (3072,)
+                             and db.execute("SELECT label FROM pages WHERE k=2800").fetchone() == ("changed",))
+                finally:
+                    db.close()
+            except sqlite3.DatabaseError:
+                pass
+    check("the whole database arrives in the background", whole)
+    check("the other end of the table", c.get("row/large/27"), "row27")
+    c.stop()
 
 
 def together():
@@ -195,6 +240,7 @@ def outages(d):
 
 
 def everything():
+    hydration()
     outages(merging(restarts(together())))
     return not failed
 

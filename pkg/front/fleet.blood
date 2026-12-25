@@ -39,7 +39,7 @@ pub fn Front.take_from_fleet(mut f: Front, t: str, frame: wire.Frame) -> bool ne
         if f.switch.is_finding(port, frame) { f.reach(port, frame.text("node") ?? "", frame.text("address") ?? "") }
     } else if t == "nowhere" {
         if f.switch.is_finding(port, frame) { f.switch.drop_port(port, now) }
-    } else if t == "stored" || t == "durable" || t == "lost" {
+    } else if t == "stored" || t == "durable" || t == "lost" || t == "hydrated" || t == "complete" {
         if t == "lost" { f.switch.lost(frame, now) }
         f.switch.send(wire.partition_of(frame.text("obj") ?? "") % f.cells, frame.clone(), now)
     } else { return false }

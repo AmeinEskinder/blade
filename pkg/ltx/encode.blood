@@ -3,7 +3,7 @@ namespace ltx
 
 /// Where a page is in the file.
 @derive(Copy)
-priv struct Place { number: u32, offset: u64, size: u64 }
+pub struct Place { pub number: u32, pub offset: u64, pub size: u64 }
 
 /// Appends to the `out` it is given each time, which the caller may write away and empty between
 /// calls.

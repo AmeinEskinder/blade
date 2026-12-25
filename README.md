@@ -105,18 +105,19 @@ Any node answers any request. It works as [Cello](https://github.com/ryuzcorp/ce
   bucket; there is no other server.
 - **Nothing is said before it is safe:** an object's changes go to the bucket as [LTX](https://github.com/superfly/ltx)
   files. An answer, a call or a WebSocket message that depends on a write leaves once the bucket has it. A write
-  therefore takes as long as two requests to the bucket. One that only reads does not wait.
+  therefore takes as long as two requests to the bucket. A read need not wait for that.
 - **A node that dies** loses nothing it confirmed. The others take over its objects as they are needed, after about ten
-  seconds; after a clean stop at once. Alarms that were due run then.
+  seconds, or at once after a clean stop. Alarms that were due run then.
+- **A large database** comes back page by page. The new owner gets the pages the object asks for first, and the rest
+  in the background.
 - **A node that cannot reach the bucket** for 5 to 8 seconds stops, so run it under something that starts it again.
 
 Nodes prove to each other that they know a secret from the bucket, and encrypt what they send with keys of that one
 connection (X25519, AES-256-GCM). Nobody has audited Blood's cryptography, so use a private network for `--advertise`
 as well. All nodes of a fleet run the same version of BLADE.
 
-What Cello has and this has not: confirming a write once other nodes have it, which is faster than a bucket; moving
-objects to spread the load; loading a large database page by page (here it is downloaded whole, on the first request
-after a move); and deploying the app through the bucket.
+Cello can also confirm a write once other nodes have it, move objects to spread the load and deploy the app through
+the bucket. BLADE cannot yet.
 
 ## How it works
 
