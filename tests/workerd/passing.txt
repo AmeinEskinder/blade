@@ -24,6 +24,7 @@ Proxy
 RSA sign
 RSA-OAEP
 Reflect
+RegExp Symbol.replace
 Request props
 Response.json, redirect, clone
 Set methods

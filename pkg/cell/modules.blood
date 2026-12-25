@@ -115,7 +115,6 @@ priv fn node_source(name: str) -> Option<str> {
     if name == "node:events" { return .Some(NODE_EVENTS_JS.clone()) }
     if name == "node:internal/assert_error" { return .Some(NODE_INTERNAL_ASSERT_ERROR_JS.clone()) }
     if name == "node:internal/buffer" { return .Some(NODE_INTERNAL_BUFFER_JS.clone()) }
-    if name == "node:internal/buffer_bytes" { return .Some(NODE_INTERNAL_BUFFER_BYTES_JS.clone()) }
     if name == "node:internal/codes" { return .Some(NODE_INTERNAL_CODES_JS.clone()) }
     if name == "node:internal/host" { return .Some(NODE_INTERNAL_HOST_JS.clone()) }
     if name == "node:internal/querystring" { return .Some(NODE_INTERNAL_QUERYSTRING_JS.clone()) }

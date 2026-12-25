@@ -14,7 +14,6 @@
       "node:events": ["./vendor/bless/js/node/events.ts"],
       "node:internal/assert_error": ["./vendor/bless/js/node/internal/assert_error.ts"],
       "node:internal/buffer": ["./vendor/bless/js/node/internal/buffer.ts"],
-      "node:internal/buffer_bytes": ["./vendor/bless/js/node/internal/buffer_bytes.ts"],
       "node:internal/codes": ["./vendor/bless/js/node/internal/codes.ts"],
       "node:internal/host": ["./vendor/bless/js/node/internal/host.ts"],
       "node:internal/querystring": ["./vendor/bless/js/node/internal/querystring.ts"],
@@ -67,5 +66,5 @@
     "types": []
   },
   "include": ["js/**/*.ts", "vendor/bless/js/**/*.ts"],
-  "exclude": ["js/open.ts", "js/close.ts", "vendor/bless/js/command"]
+  "exclude": ["js/open.ts", "js/close.ts"]
 }

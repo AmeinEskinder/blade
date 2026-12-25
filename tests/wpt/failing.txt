@@ -12,8 +12,6 @@ FileAPI/blob/Blob-constructor-endings.any.js	Invalid "endings" value: null
 FileAPI/blob/Blob-constructor-endings.any.js	Invalid "endings" value: {}
 FileAPI/blob/Blob-constructor-endings.any.js	The "endings" options property is used
 FileAPI/blob/Blob-constructor.any.js	Blob interface object
-FileAPI/blob/Blob-constructor.any.js	Changes to the blobParts array should be reflected in the returned Blob (pop).
-FileAPI/blob/Blob-constructor.any.js	Changes to the blobParts array should be reflected in the returned Blob (unshift).
 FileAPI/blob/Blob-constructor.any.js	Getters and value conversions should happen in order until an exception is thrown.
 FileAPI/blob/Blob-constructor.any.js	Passing "abc" for options should throw
 FileAPI/blob/Blob-constructor.any.js	Passing 123 for options should throw
