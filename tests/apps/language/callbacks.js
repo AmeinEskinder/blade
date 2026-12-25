@@ -36,6 +36,22 @@ export const checks = {
   "long map of holes": () => { const a = new Array(LONG); a[LONG - 1] = 1; const b = a.map((x) => x + 1); return b.length === LONG && !(0 in b) && b[LONG - 1] === 2; },
   "long copies": () => [long.slice(), long.filter(() => true), [...long], Array.from(long), long.concat(), long.toSorted((a, b) => a - b), long.toReversed().reverse(), long.flat(), long.values().toArray(), structuredClone(long), JSON.parse(JSON.stringify(long))].every(whole),
 
+  "async generators that only their caller waits for": async () => {
+    const work = () => { for (let k = 0; k < 300; k++) sink += k; new Uint8Array(1e6); };
+    const kinds = [
+      async function* () { await 0; work(); },
+      async function* () { await 0; for (let k = 0; k < 300; k++) sink += k; new Uint8Array(1e6); },
+      async function* () { for await (const [x = 3] of [[,]]) work(x); },
+      async function* (i) { await 0; work(); yield i; },
+    ];
+    let done = 0, made = 0;
+    for (const run of kinds) for (let round = 0; round < 10; round++) {
+      for (let i = 0; i < 20; i++) { made++; run(i).next().then(() => done++); }
+      for (let i = 0; i < 20 && done < made; i++) await new Promise((next) => setTimeout(next, 1));
+    }
+    return done === made || `${done} of ${made}`;
+  },
+
   "extends Iterator": () => { class I extends Iterator { n = 0; next() { return { value: this.n++, done: this.n > 4 }; } } return new I().map((x) => x * 2).toArray().join() === "0,2,4,6" && new I() instanceof Iterator; },
   "extends WeakRef": () => { class W extends WeakRef { get x() { return this.deref().x; } } const o = { x: 1 }; return new W(o).x === 1; },
   "helpers close their source": () => { let closed = 0; const source = { __proto__: Iterator.prototype, next: () => ({ value: 1, done: false }), return: () => { closed++; return {}; } }; try { source.map(1); } catch { closed += 10; } try { source.take(-1); } catch { closed += 10; } source.some((x) => x === 1); return closed === 23; },

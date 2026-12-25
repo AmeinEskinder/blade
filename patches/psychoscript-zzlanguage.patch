@@ -18,6 +18,8 @@ Parts of the language, most of them found by the official test suite (tests/test
 - `ArrayBuffer.prototype.transfer()`. A buffer that is detached while an argument is read ended the process.
 - Native code that calls back held every exception that was caught in between, and a batch of instructions held all it
   had made: a collection now ends the batch.
+- A collection between the end of an async generator and the answer to who waits for it freed the generator: the wait
+  never ended.
 --- a/psychoscript/src/builtin/array.blood
 +++ b/psychoscript/src/builtin/array.blood
 @@ -530,6 +530,11 @@
@@ -2973,7 +2975,17 @@ Parts of the language, most of them found by the official test suite (tests/test
      vm.free_cells.clear()
      for i in 0..vm.cells.len() {
          if vm.gc.cell_marked[i] != GC_WHITE { continue }
-@@ -4383,6 +4396,9 @@
+@@ -3901,6 +3914,9 @@
+         roots.push(vm.running_job.reaction.on_fulfill)
+         roots.push(vm.running_job.reaction.on_reject)
+         roots.push(vm.running_job.reaction.ctx)
++        if vm.running_job.reaction.kind == REACT_AWAIT_GEN || vm.running_job.reaction.kind == REACT_GEN_RETURN {
++            roots.push(val_obj(vm.running_job.reaction.aux_id))
++        }
+         if vm.running_job.reaction.child_promise >= 0i32 {
+             roots.push(val_obj(vm.running_job.reaction.child_promise.to_u32()))
+         }
+@@ -4383,6 +4399,9 @@
  @inline
  priv fn vm_fuel_settle(mut vm: Vm, fuel_batch: u32, fuel: u32) -> (u32, u32) {
      vm.steps += (fuel_batch - fuel).to_u64()
@@ -2983,7 +2995,7 @@ Parts of the language, most of them found by the official test suite (tests/test
      let nb: u32 = vm_fuel_batch(vm)
      // Never reset `fuel` back up to 4096 across cold ops/calls: keep the remaining
      // countdown ticking to 0 so timeout, GC and heap-limit checks always fire on schedule.
-@@ -4961,7 +4977,7 @@
+@@ -4961,7 +4980,7 @@
                  vm.protos.gen_proto.to_i32()
              }
              let gproto: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, gparent, 0u32)
@@ -2992,7 +3004,7 @@ Parts of the language, most of them found by the official test suite (tests/test
          }
          if vm.program.protos[proto_id.to_u64()].home && fi < vm.frames.len() {
              let cidx: u32 = vm.frames[fi].closure_idx
-@@ -5252,6 +5268,8 @@
+@@ -5252,6 +5271,8 @@
      let fuel_batch: u32 = vm_fuel_batch(vm)
      let fuel: u32 = fuel_batch
      let heap_round: u64 = vm.steps >> 16u64
@@ -3001,7 +3013,7 @@ Parts of the language, most of them found by the official test suite (tests/test
      // The three Float32 views the last element accesses touched, and the generator the last
      // `OP_ITER_STEP` stepped into, kept in this loop's own registers. Every entry is dropped
      // wherever program code, a collection or a buffer operation can run behind the loop's back.
-@@ -5339,6 +5357,7 @@
+@@ -5339,6 +5360,7 @@
                  break
              }
              vm_gc_if_needed(mut vm)
@@ -3009,7 +3021,7 @@ Parts of the language, most of them found by the official test suite (tests/test
              vm.last_heap_steps = vm.steps
              if vm.has_fatal {
                  fuel = fuel_batch
-@@ -5592,7 +5611,7 @@
+@@ -5592,7 +5614,7 @@
                  // `ReferenceError`, with the same name and the same text.
                  if !vm.has_exception && !vm.has_fatal {
                      let nm: str = str_get_utf8(vm.strs, name_id)
@@ -3018,7 +3030,7 @@ Parts of the language, most of them found by the official test suite (tests/test
                  }
              }
              29u8 => { // OP_THIS
-@@ -8574,6 +8593,7 @@
+@@ -8574,6 +8596,7 @@
      // The instructions run since the last settle are charged here, so every exit from the loop
      // leaves `vm.steps` exact: the count a step limit, a snapshot or a host callback sees.
      vm.steps += (fuel_batch - fuel).to_u64()
@@ -3026,7 +3038,7 @@ Parts of the language, most of them found by the official test suite (tests/test
      // A loop short enough never to spend a batch of its own - the inner `for` of a nested kernel, a
      // walk whose every turn returns before 4096 instructions - is entered and left again and again
      // from a native, and each entry used to restart the batch. Once a whole interval of steps has
-@@ -9615,7 +9635,11 @@
+@@ -9615,7 +9638,11 @@
                      ops_name_function(mut vm, value, k)
                  }
              }
@@ -3039,7 +3051,7 @@ Parts of the language, most of them found by the official test suite (tests/test
              vm_stack_note_home(mut vm, value, obj)
          }
      } else if op == OP_DEFINE_ACCESSOR {
-@@ -9646,6 +9670,17 @@
+@@ -9646,6 +9673,17 @@
          } else {
              vm.stack.push(vm.frames[fi].ctor_obj)
          }
@@ -3057,7 +3069,7 @@ Parts of the language, most of them found by the official test suite (tests/test
      } else if op == OP_DEFINE_PROTO {
          // `{ __proto__: v }`: an object or null becomes the fresh literal's prototype, anything
          // else has no effect. The object is fresh, so neither a cycle nor a frozen target is
-@@ -9694,12 +9729,18 @@
+@@ -9694,12 +9732,18 @@
          let fn_slot: Slot = vm_pop(mut vm)
          let key: Slot = vm_pop(mut vm)
          let target: Slot = vm_pop(mut vm)
