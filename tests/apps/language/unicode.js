@@ -35,7 +35,7 @@ export const checks = {
     syntax("\\p{^Lu}", "u") && syntax("\\p{Age=3.0}", "u") &&
     syntax("\\p{Grapheme_Link}", "u") && syntax("\\p{Other_Alphabetic}", "u") &&
     syntax("\\pL", "u") && syntax("\\p{}", "u") && syntax("\\p{Lu", "u") &&
-    syntax("\\p{Basic_Emoji}", "u") && syntax("\\p{Basic_Emoji}", "v"),
+    syntax("\\p{Basic_Emoji}", "u") && /^\p{Basic_Emoji}$/v.test("😀"),
 
   "property: without u or v, \\p is literal p": () =>
     /\p/.test("p") && /[\p]/.test("p") && /\p{Lu}/.test("p{Lu}") && !/\p{Lu}/.test("A") && /\P{Lu}/.test("P{Lu}"),

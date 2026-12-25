@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startWorkerd } from "../../vendor/veia/scripts/intl/workerd.mjs";
+import { startWorkerd } from "../../vendor/bless/scripts/intl/workerd.mjs";
 
 /// In a hundred.
 const LIMITS = {

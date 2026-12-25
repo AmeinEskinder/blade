@@ -3,9 +3,9 @@
 <p align="center"><b>B</b>lood <b>L</b>ang <b>A</b>ctor <b>D</b>urable <b>E</b>xecution</p>
 
 A runtime for Durable Objects, written in [Blood](https://blood-lang.org). Programs run in
-[Veia](https://github.com/ryuzcorp/veia), a JavaScript interpreter in Blood too. There is no V8, JavaScriptCore or Bun.
+[Bless](https://github.com/ryuzcorp/bless), a JavaScript interpreter in Blood too. There is no V8, JavaScriptCore or Bun.
 
-**Proof of concept.** Blood calls itself early pre-alpha and Veia is young. Programs are jailed and
+**Proof of concept.** Blood calls itself early pre-alpha and Bless is young. Programs are jailed and
 limited, but nobody has audited any of it: run only code you trust, and don't put it on the internet.
 
 ## Install
@@ -211,12 +211,12 @@ npm --prefix tests/workerd ci --ignore-scripts && node tests/workerd/run.mjs    
 same answers, and after a fix `run.mjs --update` adds those that now do. `node tests/node/check.mjs` does it for the
 `node:` modules, with Node as the third, `tests/sql/run.py PORT SEED SEEDS` compares random queries
 with SQLite, and `tests/wpt/run.sh` runs the official tests of the web platform: what still fails is in its
-`failing.txt`, which may only get shorter. The language, WebAssembly and `Intl` are tested in Veia.
+`failing.txt`, which may only get shorter. The language, WebAssembly and `Intl` are tested in Bless.
 
-What a program sees of the language, the web and Node is mostly Veia's: change it there, then set `veia_commit` in
-`scripts/deps.sh`. `VEIA=../veia ./scripts/build.sh` takes that commit from a checkout before it is pushed.
+What a program sees of the language, the web and Node is mostly Bless's: change it there, then set `bless_commit` in
+`scripts/deps.sh`. `BLESS=../bless ./scripts/build.sh` takes that commit from a checkout before it is pushed.
 
-`js/` is what BLADE adds to that runtime: TypeScript that Veia strips the types from when a cell starts. `npm ci && npm run check` checks them. `js/conform.ts` lists what does not have Cloudflare's types yet.
+`js/` is what BLADE adds to that runtime: TypeScript that Bless strips the types from when a cell starts. `npm ci && npm run check` checks them. `js/conform.ts` lists what does not have Cloudflare's types yet.
 
 To release, set `VERSION` in `pkg/blade/main.blood`, land it on `main` and push the tag `vVERSION`. CI builds, tests and
 publishes.
@@ -229,5 +229,5 @@ directory was inside the app. Service bindings are his too.
 
 ## License
 
-[Apache-2.0](LICENSE). The build fetches Veia, which has parts of PsychoScript, web-streams-polyfill and urlpattern-polyfill
+[Apache-2.0](LICENSE). The build fetches Bless, which has parts of PsychoScript, web-streams-polyfill and urlpattern-polyfill
 (all MIT), and Blood packages under their own licenses. It changes `bsqlite` with [these patches](patches).

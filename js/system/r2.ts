@@ -68,19 +68,19 @@ _SYSTEM.$R2 = class $R2 extends _BlobStore {
 
   // Writes a body while hashing its bytes incrementally in the host's bounded MD5 table.
   async _writeWithMd5(body: BlobBody): Promise<{ blob: BlobRef; etag: string }> {
-    const slot = __veia_crypto(_NOTHING, "md5New") as unknown as number | null;
+    const slot = __bless_crypto(_NOTHING, "md5New") as unknown as number | null;
     if (slot === null) throw new Error("Too many concurrent uploads");
     let finished = false;
     try {
       const blob = await this._write(body, Infinity, (chunk) => {
-        if (!__veia_crypto(chunk, "md5Update", slot)) throw new Error("Digest state was lost");
+        if (!__bless_crypto(chunk, "md5Update", slot)) throw new Error("Digest state was lost");
       });
-      const encoded = __veia_crypto(_NOTHING, "md5Final", slot) as unknown as string | null;
+      const encoded = __bless_crypto(_NOTHING, "md5Final", slot) as unknown as string | null;
       finished = true;
       if (typeof encoded !== "string") throw new Error("Digest state was lost");
       return { blob, etag: Uint8Array.fromBase64(encoded).toHex() };
     } finally {
-      if (!finished) __veia_crypto(_NOTHING, "md5Drop", slot);
+      if (!finished) __bless_crypto(_NOTHING, "md5Drop", slot);
     }
   }
 

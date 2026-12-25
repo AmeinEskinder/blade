@@ -1,5 +1,5 @@
 Workspace {
-    members: ["pkg/*", "vendor/bsqlite", "vendor/veia/pkg/*"]
+    members: ["pkg/*", "vendor/bsqlite", "vendor/bless/pkg/*"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
     ]

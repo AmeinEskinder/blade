@@ -37,7 +37,7 @@ priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { config.AppError
     try { std.sys.Fs.read_text(path)? } catch { _ => fail config.AppError { message: "Cannot read ${path}" } }
 }
 
-/// `text` without its types. Veia has no function for only that, but modules that import and
+/// `text` without its types. Bless has no function for only that, but modules that import and
 /// export nothing stay as they are otherwise.
 priv fn strip_runtime(text: str, what: str) -> str fails { config.AppError } {
     let lowered = ps.ps_lower_esm_to_cjs(text, true, MAX_SOURCE_BYTES)

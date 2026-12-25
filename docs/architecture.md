@@ -109,7 +109,7 @@ no links and nothing larger than 16 MiB, once every process of the jail has ende
 
 ## WebAssembly
 
-Veia's `pkg/wasm` checks the `.wasm` files an app imports when a cell starts, and a bad one keeps `blade` from starting, like a
+Bless's `pkg/wasm` checks the `.wasm` files an app imports when a cell starts, and a bad one keeps `blade` from starting, like a
 syntax error. It turns them into code for an interpreter. Compiled modules never change: they are beside the program,
 and lent with it. A module in the heap of a VM is a number, and the program's build covers the bytes.
 
@@ -126,11 +126,11 @@ throws when it is used: packages import some that they rarely need. They are Jav
 nothing from outside the VM that a program does not have. `AsyncLocalStorage` needs the engine: every promise reaction
 carries the context of the code that made it. An event starts without one.
 
-The web's streams are web-streams-polyfill, which follows the standard's algorithms step by step. Veia's `js/streams.ts` adds what
+The web's streams are web-streams-polyfill, which follows the standard's algorithms step by step. Bless's `js/streams.ts` adds what
 only Workers have. `URLPattern` is a library too. The engine's `URL` follows the standard's parser, and the official tests
 of the web (`tests/wpt/`) judge all of it.
 
-`crypto.subtle` is in two halves, both in Veia: `js/keys.ts` and `js/subtle.ts` know keys, formats and which error comes
+`crypto.subtle` is in two halves, both in Bless: `js/keys.ts` and `js/subtle.ts` know keys, formats and which error comes
 when, and `pkg/crypto` computes. What Blood's library lacks is there: AES by blocks, without tables that a key could be read from by
 timing, and what RSA puts around a message. RSA itself is Blood's, from the inside of its `tls` (`pkg/rsa`).
 
@@ -369,6 +369,6 @@ flowchart TD
 | `pkg/ltx` | Reading and writing LTX files. No capabilities |
 | `pkg/storage` | An object's SQLite file, with its alarm and snapshot. `capture.blood` takes changes out of SQLite's log |
 | `pkg/egress` | `egress.blood` the link and the threads, `fetch.blood` one request, `tcp.blood` the sockets, `hosts.blood` which hosts and addresses are allowed |
-| `js/` | What BLADE adds to Veia's runtime: requests, sockets, storage and bindings, and in `js/system/` the built-in objects. `scripts/js.sh` puts both together and embeds them in `pkg/cell` |
-| `vendor/` | [Veia](https://github.com/ryuzcorp/veia), the JavaScript engine with the web's interfaces, `Intl` and the `node:` modules, and `bsqlite`. Not in the repository: `scripts/deps.sh` fetches the pinned sources and applies `patches/`, where each patch says why it is needed |
+| `js/` | What BLADE adds to Bless's runtime: requests, sockets, storage and bindings, and in `js/system/` the built-in objects. `scripts/js.sh` puts both together and embeds them in `pkg/cell` |
+| `vendor/` | [Bless](https://github.com/ryuzcorp/bless), the JavaScript engine with the web's interfaces, `Intl` and the `node:` modules, and `bsqlite`. Not in the repository: `scripts/deps.sh` fetches the pinned sources and applies `patches/`, where each patch says why it is needed |
 | `tests/` | `e2e.sh` runs everything: `apps/` are programs that check themselves, `fleet.py` runs several nodes on `fleet/s3.py`, an S3 server in memory, `escape.py` tries to leave the jails, `npm/` uses packages from npm, `workerd/` runs the same programs on workerd and compares the answers, `node/` does so for the `node:` modules, on Node too, `intl/` asks workerd and BLADE random questions about `Intl`, and `sql/` compares random queries with SQLite |

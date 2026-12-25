@@ -16,7 +16,8 @@ import { createConnection } from "node:net";
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, "..", "..");
 const apps = join(repo, "tests", "apps", "node");
-const workerdBin = join(repo, "tests", "workerd", "node_modules", ".bin", "workerd");
+// Not the one in .bin: that starts this one, which would outlive it.
+const workerdBin = join(repo, "tests", "workerd", "node_modules", "@cloudflare", `workerd-linux-${process.arch === "x64" ? "64" : process.arch}`, "bin", "workerd");
 const bladeBin = join(repo, "bin", "blade");
 const bootDeadlineMs = 15_000;
 
@@ -157,9 +158,10 @@ async function main() {
     }
   }
   // Meta: blade must equal workerd exactly. Node may differ only in identity values.
-  const loose = new Set(["process.version", "process.node", "process.versions", "process.cwd", "buffer.kMaxLength", "buffer.poolSize", "buffer.inspectMax", "assert.loose", "assert.strictIs", "assert.message", "crypto.heap", "crypto.constantsKeys", "crypto.fillView", "crypto.hashes", "crypto.ciphers", "crypto.curves", "util.promisifyCustom", "util.predicates", "events.asyncId", "os.release", "os.version", "os.hostname", "os.tmpdir", "os.user", "os.ifaces", "os.cpuCount", "process.title", "process.argv"]);
+  const loose = new Set(["process.version", "process.node", "process.versions", "process.cwd", "buffer.kMaxLength", "buffer.poolSize", "buffer.inspectMax", "assert.loose", "assert.strictIs", "assert.message", "crypto.heap", "crypto.constantsKeys", "crypto.fillView", "crypto.hashes", "crypto.ciphers", "crypto.curves", "util.promisifyCustom", "util.predicates", "os.release", "os.version", "os.hostname", "os.tmpdir", "os.user", "os.ifaces", "os.cpuCount", "process.title", "process.argv"]);
   // In these workerd is wrong, and Node is the one to follow.
   for (const key of ["compose", "Duplex.from"]) workerdMeta.stream[key] = nodeMeta.stream[key];
+  workerdMeta.events.asyncId = nodeMeta.events.asyncId;
   for (const group of Object.keys(workerdMeta).sort()) {
     if (only && group !== only) continue;
     const w = JSON.stringify(workerdMeta[group]);

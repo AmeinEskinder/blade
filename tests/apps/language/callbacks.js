@@ -80,6 +80,17 @@ export const checks = {
     }
     return calls > 1000;
   },
+
+  "calls: without an end through a getter, a conversion or nested JSON they are a RangeError": () => {
+    const deep = (x) => { for (let i = 0; i < 200; i++) x = [x]; return x; };
+    const getter = { get a() { return getter.a; } }, text = { toString: () => `${text}` };
+    const json = () => JSON.stringify(deep({ toJSON: json })), parse = () => JSON.parse("[".repeat(900) + "]".repeat(900), parse);
+    return [() => getter.a, () => `${text}`, json, parse].every((run) => { try { run(); return false; } catch (e) { return e instanceof RangeError; } });
+  },
+
+  "calls: a function has the text it was written with": () => String(function named(a) { return a + 1; }) === "function named(a) { return a + 1; }",
+
+  "patterns: halves of a pair find the character": () => "a😀b".replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, "_") === "a_b",
 };
 
 export const kept = {};

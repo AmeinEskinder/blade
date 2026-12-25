@@ -125,7 +125,7 @@ export class Probe extends DurableObject {
       refused("eval()", () => eval("1")),
       refused("Function()", () => Function("return 1")()),
       refused("a function's constructor", () => (() => {}).constructor("return 1")()),
-      refused("random overflow", () => __veia_random(1e9)),
+      refused("random overflow", () => __bless_random(1e9)),
       refused("unknown kv op", () => __blade_kv("nope")),
       refused("a non-array", () => __blade_sql("SELECT 1", "x")),
       refused("bad alarm", () => __blade_alarm("set", "soon")),

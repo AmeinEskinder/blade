@@ -2,9 +2,9 @@
 namespace cell
 
 /// The `node:` modules BLADE has, by the name after the prefix.
-priv const NODE_SUPPORTED: [str; 27] = [
+priv const NODE_SUPPORTED: [str; 28] = [
     "assert", "assert/strict", "async_hooks", "buffer", "constants", "crypto", "diagnostics_channel", "events", "net", "os",
-    "path", "path/posix", "process", "punycode", "querystring", "stream", "stream/consumers", "stream/promises",
+    "path", "path/posix", "path/win32", "process", "punycode", "querystring", "stream", "stream/consumers", "stream/promises",
     "stream/web", "string_decoder", "timers", "timers/promises", "tls", "url", "util", "util/types", "zlib",
 ]
 
@@ -117,11 +117,16 @@ priv fn node_source(name: str) -> Option<str> {
     if name == "node:internal/callable" { return .Some(NODE_INTERNAL_CALLABLE_JS.clone()) }
     if name == "node:internal/equal" { return .Some(NODE_INTERNAL_EQUAL_JS.clone()) }
     if name == "node:internal/errors" { return .Some(NODE_INTERNAL_ERRORS_JS.clone()) }
+    if name == "node:internal/events" { return .Some(NODE_INTERNAL_EVENTS_JS.clone()) }
+    if name == "node:internal/inspect" { return .Some(NODE_INTERNAL_INSPECT_JS.clone()) }
+    if name == "node:internal/next_tick" { return .Some(NODE_INTERNAL_NEXT_TICK_JS.clone()) }
+    if name == "node:internal/types" { return .Some(NODE_INTERNAL_TYPES_JS.clone()) }
     if name == "node:internal/path" { return .Some(NODE_INTERNAL_PATH_JS.clone()) }
     if name == "node:net" { return .Some(NODE_NET_JS.clone()) }
     if name == "node:os" { return .Some(NODE_OS_JS.clone()) }
     if name == "node:path" { return .Some(NODE_PATH_JS.clone()) }
     if name == "node:path/posix" { return .Some(NODE_POSIX_JS.clone()) }
+    if name == "node:path/win32" { return .Some(NODE_PATH_WIN32_JS.clone()) }
     if name == "node:process" { return .Some(NODE_PROCESS_JS.clone()) }
     if name == "node:punycode" { return .Some(NODE_PUNYCODE_JS.clone()) }
     if name == "node:querystring" { return .Some(NODE_QUERYSTRING_JS.clone()) }

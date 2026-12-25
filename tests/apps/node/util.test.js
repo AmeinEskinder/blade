@@ -114,7 +114,7 @@ export const checks = [
     try {
       assert(types.isBoxedPrimitive(Object(1)));
     } catch {
-      // Veia cannot box a primitive; only note that the call refuses.
+      // Bless cannot box a primitive; only note that the call refuses.
       check(true);
     }
     assert(types.isAsyncFunction(async () => {}) && types.isGeneratorFunction(function* () {}));

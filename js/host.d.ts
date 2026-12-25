@@ -1,5 +1,5 @@
-// The host functions that `pkg/cell/vm.blood` registers for BLADE itself, beside those of Veia's runtime
-// (`vendor/veia/js/host.d.ts`). It holds types only, and is never part of a program.
+// The host functions that `pkg/cell/vm.blood` registers for BLADE itself, beside those of Bless's runtime
+// (`vendor/bless/js/host.d.ts`). It holds types only, and is never part of a program.
 
 /// The cursor `__blade_sql` answers with: column names, rows of cells, how
 /// many rows it wrote, whether the database changed, and how many statements ran.

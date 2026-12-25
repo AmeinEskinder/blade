@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Embeds js/ and the runtime of Veia in the binary: Blood has no way to include a file, so this writes js.blood.
+# Embeds js/ and the runtime of Bless in the binary: Blood has no way to include a file, so this writes js.blood.
 # After scripts/deps.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -10,9 +10,9 @@ system=(system/classes system/queue system/schedule system/cron system/blobs sys
 # The node: modules, as app.blood's node_source names them: one constant per module, so that a
 # program holds only the modules it imports. Files under internal/ are shared pieces that no app
 # may import; their constants carry the INTERNAL_ mark.
-node=(buffer events util path posix assert strict url querystring string_decoder process timers promises os diagnostics_channel punycode constants crypto
+node=(buffer events util path posix path_win32 assert strict url querystring string_decoder process timers promises os diagnostics_channel punycode constants crypto
     stream stream_promises stream_consumers stream_web util_types zlib net tls)
-nodeinternal=(errors path assert equal callable
+nodeinternal=(errors path assert equal callable inspect types events next_tick
     stream_state stream_finished stream_readable stream_writable stream_duplex stream_web stream_pipeline stream_operators)
 # What js/intl.ts loads.
 intl=(collator date decimal duration list locale names number offsets plural relative segmenter tags)
@@ -34,8 +34,8 @@ constant() {
     echo "priv const $name: str = r####\""
     for file in "$@"; do
         case $file in
-            *-polyfill) cat "vendor/veia/js/lib/$file/library.js" ;;
-            *) if [[ -e js/$file.ts ]]; then cat "js/$file.ts"; else cat "vendor/veia/js/$file.ts"; fi ;;
+            *-polyfill) cat "vendor/bless/js/lib/$file/library.js" ;;
+            *) if [[ -e js/$file.ts ]]; then cat "js/$file.ts"; else cat "vendor/bless/js/$file.ts"; fi ;;
         esac
     done
     echo '"####'
@@ -61,4 +61,4 @@ constant() {
 # An unchanged file keeps its time stamp and its place in the compiler's cache.
 cmp -s "$new" "$out" || cp "$new" "$out"
 
-./vendor/veia/scripts/intl/data.sh
+./vendor/bless/scripts/intl/data.sh
