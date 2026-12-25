@@ -115,10 +115,24 @@ priv fn take_files(stage: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails
     files
 }
 
+/// Only the code moves into the bundle. Assets stay beside the original config.
+priv fn prepare_worker(dir: str, data: str, out: str) -> keeper.ServiceApp needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, keeper.StartError, std.sys.IoError } {
+    let app = std.sys.Fs.resolve(dir)?
+    let hidden = keeper.data_in_app(app, data)?
+    let options = config.read_file(app)?
+    let assets: Option<keeper.Directory> = match config.assets_of(options)? {
+        .Some(relative) => .Some(keeper.assets_dir(app, relative, data)?),
+        .None => .None,
+    }
+    let code = if !config.main_of(options).is_empty() && bundle(app, options, hidden, data, out)? {
+        keeper.Directory { dir: out.clone(), hidden: [] }
+    } else { keeper.Directory { dir: app, hidden } }
+    keeper.ServiceApp { code, assets }
+}
+
 /// Bundles the app in `app` into `out`, and answers whether it did. `out` is then an app of its own:
 /// the script, `.wasm` files and the config. Without an esbuild, or with `no_bundle`, the app runs as it is.
-priv fn bundle(app: str, hidden: [str], data: str, out: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, std.sys.IoError } {
-    let options = config.read_file(app)?
+priv fn bundle(app: str, options: std.json.Value, hidden: [str], data: str, out: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, std.sys.IoError } {
     if options.get_view("no_bundle") is .Some(v) && v.as_bool() == .Some(true) { return false }
     let bundler = find_bundler(app)? ?? return false
     let stage = "${out}.stage"

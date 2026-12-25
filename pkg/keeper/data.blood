@@ -43,6 +43,19 @@ pub fn data_in_app(app: str, data: str) -> Vec<str> needs { std.sys.Fs } fails {
     hidden
 }
 
+/// Never let a link that came with the app choose what to bind into the jail.
+pub fn assets_dir(app: str, relative: str, data: str) -> Directory needs { std.sys.Fs } fails { StartError } {
+    let dir = app.clone()
+    for part in relative.split("/") {
+        if part.is_empty() || part == "." { continue }
+        dir = std.path.join(dir, part)
+        if part == ".." || part == ".blade" || !is_dir(dir) {
+            fail StartError { message: "assets.directory must name a directory in the app, without links or .blade" }
+        }
+    }
+    Directory { dir: dir.clone(), hidden: data_in_app(dir, data)? }
+}
+
 /// Moves the 16 alarm indexes of 0.1.0-beta.1, named by their decimal partition, into the
 /// partition directories. Missing files were never written, or moved already.
 priv fn move_alarms(data: str) needs { std.sys.Fs } fails { StartError } {

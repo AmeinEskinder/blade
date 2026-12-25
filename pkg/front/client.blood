@@ -28,8 +28,8 @@ priv enum State {
     Head,
     /// Waiting for the answer to the current request, or for the rest of its body.
     Asked,
-    /// The answer is a stream, `chunked` or up to the end of the connection.
-    Streaming { sid: u64, chunked: bool },
+    /// An asset has a known length. Other streams are chunked or end with the connection.
+    Streaming { sid: u64, chunked: bool, left: Option<u64> },
     /// The answer is written.
     Answered,
     Socket { name: str },
@@ -278,7 +278,16 @@ pub fn Client.receive(mut c: Client, f: wire.Frame, now: http.Now) {
     if t == "res" {
         c.answer(f, now.date)
     } else if t == "data" {
-        if c.state is .Streaming { chunked, .. } {
+        if c.state is .Streaming { sid, chunked, left } {
+            // A program can send frames itself. No surplus byte may start another response.
+            if left is .Some(n) {
+                if f.payload.len() > n {
+                    c.say("{\"t\":\"cancel\",\"sid\":${sid}}", [])
+                    c.state = .Closing
+                    return
+                }
+                c.state = .Streaming { sid, chunked, left: .Some(n - f.payload.len()) }
+            }
             c.uncredited += f.payload.len()
             if chunked {
                 c.output.push_hex(f.payload.len(), 0, .Lower)
@@ -288,9 +297,9 @@ pub fn Client.receive(mut c: Client, f: wire.Frame, now: http.Now) {
             if chunked { c.output.push_str("\r\n") }
         }
     } else if t == "end" {
-        if c.state is .Streaming { chunked, .. } {
+        if c.state is .Streaming { chunked, left, .. } {
             // Without the final chunk the client can tell that the answer is incomplete.
-            let whole = f.head.get_view("error") is .None
+            let whole = f.head.get_view("error") is .None && (left ?? 0) == 0
             if whole && chunked { c.output.push_str("0\r\n\r\n") }
             c.state = if whole { .Answered } else { .Closing }
         }
@@ -349,11 +358,16 @@ priv fn Client.answer(mut c: Client, f: wire.Frame, date: [u8]) {
     let empty = c.head_only || status == 204 || status == 304
     let r = http.begin_response(mut c.output, status, date)
     http.push_header_lines(mut c.output, r, header_lines(f))
-    if sid is .Some(_) && c.http10 { c.keep_alive = false }
-    if sid is .Some(_) && !c.http10 && status != 204 && status != 304 {
-        let _ = http.push_header(mut c.output, r, "transfer-encoding", "chunked")
-    } else if sid is .None && status != 204 && status != 304 {
-        let _ = http.push_header(mut c.output, r, "content-length", "${f.payload.len()}")
+    let left: Option<u64> = if sid is .Some(_) || c.head_only { f.number("length") } else { .Some(f.payload.len()) }
+    let chunked = left is .None && !c.http10
+    if status != 204 && status != 304 {
+        if left is .Some(n) {
+            let _ = http.push_header(mut c.output, r, "content-length", "${n}")
+        } else if sid is .None {
+            let _ = http.push_header(mut c.output, r, "content-length", "${f.payload.len()}")
+        } else if chunked {
+            let _ = http.push_header(mut c.output, r, "transfer-encoding", "chunked")
+        } else { c.keep_alive = false }
     }
     if !c.keep_alive { let _ = http.push_header(mut c.output, r, "connection", "close") }
     http.finish_headers(mut c.output, move r)
@@ -362,7 +376,7 @@ priv fn Client.answer(mut c: Client, f: wire.Frame, date: [u8]) {
         .None => { if !empty { c.output.push_bytes(f.payload) } },
         .Some(number) => {
             if empty { c.say("{\"t\":\"cancel\",\"sid\":${number}}", []) }
-            else { c.state = .Streaming { sid: number, chunked: !c.http10 } }
+            else { c.state = .Streaming { sid: number, chunked, left } }
         },
     }
 }

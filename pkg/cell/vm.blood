@@ -29,6 +29,7 @@ priv const FN_HOLD: u64 = 10
 priv const FN_CRYPTO: u64 = 11
 priv const FN_COMPRESS: u64 = 12
 priv const FN_INTL: u64 = 13
+priv const FN_ASSET: u64 = 14
 
 priv const CB_FAILED: i64 = -2
 priv const CB_REPLY: i64 = -102
@@ -57,6 +58,8 @@ pub linear struct Host {
     stores: Vec<storage.Store>
     /// The object whose VM is running; `None` while the worker's is.
     active: Option<u64>
+    /// Of the Worker whose program is running, also inside its objects.
+    assets: Option<str>
     /// The top level of a program is running, for every VM that will be a copy of it.
     global: bool
     outbox: Vec<Posted>
@@ -91,7 +94,7 @@ priv struct CodecTable {
 
 pub fn Host.new(move alarms: Vec<bsqlite.Database>, cells: u64, disk: Disk) -> Host {
     Host {
-        stores: Vec.new_linear<storage.Store>(), active: .None, global: false, outbox: [], outbox_bytes: 0, log_lines: 0,
+        stores: Vec.new_linear<storage.Store>(), active: .None, assets: .None, global: false, outbox: [], outbox_bytes: 0, log_lines: 0,
         reply: std.bytes.Bytes.new(), alarms: move alarms, codecs: Vec.new_linear<CodecTable>(), languages: intl.Tables.new(), vm_serial: 0, cells, disk,
     }
 }
@@ -201,13 +204,15 @@ priv fn store_op(op: u64) -> Option<storage.Op> {
     else if op == FN_SAVEPOINT { .Some(.Savepoint) } else { .None }
 }
 
-priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec<u8>>) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { HostError, storage.Error } {
+priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec<u8>>) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { HostError, storage.Error } {
     if store_op(op) is .Some(kind) {
         let .Some(at) = h.active else { fail HostError { message: "Only a Durable Object has storage" } }
         return h.stores[at].call(kind, args)?
     }
-    if h.global && (op == FN_SEND || op == FN_TIMER || op == FN_HOLD || op == FN_RANDOM) { fail HostError { message: GLOBAL_SCOPE } }
-    let text = if op == FN_SEND {
+    if h.global && (op == FN_SEND || op == FN_TIMER || op == FN_HOLD || op == FN_RANDOM || op == FN_ASSET) { fail HostError { message: GLOBAL_SCOPE } }
+    let text = if op == FN_ASSET {
+        asset(h.assets, args) ?? "null"
+    } else if op == FN_SEND {
         h.send(args, lent)?
     } else if op == FN_TIMER {
         h.post(.Timer { id: arg_number(args, 0) ?? 0, delay_ms: arg_number(args, 1) }, 0)?
@@ -260,7 +265,7 @@ priv enum Answer {
     Failed { message: str },
 }
 
-priv fn Host.answer(mut h: Host, op: u64, args_json: [u8], lent: Option<Vec<u8>>, room: u64) -> Answer needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+priv fn Host.answer(mut h: Host, op: u64, args_json: [u8], lent: Option<Vec<u8>>, room: u64) -> Answer needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let parsed = try { std.json.Value.parse_bytes(args_json)? } catch {
         std.json.Bad { .. } => return Answer.Failed { message: "Bad host call" }
     }
@@ -287,7 +292,7 @@ priv layer TurnClock(time: std.time.Timestamp): std.sys.Clock needs { std.sys.Cl
 }
 
 /// The only OS access a VM has. Every operation not listed keeps `ps.NoOs`'s refusal.
-priv layer HostOs(state: std.sync.Shared<std.sync.Mutex<Host>>): ps.OsAbi needs { ps.OsAbi, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+priv layer HostOs(state: std.sync.Shared<std.sync.Mutex<Host>>): ps.OsAbi needs { std.os.Libc, ps.OsAbi, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     fn invoke(_fp: u64, user_data: u64, _call_id: u64, _path: [u8], args_json: [u8], lent: [u8], kind: u32, mut out_buf: [u8]) -> i64 {
         let room = out_buf.len()
         let answer = std.sync.Shared.with_mutex<Host, Answer>(state, |mut h: Host| -> Answer {
@@ -329,6 +334,7 @@ priv fn new_runtime() -> ps.Runtime needs { std.sys.Clock } {
     limits.has_max_output_bytes = false
     let _ = ps.rt_set_limits(mut rt, limits)
     let sync = ps.HOST_FLAG_SYNC
+    ps.rt_register_host_fn(mut rt, "__blade_asset", 4, sync, HOST_CB, FN_ASSET)
     ps.rt_register_host_fn(mut rt, "__blade_sql", 2, sync, HOST_CB, FN_SQL)
     ps.rt_register_host_fn(mut rt, "__blade_kv", 7, sync, HOST_CB, FN_KV)
     ps.rt_register_host_fn(mut rt, "__blade_alarm", 2, sync, HOST_CB, FN_ALARM)

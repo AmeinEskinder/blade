@@ -1,6 +1,7 @@
 /// `cell`: the process that runs programs, one VM for the worker and one for every open object.
 Package {
     name: "cell"
+    ffi: Ffi {}
     deps: [
         Dep { name: "wire", caps: [] }
         Dep { name: "config", caps: [.Fs] }

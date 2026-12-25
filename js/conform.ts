@@ -48,6 +48,7 @@ export const conformance: unknown[] = [
 // EventTarget: not generic over an event map; listeners are loosely typed.
 // ExecutionContext: no mapVirtualHost, tracing or abort.
 // fetch: only http/https string | Request; Cloudflare takes RequestInfo | URL.
+// Fetcher: the assets binding has fetch with BLADE's Request and Response, and no connect.
 // File: name/lastModified are loosely typed.
 // FixedLengthStream: readable lacks [Symbol.asyncIterator] at the type level; length is unknown.
 // FormData: names/values are unknown; no other methods differ.

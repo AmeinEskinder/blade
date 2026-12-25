@@ -26,6 +26,7 @@ interface ConsumerConfig {
   dead_letter_queue?: unknown;
 }
 interface AppConfig {
+  assets?: AssetConfig;
   bindings: ConfigBinding[];
   date?: string;
   flags?: string[];
@@ -148,10 +149,14 @@ const _start = (modules: Record<string, ModuleFactory>, main: string, config: Ap
   for (const flag of _flags) _compatibilityFlags[flag] = true;
   _compatibilityFlags.rpc_dispose_cancels_call = _rpcDisposeCancels();
   for (const { type, name, value } of config.bindings) _env[name] = _BINDINGS[type](value as never);
+  if (config.assets) {
+    _assets = config.assets;
+    if (_assets.binding) Object.defineProperty(_env, _assets.binding, { value: _assetBinding(_assets), enumerable: true, writable: true, configurable: true });
+  }
   const require = _require(modules, config.node);
   _defineIntl();
   if (config.node !== undefined) _defineNodeGlobals(require, config.node);
-  _app = require(main) as Record<string, unknown>;
+  _app = main ? require(main) as Record<string, unknown> : {};
   // Including classes bound only by another Worker.
   for (const name of classes) _exportedClass(name);
   return _exports;
@@ -392,12 +397,19 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
       const instance = new (exported as new (ctx: WorkerContext, env: Env) => Record<string, ObjectMethod>)(ctx, _env);
       return _answer(head, await instance[head.method as string](...args));
     }
-    const target = _workerHandlers(exported, ctx);
     const who = name ? "Entrypoint " + name : "The main module";
     if (head.kind === "http") {
-      if (typeof target?.fetch !== "function") throw new Error(who + " has no fetch handler");
-      return await _serveHttp(head, payload, (request) => target.fetch!(request, _env, ctx) as Promise<Response>);
+      return await _serveHttp(head, payload, (request) => {
+        if (!name && _assets) {
+          const answer = _routeAsset(_assets, request, exported !== undefined);
+          if (answer) return answer;
+        }
+        const target = _workerHandlers(exported, ctx);
+        if (typeof target?.fetch !== "function") throw new Error(who + " has no fetch handler");
+        return target.fetch(request, _env, ctx) as Promise<Response>;
+      });
     }
+    const target = _workerHandlers(exported, ctx);
     const args = _decode(await _textOf(head, payload)) as unknown[];
     if (head.kind === "event") return _answer(head, await _WORKER_EVENTS[head.method as string](target, ctx, ...args));
     if (head.kind === "queue") return _answer(head, await _serviceQueue(target, ctx, ...(args as [string, QueueMessage[]])));

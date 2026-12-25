@@ -20,7 +20,7 @@ Five kinds of process, all the same binary. They talk only through **links**: Un
 |---|---|---|
 | `blade serve` | Starts the others and ends them. Reads nothing from clients or programs | Everything the user can |
 | `front` | No program code. Serves HTTP and WebSockets, routes frames, watches the others | Its sockets. With a bucket, the network too, for the other nodes |
-| `cell` | Every VM of its shard | Its link, the app (read-only), its partitions' directories |
+| `cell` | Every VM of its shard | Its link, the app and its assets (read-only), its partitions' directories |
 | `egress` | Outbound `fetch` and sockets, only when a host is allowed | Its link and the network |
 | `fleet` | Everything about the bucket, only when there is one | Its link, the data directory and the network |
 
@@ -110,6 +110,22 @@ If the app has esbuild, `blade serve` bundles it into `DATA/.bundle` first and t
 that came with the app, so it has a jail too: the project read-only and without the data, no network, and an empty
 environment. It can write only to an empty directory made for it, and from there BLADE takes `worker.js` and `.wasm` files,
 no links and nothing larger than 16 MiB, once every process of the jail has ended.
+
+## Static assets
+
+Each Worker may have a directory of files, relative to the config even when the code was bundled. A cell gets it
+read-only at `/assets`, or `/service-assets/N` for the Worker at `/services/N`. As under `/app`, an empty read-only
+directory stands in for the data wherever it would show, and for `.blade` left by an earlier run.
+
+`js/assets.ts` looks for the file before calling the Worker's `fetch`, unless `run_worker_first` says otherwise.
+A call to the binding looks for it the same way, but never calls the Worker. Without a script there is only this lookup.
+With one, a miss goes to the Worker. The single page or the nearest `404.html` can answer instead for a navigation
+(from 2025-04-01 on), or when a list of routes leaves the request to the files.
+
+The host takes the directory from the program that runs, also for an object of another Worker. It opens each name
+relative to the directory it just opened, refusing links all the way. A file with another hard link is refused too.
+The ETag names the device, inode, length and times of the last write and change. Each pull checks them and reads
+at most 64 KiB. No descriptor waits for a reader, and a file that changes under one breaks the stream.
 
 ## WebAssembly
 
@@ -271,7 +287,7 @@ call gets a fresh copy as `ctx.props`, or an empty object without it.
 
 | `kind` | `req` fields | `res` fields |
 |---|---|---|
-| `http` | `url`, `method`, `headers`: `[[name, value]]`, `body`, optional `entrypoint` | `status`, `headers`, `body`, `ws` with status 101 |
+| `http` | `url`, `method`, `headers`: `[[name, value]]`, `body`, optional `entrypoint` | `status`, `headers`, `body`, optional `length`, `ws` with status 101 |
 | `rpc` | `method`, optional `entrypoint`; payload: the encoded argument list, or `body` when it is over 1 MiB | the encoded value, likewise |
 | `scheduled` | optional `entrypoint`; payload: `[cron, scheduledTime]` | `undefined` |
 | `queue` | optional `entrypoint`, payload `[queue, messages]` from a service binding | the handler's acknowledgements and retries |
@@ -290,6 +306,9 @@ its own numbers.
 | `end` | body's sender | `sid`, `error`: message, if it broke off | No more pieces |
 | `credit` | body's receiver | `sid`, `bytes` | That many more bytes may be sent |
 | `cancel` | body's receiver | `sid` | Nobody reads the rest; send nothing more, not even `end` |
+
+An asset gives the length even for a stream and for `HEAD`. The front process counts the bytes itself. Too few or
+too many end the connection, and it writes no byte past the promised length.
 
 A stream starts with a credit of 256 KiB. The receiver grants more as it consumes. A sender that exceeds it has its
 stream broken off. One that has less credit than its next piece needs waits, rather than send part of it: otherwise

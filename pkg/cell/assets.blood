@@ -1,0 +1,37 @@
+/// Files a program can read. The program supplies only a decoded pathname in its own mount.
+/// Each component is opened relative to the preceding descriptor, never through a link.
+namespace cell
+
+priv fn asset(root: Option<str>, args: [std.json.Value]) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    let path = arg_text(args, 0) ?? return .None
+    if !path.starts_with("/") || path.len() > 4096 || path.contains("\0") || path.contains("\\") { return .None }
+    let dir = root ?? return .None
+    let .Ok(file) = move (try std.sys.Fs.open(dir, .ReadNonBlockNoFollow)) else { return .None }
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        if part == "." || part == ".." || part == ".blade" {
+            std.sys.Fs.close_quiet(move file)
+            return .None
+        }
+        let next = try std.os.openat(file, part, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)
+        std.sys.Fs.close_quiet(move file)
+        let .Ok(child) = move next else { return .None }
+        file = move child
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    let stat = std.sys.Fs.stat_fd(file) ?? return .None
+    if stat.kind == .Dir { return .Some("{\"is_dir\":true}") }
+    if stat.kind != .File || stat.nlink != 1 || path.ends_with("/") { return .None }
+    // A replacement, a write and even setting the old modification time change this tag.
+    let tag = std.enc.hex_32(std.crypto.sha256("${stat.dev}/${stat.inode}/${stat.len}/${stat.modified.ns}/${stat.changed.ns}"))
+    if args.len() == 1 { return .Some("{\"is_dir\":false,\"size\":${stat.len},\"tag\":\"${tag}\"}") }
+    let at = arg_number(args, 1) ?? return .None
+    let size = arg_number(args, 2) ?? return .None
+    if size > 65536 || at > stat.len || size > stat.len - at || arg_text(args, 3) != .Some(tag) { return .None }
+    let bytes = std.bytes.Bytes.new()
+    if (std.sys.Fs.read_at(file, at, size, mut bytes) ?? 0) != size { return .None }
+    if (try std.sys.Fs.stat_fd(file)) is .Ok(after) && after == stat {
+        return .Some("\"${std.enc.base64_str(bytes, .Standard)}\"")
+    }
+    .None
+}

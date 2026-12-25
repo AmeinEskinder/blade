@@ -22,8 +22,8 @@ pub struct Config {
 }
 
 /// What BLADE reads at the top level.
-priv const TOP_LEVEL: [str; 13] = [
-    "main", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
+priv const TOP_LEVEL: [str; 14] = [
+    "main", "assets", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
     "services", "compatibility_date", "compatibility_flags", "migrations", "rules",
 ]
 /// Only about how Wrangler builds, deploys or serves a program: without them it does the same.
@@ -33,14 +33,16 @@ priv const HARMLESS: [str; 25] = [
     "keep_vars", "no_bundle", "base_dir", "find_additional_modules", "preserve_file_names", "tsconfig", "jsx_factory", "jsx_fragment",
 ]
 /// Flags for what BLADE does anyway, does when it is set, or has none of. `node:` modules are refused where they are imported.
-priv const FLAGS: [str; 14] = [
+priv const FLAGS: [str; 16] = [
+    "assets_navigation_prefers_asset_serving", "assets_navigation_has_no_effect",
     "nodejs_compat", "nodejs_compat_v2", "no_nodejs_compat", "no_nodejs_compat_v2", "nodejs_als",
     "formdata_parser_supports_files", "streams_enable_constructors", "offpeak_location_hint", "fetch_redirect_error",
     "rpc_dispose_cancels_call", "no_rpc_dispose_cancels_call", "service_binding_extra_handlers",
     "websocket_standard_url_and_extensions", "websocket_legacy_url_and_extensions",
 ]
 /// Those that js/ looks at.
-priv const RUNTIME_FLAGS: [str; 7] = [
+priv const RUNTIME_FLAGS: [str; 9] = [
+    "assets_navigation_prefers_asset_serving", "assets_navigation_has_no_effect",
     "offpeak_location_hint", "fetch_redirect_error", "rpc_dispose_cancels_call", "no_rpc_dispose_cancels_call",
     "service_binding_extra_handlers", "websocket_standard_url_and_extensions", "websocket_legacy_url_and_extensions",
 ]
@@ -156,8 +158,46 @@ priv fn check_fields(v: std.json.Value, path: str, names: [str]) fails { AppErro
 
 /// The file `main` names, relative to the app's directory.
 pub fn main_of(config: std.json.Value) -> str {
+    if config.get_view("assets") is .Some(_) && config.get_view("main") is .None { return "" }
     let main = text_of(config, "main")
     std.path.normalize(if main.is_empty() { "worker.js" } else { main })
+}
+
+/// Checked before mounting anything, and again where the program reads its config.
+pub fn assets_of(config: std.json.Value) -> Option<str> fails { AppError } {
+    let .Some(a) = config.get_view("assets") else { return .None }
+    check_fields(a, "assets", ["directory", "binding", "html_handling", "not_found_handling", "run_worker_first"])?
+    let dir = text_of(a, "directory")
+    if dir.trim().is_empty() || dir.starts_with("/") || dir.contains("\0") || dir.split("/").contains("..") {
+        fail refused("\"assets.directory\" must be a non-empty relative path inside the app")
+    }
+    if a.get_view("binding") is .Some(v) && !is_identifier(v.as_str() ?? "") {
+        fail refused("\"assets.binding\" must be a binding name")
+    }
+    if a.get_view("binding") is .Some(_) && text_of(config, "main").is_empty() {
+        fail refused("\"assets.binding\" needs a main module")
+    }
+    if a.get_view("html_handling") is .Some(v) && !holds(["auto-trailing-slash", "force-trailing-slash", "drop-trailing-slash", "none"], v.as_str() ?? "") {
+        fail refused("\"assets.html_handling\" ${v.encode()} is not supported")
+    }
+    if a.get_view("not_found_handling") is .Some(v) && !holds(["none", "404-page", "single-page-application"], v.as_str() ?? "") {
+        fail refused("\"assets.not_found_handling\" ${v.encode()} is not supported")
+    }
+    if a.get_view("run_worker_first") is .Some(v) && v.as_bool() != .Some(false) {
+        if v.as_bool() != .Some(true) {
+            let .List { items } = v else { fail refused("\"assets.run_worker_first\" must be a boolean or a list of routes") }
+            if items.len() == 0 { fail refused("\"assets.run_worker_first\" must not be empty") }
+            if items.len() > 100 { fail refused("\"assets.run_worker_first\" takes at most 100 routes") }
+            for i in 0..items.len() {
+                let rule = items[i].as_str() ?? ""
+                if !(rule.starts_with("/") || rule.starts_with("!/")) || rule.contains("?") || rule.contains("#") || rule.contains("\0") {
+                    fail refused("\"assets.run_worker_first[${i}]\" must be a path starting with / or !/")
+                }
+            }
+        }
+        if text_of(config, "main").is_empty() { fail refused("\"assets.run_worker_first\" needs a main module") }
+    }
+    .Some(dir)
 }
 
 /// `config` with another `main`.
@@ -312,6 +352,7 @@ priv fn with_target(b: std.json.Value, service: Service) -> std.json.Value {
 
 pub fn read(config: std.json.Value) -> Config fails { AppError } {
     check_config(config)?
+    let _ = assets_of(config)?
     let own_name = text_of(config, "name")
     let bindings: Vec<str> = []
     let classes: Vec<str> = []
@@ -409,7 +450,8 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
     }
     let date_val = text_of(config, "compatibility_date")
     let date_json = if date_val.is_empty() { "" } else { ",\"date\":${std.json.encode<str>(date_val)}" }
-    let json = "{\"bindings\":[${std.text.join(bindings, ",")}]${flags_json}${date_json}${node_json(config)}}"
+    let assets_json = match config.get_view("assets") { .Some(a) => ",\"assets\":${a.encode()}", .None => "" }
+    let json = "{\"bindings\":[${std.text.join(bindings, ",")}]${assets_json}${flags_json}${date_json}${node_json(config)}}"
     Config { json, classes, services: bound, consumers, crons }
 }
 

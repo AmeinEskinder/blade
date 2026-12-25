@@ -4,7 +4,7 @@ namespace cell
 
 /// Changes when the host functions do, which a snapshot names by number. One of another build is not read. The engine
 /// is in `ENGINE_PIN`, the data of `Intl` in `intl.DATA_PIN`, and the runtime in js/ is part of the program itself.
-priv const HOST_BUILD: str = "blade 0.7.0"
+priv const HOST_BUILD: str = "blade 0.8.0"
 
 /// The largest program, runtime included.
 priv const MAX_SOURCE_BYTES: u64 = 10_485_760
@@ -12,6 +12,7 @@ priv const MAX_SOURCE_BYTES: u64 = 10_485_760
 /// One Worker's linked program: `programs[0]` is the main app, `programs[1..]` are `--service` Workers.
 priv struct WorkerProgram {
     name: str
+    assets: str
     source: str
     wasms: Vec<WasmAsset>
     classes: Vec<str>
@@ -106,11 +107,12 @@ priv fn resolve_bindings(mut specs: Vec<WorkerSpec>, bound: [config.BoundWorker]
 }
 
 /// Every class is known now, including those named only in another Worker's config.
-priv fn link_worker(spec: WorkerSpec, runtime: str, to: str) -> WorkerProgram needs { std.sys.Fs } fails { config.AppError } {
+priv fn link_worker(spec: WorkerSpec, runtime: str, to: str, index: u64) -> WorkerProgram needs { std.sys.Fs } fails { config.AppError } {
     let own: Vec<str> = [cls.clone() for cls in spec.config.classes if !is_system(cls)]
     let (modules, wasms) = link_modules(spec.dir, spec.main, spec.node)?
     let source = "${runtime}return __runtime.start(${modules}, ${std.json.encode<str>(spec.main)}, ${spec.config.json}, ${to}, ${std.json.encode<Vec<str>>(own)});\n"
-    WorkerProgram { name: spec.name.clone(), source, wasms, classes: own, build: "" }
+    let assets = if index == 0 { "/assets" } else { "/service-assets/${index - 1}" }
+    WorkerProgram { name: spec.name.clone(), assets, source, wasms, classes: own, build: "" }
 }
 
 /// Reads the app in `dir`, then the Workers in `service_dirs`.
@@ -152,7 +154,7 @@ priv fn load_app(dir: str, service_dirs: [str]) -> App needs { std.sys.Fs } fail
             if !classes.contains(cls) { classes.push(cls.clone()) }
             else if !is_system(cls) { fail config.AppError { message: "two Workers have the Durable Object class \"${cls}\"" } }
         }
-        let program = match try link_worker(spec, runtime, to) {
+        let program = match try link_worker(spec, runtime, to, at) {
             .Ok(program) => program,
             .Err(config.AppError { message }) => fail config.AppError { message: if at == 0 { message } else { "--service number ${at}: ${message}" } },
         }

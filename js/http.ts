@@ -326,6 +326,7 @@ class Request extends Body {
 _setTag(Request.prototype, "Request");
 
 interface ResponseState {
+  length?: number;
   status: number;
   statusText: string;
   headers: Headers;
@@ -380,10 +381,12 @@ class Response extends Body {
   get ok(): boolean { const st = _resStateOf(this).status; return st >= 200 && st < 300; }
   clone(): Response {
     const s = _resStateOf(this);
-    return new Response(_splitBody(this), {
+    const copy = new Response(_splitBody(this), {
       status: s.status, statusText: s.statusText, headers: s.headers,
       encodeBody: s.encoded ? "manual" : "automatic",
     });
+    _resStateOf(copy).length = s.length;
+    return copy;
   }
   static json(data: unknown, init?: ResponseInit): Response {
     const headers = new Headers(init?.headers as HeadersInit);
@@ -462,6 +465,7 @@ const _responseOf = (head: FrameHead, payload: string): Response => {
     encodeBody: head.encoded ? "manual" : "automatic",
   });
   const s = _resStateOf(response);
+  if (typeof head.length === "number") s.length = head.length;
   s.url = head.url as string ?? "";
   s.redirected = head.redirected === true;
   return response;
@@ -496,7 +500,7 @@ const fetch = async (input: string | Request, init?: RequestInit): Promise<Respo
 const _isGzip = (headers: Headers): boolean => headers.get("content-encoding")?.trim().toLowerCase() === "gzip";
 
 // Answers an `http` request with what `handle` makes of it.
-const _serveHttp = async (head: FrameHead, payload: string, handle: (request: Request) => Promise<Response>): Promise<void> => {
+const _serveHttp = async (head: FrameHead, payload: string, handle: (request: Request) => Promise<Response> | Response): Promise<void> => {
   const bare = head.method === "GET" || head.method === "HEAD";
   const body = _bodyOf(head, payload);
   // A GET with a body is legal on the wire but not in a Request; it is dropped, as Workers does.
@@ -513,7 +517,8 @@ const _serveHttp = async (head: FrameHead, payload: string, handle: (request: Re
     let headers: [string, string][] = [...rs.headers];
     // workerd compresses such a body here. Without the header it is as right, and nothing is compressed.
     if (_object === null && !rs.encoded && bs.data !== null && _isGzip(rs.headers)) headers = headers.filter(([name]) => name !== "content-encoding");
-    const answer: { t: string; id: unknown; status: number; headers: [string, string][]; encoded: boolean; ws?: unknown } = { t: "res", id: head.id, status: rs.status, headers, encoded: rs.encoded };
+    const answer: { t: string; id: unknown; status: number; headers: [string, string][]; encoded: boolean; ws?: unknown; length?: number } = { t: "res", id: head.id, status: rs.status, headers, encoded: rs.encoded };
+    if (rs.length !== undefined) answer.length = rs.length;
     if (rs.webSocket !== null) answer.ws = _handOver(rs.webSocket);
     _sendBody(answer, _takeBody(response));
   } finally {
