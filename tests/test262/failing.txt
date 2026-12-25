@@ -1103,8 +1103,6 @@ built-ins/JSON/parse/reviver-object-define-prop-err.js
 built-ins/JSON/parse/reviver-object-delete-err.js
 built-ins/JSON/parse/reviver-object-non-configurable-prop-create.js
 built-ins/JSON/parse/reviver-object-own-keys-err.js
-built-ins/JSON/parse/text-object-abrupt.js
-built-ins/JSON/parse/text-object.js
 built-ins/JSON/rawJSON/basic.js
 built-ins/JSON/rawJSON/bigint-raw-json-can-be-stringified.js
 built-ins/JSON/rawJSON/builtin.js
