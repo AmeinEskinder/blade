@@ -65,13 +65,16 @@ const checkWorkflowBatch: (batch: CF.WorkflowInstanceCreateOptions[]) => Promise
 const checkWorkflowGet: (id: string) => Promise<typeof checkWorkflowInstance> = workflow.get;
 const checkWorkflowSleep: Pick<CF.CloudflareWorkersModule.WorkflowStep, "sleep" | "sleepUntil"> = workflowStep;
 
+declare const trace: TraceItem;
+const checkTrace: CF.TraceItem = trace;
+
 // Reports the checks as one suite: every line above is used here.
 export const conformance: unknown[] = [
   checkBlob, checkCompressionStream, checkDecompressionStream, checkFixedLengthStream, checkIdentityTransformStream,
   checkReadableStream, checkWritableStream, checkTransformStream, checkTextEncoderStream, checkTextDecoderStream,
   checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkCryptoKey, checkSubtle, checkDurableObjectId,
   checkState, checkContext, checkObjectStub, checkR2Bucket, checkR2Checksums, checkR2Object, checkScheduler,
-  checkHeaders, checkRequest, checkResponse, checkSetInterval, checkSetTimeout, checkStructuredClone,
+  checkHeaders, checkRequest, checkResponse, checkSetInterval, checkSetTimeout, checkStructuredClone, checkTrace,
   checkHTMLTokens, checkStubConnect, checkServiceConnect, checkWebSocket, checkWorkflowDelete, checkWorkflowInstance,
   checkWorkflowCreate, checkWorkflowBatch, checkWorkflowGet, checkWorkflowSleep,
 ];

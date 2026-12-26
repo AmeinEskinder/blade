@@ -1,0 +1,36 @@
+--- a/bless/pkg/bless/src/lib/lib.blood
++++ b/bless/pkg/bless/src/lib/lib.blood
+@@ -107,6 +107,7 @@
+         "url/globals" => lib_url_globals_open(mut vm, a2)
+         "util" => lib_util_open(mut vm, a2)
+         "zlib" => lib_zlib_open(mut vm, a2)
++        "base/trace" => { js_keep(mut vm, "trace observer", a2); SLOT_UNDEF }
+         "diagnostics_channel" => lib_dc_open(mut vm)
+         "constants" => lib_constants_open(mut vm)
+         "node/os" => lib_os_open(mut vm, a2)
+--- a/bless/pkg/bless/src/lib/diagnostics_channel.blood
++++ b/bless/pkg/bless/src/lib/diagnostics_channel.blood
+@@ -196,6 +196,10 @@
+ 
+ priv fn dc_publish(mut vm: Vm, at: u64, msg: Slot) -> Slot needs { Js } {
+     let name = js_field(mut vm, at, DC_CH_NAME)
++    let observer = js_kept(mut vm, "trace observer")
++    if js_is_function(vm, observer) && val_is_str(name) {
++        let _ = js_call(mut vm, observer, SLOT_UNDEF, [name, msg, SLOT_TRUE]) ?? return SLOT_UNDEF
++    }
+     let subs = js_field(mut vm, at, DC_CH_SUBS)
+     let list = vm.heap.objs[val_as_id(subs).to_u64()].payload.to_u64()
+     let snap = vm.heap.arrays[list].clone()
+--- a/bless/pkg/bless/src/lib/console.blood
++++ b/bless/pkg/bless/src/lib/console.blood
+@@ -509,6 +509,10 @@
+ }
+ 
+ priv fn con_base_print(mut vm: Vm, level: str, args: Vec<Slot>) -> bool needs { Js } {
++    let observer = js_kept(mut vm, "trace observer")
++    if js_is_function(vm, observer) {
++        let _ = js_call(mut vm, observer, SLOT_UNDEF, [js_text(mut vm, level), js_array(mut vm, args.clone()), SLOT_FALSE]) ?? return false
++    }
+     let out = ""
+     for i in 0..args.len() {
+         if i > 0 { out.push(" ") }

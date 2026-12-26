@@ -135,6 +135,30 @@ timers carry that counter across turns. A new request has its own counter, even 
 The service receives a new invocation at the same entrypoint with the same props. Relative redirects use the
 previous URL. When a redirect preserves the body, only a buffered body can be sent again.
 
+## Tail Workers
+
+When linking the app, `config.resolve_tails` resolves every edge by service name and rejects cycles.
+The edges stay in the producer's `WorkerProgram`, separate from the services it may call. The same
+linker checks the inputs to `blade deploy`. The bundle carries the original configs and service directories.
+
+Each cell can hold 128 producer traces. The switch's request number identifies the invocation in its
+Worker VM. A private entry in the asynchronous context follows the handler, including nested `waitUntil`
+calls. Bless reports console arguments before formatting and channel publications before subscribers run.
+The runtime posts these observations to the cell immediately, so later mutations cannot change them.
+A VM can contribute data only to an existing trace of its own. The cell counts at most 128 observations
+and 64 KiB per trace. It reads them even from a failed turn, then drops the rest of that turn's outbox.
+
+Wall time spans the invocation. The cell adds up thread CPU time for the initial turn and the turns
+resumed by its timers, replies and incoming streams. When a limit stops a VM the cell reports
+`exceededCpu` or `exceededMemory` for the running invocation and `canceled` for interrupted ones.
+An uncaught exception, including a rejected `waitUntil`, yields `exception`.
+
+Once the response has left and the last background task has settled, the cell sends a separate
+request to each tail through the switch. Only the cell uses serial zero. The switch checks that serial
+and the sending port, and `Cell.may_send_req` refuses tail events from every VM. The consumer answers
+after its own background work settles. Each cell allows 32 such requests in flight, dropping excess
+deliveries without retry. A tail invocation never starts another trace.
+
 ## Programs and VMs
 
 The top level of a program, with the runtime before it, runs once per cell and program. Every VM starts as a copy of
@@ -528,6 +552,7 @@ call gets a fresh copy as `ctx.props`, or an empty object without it.
 | `scheduled` | optional `entrypoint`; payload: `[cron, scheduledTime]` | `undefined` |
 | `queue` | optional `entrypoint`, payload `[queue, messages]` from a service binding | the handler's acknowledgements and retries |
 | `event` | `method`: `"queue"` or `"scheduled"`; payload as for `rpc`. Only from `$Queue` or `$Cron`, to `"worker"` or `"service:<name>"` | as for `rpc` |
+| `event` | `method` is `"tail"`, payload is one JSON trace. Only from the cell itself | empty |
 
 HTTP field values in a JSON head use one Unicode code point per octet. Both `front` and `egress` map the
 bytes 0x80 through 0xFF to U+0080 through U+00FF, even when two bytes form a valid UTF-8 sequence. They

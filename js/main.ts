@@ -143,7 +143,8 @@ const _defineNodeGlobals = (require: ModuleRequire, node: NonNullable<AppConfig[
   _defineLazily(timers, () => require("node:timers") as Record<string, unknown>);
 };
 
-const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig, to: string, classes: string[], subrequests: number, rules: AssetRules | null, workflows: WorkflowDefinition[]): typeof _exports => {
+const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig, to: string, classes: string[], subrequests: number, rules: AssetRules | null, workflows: WorkflowDefinition[], tracing: boolean): typeof _exports => {
+  if (tracing) __ps_lib("base/trace", undefined, _observe);
   _localWorker = to;
   _subrequestLimit = subrequests;
   for (const flag of config.flags ?? []) _flags.add(flag);
@@ -195,11 +196,14 @@ const _turnResult = {
 
 // What the cell process calls.
 const _exports = {
-  async deliver(head: FrameHead, payload: string): Promise<typeof _turnResult> {
+  async deliver(head: FrameHead, payload: string, traced = false): Promise<typeof _turnResult> {
     // A fresh root for each event. Resumed promises and timers restore their own context,
     // sharing one counter across awaits even when several requests overlap in this VM.
     __ps_async_ctx_swap([_BUDGET, { remaining: _subrequestLimit }]);
-    try { _DELIVER[head.t](head, payload); } catch (e) { console.error("Uncaught", e); }
+    try {
+      if (head.t === "req") _request(head, payload, traced);
+      else _DELIVER[head.t](head, payload);
+    } catch (e) { console.error("Uncaught", e); }
     return _turnResult;
   },
 };
@@ -471,6 +475,11 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
       return await _serveSocket(head, socket, (s) => target.connect!(s, _env, ctx));
     }
     const eventArgs = _decode(await _textOf(head, payload)) as unknown[];
+    if (_invocation()) {
+      const [name, detail] = eventArgs;
+      if (head.method === "scheduled") _record("event", { cron: name, scheduledTime: detail });
+      if (head.method === "queue" && Array.isArray(detail)) _record("event", { queue: name, batchSize: detail.length });
+    }
     if (head.kind === "event") return _answer(head, await _WORKER_EVENTS[head.method as string](target, ctx, ...eventArgs));
     if (head.kind === "queue") return _answer(head, await _serviceQueue(target, ctx, who, ...(eventArgs as [string, QueueMessage[]])));
     if (head.kind !== "scheduled" || typeof target?.scheduled !== "function") throw new Error(who + " has no scheduled handler");
@@ -483,7 +492,7 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
       // No response stream has been advertised, so only cancel the request stream.
       socket._state.txEnded = true;
       await socket.close();
-    } else console.error("Uncaught", e);
+    } else _uncaught("Uncaught", e);
     _send({ t: "res", id: head.id, error: _failure(e) });
   } finally {
     rpc?.dispose();
@@ -495,7 +504,7 @@ const _answer = ({ id }: FrameHead, value: unknown): void => { _sendText({ t: "r
 type DeliverHandler = (head: FrameHead, payload: string) => unknown;
 const _DELIVER: Record<string, DeliverHandler> = {
   "cap-release": _releaseCap, "cap-end": ({ cap }) => { if (typeof cap === "number") _capImports.delete(cap); },
-  boot: _boot, req: _serve, alarm: _alarm, timer: _fireTimer, res: _answered,
+  boot: _boot, alarm: _alarm, timer: _fireTimer, res: _answered,
   data: _received, end: _ended, starttls: ({ sid }) => _tcpHandleStartTls(sid as number), credit: _credited, cancel: _cancelled,
   "ws-open": _socketOpened, "ws-msg": _socketMessage, "ws-close": _socketClosed,
 };

@@ -4,6 +4,8 @@
 // sequence, `body` an array of chunks sent as a chunked upload.
 
 export const cases = [
+  { name: "tail-fetch", fixture: "tails", requests: [{ path: "/send/ok" }, { path: "/read/ok" }] },
+  { name: "tail-exception", fixture: "tails", requests: [{ path: "/send/error" }, { path: "/read/error" }] },
   { name: "rpc-target", fixture: "services", path: "/rpc-target" },
   { name: "rpc-callback", fixture: "services", path: "/rpc-callback" },
   { name: "rpc-streams", fixture: "services", path: "/rpc-streams" },

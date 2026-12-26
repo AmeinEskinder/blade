@@ -396,6 +396,8 @@ sse
 static blocks
 string-chunks
 string-chunks-response
+tail-exception
+tail-fetch
 tee, from
 tee-a-then-b
 tee-basic

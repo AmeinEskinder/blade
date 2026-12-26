@@ -6,7 +6,7 @@ _WORKER_EVENTS.scheduled = async (target, ctx, cron, scheduledTime): Promise<boo
     await target.scheduled(
       { cron, scheduledTime, type: "scheduled", noRetry() { retry = false; } }, _env, ctx);
   } catch (e) {
-    console.error("Uncaught in scheduled", e);
+    _uncaught("Uncaught in scheduled", e);
     return !retry;
   }
   return true;

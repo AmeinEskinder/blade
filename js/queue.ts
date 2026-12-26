@@ -131,16 +131,16 @@ const _deliverQueue = async (target: WorkerHandlers | null | undefined, ctx: Wor
     if (all === undefined && decisions[i] === undefined) decisions[i] = outcome;
   }));
   const batch = new _QueueBatch(queue, messages, (outcome) => { if (all === undefined) all = outcome; });
-  const waiting: unknown[] = [];
-  ctx.waitUntil = (work) => { waiting.push(work); };
   let failed = false;
-  try {
-    await target.queue(batch, _env, ctx);
-    await Promise.all(waiting);
-  } catch (e) {
-    console.error("Uncaught in queue", e);
+  const fail = (error: unknown) => {
+    _uncaught("Uncaught in queue", error);
     failed = true;
-  }
+  };
+  const waiting: Promise<unknown>[] = [];
+  ctx.waitUntil = (work) => { waiting.push(Promise.resolve(work).catch(fail)); };
+  try { await target.queue(batch, _env, ctx); } catch (e) { fail(e); }
+  // Another waitUntil may have been registered by the batch that just settled.
+  while (waiting.length) await Promise.all(waiting.splice(0));
   return { decisions, all, failed };
 };
 
