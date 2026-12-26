@@ -640,8 +640,8 @@ export const checks = [
     const over = new FixedLengthStream(1);
     const wo = over.writable.getWriter();
     const ro = over.readable.getReader();
-    await wo.write(new Uint8Array([1, 2]));
-    await throws(() => wo.close(), TypeError, "too many bytes");
+    // An app without a compatibility date has the older streams: the producer hears of it at once.
+    await throws(() => wo.write(new Uint8Array([1, 2])), TypeError, "too many bytes");
     await throws(() => ro.read(), TypeError, "too many bytes");
     wo.releaseLock();
     ro.releaseLock();
@@ -651,7 +651,7 @@ export const checks = [
     const pu = wu.write(new Uint8Array([1]));
     same([...(await ru.read()).value], [1]);
     await pu;
-    await wu.close();
+    await throws(() => wu.close(), TypeError, "did not see all expected bytes");
     await throws(() => ru.read(), TypeError, "did not see all expected bytes");
     wu.releaseLock();
     ru.releaseLock();

@@ -123,9 +123,11 @@ const _workflowInstance = (cls: string, id: string): WorkflowInstance =>
   _bindingProxy(new WorkflowInstance(_workflowKey, cls, id), { $: "workflow", cls, id });
 _BINDINGS.workflow = _workflowBinding;
 
-const _workflowSql = (query: string, ...args: unknown[]): SqlRow[] => _storage.sql.exec(query, ...args).toArray();
+// That of the one actor in this VM.
+let _workflowStore: DurableObjectStorage;
+const _workflowSql = (query: string, ...args: unknown[]): SqlRow[] => _workflowStore.sql.exec(query, ...args).toArray();
 const _workflowSet = (status: WorkflowState, output: unknown = null, error?: WorkflowStatus["error"]): void => {
-  _kv.put("status", { status, error, output });
+  _workflowStore.kv.put("status", { status, error, output });
 };
 
 // All state changes, including the next alarm, commit together at the turn boundary.
@@ -135,6 +137,7 @@ class WorkflowActor extends DurableObject {
   #run: WorkflowRun | null = null;
   constructor(ctx: DurableObjectCtx, flow: WorkflowDefinition) {
     super(ctx, _env);
+    _workflowStore = ctx.storage;
     this.#flow = flow;
     _workflowSql("CREATE TABLE IF NOT EXISTS steps(k TEXT PRIMARY KEY, phase TEXT, attempt INTEGER, due INTEGER, result TEXT)");
     _workflowSql("CREATE TABLE IF NOT EXISTS events(n INTEGER PRIMARY KEY, type TEXT, sent INTEGER, payload TEXT)");
@@ -152,11 +155,11 @@ class WorkflowActor extends DurableObject {
   }
 
   invoke(action: WorkflowAction, arg: string, payload: string): unknown {
-    const old = _kv.get("status");
+    const old = _workflowStore.kv.get("status");
     if (action === "exists") return old !== undefined;
     if (action === "create") {
       if (old !== undefined) return false;
-      _kv.put("event", { instanceId: this.ctx.id.name, workflowName: this.#flow.name, timestamp: new Date(), payload: _decode(arg) });
+      _workflowStore.kv.put("event", { instanceId: (this.ctx.id as DurableObjectId).name, workflowName: this.#flow.name, timestamp: new Date(), payload: _decode(arg) });
       this.#queue();
       return true;
     }
@@ -174,7 +177,7 @@ class WorkflowActor extends DurableObject {
         _workflowSql("DELETE FROM steps");
         _workflowSql("DELETE FROM events");
         if (action === "restart") this.#queue();
-        else { _kv.delete("event"); _kv.delete("status"); }
+        else { _workflowStore.kv.delete("event"); _workflowStore.kv.delete("status"); }
         return true;
       case "pause":
         if (terminal || status === "paused") return;
@@ -204,7 +207,7 @@ class WorkflowActor extends DurableObject {
   }
 
   async alarm(): Promise<void> {
-    const old = _kv.get("status");
+    const old = _workflowStore.kv.get("status");
     if (!_isWorkflowStatus(old)) return;
     if (old.status === "waitingForPause") { _workflowSet("paused"); return; }
     if (old.status !== "queued" && old.status !== "waiting" && old.status !== "running") return;
@@ -214,7 +217,7 @@ class WorkflowActor extends DurableObject {
     // A cold restart during an external call must replay even if the VM vanished.
     __blade_alarm("set", Date.now() + 2000);
     try {
-      const event = _kv.get("event");
+      const event = _workflowStore.kv.get("event");
       if (!event || typeof event !== "object" || !("timestamp" in event) || !(event.timestamp instanceof Date) ||
           !("instanceId" in event) || typeof event.instanceId !== "string" || !("payload" in event)) throw new Error("Missing workflow event");
       const Class = _workflowClass(this.#flow);

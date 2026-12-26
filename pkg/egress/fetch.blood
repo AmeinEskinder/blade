@@ -163,7 +163,8 @@ priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs
         }
         if send_body { r = r.with_bytes_body(f.body.clone()) }
         let config = http.StreamConfig { allow_http: true, allow_private_ips: true, ..http.StreamConfig.default() }
-        let s = provide { PublicLookup(address_allowed(at.host, hosts)) } {
+        // The operator's AI endpoint may be private. A redirect fails, so no other host gets this.
+        let s = provide { PublicLookup(f.ai || address_allowed(at.host, hosts)) } {
             if upload is .Some(pipe) {
                 e.upload(pipe, move r, config, f.length, mut replay)?
             } else {

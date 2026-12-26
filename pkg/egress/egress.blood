@@ -209,13 +209,7 @@ priv fn Egress.work(e: Egress, me: u64) needs { std.sys.Clock, std.sys.Dns, std.
             let job = try { e.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
             match move job {
                 .Http { fetch } => {
-                    if fetch.ai {
-                        // A literal AI address is allowed only for this request, even with --allow-fetch '*'.
-                        let host = match try http.parse_url(fetch.url) { .Ok(at) => at.host, .Err(_) => "" }
-                        let named = std.sync.Shared.new_mutex<Vec<str>>([host])
-                        provide { PublicLookup(named) } { e.fetch(fetch, me) }
-                        std.sync.Shared.release_mutex(move named)
-                    } else { e.fetch(fetch, me) }
+                    e.fetch(fetch, me)
                 },
                 .LookUp { id, host, port, hosts } => e.push_tcp(.Resolved { id, addrs: look_up(host, port, hosts) }),
             }

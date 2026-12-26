@@ -487,7 +487,8 @@ const _REDIRECT_ERROR = 'Received a redirect response with redirect mode set to 
 const _BAD_LOCATION = "Invalid Location header; unable to follow redirect.";
 const _STREAM_REDIRECT = "A request with a one-time-use body (it was initialized from a stream, not a buffer) encountered a redirect requiring the body to be retransmitted. To avoid this error in the future, construct this request from a buffer-like body initializer.";
 
-const _fetch = async (to: ObjectAddress | string, request: Request, service?: ServiceOptions | { kind: "ai"; model: string }): Promise<Response> => {
+type FetchService = ServiceOptions | { kind: "ai"; model: string };
+const _fetch = async (to: ObjectAddress | string, request: Request, service?: FetchService): Promise<Response> => {
   const s = _reqStateOf(request);
   if (request.bodyUsed) throw new TypeError("Cannot reconstruct a Request with a used body.");
   const body = _takeBody(request);
@@ -517,7 +518,7 @@ const _uploadStream = (id: number, expectedLength: number): ReadableStream<Uint8
 
 // For service and object calls the caller follows each hop through the same binding.
 // The network process owns redirects across sockets and checks the allowlist on every hop.
-const _fetchHops = async (to: ObjectAddress | string, service: ServiceOptions | undefined, s: RequestState,
+const _fetchHops = async (to: ObjectAddress | string, service: FetchService | undefined, s: RequestState,
                           body: BodyData, snapshot?: number): Promise<Response> => {
   const { redirect, signal } = s;
   let { url, method } = s;

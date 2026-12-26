@@ -687,14 +687,14 @@ priv fn Store.sequence(mut s: Store, advance: bool) -> i64 needs { std.sys.Fs } 
         .Err(.NotFound) => {
             // A file of an earlier version.
             if !advance { return 0 }
-            s.begin()?
+            begin_store(mut s)?
             let _ = s.db.exec("ALTER TABLE _blade_meta ADD COLUMN sequence NOT NULL DEFAULT 0")?
             0
         },
         .Err(e) => fail e,
     }
     if !advance { return current }
-    s.begin()?
+    begin_store(mut s)?
     s.db.exec_internal("UPDATE _blade_meta SET sequence = ?", [.Int(current + 1)])?
     current + 1
 }

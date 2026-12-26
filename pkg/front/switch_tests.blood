@@ -77,7 +77,7 @@ test "a capability pins the exporting shard and only its receiver can call or re
 }
 
 test "a binding connection gets independent credits in each direction without egress" {
-    let s = Switch.new(2, false, false, false)
+    let s = Switch.new(2, false, false, false, false)
     s.set_ready(0)
     s.set_ready(1)
     s.accept(0, frame(r#"{"t":"req","kind":"connect","id":9,"to":"service:echo","body":20,"host":"x","port":80}"#), 0)?
@@ -101,7 +101,7 @@ test "a binding connection gets independent credits in each direction without eg
 }
 
 test "a binding connection can never select network egress" {
-    let s = Switch.new(1, true, true, false)
+    let s = Switch.new(1, true, true, false, false)
     s.set_ready(0)
     s.accept(0, frame(r#"{"t":"req","kind":"connect","id":3,"to":"net","body":20}"#), 0)?
     let .Some(answer) = s.out.pop_front() else { assert false; return }
@@ -110,7 +110,7 @@ test "a binding connection can never select network egress" {
 }
 
 test "only a cell under serial zero can deliver a tail" {
-    let s = Switch.new(1, false, false, false)
+    let s = Switch.new(1, false, false, false, false)
     s.set_ready(0)
     let tail = frame(r#"{"t":"req","id":2,"to":"service:log","kind":"event","method":"tail"}"#)
     let forged = tail.clone()
