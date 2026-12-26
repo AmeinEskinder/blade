@@ -9,10 +9,13 @@
 import { brotliCompressSync, brotliDecompressSync } from "node:zlib";
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { cp, mkdtemp, rm } from "node:fs/promises";
+import { cp, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createServer } from "node:http";
+import { strict as assert } from "node:assert";
+import { client, echo } from "../apps/node/http.test.js";
 import { createConnection } from "node:net";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -24,6 +27,7 @@ const bladeBin = join(repo, "bin", "blade");
 const env = { ...process.env, WORKERD_ESBUILD: join(repo, "tests", "npm", "node_modules", ".bin", "esbuild") };
 const bootDeadlineMs = 15_000;
 
+const servers = new Set();
 const children = new Set();
 const dirs = new Set();
 
@@ -47,23 +51,46 @@ function waitListening(addr) {
   });
 }
 
+// Only an instance config can give workerd a second, loopback-only origin.
+// Keep the same files, compatibility options and bindings as the Blade fixture.
+async function configure(dir, origin) {
+  const config = JSON.parse(await readFile(join(dir, "wrangler.json"), "utf8"));
+  config.vars.HELPER = origin;
+  await writeFile(join(dir, "wrangler.json"), JSON.stringify(config));
+  const names = [config.main, ...(await readdir(dir)).filter(n => n.endsWith(".js") && n !== config.main)];
+  const modules = names.map(name => `(name = "${name}", esModule = embed "${name}")`);
+  const bindings = Object.entries(config.vars).map(([name, value]) => `(name = "${name}", text = ${JSON.stringify(String(value))})`);
+  await writeFile(join(dir, "workerd.capnp"), `using Workerd = import "/workerd/workerd.capnp";
+    const config :Workerd.Config = (
+      services = [
+        (name = "main", worker = (
+          modules = [${modules}], compatibilityDate = "${config.compatibility_date}",
+          compatibilityFlags = ${JSON.stringify(config.compatibility_flags)},
+          bindings = [${bindings}], globalOutbound = "loopback"
+        )),
+        (name = "loopback", network = (allow = ["127.0.0.1/32"]))
+      ], sockets = [(name = "http", service = "main")]
+    );`);
+}
+
 async function bootWorkerd(dir) {
-  const child = spawn(workerdBin, ["serve", "wrangler.json", "-s", "http=127.0.0.1:0", "--experimental"], {
-    cwd: dir, env, stdio: ["ignore", "ignore", "pipe"],
+  const child = spawn(workerdBin, ["serve", "workerd.capnp", "-s", "http=127.0.0.1:0", "--control-fd", "3", "--experimental"], {
+    cwd: dir, env, stdio: ["ignore", "ignore", "pipe", "pipe"],
   });
   children.add(child);
   let stderr = "";
   child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
   const port = await new Promise((resolvePromise, reject) => {
     const timer = setTimeout(() => reject(new Error(`workerd boot timed out:\n${stderr}`)), bootDeadlineMs);
-    const onData = () => {
-      const match = /Listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(stderr);
+    let output = "";
+    child.stdio[3].setEncoding("utf8").on("data", chunk => {
+      output += chunk;
+      const match = /"port"\s*:\s*(\d+)/.exec(output);
       if (match) {
         clearTimeout(timer);
         resolvePromise(Number(match[1]));
       }
-    };
-    child.stderr.on("data", onData);
+    });
     child.once("error", reject);
     child.once("exit", (code) => reject(new Error(`workerd exited ${code}:\n${stderr}`)));
   });
@@ -72,7 +99,7 @@ async function bootWorkerd(dir) {
 }
 
 async function bootBlade(dir, port) {
-  const child = spawn(bladeBin, ["serve", ".", "--port", String(port), "--data", join(dir, "data")], {
+  const child = spawn(bladeBin, ["serve", ".", "--port", String(port), "--data", join(dir, "data"), "--cells", "1", "--allow-fetch", "127.0.0.1"], {
     cwd: dir, stdio: ["ignore", "ignore", "pipe"],
   });
   children.add(child);
@@ -86,6 +113,11 @@ async function bootBlade(dir, port) {
 }
 
 async function cleanUp() {
+  for (const server of servers) {
+    server.close();
+    server.closeAllConnections();
+  }
+  servers.clear();
   await Promise.all([...children].map((child) => {
     child.kill("SIGKILL");
     return new Promise((done) => (child.exitCode === null && child.signalCode === null ? child.once("exit", done) : done()));
@@ -130,12 +162,40 @@ async function brotli(addr) {
   }
 }
 
+async function listen(handler) {
+  const server = createServer(handler);
+  servers.add(server);
+  await new Promise((resolve, reject) => server.on("error", reject).listen(0, "127.0.0.1", resolve));
+  return "127.0.0.1:" + server.address().port;
+}
+
+async function bridge(addr) {
+  const body = "data+é".repeat(180000);
+  const response = await fetch(`http://${addr}/bridge?x=1`, {
+    method: "POST", headers: { "x-echo": "start" }, body, signal: AbortSignal.timeout(30000),
+  });
+  assert.equal(response.status, 201);
+  assert.equal(response.headers.get("x-method"), "POST");
+  assert.equal(response.headers.get("x-path"), "/bridge?x=1");
+  assert.equal(response.headers.get("x-remove"), null);
+  const text = await response.text();
+  if (text !== "start:" + body + "!") throw new Error("HTTP bridge corrupted or truncated the streamed response");
+}
+
+async function workerChecks(addr) {
+  await bridge(addr);
+  assert.equal(await fetchJson(addr, "client"), "ok");
+  await Promise.all(["a", "b", "c"].map(async token => {
+    assert.equal(await fetchJson(addr, "isolate?" + token), "?" + token);
+  }));
+}
+
 async function main() {
   // Node runs the check files directly; seed the vars the wrangler files set.
   process.env.FOO = "bar";
   process.env.NUM = "3";
   process.env.EMPTY = "";
-  const files = ["assert", "buffer", "constants", "crypto", "diagnostics_channel", "events", "os", "path", "process", "punycode", "querystring", "stream", "string_decoder", "timers", "url", "util", "zlib"];
+  const files = ["assert", "buffer", "constants", "crypto", "diagnostics_channel", "events", "fs", "http", "os", "path", "process", "punycode", "querystring", "stream", "string_decoder", "timers", "url", "util", "zlib"];
   const nodeResults = {};
   const nodeMeta = {};
   for (const name of files) {
@@ -155,13 +215,29 @@ async function main() {
   dirs.add(dir);
   await cp(apps, dir, { recursive: true });
 
+  const helper = await listen(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    res.setHeader("x-helper", "ok");
+    res.write(req.method + " " + req.url);
+    if (req.method === "POST") res.write(" " + req.headers["x-token"] + " " + Buffer.concat(chunks).toString());
+    res.end();
+  });
+  await client("http://" + helper);
+  await bridge(await listen(echo));
+  await configure(dir, "http://" + helper);
+
   const workerd = await bootWorkerd(dir);
+  await workerChecks(workerd.addr);
   const workerdResults = await fetchJson(workerd.addr, "");
   const workerdMeta = await fetchJson(workerd.addr, "meta");
   await brotli(workerd.addr);
   workerd.stop();
 
   const blade = await bootBlade(dir, 8971);
+  await workerChecks(blade.addr);
+  assert.equal(await fetchJson(blade.addr, "denied"), "ok");
+  assert.equal(await fetchJson(blade.addr, "limits"), "ok");
   const bladeResults = await fetchJson(blade.addr, "");
   const bladeMeta = await fetchJson(blade.addr, "meta");
   await brotli(blade.addr);

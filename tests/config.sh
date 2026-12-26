@@ -92,8 +92,8 @@ export default {
 EOF
 check "bindings without ids" '["kv","d1","r2"]'
 
-echo 'import fs from "node:fs"; export default {};' >"$app/worker.js"
-check "a node module that is not there" "blade: worker.js imports node:fs, which is not supported"
+echo 'import fs from "node:child_process"; export default {};' >"$app/worker.js"
+check "a node module that is not there" "blade: worker.js imports node:child_process, which is not supported"
 echo 'import { inspect } from "util"; export default { fetch: () => Response.json([inspect([1])]) };' >"$app/worker.js"
 check "node modules without the flag" 'blade: worker.js imports util, which needs "nodejs_compat" in compatibility_flags'
 echo '{"main": "worker.js", "compatibility_flags": ["nodejs_als"]}' >"$app/wrangler.json"

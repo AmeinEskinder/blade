@@ -59,7 +59,7 @@ const _sendBody = (head: FrameHead, body: Uint8Array | string | ReadableStream |
   const sid = ++_lastId;
   if (head.to === "net" && bytes instanceof Uint8Array) head.bodyLength = bytes.length;
   _send({ ...head, body: sid });
-  _pump(sid, (bytes instanceof Uint8Array ? ReadableStream.from([bytes]) : bytes).getReader());
+  _holdFiles(_pump(sid, (bytes instanceof Uint8Array ? ReadableStream.from([bytes]) : bytes).getReader()));
 };
 const _pump = async (sid: number, reader: ReadableStreamDefaultReader, values = false): Promise<void> => {
   const out: OutgoingBody = { credit: _CREDIT, cancelled: false, wake: null, reader };

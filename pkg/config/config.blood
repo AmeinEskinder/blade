@@ -263,7 +263,8 @@ priv fn node_json_of(options: std.json.Value) -> str {
         },
         _ => (),
     }
-    "{\"date\":${std.json.encode<str>(text_of(options, "compatibility_date"))},\"env\":${env.finish().encode()}}"
+    let files = if options.get_view("no_bundle") is .Some(v) && v.as_bool() == .Some(true) { ",\"noBundle\":true" } else { "" }
+    "{\"date\":${std.json.encode<str>(text_of(options, "compatibility_date"))},\"env\":${env.finish().encode()}${files}}"
 }
 
 /// The config's `node:` section for the program, or nothing without `nodejs_compat`.

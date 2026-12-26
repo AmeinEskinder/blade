@@ -5,14 +5,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # In dependency order: a class must come after the one it extends.
-runtime=(web clone base streams form wire websocket sockets http assets cache storage object workers bindings capability rpc stores kv r2 d1 queue scheduled context intl main)
+runtime=(web clone base streams form wire websocket sockets http assets cache storage object workers bindings capability rpc stores kv r2 d1 queue scheduled context intl fs main)
 system=(system/classes system/queue system/schedule system/cron system/blobs system/kv system/r2 system/d1 system/start)
 # The node: modules, as app.blood's node_source names them: one constant per module, so that a
 # program holds only the modules it imports. Files under internal/ are shared pieces that no app
 # may import; their constants carry the INTERNAL_ mark.
 node=(buffer events util path posix path_win32 assert strict url querystring string_decoder process timers promises os diagnostics_channel punycode constants crypto
-    stream stream_promises stream_consumers stream_web util_types zlib net tls)
-nodeinternal=(addresses errors codes system host path assert_error equal callable inspect types events next_tick buffer querystring url
+    stream stream_promises stream_consumers stream_web util_types zlib net tls fs fs_promises http https)
+nodeinternal=(cloudflare fs http addresses errors codes system host path assert_error equal callable inspect types events next_tick buffer querystring url
     stream_state stream_finished stream_readable stream_writable stream_duplex stream_web stream_pipeline stream_operators)
 nodeconst() {
     case $1 in

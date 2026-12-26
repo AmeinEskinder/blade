@@ -3,7 +3,7 @@
 // The bindings. One object for as long as the VM lives: a program may import it before they are there.
 const _env: Env = {};
 
-const _waitUntil = (work: unknown): void => { Promise.resolve(work).catch((e) => { console.error("Uncaught in waitUntil", e); }); };
+const _waitUntil = (work: unknown): void => { _holdFiles(Promise.resolve(work)).catch((e) => { console.error("Uncaught in waitUntil", e); }); };
 
 interface WorkerContext {
   readonly props: unknown;

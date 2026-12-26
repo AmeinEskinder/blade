@@ -57,6 +57,7 @@ body-string-headers
 body-used
 body-used-fetch-aborted
 body-used-reader
+buffer-surface
 cache-delete
 cache-match-options
 cache-match-twice
@@ -194,6 +195,8 @@ kv-view-shadow
 label, comma, exponent, nullish
 localeCompare, normalize
 new on functions
+node-fs
+node-http
 node:assert
 node:async_hooks
 node:buffer
@@ -227,6 +230,7 @@ pipe-through-chain
 pipe-to-abort
 pipe-to-error
 private fields
+process-surface
 queueMicrotask, scheduler.wait
 queues-ack
 queues-retry-all

@@ -2,8 +2,8 @@
 namespace cell
 
 /// The `node:` modules BLADE has, by the name after the prefix.
-priv const NODE_SUPPORTED: [str; 28] = [
-    "assert", "assert/strict", "async_hooks", "buffer", "constants", "crypto", "diagnostics_channel", "events", "net", "os",
+priv const NODE_SUPPORTED: [str; 32] = [
+    "assert", "assert/strict", "async_hooks", "buffer", "constants", "crypto", "diagnostics_channel", "events", "fs", "fs/promises", "http", "https", "net", "os",
     "path", "path/posix", "path/win32", "process", "punycode", "querystring", "stream", "stream/consumers", "stream/promises",
     "stream/web", "string_decoder", "timers", "timers/promises", "tls", "url", "util", "util/types", "zlib",
 ]
@@ -50,6 +50,7 @@ priv fn strip_query(spec: str) -> str {
 /// The module `spec` names when `from` imports it: a file of the app, or a `node:` module when the
 /// config turns them on.
 priv fn resolve_module(from_file: str, spec: str, node: config.Node) -> str fails { config.AppError } {
+    if spec == "cloudflare:node" && node == .All { return "node:internal/cloudflare" }
     if from_file.starts_with("node:") && (spec.starts_with("./") || spec.starts_with("../")) {
         let base = from_file[5..from_file.len()].clone()
         return "node:${std.path.normalize(std.path.join(std.path.parent(base) ?? ".", spec))}"
@@ -92,6 +93,13 @@ priv fn node_source(name: str) -> Option<str> {
     if name == "node:crypto" { return .Some(NODE_CRYPTO_JS.clone()) }
     if name == "node:diagnostics_channel" { return .Some(NODE_DIAGNOSTICS_CHANNEL_JS.clone()) }
     if name == "node:events" { return .Some(NODE_EVENTS_JS.clone()) }
+    if name == "node:fs" { return .Some(NODE_FS_JS.clone()) }
+    if name == "node:fs/promises" { return .Some(NODE_FS_PROMISES_JS.clone()) }
+    if name == "node:http" { return .Some(NODE_HTTP_JS.clone()) }
+    if name == "node:https" { return .Some(NODE_HTTPS_JS.clone()) }
+    if name == "node:internal/fs" { return .Some(NODE_INTERNAL_FS_JS.clone()) }
+    if name == "node:internal/http" { return .Some(NODE_INTERNAL_HTTP_JS.clone()) }
+    if name == "node:internal/cloudflare" { return .Some(NODE_INTERNAL_CLOUDFLARE_JS.clone()) }
     if name == "node:internal/addresses" { return .Some(NODE_INTERNAL_ADDRESSES_JS.clone()) }
     if name == "node:internal/assert_error" { return .Some(NODE_INTERNAL_ASSERT_ERROR_JS.clone()) }
     if name == "node:internal/buffer" { return .Some(NODE_INTERNAL_BUFFER_JS.clone()) }
@@ -139,13 +147,14 @@ priv fn node_source(name: str) -> Option<str> {
     .None
 }
 
-/// The `node:` modules that `text` asks for with `require("...")`, as code from packages does. One in a comment
-/// counts too: it costs memory, nothing else. A module BLADE does not have throws when the program gets there.
+/// Literal calls to `require` or `process.getBuiltinModule`. One in a comment counts too:
+/// it costs memory, nothing else. A missing module throws only if the program uses it.
 priv fn required(text: str) -> Vec<str> {
     let found: Vec<str> = []
-    for part in text.split("require(") {
+    for part in text.replace(".getBuiltinModule(", "require(").split("require(") {
         if !part.starts_with("\"") && !part.starts_with("'") { continue }
         let name = node_short(part.split(part[0..1])[1])
+        if name == "cloudflare:node" { found.push("node:internal/cloudflare") }
         if holds(NODE_SUPPORTED, name) { found.push("node:${name}") }
     }
     found
@@ -198,7 +207,8 @@ priv fn link_modules(dir: str, main: str, node: config.Node, at: u64, mut inputs
         }
         let lowered = ps.ps_lower_esm_to_cjs(text, file.ends_with(".ts") || file.starts_with("node:"), MAX_SOURCE_BYTES)
         if !lowered.ok { fail config.AppError { message: "${file}: ${lowered.error}" } }
-        out.push("${std.json.encode<str>(file)}: (module, exports, __outer) => {\nconst __names = {")
+        let args = if file == "node:internal/fs" { "module, exports, __outer, __fsHost" } else { "module, exports, __outer" }
+        out.push("${std.json.encode<str>(file)}: (${args}) => {\nconst __names = {")
         for dep in lowered.deps {
             if dep.specifier == "cloudflare:workers" || dep.specifier == "cloudflare:sockets" { continue }
             if inputs.keep && !file.starts_with("node:") && dep.specifier.split("/").contains("..") {

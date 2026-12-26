@@ -7,6 +7,10 @@ import { checks as constantsChecks, meta as constantsMeta } from "./constants.te
 import { checks as cryptoChecks, meta as cryptoMeta } from "./crypto.test.js";
 import { checks as diagnosticsChecks, meta as diagnosticsMeta } from "./diagnostics_channel.test.js";
 import { checks as eventsChecks, meta as eventsMeta } from "./events.test.js";
+import { checks as fsChecks, meta as fsMeta, limits, isolate } from "./fs.test.js";
+import { checks as httpChecks, meta as httpMeta, echo, client, denied } from "./http.test.js";
+import { createServer } from "node:http";
+import { httpServerHandler } from "cloudflare:node";
 import { checks as osChecks, meta as osMeta } from "./os.test.js";
 import { checks as pathChecks, meta as pathMeta } from "./path.test.js";
 import { checks as processChecks, meta as processMeta } from "./process.test.js";
@@ -26,6 +30,8 @@ const groups = [
   ["crypto", cryptoChecks, cryptoMeta],
   ["diagnostics_channel", diagnosticsChecks, diagnosticsMeta],
   ["events", eventsChecks, eventsMeta],
+  ["fs", fsChecks, fsMeta],
+  ["http", httpChecks, httpMeta],
   ["os", osChecks, osMeta],
   ["path", pathChecks, pathMeta],
   ["process", processChecks, processMeta],
@@ -39,9 +45,16 @@ const groups = [
   ["zlib", zlibChecks, zlibMeta],
 ];
 
+const bridge = httpServerHandler(createServer(echo));
+
 export default {
-  async fetch(request) {
+  async fetch(request, env, ctx) {
     const path = new URL(request.url).pathname.slice(1);
+    if (path === "bridge") return bridge.fetch(request, env, ctx);
+    if (path === "client") return Response.json(await client(env.HELPER));
+    if (path === "denied") return Response.json(await denied());
+    if (path === "limits") return Response.json(await limits());
+    if (path === "isolate") return Response.json(await isolate(new URL(request.url).search));
     if (path === "web-pack" || path === "web-unpack") {
       const codec = path === "web-pack" ? new CompressionStream("brotli") : new DecompressionStream("brotli");
       const body = request.body ?? new Response(new Uint8Array()).body;

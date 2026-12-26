@@ -472,6 +472,11 @@ export const cases = [
   { name: "timers-surface", fixture: "missing-apis", path: "/timers" },
   { name: "error-messages", fixture: "missing-apis", path: "/messages" },
   { name: "clone-wasm-module", fixture: "missing-apis", path: "/clone-wasm" },
+  { name: "node-fs", fixture: "node", requests: [{ path: "/fs" }, { path: "/fs" }] },
+  { name: "node-http", fixture: "node", requests: [
+    { method: "POST", path: "/bridge?q=1", headers: { "x-name": "test" }, body: ["alpha", "beta"] },
+    { path: "/get" },
+  ] },
   { name: "process-surface", fixture: "missing-apis", path: "/process-surface" },
   { name: "buffer-surface", fixture: "missing-apis", path: "/buffer-surface" },
   { name: "iterator-surface", fixture: "missing-apis", path: "/iterator-surface" },

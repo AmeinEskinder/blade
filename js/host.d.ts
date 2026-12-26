@@ -77,3 +77,6 @@ declare module "cloudflare:sockets" {
   }
   export function connect(address: string | SocketAddress, options?: SocketOptions): Socket;
 }
+
+/// Only the factory of node:internal/fs receives this argument, from js/main.ts.
+declare const __fsHost: FsHost;

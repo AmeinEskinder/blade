@@ -150,7 +150,25 @@ With `nodejs_compat` the program also holds `node:buffer`, `node:process` and `n
 globals and run when the first of those is used, and every other `node:` module the app imports or asks for with `require`. One that BLADE lacks loads too, and
 throws when it is used: packages import some that they rarely need. They are JavaScript on top of the web APIs and get
 nothing from outside the VM that a program does not have. `AsyncLocalStorage` needs the engine: every promise reaction
-carries the context of the code that made it. An event starts without one.
+carries the context of the code that made it. Each event starts without the caller's stores.
+
+`node:fs` and `node:fs/promises` share one tree implementation and descriptor table in JavaScript. The linker gives the
+filesystem module access to the app's linked JavaScript for the read-only `/bundle`. With `no_bundle` the modules keep
+their names. Otherwise they appear together as `index.js`. The VM implements the four character devices in `/dev`.
+A path lookup, even through a symbolic link, only walks this tree. There is no host file operation behind it.
+
+An invocation's async context selects its own `/tmp`, including in timers, response streams and `waitUntil`. When the
+invocation finishes, the directory loses its entries. A descriptor can still hold an unlinked file until close.
+The count of temporary inodes (4,096), the limit on their contents and link targets (16 MiB), and the descriptor
+limit (4,096) apply across the VM, including simultaneous requests. A write past the limit fails before allocating
+the larger buffer. These limits are in addition to the VM's own heap limit.
+
+`node:http` and `node:https` send client requests through the same `fetch` as Worker code, with manual redirects.
+The caller sees the redirect, and every new request goes through the egress allowlist and address checks.
+`server.listen()` registers a port in a map local to the VM. `httpServerHandler` from `cloudflare:node` can register
+a server itself or look one up by port. It dispatches the Worker's request as the server's `request` event.
+An `IncomingMessage` reads from a web stream on demand. A write to a `ServerResponse` or `ClientRequest` waits
+for the web stream to take the chunk before completing the write. No cell opens a network socket.
 
 The web's streams, `URLPattern`, `structuredClone` and the message ports are in Bless's library, in Blood, which follows the standard's
 algorithms step by step; what only Workers have is there too. The engine's `URL` follows the standard's parser, and the official tests

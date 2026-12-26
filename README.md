@@ -186,6 +186,12 @@ more per object in memory.
   `querystring`, `stream`, `string_decoder`, `timers`, `url`, `util`, `zlib` (gzip, deflate and Brotli) and a few smaller ones,
   with workerd's answers. `AsyncLocalStorage` with `nodejs_als` too. `pg`, `postgres`, `mysql2`, `ioredis` and `redis`
   reach their servers.
+- **`node:fs` and `node:fs/promises`** with the same Node compatibility setting. Read the linked JavaScript under
+  `/bundle`, or write temporary files under `/tmp`. Each invocation gets its own directory. All temporary files in one
+  VM share 16 MiB and 4,096 entries. There are also `/dev/null`, `/dev/zero`, `/dev/full` and `/dev/random`.
+- **`node:http` and `node:https`** clients use `fetch` and its `--allow-fetch` list. To serve requests, import
+  `httpServerHandler` from `cloudflare:node` and `export default httpServerHandler(http.createServer(listener))`.
+  Request and response bodies stream in both directions.
 - **Static assets:** `GET` and `HEAD`, also with a range or `If-None-Match`. All four ways of `html_handling`. For a path
   that has no file, `not_found_handling` can give it the nearest `404.html` or, for a single page app, `index.html`.
   `run_worker_first` for all requests or by path, with `*` and exceptions that begin with `!`.
@@ -210,8 +216,9 @@ more per object in memory.
 
 ## Doesn't
 
-- `node:fs`, `http` and the other `node:` modules. A package may import them, and gets an error when it uses one. So do
-  `net.createServer` and `tls.createServer`. `node:zlib` has no Zstandard or custom dictionaries. Every `level` gives
+- Host files, persistent files in `/tmp`, filesystem watchers and OS listening sockets. HTTP servers receive Worker
+  requests only. `net.createServer` and `tls.createServer` throw. A package may import other unsupported `node:` modules
+  and gets an error when it uses one. `node:zlib` has no Zstandard or custom dictionaries. Every `level` gives
   the same, and so do the Brotli compression settings.
 - TLS older than 1.3 for sockets.
 - Top-level `await`, and classes that extend `Function`. A `FinalizationRegistry` never calls back. `eval` and
