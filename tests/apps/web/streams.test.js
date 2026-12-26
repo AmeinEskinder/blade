@@ -639,15 +639,20 @@ export const checks = [
     wr.releaseLock();
     const over = new FixedLengthStream(1);
     const wo = over.writable.getWriter();
-    await throws(() => wo.write(new Uint8Array([1, 2])), TypeError);
+    const ro = over.readable.getReader();
+    await wo.write(new Uint8Array([1, 2]));
+    await throws(() => wo.close(), TypeError, "too many bytes");
+    await throws(() => ro.read(), TypeError, "too many bytes");
     wo.releaseLock();
+    ro.releaseLock();
     const under = new FixedLengthStream(2);
     const wu = under.writable.getWriter();
     const ru = under.readable.getReader();
     const pu = wu.write(new Uint8Array([1]));
     same([...(await ru.read()).value], [1]);
     await pu;
-    await throws(() => wu.close(), TypeError);
+    await wu.close();
+    await throws(() => ru.read(), TypeError, "did not see all expected bytes");
     wu.releaseLock();
     ru.releaseLock();
   }],

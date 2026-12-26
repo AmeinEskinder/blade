@@ -189,6 +189,10 @@ more per object in memory.
 - **Static assets:** `GET` and `HEAD`, also with a range or `If-None-Match`. All four ways of `html_handling`. For a path
   that has no file, `not_found_handling` can give it the nearest `404.html` or, for a single page app, `index.html`.
   `run_worker_first` for all requests or by path, with `*` and exceptions that begin with `!`.
+- **HTTP** supports streamed uploads to the network, services and Durable Objects. A buffer, a
+  `FixedLengthStream` or a stream with `expectedLength` supplies the length. Other streams use chunked
+  encoding even if the caller sets `Content-Length`. HTTP header values map each byte to the same code
+  point in the range U+0000 to U+00FF. BLADE rejects line breaks and NUL in field values.
 - **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
   `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`. `ctx.props` from the binding or from
   `ctx.exports.Name({ props })`; `waitUntil`, also after the answer;
@@ -225,6 +229,7 @@ more per object in memory.
 - Outbound `fetch`: IPv6. A redirect cannot repeat a body after more than 8 MiB have gone out.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - `_headers`, `_redirects` and `.assetsignore` among the static assets.
+- Dynamic Worker loading. Apps can declare `worker_loaders`, but calling a loader throws.
 - Config for anything else: AI, `define`, environments, limits, most compatibility flags.
 - `crypto.subtle`: P-521, and RSA with less than 2048 bits or another public exponent than 65537.
 - `TextDecoder` for Chinese, Japanese and Korean encodings other than Unicode.
@@ -267,4 +272,4 @@ directory was inside the app. Service bindings are his too.
 ## License
 
 [Apache-2.0](LICENSE). The build fetches Bless, which has parts of PsychoScript and follows Node, web-streams-polyfill and urlpattern-polyfill
-(all MIT), and Blood packages under their own licenses. It changes `http` and `bsqlite` with [these patches](patches).
+(all MIT), and Blood packages under their own licenses. It changes Bless, `http` and `bsqlite` with [these patches](patches).

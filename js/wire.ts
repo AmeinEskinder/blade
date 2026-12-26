@@ -52,16 +52,26 @@ interface OutgoingBody {
   reader: ReadableStreamDefaultReader;
 }
 const _outgoing = new Map<number, OutgoingBody>();
-const _sendBody = (head: FrameHead, body: Uint8Array | string | ReadableStream | null | undefined): void => {
+const _sendBody = (head: FrameHead, body: BodyData | undefined, signal?: AbortSignal | null): void => {
   if (body === null || body === undefined) return _send(head);
-  const bytes = typeof body === "string" ? new TextEncoder().encode(body) : body;
+  const bytes = typeof body === "string" ? _utf8(body) : body;
+  const response = head.t === "res" && head.headers !== undefined;
+  if (head.kind === "http" || response) head.bodyLength = bytes instanceof Uint8Array ? bytes.length : _expectedLength(bytes);
   if (bytes instanceof Uint8Array && bytes.length <= _INLINE) return _send({ ...head, body: true }, bytes);
   const sid = ++_lastId;
-  if (head.to === "net" && bytes instanceof Uint8Array) head.bodyLength = bytes.length;
   _send({ ...head, body: sid });
-  _pump(sid, (bytes instanceof Uint8Array ? ReadableStream.from([bytes]) : bytes).getReader());
+  const reader = (bytes instanceof Uint8Array ? ReadableStream.from([bytes]) : bytes).getReader();
+  const abort = () => {
+    const out = _outgoing.get(sid);
+    if (!out || out.cancelled) return;
+    _send({ t: "end", sid, error: "Upload aborted" });
+    _stopBody(out, signal?.reason);
+  };
+  signal?.addEventListener("abort", abort);
+  const sending = _pump(sid, reader, response ? "response" : head.to === "net" ? "upload" : "bytes");
+  if (signal) sending.finally(() => signal.removeEventListener("abort", abort));
 };
-const _pump = async (sid: number, reader: ReadableStreamDefaultReader, values = false): Promise<void> => {
+const _pump = async (sid: number, reader: ReadableStreamDefaultReader, mode: "bytes" | "values" | "upload" | "response"): Promise<void> => {
   const out: OutgoingBody = { credit: _CREDIT, cancelled: false, wake: null, reader };
   _outgoing.set(sid, out);
   try {
@@ -69,7 +79,9 @@ const _pump = async (sid: number, reader: ReadableStreamDefaultReader, values = 
       const { done, value } = await reader.read();
       if (out.cancelled) return;
       if (done) return _send({ t: "end", sid });
-      const bytes = values ? _valuePiece(value) : ArrayBuffer.isView(value) || value instanceof ArrayBuffer ? _view(value) : null;
+      const bytes = mode === "values" ? _valuePiece(value)
+        : mode === "response" && typeof value === "string" ? _utf8(value)
+        : ArrayBuffer.isView(value) || value instanceof ArrayBuffer ? _view(value) : null;
       if (!bytes) throw new TypeError("This ReadableStream did not return bytes.");
       for (let at = 0; at < bytes.length;) {
         const n = Math.min(_PIECE, bytes.length - at);
@@ -85,7 +97,9 @@ const _pump = async (sid: number, reader: ReadableStreamDefaultReader, values = 
     }
   } catch (e) {
     if (!out.cancelled) {
-      _send({ t: "end", sid, error: _failure(e).message.slice(0, 4096) });
+      // An errored source finishes a chunked HTTP upload at its last successful write.
+      // Egress still rejects a premature end when the source promised a length.
+      _send({ t: "end", sid, error: mode === "upload" ? undefined : _failure(e).message.slice(0, 4096) });
       reader.cancel(e).catch(() => {});
     }
   } finally {
@@ -101,12 +115,15 @@ const _credited = ({ sid, bytes }: FrameHead): void => {
 const _cancelled = ({ sid, reason }: FrameHead): void => {
   const out = _outgoing.get(sid as number);
   if (!out) { _tcpHandleCancel(sid as number); return; }
-  out.cancelled = true;
-  out.wake?.();
   let why: unknown = new Error("The reader went away");
   if (typeof reason === "string") {
     try { why = _decode(reason); } catch { /* Even a malformed reason ends the stream. */ }
   }
+  _stopBody(out, why);
+};
+const _stopBody = (out: OutgoingBody, why: unknown): void => {
+  out.cancelled = true;
+  out.wake?.();
   out.reader.cancel(why).catch(() => {});
 };
 
@@ -119,11 +136,11 @@ interface IncomingBody {
   wake: ((value?: unknown) => void) | null;
 }
 const _incoming = new Map<number, IncomingBody>();
-const _receive = (sid: number): ReadableStream<Uint8Array> => {
+const _receive = (sid: number, expectedLength?: number): ReadableStream<Uint8Array> => {
   const body: IncomingBody = { pieces: [], ended: false, error: null, wake: null };
   _incoming.set(sid, body);
   return new ReadableStream({
-    type: "bytes",
+    type: "bytes", expectedLength,
     async pull(controller) {
       if (body.pieces.length === 0 && !body.ended) await new Promise((resolve) => { body.wake = resolve; });
       if (body.pieces.length > 0) {
@@ -163,7 +180,7 @@ const _ended = ({ sid, error }: FrameHead): void => {
 
 // The body a head announces: null, bytes, or a stream.
 const _bodyOf = (head: FrameHead, payload: string): Uint8Array | ReadableStream | null =>
-  head.body === true ? Uint8Array.fromBase64(payload) : typeof head.body === "number" ? _receive(head.body) : null;
+  head.body === true ? Uint8Array.fromBase64(payload) : typeof head.body === "number" ? _receive(head.body, typeof head.bodyLength === "number" ? head.bodyLength : undefined) : null;
 
 // Encoded values: text in the payload, or a stream when it is too long for one frame.
 const _MAX_TEXT = 33554432;
@@ -183,15 +200,23 @@ const _collect = async (body: Uint8Array | ArrayBuffer | ArrayBufferView | Reada
   if (body === null) return new Uint8Array(0);
   if (body instanceof Uint8Array) return body;
   if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return _view(body);
+  // Fill a single buffer for known sizes. The hint is untrusted and may be wrong.
+  const hint = body instanceof ReadableStream ? _expectedLength(body) : undefined;
+  const buffer = hint && hint <= Math.min(limit, 32 * 1024 * 1024) ? new Uint8Array(hint) : null;
   const pieces: Uint8Array[] = [];
   let length = 0;
   for await (const piece of body) {
     if (!(piece instanceof ArrayBuffer) && !ArrayBuffer.isView(piece)) throw new TypeError("This ReadableStream did not return bytes.");
-    const view = _view(piece).slice();
-    pieces.push(view);
+    const view = _view(piece);
+    if (length + view.length > limit) throw new RangeError("The body is too large");
+    if (buffer && length + view.length <= buffer.length) buffer.set(view, length);
+    else {
+      if (buffer && !pieces.length) pieces.push(buffer.subarray(0, length));
+      pieces.push(view.slice());
+    }
     length += view.length;
-    if (length > limit) throw new RangeError("The body is too large");
   }
+  if (buffer && !pieces.length) return length === buffer.length ? buffer : buffer.slice(0, length);
   return pieces.length === 1 ? pieces[0] : _join(pieces);
 };
 

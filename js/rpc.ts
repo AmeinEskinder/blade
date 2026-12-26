@@ -153,7 +153,7 @@ const _rpcEncode = (head: FrameHead, value: unknown): void => {
     throw e;
   }
   for (const cap of mine.caps) _exportCap(cap.id, cap.value);
-  for (const stream of mine.streams) _pump(stream.sid, stream.reader, stream.values);
+  for (const stream of mine.streams) _pump(stream.sid, stream.reader, stream.values ? "values" : "bytes");
 };
 
 const _rpcHeaders = (value: unknown): Headers => {

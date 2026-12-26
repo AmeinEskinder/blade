@@ -2,33 +2,6 @@ FileAPI/blob/Blob-constructor-detached-buffer.any.js	Blob from a detached ArrayB
 FileAPI/blob/Blob-constructor-detached-buffer.any.js	Blob from a detached ArrayBufferView mixed with string, detached part ignored
 FileAPI/blob/Blob-constructor-detached-buffer.any.js	Blob from a detached ArrayBufferView should be empty
 FileAPI/blob/Blob-constructor-detached-buffer.any.js	Blob from a detached ArrayBufferView with offset should be empty
-FileAPI/blob/Blob-constructor-endings.any.js	Exception propagation from options
-FileAPI/blob/Blob-constructor-endings.any.js	Invalid "endings" value: ""
-FileAPI/blob/Blob-constructor-endings.any.js	Invalid "endings" value: "NATIVE"
-FileAPI/blob/Blob-constructor-endings.any.js	Invalid "endings" value: "Transparent"
-FileAPI/blob/Blob-constructor-endings.any.js	Invalid "endings" value: "invalidEnumValue"
-FileAPI/blob/Blob-constructor-endings.any.js	Invalid "endings" value: 0
-FileAPI/blob/Blob-constructor-endings.any.js	Invalid "endings" value: null
-FileAPI/blob/Blob-constructor-endings.any.js	Invalid "endings" value: {}
-FileAPI/blob/Blob-constructor-endings.any.js	The "endings" options property is used
-FileAPI/blob/Blob-constructor.any.js	options properties should be accessed in lexicographic order.
-FileAPI/blob/Blob-textStream.any.js	Blob.textStream() basic functionality
-FileAPI/blob/Blob-textStream.any.js	Blob.textStream() can be called multiple times
-FileAPI/blob/Blob-textStream.any.js	Blob.textStream() ignores invalid type charset (invalid-charset)
-FileAPI/blob/Blob-textStream.any.js	Blob.textStream() ignores type charset (UTF-16LE)
-FileAPI/blob/Blob-textStream.any.js	Blob.textStream() ignores type charset (iso-8859-1)
-FileAPI/blob/Blob-textStream.any.js	Blob.textStream() with empty blob
-FileAPI/blob/Blob-textStream.any.js	Blob.textStream() with multi-part blob
-FileAPI/blob/Blob-textStream.any.js	textStream method existence
-FileAPI/file/File-constructor-endings.any.js	Exception propagation from options
-FileAPI/file/File-constructor-endings.any.js	Invalid "endings" value: ""
-FileAPI/file/File-constructor-endings.any.js	Invalid "endings" value: "NATIVE"
-FileAPI/file/File-constructor-endings.any.js	Invalid "endings" value: "Transparent"
-FileAPI/file/File-constructor-endings.any.js	Invalid "endings" value: "invalidEnumValue"
-FileAPI/file/File-constructor-endings.any.js	Invalid "endings" value: 0
-FileAPI/file/File-constructor-endings.any.js	Invalid "endings" value: null
-FileAPI/file/File-constructor-endings.any.js	Invalid "endings" value: {}
-FileAPI/file/File-constructor-endings.any.js	The "endings" options property is used
 FileAPI/file/send-file-formdata-controls.any.js	Upload file-for-upload-in-form-BS-[\u0008].txt (ASCII) in fetch with FormData
 FileAPI/file/send-file-formdata-controls.any.js	Upload file-for-upload-in-form-CR-LF-[\u000d\u000a].txt (ASCII) in fetch with FormData
 FileAPI/file/send-file-formdata-controls.any.js	Upload file-for-upload-in-form-CR-[\u000d].txt (ASCII) in fetch with FormData
@@ -1492,32 +1465,14 @@ fetch/api/basic/header-value-combining.any.js	response.headers.get('double-troub
 fetch/api/basic/header-value-combining.any.js	response.headers.get('foo-test') expects 1, 2, 3
 fetch/api/basic/header-value-combining.any.js	response.headers.get('heya') expects , \u000b\u000c, 1, , , 2
 fetch/api/basic/header-value-combining.any.js	response.headers.get('www-authenticate') expects 1, 2, 3, 4
-fetch/api/basic/scheme-data.any.js	Fetching [HEAD] data:,response%27s%20body is OK
-fetch/api/basic/scheme-data.any.js	Fetching [POST] data:,response%27s%20body is OK
-fetch/api/basic/scheme-data.any.js	Fetching data:,response%27s%20body is OK
-fetch/api/basic/scheme-data.any.js	Fetching data:,response%27s%20body is OK (cors)
-fetch/api/basic/scheme-data.any.js	Fetching data:,response%27s%20body is OK (same-origin)
-fetch/api/basic/scheme-data.any.js	Fetching data:image/png;base64,cmVzcG9uc2UncyBib2[...] is OK
-fetch/api/basic/scheme-data.any.js	Fetching data:text/plain;base64,cmVzcG9uc2UncyBib[...] is OK
 fetch/api/basic/stream-safe-creation.any.js	Object.prototype.size accessor returning invalid value should not affect stream creation by 'fetch'
 fetch/api/basic/stream-safe-creation.any.js	Object.prototype.start accessor returning invalid value should not affect stream creation by 'fetch'
 fetch/api/basic/stream-safe-creation.any.js	throwing Object.prototype.size accessor should not affect stream creation by 'fetch'
 fetch/api/basic/stream-safe-creation.any.js	throwing Object.prototype.start accessor should not affect stream creation by 'fetch'
-fetch/api/body/textstream.any.js	Request.textStream() basic functionality
-fetch/api/body/textstream.any.js	Request.textStream() ignores Content-Type charset (UTF-16LE)
-fetch/api/body/textstream.any.js	Request.textStream() with null body
-fetch/api/body/textstream.any.js	Response.textStream() basic functionality
-fetch/api/body/textstream.any.js	Response.textStream() ignores Content-Type charset (UTF-16LE)
-fetch/api/body/textstream.any.js	Response.textStream() ignores invalid Content-Type charset (invalid-charset)
-fetch/api/body/textstream.any.js	Response.textStream() with empty body
-fetch/api/body/textstream.any.js	Response.textStream() with null body
-fetch/api/body/textstream.any.js	textStream method existence
-fetch/api/body/textstream.any.js	textStream() handles chunked byte stream input
 fetch/api/headers/header-setcookie.any.js	Set-Cookie is a forbidden response header
 fetch/api/headers/headers-basic.any.js	Check entries method
 fetch/api/headers/headers-basic.any.js	Check keys method
 fetch/api/headers/headers-basic.any.js	Check values method
-fetch/api/headers/headers-basic.any.js	Create headers with existing headers with custom iterator
 fetch/api/headers/headers-forbidden-override.any.js	(all of it)
 fetch/api/headers/headers-no-cors.any.js	"no-cors" Headers object cannot have accept set to , sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
 fetch/api/headers/headers-no-cors.any.js	"no-cors" Headers object cannot have accept set to sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss, , sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
@@ -1527,16 +1482,6 @@ fetch/api/headers/headers-no-cors.any.js	"no-cors" Headers object cannot have co
 fetch/api/headers/headers-no-cors.any.js	"no-cors" Headers object cannot have content-language set to sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss, , sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
 fetch/api/headers/headers-no-cors.any.js	"no-cors" Headers object cannot have content-type set to text/plain;ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss, text/plain
 fetch/api/headers/headers-no-cors.any.js	Loading data…
-fetch/api/headers/headers-record.any.js	Basic operation with Symbol keys
-fetch/api/headers/headers-record.any.js	Basic operation with one property
-fetch/api/headers/headers-record.any.js	Basic operation with one property and a proto
-fetch/api/headers/headers-record.any.js	Correct operation ordering with non-enumerable properties
-fetch/api/headers/headers-record.any.js	Correct operation ordering with repeated keys
-fetch/api/headers/headers-record.any.js	Correct operation ordering with two properties
-fetch/api/headers/headers-record.any.js	Correct operation ordering with two properties one of which has an invalid name
-fetch/api/headers/headers-record.any.js	Correct operation ordering with two properties one of which has an invalid value
-fetch/api/headers/headers-record.any.js	Correct operation ordering with undefined descriptors
-fetch/api/headers/headers-record.any.js	Operation with non-enumerable Symbol keys
 fetch/api/request/forbidden-method.any.js	Request() with a forbidden method TRACE must throw.
 fetch/api/request/forbidden-method.any.js	Request() with a forbidden method trace must throw.
 fetch/api/request/request-bad-port.any.js	Request on a port that is not bad should succeed through the proxy.
@@ -1627,24 +1572,7 @@ fetch/api/response/response-stream-with-broken-then.any.js	Attempt to inject und
 fetch/api/response/response-stream-with-broken-then.any.js	Attempt to inject value: undefined via Object.prototype.then.
 fetch/api/response/response-stream-with-broken-then.any.js	Attempt to inject {done: false, value: bye} via Object.prototype.then.
 fetch/api/response/response-stream-with-broken-then.any.js	intercepting arraybuffer to text conversion via Object.prototype.then should not be possible
-fetch/data-urls/processing.any.js	"data://test/,X"
 fetch/data-urls/processing.any.js	"data://test:test/,X"
-fetch/data-urls/processing.any.js	"data:;%62ase64,WA"
-fetch/data-urls/processing.any.js	"data:;CHARSET=\"X\",X"
-fetch/data-urls/processing.any.js	"data:;base 64,WA"
-fetch/data-urls/processing.any.js	"data:;base64;,WA"
-fetch/data-urls/processing.any.js	"data:;base64;base64,WA"
-fetch/data-urls/processing.any.js	"data:;charset =x,X"
-fetch/data-urls/processing.any.js	"data:;charset,X"
-fetch/data-urls/processing.any.js	"data:;charset= x,X"
-fetch/data-urls/processing.any.js	"data:;charset=,X"
-fetch/data-urls/processing.any.js	"data:;charset=\"x\",X"
-fetch/data-urls/processing.any.js	"data:text / html,X"
-fetch/data-urls/processing.any.js	"data:text/plain;a=\",\",X"
-fetch/data-urls/processing.any.js	"data:x/x;base64;base64,WA"
-fetch/data-urls/processing.any.js	"data:x/x;base64;base64x,WA"
-fetch/data-urls/processing.any.js	"data:x/x;base64;charset=x,WA"
-fetch/data-urls/processing.any.js	"data:x/x;base64;charset=x;base64,WA"
 hr-time/basic.any.js	Performance interface extends EventTarget.
 hr-time/idlharness.any.js	idl_test setup
 html/infrastructure/safe-passing-of-structured-data/messagechannel.any.js	Growable SharedArrayBuffer
@@ -1678,41 +1606,6 @@ streams/readable-streams/tee.any.js	ReadableStream teeing: failing to cancel the
 streams/readable-streams/tee.any.js	ReadableStream teeing: failing to cancel when canceling both branches in sequence with delay
 url/historical.any.js	searchParams on location object
 url/idlharness.any.js	idl_test setup
-url/urlencoded-parser.any.js	request.formData() with input: 
-url/urlencoded-parser.any.js	request.formData() with input: %61+%4d%4D=
-url/urlencoded-parser.any.js	request.formData() with input: %61=a
-url/urlencoded-parser.any.js	request.formData() with input: %=a
-url/urlencoded-parser.any.js	request.formData() with input: %C2
-url/urlencoded-parser.any.js	request.formData() with input: %C2x
-url/urlencoded-parser.any.js	request.formData() with input: %EF%BB%BFtest=%EF%BB%BF
-url/urlencoded-parser.any.js	request.formData() with input: %EF%BF%BF=%EF%BF%BF
-url/urlencoded-parser.any.js	request.formData() with input: %FE%FF
-url/urlencoded-parser.any.js	request.formData() with input: %FF%FE
-url/urlencoded-parser.any.js	request.formData() with input: %a=a
-url/urlencoded-parser.any.js	request.formData() with input: %a_=a
-url/urlencoded-parser.any.js	request.formData() with input: &
-url/urlencoded-parser.any.js	request.formData() with input: &&&a=b&&&&c=d&
-url/urlencoded-parser.any.js	request.formData() with input: &a
-url/urlencoded-parser.any.js	request.formData() with input: =b
-url/urlencoded-parser.any.js	request.formData() with input: _charset_=windows-1252&test=%C2x
-url/urlencoded-parser.any.js	request.formData() with input: a
-url/urlencoded-parser.any.js	request.formData() with input: a&
-url/urlencoded-parser.any.js	request.formData() with input: a&a
-url/urlencoded-parser.any.js	request.formData() with input: a&b&c
-url/urlencoded-parser.any.js	request.formData() with input: a=
-url/urlencoded-parser.any.js	request.formData() with input: a==a
-url/urlencoded-parser.any.js	request.formData() with input: a=a&a=b&a=c
-url/urlencoded-parser.any.js	request.formData() with input: a=a+b+c+d
-url/urlencoded-parser.any.js	request.formData() with input: a=b
-url/urlencoded-parser.any.js	request.formData() with input: a=b&c=d
-url/urlencoded-parser.any.js	request.formData() with input: a=b&c=d&
-url/urlencoded-parser.any.js	request.formData() with input: b=%%2a
-url/urlencoded-parser.any.js	request.formData() with input: b=%2%2af%2a
-url/urlencoded-parser.any.js	request.formData() with input: b=%2sf%2a
-url/urlencoded-parser.any.js	request.formData() with input: id=0&value=%
-url/urlencoded-parser.any.js	request.formData() with input: test
-url/urlencoded-parser.any.js	request.formData() with input: †&†=x
-url/urlencoded-parser.any.js	request.formData() with input: ﻿test=﻿
 url/urlsearchparams-constructor.any.js	URLSearchParams constructor, DOMException as argument
 webidl/ecmascript-binding/class-string-iterator-prototype-object.any.js	@@toStringTag exists with the appropriate descriptor
 webidl/ecmascript-binding/class-string-iterator-prototype-object.any.js	Object.prototype.toString

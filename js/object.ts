@@ -118,7 +118,7 @@ const _makeStub = (cls: string, id: DurableObjectId, names: string[] | null | un
   stub.id = id;
   stub.name = id.name;
   stub.fetch = async (input: string | Request, init?: RequestInit): Promise<Response> =>
-    _fetch(to, input instanceof Request && init === undefined ? input : new Request(input, init));
+    _fetch(to, _fetchRequest(input, init));
   if (names === undefined) return _bindingProxy(_rpcProxy(stub, (method, args) => _rpc(to, method, args)), to);
   if (names === null) return _bindingProxy(_rpcProxy(stub, () => { throw new TypeError(_NO_DO_RPC); }), to);
   // One method per method of the class it points at: a Proxy would run a trap for every call.

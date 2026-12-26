@@ -30,6 +30,7 @@ priv const FN_CRYPTO: u64 = 11
 priv const FN_COMPRESS: u64 = 12
 priv const FN_INTL: u64 = 13
 priv const FN_ASSET: u64 = 14
+priv const FN_UPLOAD: u64 = 15
 
 priv const CB_FAILED: i64 = -2
 priv const CB_REPLY: i64 = -102
@@ -85,11 +86,15 @@ pub linear struct Host {
 @derive(Copy)
 pub struct Disk { pub max_object_bytes: u64, pub max_bytes: u64, pub used: u64 }
 
-/// One VM's streaming codec and incremental digest states, found by its serial.
+/// A buffered request being sent in pieces. Only the sending VM can read it.
+priv struct BufferedUpload { id: u64, bytes: Vec<u8> }
+
+/// The native state of one VM's open streams, found by its serial.
 priv struct CodecTable {
     serial: u64,
     table: compress.Table,
     md5: crypto.Md5Table,
+    uploads: Vec<BufferedUpload> = [],
 }
 
 pub fn Host.new(move alarms: Vec<bsqlite.Database>, cells: u64, disk: Disk) -> Host {
@@ -195,6 +200,31 @@ priv fn Host.send(mut h: Host, args: [std.json.Value], lent: Option<Vec<u8>>) ->
     h.post(.Send { head, payload }, size)?
 }
 
+/// Snapshot a large buffer before fetch returns to the program. A second 32 MiB array
+/// would exhaust a 64 MiB heap. Bound all snapshots of a VM together, including when
+/// the caller directly invokes the host function. Stopping the VM drops the whole table.
+priv fn CodecTable.upload(mut t: CodecTable, args: [std.json.Value], lent: Option<Vec<u8>>) -> str fails { HostError } {
+    let id = arg_number(args, 1) ?? fail HostError { message: "Invalid upload" }
+    let used = 0u64
+    for i in 0..t.uploads.len() {
+        let n = t.uploads[i].bytes.len()
+        used += n
+        if t.uploads[i].id != id { continue }
+        if lent is .Some(_) { fail HostError { message: "Duplicate upload" } }
+        if arg_number(args, 2) is .Some(at) {
+            if at >= n { fail HostError { message: "Invalid upload offset" } }
+            let end = std.num.min(n, at + wire.MAX_PIECE)
+            return "\"${std.enc.base64_str(t.uploads[i].bytes[at..end], .Standard)}\""
+        }
+        let _ = try t.uploads.swap_remove(i)
+        return "null"
+    }
+    let .Some(bytes) = lent else { fail HostError { message: "Closed upload" } }
+    if bytes.is_empty() || t.uploads.len() >= 32 || bytes.len() > MAX_OUTBOX_BYTES - used { return "false" }
+    t.uploads.push(BufferedUpload { id, bytes: bytes.clone() })
+    "true"
+}
+
 priv fn random_base64(count: u64) -> str needs { std.sys.Random } fails { HostError } {
     if count > 65536 { fail HostError { message: "Too many random bytes" } }
     let bytes = try { std.sys.Random.bytes(count)? } catch {
@@ -222,11 +252,14 @@ priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec
         let .Some(at) = h.active else { fail HostError { message: "Only a Durable Object has storage" } }
         return h.stores[at].call(kind, args)?
     }
-    if h.global && (op == FN_SEND || op == FN_TIMER || op == FN_HOLD || op == FN_RANDOM || op == FN_ASSET) { fail HostError { message: GLOBAL_SCOPE } }
+    if h.global && (op == FN_SEND || op == FN_UPLOAD || op == FN_TIMER || op == FN_HOLD || op == FN_RANDOM || op == FN_ASSET) { fail HostError { message: GLOBAL_SCOPE } }
     let text = if op == FN_ASSET {
         asset(h.assets, args) ?? "null"
     } else if op == FN_SEND {
         h.send(args, lent)?
+    } else if op == FN_UPLOAD {
+        let at = h.codecs_for(h.vm_serial)
+        h.codecs[at].upload(args, lent)?
     } else if op == FN_TIMER {
         h.post(.Timer { id: arg_number(args, 0) ?? 0, delay_ms: arg_number(args, 1) }, 0)?
     } else if op == FN_HOLD {
@@ -335,6 +368,9 @@ priv fn new_runtime() -> ps.Runtime needs { std.sys.Clock } {
     limits.timeout_ms = TURN_TIMEOUT_MS
     limits.has_max_heap_bytes = true
     limits.max_heap_bytes = HEAP_BYTES
+    // A buffered HTTP body can fill a typed array past Bless's default 10 million elements.
+    // The heap meter still charges the backing store and every other live allocation.
+    limits.max_array_length = HEAP_BYTES
     limits.max_source_bytes = MAX_SOURCE_BYTES
     // The console is replaced, so nothing legitimate fills the VM's own log.
     limits.has_max_output_bytes = false
@@ -354,6 +390,7 @@ priv fn new_runtime() -> ps.Runtime needs { std.sys.Clock } {
     ps.rt_register_host_fn(mut rt, "__bless_crypto", 7, sync, HOST_CB, FN_CRYPTO)
     ps.rt_register_host_fn(mut rt, "__bless_compress", 4, sync, HOST_CB, FN_COMPRESS)
     ps.rt_register_host_fn(mut rt, "__bless_intl", 3, sync, HOST_CB, FN_INTL)
+    ps.rt_register_host_fn(mut rt, "__blade_upload", 3, sync, HOST_CB, FN_UPLOAD)
     rt
 }
 

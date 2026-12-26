@@ -10,6 +10,7 @@ const _ALLOWED_METHODS = new Set([
   "ACL", "SOURCE",
 ]);
 const _BODY_USED_MSG = "Body has already been used. It can only be used once. Use tee() first if you need to read it twice.";
+const _DISTURBED_MSG = "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.";
 const _STREAM_LOCKED_MSG = "This ReadableStream is currently locked to a reader,";
 const _REDIRECT_ERR_MSG = 'Invalid redirect value. Use "follow" or "manual". To use "error", enable the fetch_redirect_error compatibility flag.';
 const _INTEGRITY_ERR_MSG = "Subrequest integrity checking is not implemented. The integrity option must be either undefined or an empty string.";
@@ -49,6 +50,21 @@ const _isIterableBody = (v: unknown): boolean =>
     typeof (v as { [Symbol.iterator]?: unknown })[Symbol.iterator] === "function"
   );
 
+// Cancelling a body waits for cleanup even when a synchronous iterator returns a promise.
+const _iterableBody = (source: Iterable<unknown> | AsyncIterable<unknown>): ReadableStream => {
+  if (Symbol.asyncIterator in source) return ReadableStream.from(source);
+  const iterator = source[Symbol.iterator]();
+  return new ReadableStream({
+    async pull(controller) {
+      const step = iterator.next();
+      if (step === null || typeof step !== "object") throw new TypeError("Iterator result is not an object");
+      if (step.done) controller.close();
+      else (controller as ReadableStreamDefaultController).enqueue(await step.value);
+    },
+    async cancel(reason) { await iterator.return?.(reason); },
+  }, { highWaterMark: 0 });
+};
+
 const _isZeroLengthBody = (body: unknown): boolean => {
   if (typeof body === "string") return body.length === 0;
   if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return body.byteLength === 0;
@@ -86,15 +102,18 @@ const _initBody = (target: Body, body: unknown, headers: Headers, forceStream: b
   let type: string | null = null;
   if (typeof body === "string") { state.data = body; type = "text/plain;charset=UTF-8"; }
   else if (body instanceof ReadableStream) {
-    if (_disturbed(body)) throw new TypeError("This ReadableStream is disturbed (has already been read from), and cannot be used as a body.");
-    if (body.locked) throw new TypeError(_STREAM_LOCKED_MSG);
+    if (_disturbed(body)) throw new TypeError(_DISTURBED_MSG);
+    if (body.locked) throw new TypeError("This ReadableStream is locked to a reader, and cannot be used as a body.");
     state.data = body;
   }
-  else if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) state.data = _view(body).slice();
+  else if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+    const bytes = _view(body);
+    state.data = target instanceof _FetchRequest && bytes.length > _INLINE ? bytes : bytes.slice();
+  }
   else if (body instanceof Blob) { state.data = _blobBytes(body); type = body.type || null; }
   else if (body instanceof FormData) [state.data, type] = _encodeForm(body);
   else if (body instanceof URLSearchParams) { state.data = body.toString(); type = "application/x-www-form-urlencoded;charset=UTF-8"; }
-  else if (_isIterableBody(body)) { state.data = ReadableStream.from(body as Iterable<unknown>); }
+  else if (_isIterableBody(body)) { state.data = _iterableBody(body as Iterable<unknown> | AsyncIterable<unknown>); }
   else { state.data = String(body); type = "text/plain;charset=UTF-8"; }
   if (type !== null && !headers.has("content-type")) headers.set("content-type", type);
   return state;
@@ -154,13 +173,24 @@ class Body {
   }
   async bytes(): Promise<Uint8Array> {
     const data = _takeBody(this);
+    if (data instanceof Uint8Array) return data.slice();
     return typeof data === "string" ? _utf8(data) : _collect(data, Infinity);
   }
-  async arrayBuffer(): Promise<ArrayBuffer> { return (await this.bytes()).slice().buffer; }
+  async arrayBuffer(): Promise<ArrayBuffer> {
+    const bytes = await this.bytes();
+    // Give the caller ownership without keeping the backing store on the completed read.
+    return bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.length === bytes.buffer.byteLength
+      ? bytes.buffer.transfer() : bytes.slice().buffer;
+  }
   async text(): Promise<string> {
     const state = _bodyStateOf(this);
     if (!state.used && typeof state.data === "string") return _takeBody(this) as string;
     return new TextDecoder().decode(await this.bytes());
+  }
+  textStream(): ReadableStream<string> {
+    const data = _takeBody(this);
+    const stream = data instanceof ReadableStream ? data : _bytesStream(data === null ? new Uint8Array() : _utf8(data).slice());
+    return stream.pipeThrough(new TextDecoderStream());
   }
   async json(): Promise<unknown> { return JSON.parse(await this.text()); }
   async blob(): Promise<Blob> {
@@ -172,6 +202,11 @@ class Body {
     return _parseForm((this as unknown as Request).headers.get("content-type") ?? "", await this.bytes());
   }
 }
+
+Object.defineProperty(Blob.prototype, "textStream", {
+  configurable: true, enumerable: true, writable: true,
+  value(this: Blob) { return this.stream().pipeThrough(new TextDecoderStream()); },
+});
 
 interface RequestState {
   url: string;
@@ -197,8 +232,11 @@ const _validateMethod = (raw: unknown): string => {
   if (raw === "GET" || raw === "POST") return raw;
   const rawStr = String(raw);
   const upper = rawStr.toUpperCase();
-  if (!_ALLOWED_METHODS.has(upper)) throw new TypeError("Invalid HTTP method string: " + rawStr);
-  return upper;
+  if (_ALLOWED_METHODS.has(upper)) return upper;
+  if (upper === "CONNECT" || upper === "TRACK" || upper === "M-SEARCH" || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(rawStr)) {
+    throw new TypeError("Invalid HTTP method string: " + rawStr);
+  }
+  return rawStr;
 };
 
 const _absoluteUrl = (raw: string): string => {
@@ -221,7 +259,7 @@ let _incomingMarker: "none" | "bare" | "framed" = "none";
 
 class Request extends Body {
   declare [Symbol.toStringTag]: string;
-  constructor(input: string | Request, init?: RequestInit) {
+  constructor(input: string | Request | URL, init?: RequestInit) {
     const incomingKind = _incomingMarker;
     const incoming = incomingKind !== "none";
     const incomingFramed = incomingKind === "framed";
@@ -270,7 +308,7 @@ class Request extends Body {
     const keepalive = rawKeepalive !== undefined ? Boolean(rawKeepalive) : from ? _reqStateOf(from).keepalive : false;
     const cf = rawCf !== undefined ? rawCf : from ? _reqStateOf(from).cf : incoming ? {} : undefined;
 
-    const bodySource = initReq !== null ? initReq : rawBody === undefined ? from : null;
+    const bodySource = rawBody === undefined ? initReq ?? from : null;
     const hasOwnBody = initReq === null && rawBody !== undefined;
     if (hasOwnBody && rawBody !== null && (method === "GET" || method === "HEAD")) {
       throw new TypeError("Request with a GET or HEAD method cannot have a body.");
@@ -278,10 +316,10 @@ class Request extends Body {
     if (!hasOwnBody && bodySource !== null) {
       const fs = _bodyStateOf(bodySource);
       if (fs.used || (fs.data instanceof ReadableStream && _disturbed(fs.data))) {
-        throw new TypeError("Cannot reconstruct a Request with a used body.");
+        throw new TypeError(initReq ? _DISTURBED_MSG : "Cannot reconstruct a Request with a used body.");
       }
       if (fs.data instanceof ReadableStream && fs.data.locked) {
-        throw new TypeError("The ReadableStream has been locked to a reader.");
+        throw new TypeError(initReq ? "This ReadableStream is currently locked to a reader." : "The ReadableStream has been locked to a reader.");
       }
       if (fs.data !== null && !fs.forceStream && (method === "GET" || method === "HEAD")) {
         throw new TypeError("Request with a GET or HEAD method cannot have a body.");
@@ -290,7 +328,8 @@ class Request extends Body {
 
     const headers = new Headers(rawHeaders !== undefined ? rawHeaders ?? undefined : from?.headers);
     super();
-    const bodyData = hasOwnBody ? rawBody : bodySource !== null ? _takeBody(bodySource) : null;
+    // A Request used as an init dictionary lends its live stream. Reading either owner disturbs both.
+    const bodyData = hasOwnBody ? rawBody : initReq ? initReq.body : from ? _takeBody(from) : null;
     const forceStream = incomingFramed || (!hasOwnBody && bodySource !== null && _bodyStateOf(bodySource).forceStream);
     _initBody(this, bodyData, headers, forceStream);
     if (incoming) _freezeHeaders(headers);
@@ -299,6 +338,7 @@ class Request extends Body {
   get url(): string { return _reqStateOf(this).url; }
   get method(): string { return _reqStateOf(this).method; }
   get headers(): Headers { return _reqStateOf(this).headers; }
+  set headers(_: never) { throw new TypeError("Cannot assign to read only property 'headers' of object '#<Request>'"); }
   get redirect(): string { return _reqStateOf(this).redirect; }
   get signal(): AbortSignal { return _reqStateOf(this).signal ??= new AbortSignal(); }
   get integrity(): string { return _reqStateOf(this).integrity; }
@@ -325,6 +365,11 @@ class Request extends Body {
 }
 _setTag(Request.prototype, "Request");
 
+// A private request made and dispatched in one synchronous call can take its snapshot in the cell.
+class _FetchRequest extends Request {}
+const _fetchRequest = (input: string | Request | URL, init?: RequestInit): Request =>
+  input instanceof Request && init === undefined ? input : new _FetchRequest(input, init);
+
 interface ResponseState {
   length?: number;
   status: number;
@@ -341,6 +386,15 @@ const _resStateOf = (res: Response): ResponseState => {
   const s = _resStates.get(res);
   if (s === undefined) throw new TypeError("Illegal invocation");
   return s;
+};
+
+// A response can replay a record containing field names that HTTP cannot carry.
+// Ignore those names without losing the other fields or weakening Headers validation.
+const _responseHeaders = (init?: HeadersInit | null): Headers => {
+  if (init && typeof init === "object" && !(Symbol.iterator in init)) {
+    return new Headers(Object.entries(init).filter(([name]) => name !== "" && !/[^\x00-\x7f]/.test(name)));
+  }
+  return new Headers(init as HeadersInit);
 };
 
 class Response extends Body {
@@ -363,7 +417,7 @@ class Response extends Body {
       if (_isZeroLengthBody(body)) actualBody = null;
       else throw new TypeError("Response with null body status (101, 204, 205, or 304) cannot have a body.");
     }
-    const headers = new Headers(o.headers as HeadersInit);
+    const headers = _responseHeaders(o.headers);
     super();
     _initBody(this, actualBody, headers, false);
     _resStates.set(this, {
@@ -385,7 +439,10 @@ class Response extends Body {
       status: s.status, statusText: s.statusText, headers: s.headers,
       encodeBody: s.encoded ? "manual" : "automatic",
     });
-    _resStateOf(copy).length = s.length;
+    const state = _resStateOf(copy);
+    state.length = s.length;
+    state.redirected = s.redirected;
+    state.url = s.url;
     return copy;
   }
   static json(data: unknown, init?: ResponseInit): Response {
@@ -418,28 +475,98 @@ class Response extends Body {
 }
 _setTag(Response.prototype, "Response");
 
-// Sends `request` and resolves to the Response. `to` is where the frame goes.
+const _REDIRECT_ERROR = 'Received a redirect response with redirect mode set to "error".';
+const _BAD_LOCATION = "Invalid Location header; unable to follow redirect.";
+const _STREAM_REDIRECT = "A request with a one-time-use body (it was initialized from a stream, not a buffer) encountered a redirect requiring the body to be retransmitted. To avoid this error in the future, construct this request from a buffer-like body initializer.";
+
 const _fetch = async (to: ObjectAddress | string, request: Request, service?: ServiceOptions): Promise<Response> => {
   const s = _reqStateOf(request);
-  const { url, method, redirect, signal } = s;
-  const bs = _bodyStateOf(request);
-  if (bs.used || (bs.data instanceof ReadableStream && _disturbed(bs.data))) {
-    throw new TypeError("Cannot reconstruct a Request with a used body.");
-  }
+  if (request.bodyUsed) throw new TypeError("Cannot reconstruct a Request with a used body.");
   const body = _takeBody(request);
-  signal?.throwIfAborted();
-  const sent = _call((id) => {
-    const head: FrameHead = { t: "req", id, to, kind: "http", url, method, redirect, headers: [...s.headers], ...service };
-    _sendBody(head, body);
+  if (request instanceof _FetchRequest && body instanceof Uint8Array && body.length > _INLINE) {
+    s.signal?.throwIfAborted();
+    const id = ++_lastId;
+    if (!__blade_upload(body, id)) return _fetchHops(to, service, s, body.slice());
+    try { return await _fetchHops(to, service, s, body, id); }
+    finally { __blade_upload(null, id); }
+  }
+  return _fetchHops(to, service, s, body);
+};
+
+// Each redirect gets a fresh cursor over the same immutable bytes.
+const _uploadStream = (id: number, expectedLength: number): ReadableStream<Uint8Array> => {
+  let offset = 0;
+  return new ReadableStream<Uint8Array>({
+    type: "bytes", expectedLength,
+    pull(controller) {
+      const piece = Uint8Array.fromBase64(__blade_upload(null, id, offset));
+      offset += piece.length;
+      controller.enqueue(piece);
+      if (offset === expectedLength) _closeBytes(controller);
+    },
   });
-  try {
-    const { head, payload } = await (signal === null ? sent : _unlessAborted(signal, sent));
-    return _responseOf(head, payload);
-  } catch (e) {
-    if (e instanceof Error && e.message === 'fetch failed: Received a redirect response with redirect mode set to "error".') {
-      throw new TypeError('Received a redirect response with redirect mode set to "error".');
+};
+
+// For service and object calls the caller follows each hop through the same binding.
+// The network process owns redirects across sockets and checks the allowlist on every hop.
+const _fetchHops = async (to: ObjectAddress | string, service: ServiceOptions | undefined, s: RequestState,
+                          body: BodyData, snapshot?: number): Promise<Response> => {
+  const { redirect, signal } = s;
+  let { url, method } = s;
+  let headers = [...s.headers];
+  const visited: string[] = [];
+  for (;;) {
+    signal?.throwIfAborted();
+    const sent = _call((id) => {
+      const head: FrameHead = { t: "req", id, to, kind: "http", url, method, redirect, headers, ...service };
+      if (to !== "net") head.cf = s.cf;
+      _sendBody(head, snapshot !== undefined && body instanceof Uint8Array ? _uploadStream(snapshot, body.length) : body, signal);
+    });
+    let answer: FrameAnswer;
+    try {
+      answer = await (signal === null ? sent : _unlessAborted(signal, sent));
+    } catch (e) {
+      if (to === "net" && e instanceof Error && !signal?.aborted) _networkFailure(e);
+      throw e;
     }
-    throw e;
+    const response = _responseOf(answer.head, answer.payload);
+    if (to === "net") return response;
+    const state = _resStateOf(response);
+    state.url = url;
+    state.redirected = visited.length !== 0;
+    if (redirect === "manual" || !_REDIRECT_STATUSES.includes(state.status)) return response;
+    const location = state.headers.get("location");
+    if (redirect !== "error" && location === null) return response;
+    const unused = _bodyStateOf(response).data;
+    if (unused instanceof ReadableStream) unused.cancel().catch(() => {});
+    if (redirect === "error") throw new TypeError(_REDIRECT_ERROR);
+    let next: URL;
+    try { next = new URL(location ?? "", url); } catch { throw new TypeError(_BAD_LOCATION); }
+    if (next.protocol !== "http:" && next.protocol !== "https:") throw new TypeError(_BAD_LOCATION);
+    if (visited.length === 20) throw new TypeError("Too many redirects." + [...visited, url].join(", "));
+    if (body instanceof ReadableStream && state.status !== 303) throw new TypeError(_STREAM_REDIRECT);
+    if (state.status === 303 && method !== "HEAD" || (state.status === 301 || state.status === 302) && method === "POST") {
+      method = "GET";
+      body = null;
+    }
+    if (next.origin !== new URL(url).origin) headers = headers.filter(([name]) => name !== "authorization");
+    visited.push(url);
+    url = next.href;
+  }
+};
+
+const _networkFailure = (error: Error): void => {
+  const why = error.message.slice("fetch failed: ".length);
+  if (why === _REDIRECT_ERROR) throw new TypeError(_REDIRECT_ERROR);
+  if (why === "the redirect goes nowhere") throw new TypeError(_BAD_LOCATION);
+  if (why === "the connection broke" || why === "the body is shorter than Content-Length") throw new Error("Network connection lost.");
+  const typed = _flags.has("fetch_invalid_response_type_error");
+  if (why === "invalid HTTP header" || why === "invalid HTTP status-code") {
+    const message = `Server returned invalid HTTP response: The headers sent by the server are not valid. (client error (SendRequest): ${why} parsed)`;
+    throw typed ? new TypeError(message) : new Error(message);
+  }
+  if (typed && why.startsWith("no public address for ")) {
+    throw new TypeError("Network connection failed: failed to lookup address information: Name or service not known");
   }
 };
 const _unlessAborted = async (signal: AbortSignal, sent: Promise<FrameAnswer>): Promise<FrameAnswer> => {
@@ -470,8 +597,28 @@ const _responseOf = (head: FrameHead, payload: string): Response => {
   s.redirected = head.redirected === true;
   return response;
 };
+// MIME serialization for data URLs. Quoted parameters can contain separators.
+const _mimeToken = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const _dataType = (type: string): string => {
+  const [essence] = type.split(";", 1);
+  const parts = essence.trimEnd().split("/");
+  if (parts.length !== 2 || !parts.every((part) => _mimeToken.test(part))) return "text/plain;charset=US-ASCII";
+  let out = essence.trimEnd().toLowerCase();
+  const names = new Set<string>();
+  const parameters = /;[ \t]*([^=;]+)=(?:"((?:[^"\\]|\\.)*)"?[^;]*|([^;]*))/g;
+  for (const match of type.slice(essence.length).matchAll(parameters)) {
+    const name = match[1].toLowerCase();
+    if (!_mimeToken.test(name) || names.has(name)) continue;
+    const value = match[2] === undefined ? match[3].trimEnd() : match[2].replace(/\\(.)/g, "$1");
+    if (value === "" && match[2] === undefined || /[^\t\x20-\x7e\x80-\xff]/.test(value)) continue;
+    names.add(name);
+    out += ";" + name + "=" + (_mimeToken.test(value) ? value : '"' + value.replace(/["\\]/g, "\\$&") + '"');
+  }
+  return out;
+};
+
 /// What a `data:` URL says itself.
-const _fetchData = (url: string): Response => {
+const _fetchData = (url: string, method: string): Response => {
   const found = /^data:([^,]*),(.*)$/s.exec(url.split("#", 1)[0]);
   if (found === null) throw new TypeError("Fetch API cannot load: " + url);
   let type = found[1].trim();
@@ -486,13 +633,15 @@ const _fetchData = (url: string): Response => {
   if (base64) {
     try { body = Uint8Array.from(atob(String.fromCharCode(...body)), (c) => c.charCodeAt(0)); } catch { throw new TypeError("Invalid data URL"); }
   }
-  const response = new Response(body, { headers: { "content-type": /^[^;]+\//.test(type) ? _blobContentType(type) : "text/plain;charset=US-ASCII" } });
-  _resStateOf(response).url = url;
+  const response = new Response(method === "HEAD" ? null : body, { statusText: "OK", headers: { "content-type": _dataType(type) } });
+  const state = _resStateOf(response);
+  state.url = url;
+  state.type = "basic";
   return response;
 };
-const fetch = async (input: string | Request, init?: RequestInit): Promise<Response> => {
-  const request = input instanceof Request && init === undefined ? input : new Request(input, init);
-  if (request.url.startsWith("data:")) return _fetchData(request.url);
+const fetch = async (...[input, init]: [string | Request | URL, RequestInit?]): Promise<Response> => {
+  const request = _fetchRequest(input, init);
+  if (request.url.startsWith("data:")) return _fetchData(request.url, request.method);
   if (!/^https?:/.test(request.url)) throw new TypeError("fetch needs an http or https URL");
   return _fetch("net", request);
 };
@@ -501,14 +650,20 @@ const _automaticEncoding = (headers: Headers): boolean => /^(gzip|br)$/i.test(he
 
 // Answers an `http` request with what `handle` makes of it.
 const _serveHttp = async (head: FrameHead, payload: string, handle: (request: Request) => Promise<Response> | Response): Promise<void> => {
-  const bare = head.method === "GET" || head.method === "HEAD";
   const body = _bodyOf(head, payload);
-  // A GET with a body is legal on the wire but not in a Request; it is dropped, as Workers does.
-  if (bare) (body as ReadableStream | null)?.cancel?.();
   const reqHeaders = new Headers(head.headers as HeadersInit);
+  // A local HTTP hop has no socket to add framing. Derive it from the actual body.
+  if (head.redirect !== undefined) {
+    reqHeaders.delete("content-length");
+    reqHeaders.delete("transfer-encoding");
+    if (typeof head.bodyLength === "number") reqHeaders.set("content-length", String(head.bodyLength));
+    else if (body !== null) reqHeaders.set("transfer-encoding", "chunked");
+  }
   const framed = body !== null || reqHeaders.has("content-length") || reqHeaders.has("transfer-encoding");
   _incomingMarker = framed ? "framed" : "bare";
-  const request = new Request(head.url as string, { method: head.method, headers: reqHeaders, body: bare ? undefined : body ?? undefined });
+  const request = new Request(head.url as string, { method: head.method, headers: reqHeaders, cf: head.cf });
+  // An incoming message can carry a framed body even on GET or HEAD.
+  _bodyStateOf(request).data = body;
   try {
     const response = await handle(request);
     if (!(response instanceof Response)) throw new TypeError("The handler did not return a Response");

@@ -198,9 +198,23 @@ process with neither the app nor its data. It connects only to the hosts that `-
 checks redirects the same way. TLS is always verified, against the system's certificates or those in `SSL_CERT_FILE`.
 
 A request goes out as soon as its head arrives. The thread that writes the body to the socket grants credit for
-what it wrote. A body of known length goes with `Content-Length`, any other in chunks. Only a request that follows
-redirects keeps a second copy, and drops it as soon as it passes 8 MiB. A redirect that still needs that copy then
-fails. One that changes the method to GET cancels the rest of the upload, as does an early answer.
+what it wrote. The sender derives `bodyLength` from the buffer or the stream. Both branches of a tee retain this
+length. A body of known length goes with `Content-Length`, any other in chunks. The caller cannot change the
+framing by setting a header. A short upload fails. Only the advertised bytes go on the socket.
+
+When `fetch` takes a large buffer directly, the cell copies the bytes before the caller can change them.
+This keeps a second copy out of the VM's 64 MiB heap. The cell holds at most 32 MiB of upload snapshots per VM.
+Each hop reads the snapshot in pieces of up to 64 KiB under the usual stream credit. The call releases it when
+it settles. Stopping the VM releases all its snapshots.
+
+For a network request that follows redirects, `egress` keeps a copy of the upload until it passes 8 MiB.
+A redirect that still needs that copy then fails. A redirect to GET or an early answer cancels the rest of the
+upload. An abort also cancels the producer and rejects the caller with the signal's reason.
+
+For a service or Durable Object, the calling VM follows redirects through the same binding and passes along `cf`.
+It can resend a buffer. A redirect that requires replaying a stream fails. The `fetch_redirect_error` flag
+enables `redirect: "error"` on both local and network requests. With `fetch_invalid_response_type_error`,
+malformed HTTP responses reject with a `TypeError`.
 
 A single `gzip` or `br` in `Content-Encoding` is decoded here, in pieces of at most 64 KiB, under the credit of the
 answer. The program sees both `Content-Encoding` and the length as they came.
@@ -364,12 +378,16 @@ call gets a fresh copy as `ctx.props`, or an empty object without it.
 
 | `kind` | `req` fields | `res` fields |
 |---|---|---|
-| `http` | `url`, `method`, `headers`: `[[name, value]]`, `body`, optional `entrypoint` | `status`, `headers`, `body`, optional `length`, `ws` with status 101 |
+| `http` | `url`, `method`, `headers` as `[[name, value]]`, `body`, optional `bodyLength`, `redirect`, `cf`, `entrypoint` | `status`, `headers`, `body`, optional `bodyLength`, `length`, `ws` with status 101 |
 | `rpc` | `method`, optional `entrypoint`; payload: the encoded argument list, or `body` when it is over 1 MiB | the encoded value, likewise |
 | `cap-rpc` | `to` is `"cap"`, `cap` the handle, `method` the name or `null` to call the function itself, `get` to read a property | as for `rpc` |
 | `scheduled` | optional `entrypoint`; payload: `[cron, scheduledTime]` | `undefined` |
 | `queue` | optional `entrypoint`, payload `[queue, messages]` from a service binding | the handler's acknowledgements and retries |
 | `event` | `method`: `"queue"` or `"scheduled"`; payload as for `rpc`. Only from `$Queue` or `$Cron`, to `"worker"` or `"service:<name>"` | as for `rpc` |
+
+HTTP field values in a JSON head use one Unicode code point per octet. Both `front` and `egress` map the
+bytes 0x80 through 0xFF to U+0080 through U+00FF, even when two bytes form a valid UTF-8 sequence. They
+reverse the mapping and validate the resulting bytes before writing a field to a socket.
 
 A stub of an object travels as its address, one of a service as the Worker, entrypoint and copy of its props.
 A Worker can only send to what its config binds, so `grants` says what the stubs in the payload lead to: the Workers, or

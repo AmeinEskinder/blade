@@ -98,7 +98,7 @@ priv fn Egress.write_upload(e: Egress, pipe: Pipe, mut u: http.HttpUpload, mut r
             at = next
             continue
         }
-        if replay.ended { return false }
+        if replay.ended || length == .Some(at) { return false }
         let chunk: Chunk = match move std.mem.replace(mut replay.pending, .None) {
             .Some(data) => .Data(move data),
             .None => e.uploads.with(|mut all: Vec<Upload>| -> Chunk { all[pipe.slot].take_chunk() }),
@@ -115,7 +115,8 @@ priv fn Egress.write_upload(e: Egress, pipe: Pipe, mut u: http.HttpUpload, mut r
                 return false
             },
             .Data(data) => {
-                if at + data.len() > (length ?? std.u64.MAX) { fail FetchFailed { why: "the body is longer than Content-Length" } }
+                // Only the advertised prefix belongs to this HTTP message.
+                if length is .Some(n) && data.len() > n - at { data.truncate(n - at) }
                 if try { u.write(data)? } catch { err => fail failure(err) } {
                     replay.pending = .Some(move data)
                     return true

@@ -45,6 +45,10 @@ declare function __blade_asset(path: string): AssetFile | { is_dir: true } | nul
 declare function __blade_asset(path: string, offset: number, length: number, tag: string): string | null;
 /// Sends one frame on the cell's link: the payload, then the head as JSON.
 declare function __blade_send(body: Uint8Array | string | null, head: string): void;
+/// Save a snapshot, read the next piece as base64, or release it.
+declare function __blade_upload(body: Uint8Array, id: number): boolean;
+declare function __blade_upload(body: null, id: number, offset: number): string;
+declare function __blade_upload(body: null, id: number): void;
 
 /// Ambient type declarations for `cloudflare:sockets`, implemented in `js/sockets.ts`.
 declare module "cloudflare:sockets" {

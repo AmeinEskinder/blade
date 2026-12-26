@@ -191,14 +191,17 @@ priv fn Client.read_head(mut c: Client, now: http.Now) {
 
 priv fn Client.start_request(mut c: Client, head: http.RequestHead, end: u64, date: [u8]) {
     let rx = c.input.view_of()
-    let lines = std.text.from_utf8_lossy(rx[head.headers.off.to_u64()..head.headers.off.to_u64() + head.headers.len.to_u64()])
+    let lines = wire.header_text(rx[head.headers.off.to_u64()..head.headers.off.to_u64() + head.headers.len.to_u64()])
     let host = "localhost"
     let headers: Vec<str> = []
     c.key = .None
     for line in lines.lines() {
         let colon = line.find(":") ?? continue
         let name: str = std.text.ascii_lower_str(line[0..colon].clone())
-        let value: str = line[colon + 1..line.len()].trim().clone()
+        let (start, stop) = (colon + 1, line.len())
+        while start < stop && (line.byte(start) == 32 || line.byte(start) == 9) { start += 1 }
+        while stop > start && (line.byte(stop - 1) == 32 || line.byte(stop - 1) == 9) { stop -= 1 }
+        let value = line[start..stop].clone()
         if name == "host" && !value.is_empty() { host = value.clone() }
         if name == "sec-websocket-key" && head.is_upgrade() { c.key = .Some(value.clone()) }
         headers.push("[${std.json.encode<str>(name)},${std.json.encode<str>(value)}]")
@@ -214,6 +217,7 @@ priv fn Client.start_request(mut c: Client, head: http.RequestHead, end: u64, da
     let inline = !head.chunked && size <= INLINE_BODY && rx.len() - end >= size
     let payload: Vec<u8> = if inline { rx[end..end + size].to_vec() } else { [] }
     let body = if !inline { ",\"body\":${c.request}" } else if size > 0 { ",\"body\":true" } else { "" }
+    if !inline && !head.chunked { body.push(",\"bodyLength\":${size}") }
     let frame = "{\"t\":\"req\",\"id\":${c.request},\"to\":\"worker\",\"kind\":\"http\",\"url\":${std.json.encode<str>(url)},\"method\":\"${http.method_name(head.method)}\",\"headers\":[${std.text.join(headers, ",")}]${body}}"
     if frame.len() > wire.MAX_HEAD { return c.reject(431, date) }
     c.input.consume(if inline { end + size } else { end })
@@ -330,16 +334,20 @@ priv fn is_framing(name: str) -> bool {
 }
 
 /// The program's headers as header lines, without those that would break the response.
-priv fn header_lines(f: wire.Frame) -> str {
-    let out = ""
+priv fn header_lines(f: wire.Frame) -> Vec<u8> {
+    let out: Vec<u8> = []
     let .Some(list) = f.head.get_view("headers") else { return out }
     for i in 0..list.len() {
         let pair = match list.at_view(i) { .Some(p) => p.to_owned(), .None => continue }
         let name = match pair.at_view(0) { .Some(n) => std.text.ascii_lower_str(n.as_str() ?? ""), .None => continue }
         let value = match pair.at_view(1) { .Some(x) => x.as_str() ?? "", .None => continue }
         if name.is_empty() || http.token_end(name, 0, name.len()) != name.len() || is_framing(name) { continue }
-        if http.field_value_end(value, 0, value.len()) != value.len() { continue }
-        out.push("${name}: ${value}\r\n")
+        let bytes = wire.header_bytes(value) ?? continue
+        if http.field_value_end(bytes, 0, bytes.len()) != bytes.len() { continue }
+        out.push_bytes(std.bytes.of_str(name))
+        out.push_bytes(b": ")
+        out.push_bytes(bytes)
+        out.push_bytes(b"\r\n")
     }
     out
 }
@@ -357,7 +365,7 @@ priv fn Client.answer(mut c: Client, f: wire.Frame, date: [u8]) {
     let sid = f.number("body")
     let empty = c.head_only || status == 204 || status == 304
     let r = http.begin_response(mut c.output, status, date)
-    http.push_header_lines(mut c.output, r, header_lines(f))
+    c.output.push_bytes(header_lines(f))
     let left: Option<u64> = if sid is .Some(_) || c.head_only { f.number("length") } else { .Some(f.payload.len()) }
     let chunked = left is .None && !c.http10
     if status != 204 && status != 304 {
@@ -391,9 +399,15 @@ priv const WS_BINARY: u8 = 2
 priv const WS_CLOSE: u8 = 8
 priv const WS_PING: u8 = 9
 
-priv fn Client.upgrade(mut c: Client, name: str, headers: str, date: [u8]) {
-    let done = match c.key { .Some(key) => http.write_websocket_upgrade(mut c.output, key, headers, date), .None => false }
-    if done {
+priv fn Client.upgrade(mut c: Client, name: str, headers: [u8], date: [u8]) {
+    let accept = match c.key { .Some(key) => http.websocket_accept_key(key), .None => "" }
+    if !accept.is_empty() {
+        let r = http.begin_response(mut c.output, 101, date)
+        let _ = http.push_header(mut c.output, r, "Connection", "Upgrade")
+        let _ = http.push_header(mut c.output, r, "Upgrade", "websocket")
+        let _ = http.push_header(mut c.output, r, "Sec-WebSocket-Accept", accept)
+        c.output.push_bytes(headers)
+        http.finish_headers(mut c.output, move r)
         c.state = .Socket { name: name.clone() }
     } else {
         c.close_socket(name, 1006, "")

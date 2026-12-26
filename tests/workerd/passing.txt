@@ -50,8 +50,10 @@ body-blob
 body-blob-type-explicit
 body-buffers
 body-chunk-shadows
+body-formdata-multipart
 body-formdata-urlencoded
 body-formdata-wrong-type
+body-invalid-json
 body-read-twice
 body-string-headers
 body-used
@@ -132,20 +134,39 @@ extends Error cause
 fetch-brotli
 fetch-cache-option
 fetch-cf-option
+fetch-do-upload-modes
 fetch-echo
 fetch-gzip
+fetch-invalid-response/connect-failure
+fetch-invalid-response/malformed
 fetch-not-found
 fetch-null-body
+fetch-redirect-error-targets/service
+fetch-redirect-error-targets/stub
 fetch-redirect-error/construct
 fetch-redirect-error/modes
+fetch-redirect-follow-targets/direct-invalid
+fetch-redirect-follow-targets/fetch-shape
+fetch-redirect-follow-targets/service-cf
+fetch-redirect-follow-targets/service-stream
+fetch-redirect-follow-targets/stub
+fetch-redirect-follow-targets/wrapper
 fetch-redirect-modes
 fetch-reframe
 fetch-request-redirect-manual-override
 fetch-request-redirect-propagation
 fetch-self
+fetch-upload-abort
+fetch-upload-drip
+fetch-upload-errors
+fetch-upload-framing
 fetch-upload-large
+fetch-upload-length-mismatch
+fetch-upload-modes
 file-basics
 fixed-length
+fixed-length-lengths
+formdata-basics
 generators
 getters and setters
 globalThis
@@ -157,6 +178,7 @@ headers-forbidden-request-names
 headers-immutable-redirect
 headers-incoming-immutable
 headers-set-cookie
+headers-validate
 identity-read-order
 identity-string-chunks
 identity-transform
@@ -169,6 +191,7 @@ incoming-instanceof
 incoming-request
 internals-own-keys
 issue-blob-body-content-type
+issue-fetch-errors-legacy
 issue-file-last-modified
 issue-get-with-body
 issue-incoming-body
@@ -184,15 +207,18 @@ issue-request-url-validation
 issue-status-matrix
 issue-status-text
 iterable-body-lazy
+iterable-infinite-body
 iterable-string-body
 kv-bulk
 kv-get-types
 kv-keys
 kv-list
+kv-options
 kv-string-chunk
 kv-view-shadow
 label, comma, exponent, nullish
 localeCompare, normalize
+mime-type-parse
 new on functions
 node:assert
 node:async_hooks
@@ -243,6 +269,7 @@ randomUUID
 raw-bytes-response
 raw-json-response
 raw-mixed-headers
+raw-odd-headers
 raw-string-response
 readable-basics
 readable-byob
@@ -250,6 +277,7 @@ readable-cancel-states
 regex named groups, lookbehind
 regex u, y, d, v
 reportError
+request-as-init
 request-body-used-incoming
 request-body-used-incoming-post
 request-bodyless-post
@@ -264,11 +292,13 @@ request-formdata-body
 request-header-array-record
 request-method
 request-null-body-read
+request-options
 request-signal-abort
 res-body-used
 resizable ArrayBuffer
 response-defaults
 response-error-immutable
+response-static
 response-status
 response-websocket
 rpc-bodies
@@ -298,6 +328,7 @@ sparse/holes, defineProperty
 sse
 static blocks
 string-chunks
+string-chunks-response
 tee, from
 tee-a-then-b
 tee-basic

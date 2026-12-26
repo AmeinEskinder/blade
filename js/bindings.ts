@@ -27,7 +27,7 @@ const _makeServiceStub = (to: string, entrypoint: string, props?: unknown) => {
   const binding = { $: "service", to, ...service };
   const stub = Object.assign(new Fetcher(binding), {
     fetch: async (input: string | Request, init?: RequestInit): Promise<Response> =>
-      _fetch(to, input instanceof Request && init === undefined ? input : new Request(input, init), service),
+      _fetch(to, _fetchRequest(input, init), service),
     scheduled: (options?: { cron?: unknown; scheduledTime?: unknown }): Promise<unknown> => {
       const cron = options?.cron === undefined ? "" : String(options.cron);
       const rawTime = options?.scheduledTime;
@@ -54,6 +54,10 @@ const _makeServiceStub = (to: string, entrypoint: string, props?: unknown) => {
 
 const _BINDINGS: Record<string, (value: never) => unknown> = {
   var: (value: unknown): unknown => value,
+  loader: () => {
+    const unsupported = () => { throw new Error("Dynamic Worker loading is not supported."); };
+    return { get: unsupported, load: unsupported };
+  },
   object({ class_name, script_name }: { class_name: string; script_name: string }): unknown {
     // The program, and with it the class, loads after its environment.
     return _makeNamespace(class_name, script_name ? undefined : () => _rpcNames(_exportedClass(class_name)));
