@@ -25,6 +25,8 @@ pub linear struct Store {
     db: bsqlite.Database
     in_tx: bool
     replicated: bool
+    /// Fleet may still write pages of the original file. Only the log is ours.
+    partial: bool
     /// What it had on the disk when that was last counted.
     pub disk_bytes: u64
     /// See `Store.limit`.
@@ -54,13 +56,25 @@ priv fn cell_int(rows: bsqlite.RowSet, column: u64) -> Option<i64> {
 
 /// Opens (or creates) the object's file. `replicated` ones are captured with `Store.capture`.
 pub fn Store.open(path: str, name: Option<str>, replicated: bool) -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_writer(path, std.path.parent(path) ?? ".")?
+    open_store(path, name, replicated, false)?
+}
+
+/// The caller has registered the main file with `PagedFs` before even the catalog is read.
+pub fn Store.open_partial(path: str, name: Option<str>) -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
+    open_store(path, name, true, true)?
+}
+
+priv fn open_store(path: str, name: Option<str>, replicated: bool, partial: bool) -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dir = std.path.parent(path) ?? "."
+    // A copy of our own WAL database. The usual admission walk would read every page.
+    let db = if partial { bsqlite.Database.open_writer_trusted(path, dir)? } else { bsqlite.Database.open_writer(path, dir)? }
+    let captured = if partial { log_size(path) } else { 0 }
     let ready: Result<(bool, Option<i64>), bsqlite.Error> = try {
         // One MiB. By default it is 16, with tables for that many pages from the start, for each object. First, because
         // the first statement that reads makes them.
         let _ = db.exec("PRAGMA cache_size=256")?
         let _ = db.exec("PRAGMA journal_mode=WAL")?
-        if replicated { prepare_capture(mut db)? }
+        if replicated { prepare_capture(mut db, partial)? }
         // For a column of type INTEGER, `bsqlite` keeps a table of 32 KiB in memory. These hold integers without one.
         let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_meta(id INTEGER PRIMARY KEY, name TEXT, alarm, attempts NOT NULL, build TEXT, snapshot BLOB)")?
         let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_kv(k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID")?
@@ -73,11 +87,11 @@ pub fn Store.open(path: str, name: Option<str>, replicated: bool) -> Store needs
     let (snapshot_stale, due) = match ready {
         .Ok(found) => found,
         .Err(e) => {
-            bsqlite.Database.close(move db)
+            close_db(move db, partial)
             fail e
         },
     }
-    Store { path: path.clone(), db, in_tx: false, replicated, disk_bytes: 0, max_used: std.u64.MAX, max_size: std.u64.MAX, snapshot_stale, firing: false, alarm_changed: false, due, due_touched: false, captured: 0 }
+    Store { path: path.clone(), db, in_tx: false, replicated, partial, disk_bytes: 0, max_used: std.u64.MAX, max_size: std.u64.MAX, snapshot_stale, firing: false, alarm_changed: false, due, due_touched: false, captured }
 }
 
 /// Refuses writes once the object has `max_used` bytes, or its file has grown by `left` and is full.
@@ -112,10 +126,17 @@ pub fn Store.shrink(mut s: Store) needs { std.sys.Fs } {
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } { let _ = Store.close_measured(move s) }
 
-/// Closes the file, which ends its log, and answers as `measure` does.
+/// Fleet has finished the main file. Checkpoints may write it again.
+pub fn Store.hydrated(mut s: Store) { s.partial = false }
+
+priv fn close_db(move db: bsqlite.Database, partial: bool) needs { std.sys.Fs } {
+    if partial { bsqlite.Database.close_keep_wal(move db) } else { bsqlite.Database.close(move db) }
+}
+
+/// Closes the file and answers as `measure` does.
 pub fn Store.close_measured(move s: Store) -> (u64, u64) needs { std.sys.Fs } {
-    let Store { db, path, disk_bytes, .. } = move s
-    bsqlite.Database.close(move db)
+    let Store { db, path, disk_bytes, partial, .. } = move s
+    close_db(move db, partial)
     let file: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
     (disk_bytes, (match file { .Some(stat) => stat.len, .None => 0 }) + log_size(path))
 }

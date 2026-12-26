@@ -78,6 +78,10 @@ priv fn Fleet.receive(f: Fleet, frame: wire.Frame) needs { FleetServices } {
             .Some(o) => f.enqueue(o, .Locate(port)),
             .None => f.send("{\"t\":\"nowhere\",\"port\":${port},\"cls\":${std.json.encode<str>(frame.text("cls") ?? "")},\"obj\":${std.json.encode<str>(frame.text("obj") ?? "")}}"),
         }
+    } else if t == "hydrate" {
+        let .Some(o) = ObjectId.from_frame(frame) else { return }
+        let page = frame.number("page") ?? 0
+        if page > 0 { f.enqueue(o, .Hydrate { epoch: frame.number("epoch") ?? 0, page }) }
     } else if t == "commit" {
         let .Some(o) = ObjectId.from_frame(frame) else { return }
         let alarm: Option<i64> = match frame.head.get_view("alarm") { .Some(v) => v.as_i64(), .None => .None }

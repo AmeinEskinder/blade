@@ -1,0 +1,94 @@
+A writer opened on a partial copy must never see a hole as a page of zeros. The caller
+registers the main file before opening it, and supplies missing pages through `PageProvider`.
+The hook is at the pager's file boundary so it covers the catalog too. Closing such a writer
+leaves the log alone, as if another connection still had it open.
+
+--- a/bsqlite/storage/pager.blood
++++ b/bsqlite/storage/pager.blood
+@@ -1015,3 +1015,86 @@
+     if ms > 2_147_483_647 { return 2_147_483_647 }
+     ms
+ }
++
++/// A read of a page that may not be here yet. The caller fills it in the main file and
++/// answers with the last consecutive page it filled. Zero fails the read.
++pub shareable service PageProvider {
++    fn ensure(key: str, page: u64) -> u64;
++}
++
++priv struct Partial {
++    priv key: str
++    priv size: u64
++    priv pages: u64
++    priv bits: Vec<u8>
++}
++
++/// One bit per page of the original file. Growth and the log need no help.
++pub struct PagedFiles {
++    priv files: Map<str, Partial>
++    priv names: Map<i32, str>
++}
++
++pub fn PagedFiles.new() -> PagedFiles {
++    PagedFiles { files: Map.new<str, Partial>(), names: Map.new<i32, str>() }
++}
++
++/// Call before opening the writer. Pages 1 through `ready` are already on disk.
++pub fn PagedFiles.add(mut files: PagedFiles, path: str, key: str, size: u64, pages: u64, ready: u64) requires size > 0 && pages <= MAX_DB_PAGES && ready <= pages {
++    let bits = std.Vec.filled<u8>((pages + 7) / 8, 0)
++    for i in 0..ready { bits[i / 8] |= 1u8 << (i % 8).to_u8() }
++    files.files.insert(path.clone(), Partial { key: key.clone(), size, pages, bits })
++}
++
++pub fn PagedFiles.done(mut files: PagedFiles, path: str) {
++    let _ = files.files.remove(path)
++    files.names.retain(|_fd: i32, name: str| -> bool { name != path })
++}
++
++/// The pager resolves log and private versions first. All remaining main-file reads,
++/// including runs of several pages and the catalog at open, go through Fs.read_at.
++pub layer PagedFs(files: std.sync.Shared<std.sync.Mutex<PagedFiles>>): std.sys.Fs needs { std.sys.Fs, PageProvider } {
++    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
++        let fd = std.sys.Fs.open(path, how)?
++        let raw = fd.borrow().raw_fd()
++        files.with_mutex(|mut f: PagedFiles| {
++            if f.files.contains(path) { f.names.insert(raw, path.clone()) }
++        })
++        move fd
++    }
++    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
++        let raw = fd.borrow().raw_fd()
++        files.with_mutex(|mut f: PagedFiles| { let _ = f.names.remove(raw) })
++        std.sys.Fs.close(move fd)?
++    }
++    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
++        if len == 0 { return 0 }
++        let raw = fd.borrow().raw_fd()
++        let ok = files.with_mutex(|mut f: PagedFiles| -> bool {
++            let .Some(path) = f.names.get_view(raw) else { return true }
++            let filled = true
++            let _ = f.files.modify(path, |mut file: Partial| {
++                let i = at / file.size
++                let end = std.num.min(file.pages, std.u64.saturating_add(at, len - 1) / file.size + 1)
++                while i < end {
++                    if file.bits[i / 8] & (1u8 << (i % 8).to_u8()) != 0 { i += 1; continue }
++                    let last = PageProvider.ensure(file.key, i + 1)
++                    if last <= i || last > file.pages { filled = false; return }
++                    while i < last {
++                        file.bits[i / 8] |= 1u8 << (i % 8).to_u8()
++                        i += 1
++                    }
++                }
++            })
++            filled
++        })
++        if !ok { fail std.sys.io_of(std.os.EIO, "page") }
++        std.sys.Fs.read_at(fd, at, len, mut into)?
++    }
++    ..
++}
++
++/// Leave committed pages in the log while another process is still filling the main file.
++pub fn Database.close_keep_wal(move db: Database) needs { std.sys.Fs } {
++    close_database_with(move db, .Keep)
++}

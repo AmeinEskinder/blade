@@ -14,6 +14,9 @@ priv const MAX_KEPT_BYTES: u64 = 16_777_216
 /// How often to try again when another node changed something at the same time.
 priv const MAX_TRIES: u64 = 8
 priv const FETCHES_AT_ONCE: u64 = 16
+/// Up to this the first request waits for the whole database. Above it, a turn waits for each page that is missing, and a
+/// query that needs many of them can run out of its second.
+priv const EAGER_BYTES: u64 = 33_554_432
 
 pub enum Whereabouts {
     /// This node has just taken the object over.
@@ -29,7 +32,7 @@ priv fn level_of(size: u64) -> u64 {
     let most = LEVEL_BYTES
     while size > most {
         level += 1
-        most *= LEVEL_FACTOR
+        most = std.u64.saturating_mul(most, LEVEL_FACTOR)
     }
     level
 }
@@ -71,22 +74,28 @@ pub fn Fleet.find_owner(f: Fleet, o: ObjectId) -> Whereabouts needs { FleetServi
         let condition: bucket.Condition = match record { .Some(r) => .Matches { etag: r.etag }, .None => .New }
         // `Refused`: another node was faster.
         let .Stored(etag) = f.bucket.put(o.owner_key(), next.encode(), condition)? else { continue }
-        let pieces: Vec<Piece> = if old is .None { [] } else { f.restore(o, next)? }
-        return .Here { mine: Owned { epoch: next.epoch, base: next.base, etag, pieces, hint: .None } }
+        let (pieces, partial): (Vec<Piece>, Option<Hydration>) = if old is .None { ([], .None) } else { f.restore(o, next)? }
+        return .Here { mine: Owned { epoch: next.epoch, base: next.base, etag, pieces, partial, hint: .None } }
     }
     fail bucket.Unavailable { why: "too many nodes want the same object" }
 }
 
 /// Fetches the changes of the epoch `owner.base` and builds the local database from them.
-priv fn Fleet.restore(f: Fleet, o: ObjectId, owner: Owner) -> Vec<Piece> needs { FleetServices } fails { BadChanges, bucket.Unavailable, std.sys.IoError } {
+priv fn Fleet.restore(f: Fleet, o: ObjectId, owner: Owner) -> (Vec<Piece>, Option<Hydration>) needs { FleetServices } fails { BadChanges, bucket.Unavailable, std.sys.IoError } {
     std.sys.Fs.make_dir_all("${wire.part_dir(f.data, wire.partition_of(o.id))}/${o.cls}")?
     for _ in 0..MAX_TRIES {
         let pieces = f.list_pieces(o, owner.base)?
-        if pieces is .Some(found) && f.fetch(o, owner, found)? {
-            if !found.is_empty() {
+        if move pieces is .Some(found) {
+            if found.is_empty() { return ([], .None) }
+            let size: u64 = 0
+            for p in found { size = std.u64.saturating_add(size, p.size) }
+            if size > EAGER_BYTES {
+                for p in mut found { p.kept = false }
+                if f.start_copy(o, owner, found)? is .Some(copy) { return (found, .Some(copy)) }
+            } else if f.fetch(o, owner, found)? {
                 build_database(f.change_paths(o, owner.epoch, found), wire.local_file(f.data, o.cls, o.id, owner.epoch))?
+                return (found, .None)
             }
-            return found
         }
         // The last owner, still at it, was merging them.
         pause(RETRY_MS)
@@ -133,7 +142,7 @@ priv fn Fleet.list_pieces(f: Fleet, o: ObjectId, epoch: u64) -> Option<Vec<Piece
         let page = f.bucket.list(prefix, after, 1000)?
         for entry in page.entries {
             if ltx.parse_name(entry.key[prefix.len()..entry.key.len()]) is .Some((from, to)) {
-                found.push(Piece { from, to, level: level_of(entry.size), kept: true })
+                found.push(Piece { from, to, size: entry.size, level: level_of(entry.size), kept: true })
             }
             after = .Some(entry.key.clone())
         }
@@ -161,21 +170,28 @@ priv fn choose_pieces(found: [Piece]) -> Option<Vec<Piece>> {
     .Some(chosen)
 }
 
+/// Copy within the bucket. If the bucket cannot do that, send the file ourselves.
+pub fn Fleet.copy_piece(f: Fleet, o: ObjectId, mine: Owned, p: Piece) needs { FleetServices } fails { BadChanges, bucket.Unavailable, std.sys.IoError } {
+    let source = change_key(o, mine.base, p)
+    let target = change_key(o, mine.epoch, p)
+    if (try f.bucket.copy_object(source, target)).is_ok() { return }
+    let path = f.change_path(o, mine.epoch, p)
+    if !p.kept && !f.bucket.get_file(source, path)? { fail BadChanges { why: "a change disappeared during takeover" } }
+    defer { if !p.kept { f.remove_file(path) } }
+    f.bucket.put_file(target, path)?
+}
+
 /// Copies the database to this node's own epoch, where no earlier owner writes or deletes.
 pub fn Fleet.adopt(f: Fleet, o: ObjectId, mine: Owned) -> Owned needs { FleetServices } fails { Lost, BadChanges, bucket.Unavailable, std.sys.IoError } {
     let epoch = mine.epoch
     let pieces = mine.pieces.clone()
     let size: u64 = 0
-    for p in pieces { size += std.sys.Fs.stat(f.change_path(o, epoch, p))?.len }
-    if pieces.len() > 1 && size <= MAX_KEPT_BYTES {
+    for p in pieces { size = std.u64.saturating_add(size, p.size) }
+    if pieces.len() > 1 && size <= MAX_KEPT_BYTES && pieces[0].kept {
         pieces = [f.merge_pieces(o, epoch, pieces)?]
     } else {
-        for p in pieces {
-            // The last owner may have merged this one away since.
-            if (try f.bucket.copy_object(change_key(o, mine.base, p), change_key(o, epoch, p))).is_err() {
-                f.bucket.put_file(change_key(o, epoch, p), f.change_path(o, epoch, p))?
-            }
-        }
+        // Each remote file had a job of its own before this one.
+        for p in pieces { if p.kept { f.copy_piece(o, mine, p)? } }
     }
     let etag = f.swap_owner(o, Owner { node: f.node.clone(), epoch, base: epoch }, mine.etag)?
     for p in mine.pieces { if p.level > KEPT_LEVEL || pieces.len() < mine.pieces.len() { f.remove_file(f.change_path(o, epoch, p)) } }
@@ -221,10 +237,11 @@ pub fn Fleet.commit(f: Fleet, o: ObjectId, mine: Owned, number: u64, alarm: Opti
     let hints: Vec<str> = match mine.hint { .Some(old) => if hint is .Some(new) && new.key == old.key { [] } else { [old.key.clone()] }, .None => [] }
     f.check_later(o, Unchecked { epoch, number, etag: mine.etag.clone(), hints })
     f.send("{\"t\":\"stored\",${o.fields()},\"epoch\":${epoch},\"number\":${number}}")
-    let level = level_of(std.sys.Fs.stat(path)?.len)
+    let size = std.sys.Fs.stat(path)?.len
+    let level = level_of(size)
     if level > KEPT_LEVEL { f.remove_file(path) }
     let pieces = mine.pieces.clone()
-    pieces.push(Piece { level, kept: level <= KEPT_LEVEL, ..kept })
+    pieces.push(Piece { size, level, kept: level <= KEPT_LEVEL, ..kept })
     if merge_start(pieces) is .Some(_) { f.enqueue(o, .Merge) }
     Owned { pieces, hint, ..mine.clone() }
 }
@@ -284,7 +301,8 @@ priv fn Fleet.merge_pieces(f: Fleet, o: ObjectId, epoch: u64, pieces: [Piece]) -
     let path = f.change_path(o, epoch, merged)
     merge_changes(f.change_paths(o, epoch, pieces), path)?
     f.bucket.put_file(change_key(o, epoch, merged), path)?
-    merged.level = level_of(std.sys.Fs.stat(path)?.len)
+    merged.size = std.sys.Fs.stat(path)?.len
+    merged.level = level_of(merged.size)
     merged
 }
 

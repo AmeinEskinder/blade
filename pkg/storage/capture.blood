@@ -22,11 +22,11 @@ priv struct Changes {
 
 /// Sets the database up to be captured: only `Store.capture` moves pages out of the log, and the
 /// disk need not be waited for, because the bucket has what counts.
-priv fn prepare_capture(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn prepare_capture(mut db: bsqlite.Database, partial: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("PRAGMA wal_autocheckpoint=0")?
     let _ = db.exec("PRAGMA synchronous=OFF")?
     // What an earlier opening left in the log was captured then.
-    let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+    if !partial { let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")? }
 }
 
 priv fn log_path(path: str) -> str { "${path}-wal" }
@@ -47,7 +47,7 @@ pub fn Store.capture(mut s: Store, to: str, number: u64, now_ms: i64) needs { st
     let changes = read_changes(log, s.captured)?
     write_changes(s.path, log, to, number, now_ms, changes)?
     s.captured = changes.end
-    if s.captured > MAX_LOG_BYTES {
+    if !s.partial && s.captured > MAX_LOG_BYTES {
         let _ = s.db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
         // SQLite would start over in the same file, and `captured` would mean nothing.
         if log_size(s.path) > 0 { fail std.sys.io_of(std.os.EBUSY, log_path(s.path)) }

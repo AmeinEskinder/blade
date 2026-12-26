@@ -25,6 +25,29 @@ export class Thing extends DurableObject {
     return this.ctx.storage.sql.exec("SELECT count(*) AS n FROM bulk").one().n;
   }
 
+  fill(batch) {
+    const sql = this.ctx.storage.sql;
+    sql.exec("CREATE TABLE IF NOT EXISTS pages(k INTEGER PRIMARY KEY, label TEXT, v BLOB)");
+    for (let i = 0; i < 256; i++) {
+      const k = 256 * Number(batch) + i;
+      sql.exec("INSERT INTO pages VALUES (?, ?, randomblob(3000))", k, "row" + k);
+    }
+    return "ok";
+  }
+
+  total() {
+    return this.ctx.storage.sql.exec("SELECT sum(length(v)) AS n FROM pages").one().n;
+  }
+
+  row(k) {
+    return this.ctx.storage.sql.exec("SELECT label FROM pages WHERE k = ?", Number(k)).one().label;
+  }
+
+  change(k) {
+    this.ctx.storage.sql.exec("UPDATE pages SET label = 'changed' WHERE k = ?", Number(k));
+    return this.row(k);
+  }
+
   // Answers only after several events that write, each of which has to be in the bucket first.
   async steps(count) {
     for (let i = 0; i < Number(count); i++) {

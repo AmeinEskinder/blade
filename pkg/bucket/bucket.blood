@@ -100,6 +100,29 @@ pub fn Bucket.get(b: Bucket, key: str) -> Option<Object> needs { BucketServices 
     .Some(Object { body: reply.body, etag: reply.etag })
 }
 
+/// A half-open interval. S3 names its last byte instead.
+@derive(Copy)
+priv struct ByteRange { start: u64, end: u64 }
+
+priv fn matches_range(r: ByteRange, header: str) -> bool {
+    let prefix = "bytes ${r.start}-${r.end - 1}/"
+    header.starts_with(prefix) && (std.num.parse_u64(header[prefix.len()..header.len()]) ?? 0) >= r.end
+}
+
+priv fn range_slice(r: ByteRange, at: u64, n: u64) -> (u64, u64) {
+    (std.num.min(n, std.u64.saturating_sub(r.start, at)), std.num.min(n, std.u64.saturating_sub(r.end, at)))
+}
+
+/// Exactly the bytes from `start` up to but excluding `end`. `None` if the object is gone.
+pub fn Bucket.get_range(b: Bucket, key: str, start: u64, end: u64) -> Option<Vec<u8>> needs { BucketServices } fails { Unavailable } {
+    if end <= start || end - start > MAX_REPLY_BYTES { fail Unavailable { why: "invalid byte range" } }
+    let headers: Vec<(str, str)> = [("range", "bytes=${start}-${end - 1}")]
+    let reply = b.call(Call { headers, part: .Some(ByteRange { start, end }), ..b.plain(.Get, key) })?
+    if reply.status == 404 { return .None }
+    if reply.status != 206 && reply.status != 200 { fail Unavailable { why: "S3 said ${reply.status}" } }
+    .Some(reply.body)
+}
+
 /// The ETag of an object. `None`: there is no such object.
 pub fn Bucket.etag_of(b: Bucket, key: str) -> Option<str> needs { BucketServices } fails { Unavailable } {
     let reply = b.call(b.plain(.Head, key))?

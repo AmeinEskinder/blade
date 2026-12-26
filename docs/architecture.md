@@ -229,9 +229,20 @@ the condition that nobody else did, with the next epoch. Only then does it list 
 database. So whatever the old owner uploaded before that is found, and whatever it uploads later it cannot confirm. The
 new owner copies the database to its own epoch before it adds to it, points `base` there and deletes the older ones.
 
+Up to 32 MiB of changes, the new owner gets the files whole. Above that, the fleet process reads their headers
+and the indexes at their ends. The last change to name a page says where to get it. Fleet makes a file of the right
+size, fills in the first few pages and tells the cell it can start. It copies the changes between epochs in the
+bucket itself. From then on it gets the pages from the new epoch.
+
+Before SQLite reads a page it lacks, the cell asks fleet for it over the link. Fleet gets that page and up to 63
+more with one range request, checks each frame and writes the pages in place. Between requests it fills in the rest
+and checks each file's checksum. Until it finishes, new writes stay in SQLite's log, even across a close. SQLite
+looks there first, so a page from the bucket can never take the place of a newer one.
+
 **Leases** only decide when others may try. A node that cannot renew its lease ends a second and a half before it
-expires, by the monotonic and by the wall clock. Writes stay correct whatever clocks do. Reads do not wait for the
-bucket, so a node that was frozen past its lease can answer some from old state in the moment before it ends.
+expires, by the monotonic and by the wall clock. Writes stay correct whatever clocks do. Reads of pages already here do
+not wait for the bucket, so a node that was frozen past its lease can answer some from old state in the moment before
+it ends.
 
 **Finding an object.** A front process that doesn't know where an object is holds the frames for it and asks its fleet
 process (`locate`). It remembers the answer until the object moves: a node that is asked for an object it does not have
@@ -333,7 +344,8 @@ with 1012.
 
 ### Fleet
 
-An object is named by `cls` and `obj` here.
+An object is named by `cls` and `obj` here. For a database that is still coming, `here` and `own` also give its
+`pages`, their `size` in bytes and the number `ready` from the start.
 
 | `t` | From, to | Fields | Meaning |
 |---|---|---|---|
@@ -342,6 +354,9 @@ An object is named by `cls` and `obj` here.
 | `there` | fleet, front | object, `port`, `node`, `address` | On that node |
 | `nowhere` | fleet, front | object, `port` | It could not be found out |
 | `own` | front, cell | object, `epoch`, `last` | The cell has the object now. Comes before any other frame for it |
+| `hydrate` | cell, fleet | object, `epoch`, `page` | SQLite needs this page |
+| `hydrated` | fleet, cell | object, `epoch`, `page`, `last` | Pages `page` through `last` are on disk |
+| `complete` | fleet, cell | object, `epoch` | The database is all here. SQLite may checkpoint again |
 | `commit` | cell, fleet | object, `epoch`, `number`, `alarm` | Change `number` is in its file. The alarm is due then, or `null` |
 | `stored` | fleet, cell | object, `epoch`, `number` | The bucket has the changes up to that one. The next can follow |
 | `durable` | fleet, cell | object, `epoch`, `number` | They count: the node still owned the object after that |

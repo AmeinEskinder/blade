@@ -13,7 +13,7 @@
 namespace ltx
 
 priv const MAGIC: u32 = 0x4c54_5831
-priv const HEADER_BYTES: u64 = 100
+pub const HEADER_BYTES: u64 = 100
 /// Of a page's number, flags and size.
 priv const PAGE_HEAD_BYTES: u64 = 10
 /// What follows the last page: a number and flags of 0.

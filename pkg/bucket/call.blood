@@ -31,6 +31,7 @@ pub struct Call {
     /// It must not be made again when it may have been carried out: a conditional write would then
     /// be refused because of itself.
     once: bool
+    part: Option<ByteRange> = .None
 }
 
 pub struct Reply { status: u16, etag: str, body: Vec<u8> }
@@ -110,11 +111,26 @@ priv fn Bucket.call_once(b: Bucket, c: Call) -> Reply needs { http.Client, std.s
     // Read to its end, the connection can be used again.
     defer { let _ = try http.Client.close_body(move body) }
     let whole = std.bytes.Bytes.new()
+    let seen: u64 = 0
+    if c.part is .Some(part) && status == 206 && !matches_range(part, headers.get("content-range") ?? "") {
+        fail Failure { why: "S3 gave the wrong byte range", sent: true }
+    }
     loop {
         let chunk = try { http.Client.read_body(mut body, READ_BYTES)? } catch { e => fail failure_of(e) }
-        if whole.len() + chunk.data.len() > MAX_REPLY_BYTES { fail Failure { why: "the answer is too large", sent: true } }
-        whole.push_bytes(chunk.data)
+        let n = chunk.data.len()
+        if c.part is .Some(part) && status == 200 {
+            // The server ignored Range. Drain the response but keep only the bytes we asked for.
+            let (lo, hi) = range_slice(part, seen, n)
+            whole.push_bytes(chunk.data[lo..hi])
+        } else {
+            if whole.len() + n > MAX_REPLY_BYTES { fail Failure { why: "the answer is too large", sent: true } }
+            whole.push_bytes(chunk.data)
+        }
+        seen += n
         if chunk.done { break }
+    }
+    if c.part is .Some(part) && (status == 200 || status == 206) && whole.len() != part.end - part.start {
+        fail Failure { why: "S3 gave the wrong number of bytes", sent: true }
     }
     Reply { status, etag: headers.get("etag") ?? "", body: whole.into_vec() }
 }

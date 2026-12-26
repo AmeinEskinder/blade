@@ -52,3 +52,23 @@ test "records survive the bucket" {
     assert Lease.parse(std.bytes.of_str(lease.encode())) == .Some(lease)
     assert Owner.parse("{\"node\":\"ab\"}") is .None
 }
+
+priv fn change_index(number: u64, pages: u32, changed: [u32]) -> ltx.Index fails { ltx.Corrupt } {
+    let bytes = std.bytes.Bytes.new()
+    let h = ltx.Header { page_size: 512, pages, min: number, max: number, timestamp_ms: 0 }
+    let writer = ltx.Encoder.new(h, mut bytes)
+    for n in changed { writer.page(n, std.Vec.filled<u8>(512, n.to_u8()), mut bytes) }
+    writer.finish(mut bytes)
+    ltx.read_index(bytes.view_of()[0..ltx.HEADER_BYTES], bytes.len(), bytes.view_of())?
+}
+
+test "page versions do not survive a truncation and the last mention wins" {
+    let copy = page_map([change_index(1, 6, [1, 2, 4, 5])?, change_index(2, 3, [2])?, change_index(3, 6, [5])?])?
+    assert copy.size == 512 && copy.pages == 6
+    assert copy.sources[1].piece == 1
+    assert copy.sources[2].piece == 2 && copy.sources[2].at == 0
+    assert copy.sources[3].piece == 0 && copy.sources[4].piece == 0
+    assert copy.sources[5].piece == 3 && copy.sources[6].piece == 0
+    let bad = change_index(1, 6, [2])?
+    assert (try page_map([bad])).is_err()
+}

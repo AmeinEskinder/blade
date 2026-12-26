@@ -163,3 +163,13 @@ test "list xml parses" {
 test "an upload in parts ends with every etag" {
     assert complete_xml(["\"one\"", "\"two\""]) == "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"one\"</ETag></Part><Part><PartNumber>2</PartNumber><ETag>\"two\"</ETag></Part></CompleteMultipartUpload>"
 }
+
+test "a byte range ends after the byte that S3 names" {
+    let r = ByteRange { start: 5, end: 9 }
+    assert matches_range(r, "bytes 5-8/9") && matches_range(r, "bytes 5-8/100")
+    assert !matches_range(r, "bytes 4-7/9") && !matches_range(r, "bytes 5-8/8") && !matches_range(r, "")
+    assert range_slice(r, 0, 3) == (3, 3)
+    assert range_slice(r, 3, 4) == (2, 4)
+    assert range_slice(r, 7, 4) == (0, 2)
+    assert range_slice(r, 11, 4) == (0, 0)
+}
