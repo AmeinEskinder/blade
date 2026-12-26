@@ -497,7 +497,7 @@ const fetch = async (input: string | Request, init?: RequestInit): Promise<Respo
   return _fetch("net", request);
 };
 
-const _automaticEncoding = (headers: Headers): boolean => /^(gzip|br)$/i.test(headers.get("content-encoding")?.trim() ?? "");
+const _automaticEncoding = (headers: Headers): boolean => /^(gzip|deflate|br|zstd)$/i.test(headers.get("content-encoding")?.trim() ?? "");
 
 // Answers an `http` request with what `handle` makes of it.
 const _serveHttp = async (head: FrameHead, payload: string, handle: (request: Request) => Promise<Response> | Response): Promise<void> => {

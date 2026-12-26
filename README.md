@@ -182,10 +182,16 @@ more per object in memory.
 - **`Intl`**, with the languages, currencies, units and time zones that workerd has. The data is read out of workerd, and
   both are asked the same random questions: rare combinations of options differ.
 - **`node:` modules**, with `nodejs_compat` or a compatibility date from 2026-08-04 on: `assert`, `buffer`, `crypto`
-  (hashes, HMAC, PBKDF2, HKDF, random, secret keys), `events`, `net` and `tls` (clients), `os`, `path`, `process`,
-  `querystring`, `stream`, `string_decoder`, `timers`, `url`, `util`, `zlib` (gzip, deflate and Brotli) and a few smaller ones,
+  (hashes, HMAC, PBKDF2, HKDF, random, secret keys, asymmetric keys, signatures and key agreement), `events`,
+  `net` and `tls` (clients), `os`, `path`, `process`, `querystring`, `stream`, `string_decoder`, `timers`, `url`, `util`,
+  `zlib` (gzip, deflate, Brotli and Zstandard) and a few smaller ones,
   with workerd's answers. `AsyncLocalStorage` with `nodejs_als` too. `pg`, `postgres`, `mysql2`, `ioredis` and `redis`
   reach their servers.
+- **Keys and signatures:** `node:crypto` generates RSA, RSA-PSS, EC (P-256, P-384 and P-521), Ed25519 and X25519
+  key pairs. It reads and writes PEM, DER and JWK, signs and verifies messages in one call or with `createSign`
+  and `createVerify`, and computes shared secrets with `diffieHellman`. The same curves work in `crypto.subtle`.
+- **Compression:** `node:zlib` streams Zstandard with an 8 MiB decoding window limit and writes checksummed 32 KiB
+  blocks. `level` sets the search effort for gzip and deflate (0 stores the bytes). Brotli uses `BROTLI_PARAM_QUALITY`.
 - **Static assets:** `GET` and `HEAD`, also with a range or `If-None-Match`. All four ways of `html_handling`. For a path
   that has no file, `not_found_handling` can give it the nearest `404.html` or, for a single page app, `index.html`.
   `run_worker_first` for all requests or by path, with `*` and exceptions that begin with `!`.
@@ -194,7 +200,8 @@ more per object in memory.
   `ctx.exports.Name({ props })`; `waitUntil`, also after the answer;
   streamed bodies both ways, also into buffers of your own (`mode: "byob"`); `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`, `brotli`); WebSockets,
   incoming, in pairs, and outgoing under the same allowlist as `fetch`; timers; `fetch` and `cloudflare:sockets`, each
-  with an allowlist, gzip and Brotli in the answers to `fetch`, and `data:` URLs; all of `crypto.subtle` but P-521, with `DigestStream`; `URL` and `URLPattern`;
+  with an allowlist, gzip, deflate, Brotli and Zstandard in the answers to `fetch`, and `data:` URLs;
+  `crypto.subtle` with `DigestStream`; `URL` and `URLPattern`;
   `TextDecoder` for UTF-8, UTF-16 and the encodings of one byte per character; `FormData` and `Blob`; `structuredClone`;
   `MessageChannel`; `reportError`; the whole `console`; `caches`, in the memory of one VM.
 - **RPC** to objects and Workers, with everything a structured clone can carry, and also `ReadableStream`, `Request`,
@@ -211,8 +218,8 @@ more per object in memory.
 ## Doesn't
 
 - `node:fs`, `http` and the other `node:` modules. A package may import them, and gets an error when it uses one. So do
-  `net.createServer` and `tls.createServer`. `node:zlib` has no Zstandard or custom dictionaries. Every `level` gives
-  the same, and so do the Brotli compression settings.
+  `net.createServer` and `tls.createServer`. `node:zlib` has no custom dictionaries. Zstandard uses fixed settings.
+  As in workerd, the web's `CompressionStream` and `DecompressionStream` reject `"zstd"`.
 - TLS older than 1.3 for sockets.
 - Top-level `await`, and classes that extend `Function`. A `FinalizationRegistry` never calls back. `eval` and
   `new Function` throw, as they do on Cloudflare, so template engines that make code from text need their precompiled form.
@@ -226,7 +233,8 @@ more per object in memory.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - `_headers`, `_redirects` and `.assetsignore` among the static assets.
 - Config for anything else: AI, `define`, environments, limits, most compatibility flags.
-- `crypto.subtle`: P-521, and RSA with less than 2048 bits or another public exponent than 65537.
+- RSA key generation outside 2048 through 4096 bits in steps of 128, or with another exponent than 65537.
+  `node:crypto` has no encrypted private keys, JWK for RSA-PSS or separate digest for MGF1.
 - `TextDecoder` for Chinese, Japanese and Korean encodings other than Unicode.
 - R2's SHA checksums and `ssecKey`. `ignoreSearch` and `ignoreVary` of `caches`.
 
@@ -246,7 +254,8 @@ npm --prefix tests/workerd ci --ignore-scripts && node tests/workerd/run.mjs    
 
 `tests/workerd/` runs the same programs on BLADE and on Cloudflare's workerd. The cases in `passing.txt` must give the
 same answers, and after a fix `run.mjs --update` adds those that now do. `node tests/node/check.mjs` does it for the
-`node:` modules, with Node as the third, `tests/sql/run.py PORT SEED SEEDS` compares random queries
+`node:` modules, with Node 24 as the third. It also exchanges Zstandard frames and signatures with Node.
+`tests/sql/run.py PORT SEED SEEDS` compares random queries
 with SQLite, and `tests/wpt/run.sh` runs the official tests of the web platform: what still fails is in its
 `failing.txt`, which may only get shorter. The language, WebAssembly and `Intl` are tested in Bless.
 

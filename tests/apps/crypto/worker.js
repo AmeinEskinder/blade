@@ -101,7 +101,8 @@ const checks = {
   },
   async "generated keys"() {
     const got = [];
-    for (const algorithm of ["Ed25519", { name: "ECDSA", namedCurve: "P-256" }, { name: "ECDSA", namedCurve: "P-384" }]) {
+    const curves = ["P-256", "P-384", "P-521"].map((namedCurve) => ({ name: "ECDSA", namedCurve }));
+    for (const algorithm of ["Ed25519", ...curves]) {
       const { privateKey, publicKey } = await subtle.generateKey(algorithm, false, ["sign", "verify"]);
       const using = { name: algorithm.name ?? algorithm, hash: "SHA-384" };
       const signature = await subtle.sign(using, privateKey, MESSAGE);
@@ -111,7 +112,7 @@ const checks = {
     const aes = await subtle.generateKey({ name: "AES-GCM", length: 128 }, true, ["encrypt"]);
     got.push(mac.algorithm.length, aes.algorithm.length, (await subtle.exportKey("jwk", aes)).kty);
     const pair = ["sign", "verify", false, true];
-    return equal(got, [...pair, ...pair, ...pair, 512, 128, "oct"]);
+    return equal(got, [...pair, ...pair, ...pair, ...pair, 512, 128, "oct"]);
   },
   async "RSA signatures"() {
     const { alg, sig, spki, jwk, signature } = vectors.RSA;
@@ -169,7 +170,7 @@ const checks = {
       () => subtle.importKey("pkcs8", bytes(pkcs8), vectors["P-384"].alg, true, ["sign"]),
       () => subtle.importKey("jwk", { ...jwk, d: "A".repeat(43) }, alg, true, ["sign"]),
       () => subtle.importKey("jwk", { ...jwk, d: "*" }, alg, true, ["sign"]),
-      () => subtle.generateKey({ name: "ECDSA", namedCurve: "P-521" }, true, ["sign"]),
+      () => subtle.generateKey({ name: "ECDSA", namedCurve: "P-512" }, true, ["sign"]),
       () => crypto.subtle.timingSafeEqual(MESSAGE, new Uint8Array(1)),
     ), ["NotSupportedError", "TypeError", "InvalidAccessError", "InvalidAccessError", "InvalidAccessError", "TypeError", "SyntaxError",
       "SyntaxError", "DataError", "DataError", "DataError", "DataError", "DataError", "DataError", "DataError", "DataError",

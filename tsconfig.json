@@ -14,6 +14,8 @@
       "node:diagnostics_channel": ["./vendor/bless/js/node/diagnostics_channel.ts"],
       "node:events": ["./vendor/bless/js/node/events.ts"],
       "node:internal/addresses": ["./vendor/bless/js/node/internal/addresses.ts"],
+      "node:internal/asymmetric": ["./js/node/internal/asymmetric.ts"],
+      "node:internal/key_encoding": ["./js/node/internal/key_encoding.ts"],
       "node:internal/assert_error": ["./vendor/bless/js/node/internal/assert_error.ts"],
       "node:internal/buffer": ["./vendor/bless/js/node/internal/buffer.ts"],
       "node:internal/codes": ["./vendor/bless/js/node/internal/codes.ts"],

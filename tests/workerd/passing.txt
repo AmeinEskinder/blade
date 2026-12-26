@@ -19,6 +19,7 @@ Iterator helpers
 MessageChannel
 Object.groupBy, structuredClone
 Object.setPrototypeOf
+P-521 signing and agreement
 Promise.withResolvers, try
 Proxy
 RSA sign

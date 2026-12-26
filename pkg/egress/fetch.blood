@@ -65,12 +65,14 @@ priv fn without(headers: [(str, str)], drop: [str]) -> Vec<(str, str)> {
 }
 
 /// A single content coding is decoded. The response headers stay as they came.
-pub enum Decoding { Gzip(std.compress.gzip.Decoder), Brotli(brotli.Reader) }
+pub enum Decoding { Gzip(std.compress.gzip.Decoder), Stream(compress.Decoder, bool) }
 
 pub fn decoder_for(values: [str]) -> Option<Decoding> {
     if values.len() != 1 { return .None }
     let coding = std.text.trim(values[0])
-    if std.text.eq_ignore_ascii_case(coding, "br") { return .Some(.Brotli(brotli.Reader.new())) }
+    if std.text.eq_ignore_ascii_case(coding, "br") { return .Some(.Stream(compress.Decoder.new(.Brotli, false), false)) }
+    if std.text.eq_ignore_ascii_case(coding, "deflate") { return .Some(.Stream(compress.Decoder.new(.Zlib, false), false)) }
+    if std.text.eq_ignore_ascii_case(coding, "zstd") { return .Some(.Stream(compress.Decoder.new(.Zstd, false), false)) }
     if !std.text.eq_ignore_ascii_case(coding, "gzip") { return .None }
     .Some(.Gzip(std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })))
 }
@@ -79,11 +81,12 @@ pub fn decoder_for(values: [str]) -> Option<Decoding> {
 /// the beginning of a copy, so drain it before taking more input.
 pub fn decode_some(mut decoder: Decoding, chunk: [u8], at: u64, mut out: Vec<u8>) -> Option<(u64, bool)> {
     match move decoder {
-        .Brotli(br) => {
-            let next = std.num.min(at + wire.MAX_PIECE, chunk.len())
-            let more = try br.push(chunk[at..next], mut out, wire.MAX_PIECE, false, false)
-            decoder = .Brotli(move br)
-            .Some((next, next == chunk.len() && !more.ok()?))
+        .Stream(reader, drain) => {
+            let next = if drain { at } else { std.num.min(at + wire.MAX_PIECE, chunk.len()) }
+            let more = try reader.push(chunk[at..next], mut out, wire.MAX_PIECE)
+            let pending = more.ok()
+            decoder = .Stream(move reader, pending ?? false)
+            .Some((next, next == chunk.len() && !pending?))
         },
         .Gzip(gz) => {
             let result = try gz.push_bounded(chunk[at..chunk.len()], wire.MAX_PIECE, mut out)
@@ -98,9 +101,9 @@ pub fn decode_some(mut decoder: Decoding, chunk: [u8], at: u64, mut out: Vec<u8>
 
 pub fn decode_rest(mut decoder: Decoding, mut out: Vec<u8>) -> Option<bool> {
     match move decoder {
-        .Brotli(br) => {
-            let more = try br.push([], mut out, wire.MAX_PIECE, true, false)
-            decoder = .Brotli(move br)
+        .Stream(reader, _) => {
+            let more = try reader.finish(mut out, wire.MAX_PIECE)
+            decoder = .Stream(move reader, false)
             .Some(!more.ok()?)
         },
         .Gzip(gz) => {
@@ -138,6 +141,9 @@ priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs
     let method = parse_method(f.method) ?? fail FetchFailed { why: "the method ${f.method} is not supported" }
     // The HTTP client writes these itself, whatever it is given.
     let headers = without(f.headers, ["host", "content-length"])
+    let advertised = false
+    for (name, _) in headers { if std.text.eq_ignore_ascii_case(name, "accept-encoding") { advertised = true } }
+    if !advertised { headers.push(("accept-encoding", "gzip, deflate, br, zstd")) }
     let send_body = !f.body.is_empty()
     for _ in 0..=MAX_REDIRECTS {
         let at = try { http.parse_url(url)? } catch { _ => fail FetchFailed { why: "the URL is invalid" } }

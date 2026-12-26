@@ -144,6 +144,39 @@ const traces = {
 };
 
 export const checks = [
+  ["Zstandard through each interface", async () => {
+    const c = zlib.constants;
+    assert(c.ZSTD_c_compressionLevel === 100 && c.ZSTD_CLEVEL_DEFAULT === 3 && c.ZSTD_e_end === 2);
+    const input = Buffer.from("the same words in different chunks ".repeat(6000));
+    const packed = zlib.zstdCompressSync(input);
+    assert(packed.length < input.length / 2 && zlib.zstdDecompressSync(packed).equals(input));
+    const later = await promisify(zlib.zstdCompress)(input);
+    assert((await promisify(zlib.zstdDecompress)(later)).equals(input));
+    const chunks = [];
+    await pipeline(Readable.from([input.subarray(0, 100000), input.subarray(100000)]),
+      zlib.createZstdCompress(), zlib.createZstdDecompress(), new Writable({
+        write(chunk, _, done) { chunks.push(chunk); done(); },
+      }));
+    assert(Buffer.concat(chunks).equals(input));
+    await throwsCode(() => zlib.zstdDecompressSync(packed, { maxOutputLength: 1024 }), "ERR_BUFFER_TOO_LARGE");
+  }],
+  ["level and quality select different parses", () => {
+    const data = Buffer.from(Array.from({ length: 450 }, (_, i) => "prefix " + (i % 41) + " bytes " + (i % 37) + " words " + (i % 41)).join("\n"));
+    for (const [pack, unpack] of formats) {
+      const sizes = [0, 1, 6, 9].map((level) => {
+        const compressed = zlib[pack](data, { level });
+        assert(zlib[unpack](compressed).equals(data));
+        return compressed.length;
+      });
+      assert(sizes[0] >= data.length && sizes[1] > sizes[3] && sizes[2] <= sizes[1]);
+    }
+    const sizes = [0, 5, 11].map((quality) => {
+      const compressed = zlib.brotliCompressSync(data, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: quality } });
+      assert(zlib.brotliDecompressSync(compressed).equals(data));
+      return compressed.length;
+    });
+    assert(sizes[0] > sizes[2]);
+  }],
   ["Brotli through each interface", async () => {
     const c = zlib.constants;
     assert(c.BROTLI_OPERATION_FINISH === 2 && c.BROTLI_PARAM_QUALITY === 1 && c.BROTLI_MAX_WINDOW_BITS === 24);

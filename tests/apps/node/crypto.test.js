@@ -7,6 +7,44 @@ const { CryptoKey } = globalThis;
 import { assert, check, eq, same, throws, throwsCode } from "./helpers.js";
 
 export const checks = [
+  ["asymmetric keys, encodings and signatures", async () => {
+    for (const [kind, opts, hash] of [
+      ["rsa", { modulusLength: 2048 }, "sha256"], ["ec", { namedCurve: "prime256v1" }, "sha256"],
+      ["ec", { namedCurve: "secp384r1" }, "sha384"], ["ec", { namedCurve: "secp521r1" }, "sha512"],
+      ["ed25519", {}, null],
+    ]) {
+      const { publicKey, privateKey } = crypto.generateKeyPairSync(kind, opts);
+      check(publicKey instanceof KeyObject && privateKey instanceof KeyObject);
+      check(publicKey.type === "public" && privateKey.type === "private" && publicKey.asymmetricKeyType === kind);
+      const priv = crypto.createPrivateKey({ key: privateKey.export({ format: "jwk" }), format: "jwk" });
+      const pub = crypto.createPublicKey(priv);
+      check(publicKey.equals(pub) && privateKey.equals(priv));
+      const data = Buffer.from("sign this");
+      const signed = sign(hash, data, priv);
+      check(verify(hash, data, pub, signed) && !verify(hash, Buffer.from("other"), pub, signed));
+      if (hash) {
+        const encoded = createSign(hash).update("sign ").update("this").sign(priv, "base64");
+        check(crypto.createVerify(hash).update(data).verify(pub, encoded, "base64"));
+      }
+      if (kind === "ec") {
+        const secret = priv.export({ type: "pkcs8", format: "pem" });
+        const open = pub.export({ type: "spki", format: "pem" });
+        const raw = sign(hash, data, { key: secret, dsaEncoding: "ieee-p1363" });
+        check(verify(hash, data, { key: open, dsaEncoding: "ieee-p1363" }, raw));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  }],
+  ["asynchronous key pairs and agreement", async () => {
+    for (const [kind, opts, length] of [["ec", { namedCurve: "secp521r1" }, 66], ["x25519", {}, 32]]) {
+      const a = await new Promise((resolve, reject) => crypto.generateKeyPair(kind, opts, (err, publicKey, privateKey) =>
+        err ? reject(err) : resolve({ publicKey, privateKey })));
+      const b = crypto.generateKeyPairSync(kind, opts);
+      const ab = crypto.diffieHellman({ privateKey: a.privateKey, publicKey: b.publicKey });
+      const ba = crypto.diffieHellman({ privateKey: b.privateKey, publicKey: a.publicKey });
+      check(ab.length === length && ab.equals(ba));
+    }
+  }],
   ["sha2 vectors", () => {
     eq(createHash("sha256").update("a").update("b").digest("hex"), "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603");
     eq(createHash("sha256").update("ab").digest("hex"), "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603");

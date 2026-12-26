@@ -6,8 +6,8 @@
 // Exit 0 when every check answers "ok" on all three and every meta value agrees (blade against
 // workerd exactly; Node against workerd except the allowlisted identity values).
 
-import { brotliCompressSync, brotliDecompressSync } from "node:zlib";
-import { randomBytes } from "node:crypto";
+import { brotliCompressSync, brotliDecompressSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
+import { createPublicKey, generateKeyPairSync, randomBytes, sign, verify } from "node:crypto";
 import { spawn } from "node:child_process";
 import { cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -130,6 +130,45 @@ async function brotli(addr) {
   }
 }
 
+async function interop(addr, blade) {
+  const post = async (path, body) => {
+    const response = await fetch(`http://${addr}/${path}`, { method: "POST", body });
+    if (!response.ok) throw new Error(`${path} returned ${response.status} ${await response.text()}`);
+    return response;
+  };
+  const text = Buffer.from("An independent Zstandard stream. ".repeat(12000));
+  for (const data of [Buffer.alloc(0), Buffer.alloc(300000, 65), randomBytes(130001), text, Buffer.concat([text, randomBytes(8000), text])]) {
+    const packed = Buffer.from(await (await post("zstd-pack", data)).arrayBuffer());
+    if (!zstdDecompressSync(packed).equals(data)) throw new Error("Node could not read a Zstandard frame");
+    if (data === text && packed.length >= data.length / 2) throw new Error("Zstandard failed to compress text");
+    if (blade && !(packed[4] & 4)) throw new Error("BLADE frame lacks a content checksum");
+    for (const level of [1, 9]) {
+      const frame = zstdCompressSync(data, { params: { 100: level, 201: 1 } });
+      const plain = Buffer.from(await (await post("zstd-unpack", frame)).arrayBuffer());
+      if (!plain.equals(data)) throw new Error(`Zstandard level ${level} failed`);
+    }
+  }
+  const cases = [
+    ["rsa", { modulusLength: 2048 }, "sha256"], ["ed25519", {}, null],
+    ["ec", { namedCurve: "prime256v1" }, "sha256"], ["ec", { namedCurve: "secp384r1" }, "sha384"],
+    ...["sha256", "sha384", "sha512"].map((alg) => ["ec", { namedCurve: "secp521r1" }, alg]),
+  ];
+  // The pinned workerd rejects generateKeyPairSync("rsa-pss").
+  if (blade) cases.push(["rsa-pss", { modulusLength: 2048, hashAlgorithm: "sha256", saltLength: 32 }, "sha256"]);
+  for (const [kind, options, algorithm] of cases) {
+    const { privateKey, publicKey } = generateKeyPairSync(kind, options);
+    const message = randomBytes(32).toString("hex");
+    const response = await post("signature", JSON.stringify({
+      kind, options, algorithm, message,
+      signature: sign(algorithm, Buffer.from(message), privateKey).toString("base64"),
+      spki: publicKey.export({ format: "der", type: "spki" }).toString("base64"),
+    }));
+    const { spki, signature } = await response.json();
+    const key = createPublicKey({ format: "der", type: "spki", key: Buffer.from(spki, "base64") });
+    if (!verify(algorithm, Buffer.from(message), key, Buffer.from(signature, "base64"))) throw new Error(`Node rejected ${kind} ${algorithm}`);
+  }
+}
+
 async function main() {
   // Node runs the check files directly; seed the vars the wrangler files set.
   process.env.FOO = "bar";
@@ -159,12 +198,14 @@ async function main() {
   const workerdResults = await fetchJson(workerd.addr, "");
   const workerdMeta = await fetchJson(workerd.addr, "meta");
   await brotli(workerd.addr);
+  await interop(workerd.addr, false);
   workerd.stop();
 
   const blade = await bootBlade(dir, 8971);
   const bladeResults = await fetchJson(blade.addr, "");
   const bladeMeta = await fetchJson(blade.addr, "meta");
   await brotli(blade.addr);
+  await interop(blade.addr, true);
   blade.stop();
 
   let failed = 0;

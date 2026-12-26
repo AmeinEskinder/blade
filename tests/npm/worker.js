@@ -1,6 +1,8 @@
 // npm packages as they come, bundled by the esbuild beside them. `/` checks itself.
 import { DurableObject } from "cloudflare:workers";
 import { createServer } from "node:http";
+import { generateKeyPairSync, verify } from "node:crypto";
+import { Buffer } from "node:buffer";
 import { and, desc, eq, gt, relations, sql } from "drizzle-orm";
 import { drizzle as d1 } from "drizzle-orm/d1";
 import { drizzle } from "drizzle-orm/durable-sqlite";
@@ -11,6 +13,7 @@ import { HTTPException } from "hono/http-exception";
 import { buildSchema, graphql } from "graphql";
 import { AutoRouter, error } from "itty-router";
 import jwt from "jsonwebtoken";
+import { importPKCS8, importSPKI, jwtVerify, SignJWT } from "jose";
 import { marked } from "marked";
 import xml2js from "xml2js";
 import { z } from "zod";
@@ -138,6 +141,27 @@ const CHECKS = {
 
 // Packages in the old style: `require`, `EventEmitter` without `new`, `util.inherits`, names on the global object.
 Object.assign(CHECKS, {
+  "asymmetric JWTs": async () => {
+    const subjects = [];
+    for (const [alg, type, options] of [
+      ["RS256", "rsa", { modulusLength: 2048 }], ["ES256", "ec", { namedCurve: "prime256v1" }], ["EdDSA", "ed25519", {}],
+    ]) {
+      const { publicKey, privateKey } = generateKeyPairSync(type, options);
+      const pub = await importSPKI(publicKey.export({ type: "spki", format: "pem" }), alg);
+      const priv = await importPKCS8(privateKey.export({ type: "pkcs8", format: "pem" }), alg);
+      const token = await new SignJWT({ sub: alg }).setProtectedHeader({ alg }).sign(priv);
+      if (alg === "EdDSA") {
+        const [header, payload, signature] = token.split(".");
+        if (!verify(null, Buffer.from(header + "." + payload), publicKey, Buffer.from(signature, "base64url"))) throw new Error(alg);
+        subjects.push((await jwtVerify(token, pub)).payload.sub);
+      } else {
+        subjects.push(jwt.verify(token, publicKey, { algorithms: [alg] }).sub);
+        const signed = jwt.sign({ sub: alg }, privateKey, { algorithm: alg, noTimestamp: true });
+        subjects.push((await jwtVerify(signed, pub)).payload.sub);
+      }
+    }
+    return subjects;
+  },
   "jsonwebtoken": () => {
     const token = jwt.sign({ sub: "123" }, "secret", { algorithm: "HS256", noTimestamp: true });
     let wrong;
@@ -154,6 +178,7 @@ Object.assign(CHECKS, {
 });
 
 const WANT = {
+  "asymmetric JWTs": ["RS256", "RS256", "ES256", "ES256", "EdDSA"],
   "jsonwebtoken": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.jROrizwXV3Yj14Ofaz1zAq07YgNrxjQNyL-0slLq5Tw", "123", "invalid signature"],
   "xml2js": [{ _: "t", $: { x: "1" } }, "<a>1</a>"],
   "marked": "<h1>hi &copy;</h1>\n<ul>\n<li>a</li>\n<li><strong>b</strong></li>\n</ul>\n",

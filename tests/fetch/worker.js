@@ -94,9 +94,18 @@ const checks = {
     const broken = await (await fetch(server + "/bad-br")).text().catch((e) => e.name);
     return equal([reply.headers.get("content-encoding"), reply.headers.get("content-length"), await reply.text(), broken], ["br", "28", words, "TypeError"]);
   },
-  async "other encodings arrive as they are"(server) {
-    const bytes = await (await fetch(server + "/deflate")).bytes();
-    return equal([bytes[0], bytes.length > 10], [0x78, true]);
+  async "fetch advertises its decoders unless given a header"(server) {
+    const url = server + "/accept-encoding";
+    const one = await fetch(url);
+    const two = await fetch(url, { headers: { "Accept-Encoding": "identity" } });
+    return equal([await one.text(), await two.text()], ["gzip, deflate, br, zstd", "identity"]);
+  },
+  async "deflate and concatenated zstd frames are decoded"(server) {
+    const plain = await (await fetch(server + "/deflate")).text();
+    const reply = await fetch(server + "/zstd");
+    const broken = await (await fetch(server + "/bad-zstd")).text().catch((e) => e.name);
+    return equal([plain, reply.headers.get("content-encoding"), await reply.text(), broken],
+      ["deflated text", "zstd", "hello zstdhello zstd", "TypeError"]);
   },
   async "what expands a thousand times arrives in small pieces"(server) {
     const reader = (await fetch(server + "/bomb")).body.getReader();

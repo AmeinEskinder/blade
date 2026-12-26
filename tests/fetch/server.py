@@ -81,6 +81,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(200, [("content-encoding", "br")], BR if path == "/br" else BR[:-1])
         elif path == "/deflate":
             self.answer(200, [("content-encoding", "deflate")], zlib.compress(b"deflated text"))
+        elif path == "/accept-encoding":
+            self.answer(200, body=self.headers.get("accept-encoding", "").encode())
+        elif path in ("/zstd", "/bad-zstd"):
+            frame = bytes.fromhex("28b52ffd240a51000068656c6c6f207a737464cfdb609c")
+            self.answer(200, [("content-encoding", "zstd")], frame * 2 if path == "/zstd" else frame[:-1])
         elif path == "/bad-gzip":
             self.answer(200, [("content-encoding", "gzip")], gzip.compress(b"truncated")[:-4])
         elif path == "/bomb":

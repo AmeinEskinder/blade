@@ -7,6 +7,9 @@ import type * as CF from "@cloudflare/workers-types";
 
 const checkByteLengthQueuingStrategy: typeof CF.ByteLengthQueuingStrategy = ByteLengthQueuingStrategy;
 const checkCountQueuingStrategy: typeof CF.CountQueuingStrategy = CountQueuingStrategy;
+declare const cryptoKey: CryptoKey;
+const checkCryptoKey: CF.CryptoKey = cryptoKey;
+const checkSubtle: Pick<CF.SubtleCrypto, "generateKey" | "sign" | "verify" | "deriveBits" | "deriveKey" | "importKey"> = crypto.subtle;
 declare const objectId: DurableObjectId;
 const checkDurableObjectId: CF.DurableObjectId = objectId;
 declare const state: DurableObjectState;
@@ -22,7 +25,7 @@ const checkStructuredClone: typeof CF.structuredClone = structuredClone;
 
 // Reports the checks as one suite: every line above is used here.
 export const conformance: unknown[] = [
-  checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkDurableObjectId, checkState, checkContext, checkObjectStub, checkScheduler,
+  checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkCryptoKey, checkSubtle, checkDurableObjectId, checkState, checkContext, checkObjectStub, checkScheduler,
   checkSetInterval, checkSetTimeout, checkStructuredClone,
 ];
 
@@ -35,7 +38,6 @@ export const conformance: unknown[] = [
 // CloseEvent: missing returnValue/srcElement/isTrusted/cancelBubble.
 // CompressionStream: readable lacks [Symbol.asyncIterator] at the type level.
 // console: only log/info/debug/warn/error; Cloudflare also has assert/clear/count/debug/table/time/....
-// CryptoKey: constructor takes BLADE's KeyAlgorithm and unknown usages; Cloudflare types both.
 // CustomEvent: detail is unknown; Cloudflare's is generic.
 // D1Database: no dump; sessions ignore their constraint; exec takes any SQL.
 // D1PreparedStatement: bind takes unknown; first/raw/all answer unknown rows; success is boolean, not true.
@@ -80,6 +82,6 @@ export const conformance: unknown[] = [
 // WebSocketPair: indexed ends with BLADE's server class.
 // WritableStream: chunks and reasons are unknown.
 // queueMicrotask: takes TimerFn; Cloudflare takes Function.
-// subtle: methods take unknown algorithms/keys/data; timingSafeEqual is Workers-only.
+// subtle: exportKey can return a loose JsonWebKey without a typed kty. Named curves are checked at runtime.
 // crypto: a plain object, not a Crypto instance; getRandomValues takes any view.
 // DurableObjectId: no jurisdiction shown; name is string | undefined.
