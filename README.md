@@ -216,7 +216,7 @@ more per object in memory.
 - TLS older than 1.3 for sockets.
 - Top-level `await`, and classes that extend `Function`. A `FinalizationRegistry` never calls back. `eval` and
   `new Function` throw, as they do on Cloudflare, so template engines that make code from text need their precompiled form.
-- In regular expressions, properties of strings (`\p{RGI_Emoji}`), and `\p{Cs}` never matches. `\p{…}` knows Unicode 16.
+- In regular expressions, properties of strings (`\p{RGI_Emoji}`). `\p{…}` knows Unicode 16.
 - In `Intl`: Persian, calendars other than the Gregorian and the Buddhist, and `v8BreakIterator`. `Segmenter` finds no
   words in Thai, Chinese and Japanese, only characters.
 - WebAssembly: threads, exceptions, `promising` and `Suspending`. Of `rules` only `CompiledWasm`. Compiling from
