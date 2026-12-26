@@ -17,14 +17,15 @@ interface ServiceOptions {
 const _makeServiceStub = (to: string, entrypoint: string, props?: unknown) => {
   const service: ServiceOptions = { entrypoint };
   if (props !== undefined) service.props = _encode(props);
-  const send = async (kind: "rpc" | "scheduled" | "queue", method: string, args: unknown[]): Promise<unknown> => {
+  const send = async (kind: "scheduled" | "queue", method: string, args: unknown[]): Promise<unknown> => {
     const { head, payload } = await _call((id) => {
       _sendText({ t: "req", id, to, kind, method, ...service }, _encode(args));
     });
     return _decode(await _textOf(head, payload));
   };
   const canceled = "The RPC call was canceled because its promise was disposed.";
-  const stub = {
+  const binding = { $: "service", to, ...service };
+  const stub = Object.assign(new Fetcher(binding), {
     fetch: async (input: string | Request, init?: RequestInit): Promise<Response> =>
       _fetch(to, input instanceof Request && init === undefined ? input : new Request(input, init), service),
     scheduled: (options?: { cron?: unknown; scheduledTime?: unknown }): Promise<unknown> => {
@@ -39,7 +40,7 @@ const _makeServiceStub = (to: string, entrypoint: string, props?: unknown) => {
       const msg = extra ? "The scheduled() call was canceled because its promise was disposed." : canceled;
       return extra && !_rpcDisposeCancels() ? run() : _disposableCall(run, msg);
     },
-  };
+  });
   if (_hasExtraHandlers()) {
     const queue = (name: unknown, messages: unknown) => {
       const args = _queueArgs(name, messages);
@@ -48,7 +49,7 @@ const _makeServiceStub = (to: string, entrypoint: string, props?: unknown) => {
     };
     Object.assign(stub, { queue });
   }
-  return _rpcProxy(stub, (method, args) => _disposableCall(() => send("rpc", method, args), canceled));
+  return _bindingProxy(_rpcProxy(stub, (method, args) => _rpcCall({ t: "req", id: 0, kind: "rpc", to, method, ...service }, args)), binding);
 };
 
 const _BINDINGS: Record<string, (value: never) => unknown> = {

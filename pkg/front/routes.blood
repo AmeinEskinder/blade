@@ -64,6 +64,9 @@ pub fn Switch.found(mut s: Switch, port: u64, to: u64, now_ms: u64) {
     for number in s.streams.keys() {
         if s.streams.lookup(number) is .Some(stream) && stream.to == port { s.streams.insert(number, Stream { to, ..stream }) }
     }
+    for number in s.caps.keys() {
+        if s.caps.lookup(number) is .Some(cap) && cap.to == port { s.caps.insert(number, Capability { to, ..cap }) }
+    }
     let held = std.mem.replace(mut s.links[port].held, std.VecDeque.new<wire.Frame>())
     s.links[port].used = false
     while held.pop_front() is .Some(frame) { s.send(to, move frame, now_ms) }

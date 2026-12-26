@@ -8,6 +8,9 @@ pub const MAX_PIECE: u64 = 65_536
 /// Bytes a stream's sender may send before the receiver grants more.
 pub const STREAM_CREDIT: u64 = 262_144
 
+/// Streams besides the body, or capabilities, in one request or answer.
+pub const MAX_ATTACHMENTS: u64 = 32
+
 /// The largest head, and the headroom of a frame above its payload.
 pub const MAX_HEAD: u64 = 65_536
 priv const LENGTHS: u64 = 8
@@ -66,10 +69,44 @@ pub fn Frame.number(f: Frame, key: str) -> Option<u64> {
 
 /// `head` with the number in field `key` replaced.
 pub fn renumber(head: std.json.Value, key: str, number: u64) -> std.json.Value {
+    replace_field(head, key, std.json.Value.from_u64(number))
+}
+
+priv fn replace_field(head: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
     let .Object { keys, values } = head else { return head.clone() }
     let out = std.json.object()
     for i in 0..keys.len() {
-        if keys[i] == key { out.push(keys[i], std.json.Value.from_u64(number)) } else { out.push(keys[i], values[i].clone()) }
+        if keys[i] == key { out.push(keys[i], value) } else { out.push(keys[i], values[i].clone()) }
     }
     out.finish()
+}
+
+/// Every attachment is a separate handle. No two streams may have the same number,
+/// including the stream that carries the value itself.
+pub fn valid_attachments(head: std.json.Value) -> bool {
+    for key in ["streams", "caps"] {
+        let .Some(list) = head.get_view(key) else { continue }
+        let .List { items } = list else { return false }
+        if items.len() > MAX_ATTACHMENTS { return false }
+        let seen = Set.new<u64>()
+        if key == "streams" && head.get_view("body") is .Some(body) && body.as_u64() is .Some(sid) { seen.insert(sid) }
+        for i in 0..items.len() {
+            let number = items[i].as_u64() ?? return false
+            if seen.contains(number) { return false }
+            seen.insert(number)
+        }
+    }
+    true
+}
+
+/// The numbers in a checked list, in the order the payload names them.
+pub fn attachments(head: std.json.Value, key: str) -> Vec<u64> {
+    let .Some(.List { items }) = head.get_view(key) else { return [] }
+    [items[i].as_u64() ?? 0 for i in 0..items.len()]
+}
+
+pub fn renumber_list(head: std.json.Value, key: str, numbers: [u64]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for n in numbers { items.push(std.json.Value.from_u64(n)) }
+    replace_field(head, key, .List { items })
 }

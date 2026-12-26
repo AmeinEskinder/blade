@@ -271,6 +271,8 @@ response-defaults
 response-error-immutable
 response-status
 response-websocket
+rpc-bodies
+rpc-callback
 rpc-dispose-extra-legacy/scheduled
 rpc-dispose-extra/scheduled
 rpc-dispose-extra/scheduled-using
@@ -285,6 +287,9 @@ rpc-dispose/pending
 rpc-dispose/scheduled
 rpc-dispose/scheduled-using
 rpc-dispose/using
+rpc-stream-state
+rpc-streams
+rpc-target
 services-loopback
 services-object
 services-props

@@ -54,3 +54,14 @@ test "lengths that lie are refused before anything is buffered" {
     assert refused(6, 2, "{x")
     assert !refused(6, 2, "{}")
 }
+
+test "bounded RPC attachments use distinct numbers, in order" {
+    let head = std.json.Value.parse(r#"{"body":5,"streams":[7,8],"caps":[7]}"#)?
+    assert valid_attachments(head)
+    let changed = renumber_list(head, "streams", [20u64, 10])
+    assert attachments(changed, "streams") == [20u64, 10] && attachments(changed, "caps") == [7u64]
+    assert !valid_attachments(renumber_list(head, "streams", [5u64]))
+    assert !valid_attachments(renumber_list(head, "streams", [9u64, 9]))
+    assert !valid_attachments(std.json.Value.parse(r#"{"streams":[true]}"#)?)
+    assert !valid_attachments(renumber_list(head, "caps", [n for n in 0..=MAX_ATTACHMENTS]))
+}

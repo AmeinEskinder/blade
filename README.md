@@ -195,7 +195,10 @@ more per object in memory.
   with an allowlist, gzip and Brotli in the answers to `fetch`, and `data:` URLs; all of `crypto.subtle` but P-521, with `DigestStream`; `URL` and `URLPattern`;
   `TextDecoder` for UTF-8, UTF-16 and the encodings of one byte per character; `FormData` and `Blob`; `structuredClone`;
   `MessageChannel`; `reportError`; the whole `console`; `caches`, in the memory of one VM.
-- **Durable Objects:** also those of another Worker (`script_name`). RPC with everything a structured clone can carry.
+- **RPC** to objects and Workers, with everything a structured clone can carry, and also `ReadableStream`, `Request`,
+  `Response`, stubs of objects and services, functions and instances of `RpcTarget`. Arguments and answers alike.
+  `using session = await stub.open()` gives a handle back when it goes out of scope.
+- **Durable Objects:** also those of another Worker (`script_name`).
   `sql.exec`, `kv` and async storage, `transaction` and `transactionSync`; alarms; hibernating WebSockets with tags,
   attachments and automatic answers.
 - **KV:** metadata, expiry, listing by prefix. **R2:** ranges, conditions, multipart uploads, MD5. **D1:** `batch`, `exec`,
@@ -219,7 +222,6 @@ more per object in memory.
 - SQL: `RIGHT`, `FULL` and `NATURAL JOIN`, and `ORDER BY` inside a `WITH RECURSIVE`.
 - Outbound `fetch`: IPv6. A redirect cannot repeat a body after more than 8 MiB have gone out.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
-- RPC with functions, stubs or streams as arguments.
 - `_headers`, `_redirects` and `.assetsignore` among the static assets.
 - Config for anything else: AI, `define`, environments, limits, most compatibility flags.
 - `crypto.subtle`: P-521, and RSA with less than 2048 bits or another public exponent than 65537.
@@ -263,4 +265,4 @@ directory was inside the app. Service bindings are his too.
 ## License
 
 [Apache-2.0](LICENSE). The build fetches Bless, which has parts of PsychoScript and follows Node, web-streams-polyfill and urlpattern-polyfill
-(all MIT), and Blood packages under their own licenses. It changes Bless, `brotli`, `http` and `bsqlite` with [these patches](patches).
+(all MIT), and Blood packages under their own licenses. It changes `http` and `bsqlite` with [these patches](patches).

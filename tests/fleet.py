@@ -88,6 +88,8 @@ def together():
     check("R2 is shared, 6 MB", b.get("download/file") == data)
     a.get("add/stream/x")
     check("bodies stream between nodes", b.get("fetch/stream", data) == data)
+    check("6 MB transformed over RPC between nodes", b.get("transform/stream", data) == b"*" * len(data))
+    check("session, callback and object stub between nodes", json.loads(b.get("session/stream")), [3, 10, ["one", "x,y", 2, 5], 5])
 
     a.get("add/talk/first")
     stranger = socket.create_connection(("127.0.0.1", 8901), 5)

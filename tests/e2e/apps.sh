@@ -12,12 +12,23 @@ for app in tests/apps/*/; do
     fi
 done
 
+echo "# RPC disposal and hibernation"
+fresh tests/apps/rpc
+before=$(grep -c 'hibernated Receiver/' "$work/log")
+check "a live session keeps the VM past its idle time" "$(get hold)" 8
+check "the VM stayed awake" "$(grep -c 'hibernated Receiver/' "$work/log")" "$before"
+sleep 12
+check "using released the last session and the VM hibernated" "$(grep -c 'hibernated Receiver/' "$work/log")" "$((before + 1))"
+
 echo "# services"
 fresh tests/services/main --service tests/services/auth --cells 1
 check_app services ""
 check_app "services again" ""
 crash; start tests/services/main --service tests/services/auth
 check "the service object's storage survives a crash" "$(get stored)" '["auth","records",2,{}]'
+check_app "services across shards" ""
+get keep >/dev/null; stop; start tests/services/main --service tests/services/auth
+check "a stub in memory works after hibernation" "$(get kept)" '[true,"passed"]'
 
 echo "# npm"
 if [[ -d tests/npm/node_modules ]]; then

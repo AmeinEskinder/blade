@@ -8,6 +8,44 @@ export class Local extends WorkerEntrypoint {
 export default {
   async fetch(request, env, ctx) {
     const path = new URL(request.url).pathname;
+    if (path.startsWith("/rpc-")) {
+      const stub = env.LOG.getByName("rpc");
+      const attempt = async (fn) => {
+        try { return await fn(); } catch (e) { return [e.name, e.message]; }
+      };
+      if (path === "/rpc-target") {
+        const session = await stub.open();
+        using other = await env.ADMIN.open();
+        const out = [typeof session, await session.add(3), await session.count, await other.add(7), await other.count,
+          await attempt(() => session.value), await attempt(() => session.missing())];
+        session[Symbol.dispose]();
+        out.push(await attempt(() => session.add(1)));
+        return Response.json(out);
+      }
+      if (path === "/rpc-callback") {
+        let n = 0;
+        const got = await stub.progress((step) => n += step);
+        using again = await stub.echo((x) => x + 5);
+        return Response.json([got, n, await again(4), await env.ADMIN.use(stub)]);
+      }
+      if (path === "/rpc-streams") {
+        const a = new Response("abc").body, b = new Response("def").body;
+        const stream = await env.ADMIN.merge(a, b);
+        return Response.json([a.locked, b.locked, await new Response(stream).text()]);
+      }
+      if (path === "/rpc-bodies") {
+        const req = new Request("https://example.com/a", { method: "POST", redirect: "manual", headers: { x: "req" }, body: "sent" });
+        const res = new Response("got", { status: 201, statusText: "Created", headers: { x: "res" } });
+        const [a, b, empty] = await stub.echo([req, res, new Response(null, { status: 204 })]);
+        return Response.json([req.bodyUsed, res.bodyUsed, a.url, a.method, a.redirect, a.headers.get("x"), await a.text(),
+          b.status, b.statusText, b.headers.get("x"), await b.text(), empty.body === null]);
+      }
+      const stream = new Response("one").body, reader = stream.getReader();
+      const locked = await attempt(() => stub.echo(stream));
+      await reader.read();
+      reader.releaseLock();
+      return Response.json([locked, await attempt(() => stub.echo(stream))]);
+    }
     if (path === "/object") {
       const stub = env.LOG.getByName("log");
       const n = await stub.add();

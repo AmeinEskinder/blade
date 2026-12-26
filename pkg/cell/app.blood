@@ -4,7 +4,7 @@ namespace cell
 
 /// Changes when the host functions do, which a snapshot names by number. One of another build is not read. The engine
 /// is in `ENGINE_PIN`, the data of `Intl` in `intl.DATA_PIN`, and the runtime in js/ is part of the program itself.
-priv const HOST_BUILD: str = "blade 0.8.0"
+priv const HOST_BUILD: str = "blade 0.9.0"
 
 /// The largest program, runtime included.
 priv const MAX_SOURCE_BYTES: u64 = 10_485_760

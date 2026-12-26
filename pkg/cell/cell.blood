@@ -39,10 +39,15 @@ pub struct Vm {
     calls: Set<u64>
     /// Streams it is sending, by its own numbers.
     sending: Set<u64>
+    /// Capabilities it gave out, and those it received, by its own and the switch's numbers respectively.
+    exports: Set<u64>
+    imports: Set<u64>
     /// WebSockets it owns, by name.
     sockets: Set<str>
     /// When each of its timers is due, by its own numbers.
     timers: Map<u64, u64>
+    /// What it may reach beyond its bindings, because it was given a stub.
+    granted: Set<str>
     /// How many things it holds that a snapshot would lose.
     holds: u64
     /// Its alarm handler is running.
@@ -123,7 +128,7 @@ priv fn Cell.add_vm(mut c: Cell, cls: str, obj: str, move rt: ps.Runtime) -> Vm 
     }
     Vm {
         serial: c.next_serial, cls: cls.clone(), obj: obj.clone(), rt, dead: .None, calls: Set.new<u64>(),
-        sending: Set.new<u64>(), sockets: Set.new<str>(), timers: Map.new<u64, u64>(), holds: 0, alarm: false, starting: false, gated: std.VecDeque.new<Gated>(), used_ms: mono_ms(),
+        sending: Set.new<u64>(), exports: Set.new<u64>(), imports: Set.new<u64>(), granted: Set.new<str>(), sockets: Set.new<str>(), timers: Map.new<u64, u64>(), holds: 0, alarm: false, starting: false, gated: std.VecDeque.new<Gated>(), used_ms: mono_ms(),
     }
 }
 
@@ -234,7 +239,7 @@ priv fn Cell.finish_turn(mut c: Cell, at: u64, out: ps.OutcomeData) needs { Cell
         }
     }
     let vm = c.vms[at]
-    if vm.calls.len() > MAX_UNDER_WAY || vm.sending.len() > MAX_UNDER_WAY || vm.timers.len() > MAX_UNDER_WAY {
+    if vm.calls.len() > MAX_UNDER_WAY || vm.sending.len() > MAX_UNDER_WAY || vm.exports.len() > MAX_UNDER_WAY || vm.imports.len() > MAX_UNDER_WAY || vm.timers.len() > MAX_UNDER_WAY {
         c.stop_vm(at, "The program has too much under way")
         return
     }
@@ -256,7 +261,7 @@ priv fn alarm_result(posted: [Posted]) -> Option<bool> {
 /// Whether something outside the VM will still run it again.
 priv fn Cell.waits(c: Cell, at: u64) -> bool {
     let vm = c.vms[at]
-    if !vm.calls.is_empty() || !vm.sending.is_empty() || !vm.timers.is_empty() || !vm.gated.is_empty() || vm.holds > 0 { return true }
+    if !vm.calls.is_empty() || !vm.sending.is_empty() || !vm.imports.is_empty() || !vm.exports.is_empty() || !vm.timers.is_empty() || !vm.gated.is_empty() || vm.holds > 0 { return true }
     for serial in c.receiving.values_view() { if serial == vm.serial { return true } }
     false
 }
@@ -309,6 +314,8 @@ pub fn Cell.stop_vm(mut c: Cell, at: u64, why: str) needs { std.sys.Fs, std.sys.
     for own in c.vms[at].sending.items_view() {
         c.send("{\"t\":\"end\",\"sid\":${link_number(serial, own)},\"error\":${std.json.encode<str>(why)}}", [])
     }
+    for cap in c.vms[at].imports.items_view() { c.send("{\"t\":\"cap-release\",\"cap\":${cap}}", []) }
+    for own in c.vms[at].exports.items_view() { c.send("{\"t\":\"cap-end\",\"cap\":${link_number(serial, own)}}", []) }
     for ws in c.vms[at].sockets.items_view() {
         c.send("{\"t\":\"ws-close\",\"ws\":${std.json.encode<str>(ws)},\"code\":1011,\"reason\":\"The program was stopped\"}", [])
     }
@@ -334,11 +341,16 @@ priv fn Cell.may_send_req(c: Cell, at: u64, head: std.json.Value) -> bool {
         return cls == config.QUEUE_CLASS && method == "queue" || cls == config.CRON_CLASS && method == "scheduled"
     }
     if head_text(head, "kind") == "event" { return false }
-    let .Some(owner) = owner_of_class(c.app, cls) else { return false }
     let .Some(to) = head.get_view("to") else { return false }
-    if to.is_object() { return c.app.programs[owner].allowed_classes.contains(head_text(to, "cls")) }
-    let target = to.as_str() ?? ""
-    if target == "net" { return true }
+    let target = if to.is_object() { "class:${head_text(to, "cls")}" } else { to.as_str() ?? "" }
+    target == "net" || target == "cap" || c.may_reach(at, target)
+}
+
+/// Whether `target`, a Worker or `class:` with the name of one, is in its config or came with a stub.
+priv fn Cell.may_reach(c: Cell, at: u64, target: str) -> bool {
+    let .Some(owner) = owner_of_class(c.app, c.vms[at].cls) else { return false }
+    if c.vms[at].granted.contains(target) { return true }
+    if target.starts_with("class:") { return c.app.programs[owner].allowed_classes.contains(target[6..target.len()]) }
     if target == "worker" { return c.app.programs[owner].allowed_workers.contains(0) }
     if target.starts_with("service:") {
         let name = target[8..target.len()]
@@ -347,6 +359,12 @@ priv fn Cell.may_send_req(c: Cell, at: u64, head: std.json.Value) -> bool {
         }
     }
     false
+}
+
+/// What the stubs in a request or an answer lead to.
+priv fn grants(head: std.json.Value) -> Vec<str> {
+    let .Some(.List { items }) = head.get_view("grants") else { return [] }
+    [items[i].as_str() ?? "" for i in 0..items.len()]
 }
 
 /// Puts a frame of the VM's on the link, with the link's numbers for its own. A frame about
@@ -359,11 +377,22 @@ pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) 
         c.stop_vm(at, head_text(head, "message"))
         return
     }
+    if t == "req" || t == "res" {
+        for target in grants(head) { if !c.may_reach(at, target) { return } }
+    }
     if t == "req" {
         if !c.may_send_req(at, head) { return }
         let own = own_number(head_number(head, "id") ?? 0)
         c.vms[at].calls.insert(own)
-        c.send_with_body(at, head, link_number(serial, own), payload)
+        // A forged or expired handle gets the usual refusal from the switch. Zero is never a handle.
+        if head_text(head, "kind") == "cap-rpc" && !c.vms[at].imports.contains(head_number(head, "cap") ?? 0) {
+            c.send_with_body(at, wire.renumber(head, "cap", 0), link_number(serial, own), payload)
+        } else { c.send_with_body(at, head, link_number(serial, own), payload) }
+    } else if t == "cap-release" {
+        let cap = head_number(head, "cap") ?? return
+        if !c.vms[at].imports.contains(cap) { return }
+        c.vms[at].imports.remove(cap)
+        c.send(head.encode(), [])
     } else if t == "res" {
         let id = head_number(head, "id") ?? 0
         if c.owed.lookup(id) != .Some(serial) { return }
@@ -387,12 +416,22 @@ pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) 
     }
 }
 
-/// Sends a request or an answer, and starts the stream it announces.
+/// Sends a request or an answer, numbering everything it gives the receiver.
 priv fn Cell.send_with_body(mut c: Cell, at: u64, head: std.json.Value, id: u64, payload: [u8]) needs { std.sys.Net } {
     let out = wire.renumber(head, "id", id)
     if head_number(head, "body") is .Some(own) {
         c.vms[at].sending.insert(own_number(own))
         out = wire.renumber(out, "body", link_number(c.vms[at].serial, own))
+    }
+    for key in ["streams", "caps"] {
+        let numbers = wire.attachments(head, key)
+        if numbers.is_empty() { continue }
+        for number in mut numbers {
+            let own = own_number(number)
+            if key == "streams" { c.vms[at].sending.insert(own) } else { c.vms[at].exports.insert(own) }
+            number = link_number(c.vms[at].serial, own)
+        }
+        out = wire.renumber_list(out, key, numbers)
     }
     c.send(out.encode(), payload)
 }
@@ -433,6 +472,21 @@ priv fn Cell.deliver_frame(mut c: Cell, at: u64, f: wire.Frame) needs { handover
     c.deliver(at, f.head.encode(), payload)
 }
 
+/// Reserve the streams before the first piece can arrive, even while the VM waits to run the call.
+priv fn Cell.receive(mut c: Cell, at: u64, f: wire.Frame) {
+    let serial = c.vms[at].serial
+    if f.number("body") is .Some(sid) { c.receiving.insert(sid, serial) }
+    for sid in wire.attachments(f.head, "streams") { c.receiving.insert(sid, serial) }
+    for cap in wire.attachments(f.head, "caps") { c.vms[at].imports.insert(cap) }
+    for target in grants(f.head) { c.vms[at].granted.insert(target.clone()) }
+}
+
+priv fn Cell.discard(c: Cell, f: wire.Frame) needs { std.sys.Net } {
+    if f.number("body") is .Some(sid) { c.send("{\"t\":\"cancel\",\"sid\":${sid}}", []) }
+    for sid in wire.attachments(f.head, "streams") { c.send("{\"t\":\"cancel\",\"sid\":${sid}}", []) }
+    for cap in wire.attachments(f.head, "caps") { c.send("{\"t\":\"cap-release\",\"cap\":${cap}}", []) }
+}
+
 /// Handles one frame from `front`, which knows what this process holds: a frame about anything
 /// else is late, and dropped.
 priv fn Cell.handle(mut c: Cell, f: wire.Frame) needs { handover.ThreadTime, CellServices } {
@@ -441,9 +495,10 @@ priv fn Cell.handle(mut c: Cell, f: wire.Frame) needs { handover.ThreadTime, Cel
         c.handle_request(f)
     } else if t == "res" {
         let id = f.number("id") ?? 0
-        let .Some(at) = c.by_serial(serial_of(id)) else { return }
+        let .Some(at) = c.by_serial(serial_of(id)) else { return c.discard(f) }
+        if c.vms[at].dead is .Some(_) || !c.vms[at].calls.contains(own_number(id)) { return c.discard(f) }
         c.vms[at].calls.remove(own_number(id))
-        if f.number("body") is .Some(sid) { c.receiving.insert(sid, serial_of(id)) }
+        c.receive(at, f)
         if f.text("ws") is .Some(ws) && ws.starts_with("net/") { c.vms[at].sockets.insert(ws) }
         c.deliver_frame(at, wire.Frame { head: wire.renumber(f.head, "id", own_number(id)), payload: f.payload.clone() })
     } else if t == "data" || t == "end" || t == "starttls" {
@@ -456,6 +511,20 @@ priv fn Cell.handle(mut c: Cell, f: wire.Frame) needs { handover.ThreadTime, Cel
         let .Some(at) = c.by_serial(serial_of(sid)) else { return }
         if t == "cancel" { c.vms[at].sending.remove(own_number(sid)) }
         c.deliver_frame(at, wire.Frame { head: wire.renumber(f.head, "sid", own_number(sid)), payload: [] })
+    } else if t == "cap-release" {
+        let cap = f.number("cap") ?? return
+        let at = c.by_serial(serial_of(cap)) ?? return
+        c.vms[at].exports.remove(own_number(cap))
+        c.deliver(at, wire.renumber(f.head, "cap", own_number(cap)).encode(), "")
+    } else if t == "cap-end" {
+        let cap = f.number("cap") ?? return
+        for at in 0..c.vms.len() {
+            if c.vms[at].imports.contains(cap) {
+                c.vms[at].imports.remove(cap)
+                c.deliver_frame(at, f)
+                return
+            }
+        }
     } else if t == "ws-open" || t == "ws-msg" || t == "ws-close" {
         c.handle_socket(f, t)
     } else if t == "own" {
@@ -472,6 +541,18 @@ priv fn Cell.handle(mut c: Cell, f: wire.Frame) needs { handover.ThreadTime, Cel
 
 priv fn Cell.handle_request(mut c: Cell, f: wire.Frame) needs { handover.ThreadTime, CellServices } {
     let id = f.number("id") ?? 0
+    if f.text("kind") == .Some("cap-rpc") {
+        let cap = f.number("cap") ?? 0
+        if c.by_serial(serial_of(cap)) is .Some(at) && c.vms[at].dead is .None && c.vms[at].exports.contains(own_number(cap)) {
+            c.owed.insert(id, c.vms[at].serial)
+            c.receive(at, f)
+            c.deliver_frame(at, wire.Frame { head: wire.renumber(f.head, "cap", own_number(cap)), payload: f.payload.clone() })
+        } else {
+            c.refuse(id, "The RPC target is gone")
+            c.discard(f)
+        }
+        return
+    }
     let opened: Result<u64, str> = match f.head.get_view("to") {
         .Some(to) => if to.is_object() {
             c.open_object(head_text(to, "cls"), head_text(to, "obj"), head_text(to, "name"))
@@ -487,18 +568,19 @@ priv fn Cell.handle_request(mut c: Cell, f: wire.Frame) needs { handover.ThreadT
     match opened {
         .Ok(at) => {
             if f.text("kind") == .Some("wake") && at >= workers {
+                c.discard(f)
                 let _ = c.replicate(at)
                 let due = std.sync.Shared.with_mutex<Host, Option<i64>>(c.host, |mut h: Host| -> Option<i64> { h.stores[at - workers].alarm() ?? .None })
                 return c.send("{\"t\":\"res\",\"id\":${id},\"alarm\":${std.json.encode<Option<i64>>(due)}}", [])
             }
             let serial = c.vms[at].serial
             c.owed.insert(id, serial)
-            if f.number("body") is .Some(sid) { c.receiving.insert(sid, serial) }
+            c.receive(at, f)
             c.deliver_frame(at, f)
         },
         .Err(why) => {
             c.refuse(id, why)
-            if f.number("body") is .Some(sid) { c.send("{\"t\":\"cancel\",\"sid\":${sid}}", []) }
+            c.discard(f)
         },
     }
 }
@@ -758,6 +840,27 @@ priv fn Cell.close_object(mut c: Cell, at: u64) needs { std.sys.Clock, std.sys.F
     })
 }
 
+/// The stubs in the memory of a VM stay usable: what they lead to goes in front of it, a line each after the length of all.
+priv fn with_grants(granted: Set<str>, state: [u8]) -> Vec<u8> {
+    let names = granted.items()
+    names.sort()
+    let text = std.text.join(names, "\n")
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(text.len().to_u32())
+    out.push_str(text)
+    out.push_bytes(state)
+    out.into_vec()
+}
+
+/// Where the memory begins in what `with_grants` made.
+priv fn take_grants(saved: [u8], mut granted: Set<str>) -> Option<u64> {
+    let header = std.bytes.Reader.new(saved)
+    let start = 4 + header.u32_be()?.to_u64()
+    if start > saved.len() { return .None }
+    for name in std.text.from_utf8_lossy(saved[4..start]).split("\n") { if !name.is_empty() { granted.insert(name.clone()) } }
+    .Some(start)
+}
+
 /// Saves the VM's memory in its object's file.
 priv fn Cell.save_vm(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
     let workers = c.workers()
@@ -768,7 +871,7 @@ priv fn Cell.save_vm(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
     c.take_program_back(at)
     let .Ok(bytes) = saved else { return false }
     let .Some(program) = c.program_of(c.vms[at].cls) else { return false }
-    bytes = delta.encode(program.base, bytes)
+    bytes = with_grants(c.vms[at].granted, delta.encode(program.base, bytes))
     let build = build_of_class(c.app, c.vms[at].cls)
     std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool {
         h.limit_disk(at - workers)
@@ -781,7 +884,10 @@ priv fn Cell.save_vm(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
 /// Puts back what `save_vm` saved. `Some` says why it cannot.
 priv fn Cell.restore_vm(mut c: Cell, at: u64, saved: [u8]) -> Option<str> needs { std.sys.Clock } {
     let .Some(program) = c.program_of(c.vms[at].cls) else { return .Some("its program did not start") }
-    let .Ok(bytes) = try delta.apply(program.base, saved, MAX_SNAPSHOT_BYTES) else { return .Some("it is damaged") }
+    let granted = Set.new<str>()
+    let .Some(start) = take_grants(saved, mut granted) else { return .Some("it is damaged") }
+    let .Ok(bytes) = try delta.apply(program.base, saved[start..saved.len()], MAX_SNAPSHOT_BYTES) else { return .Some("it is damaged") }
+    c.vms[at].granted = granted
     c.lend_program(at)
     let refused = ps.rt_snapshot_into_fork(mut c.vms[at].rt, bytes)
     c.take_program_back(at)

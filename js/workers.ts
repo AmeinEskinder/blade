@@ -24,7 +24,7 @@ const _loopback = (entrypoint: string) => {
     try { return _makeServiceStub(_localWorker, entrypoint, props); }
     catch (e) { throw new DOMException(_failure(e).message, "DataCloneError"); }
   };
-  return new Proxy(bind, { get: (_, prop) => Reflect.get(stub, prop) });
+  return _bindingProxy(new Proxy(bind, { get: (_, prop) => Reflect.get(stub, prop) }), { $: "service", to: _localWorker, entrypoint });
 };
 
 let _cachedExports: Record<string, unknown> | null = null;
@@ -64,7 +64,7 @@ class WorkerEntrypoint {
   constructor(ctx: WorkerContext, env: Env) { this.ctx = ctx; this.env = env; }
 }
 
-// Objects of it would be passed by reference. That does not work yet, but packages extend it.
+// Instances cross an RPC boundary by reference.
 class RpcTarget {}
 
 const _WORKERS_MODULE = { DurableObject, WorkerEntrypoint, RpcTarget, env: _env, waitUntil: _waitUntil };

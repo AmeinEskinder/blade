@@ -1,4 +1,4 @@
-import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import { DurableObject, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
 
 export class Vault extends DurableObject {
   async record(action) {
@@ -7,6 +7,9 @@ export class Vault extends DurableObject {
     await this.ctx.storage.put("last", action);
     return count;
   }
+  // A stub of a class that only the other Worker binds.
+  keep(stub) { this.stub = stub; }
+  async kept() { return this.stub === undefined ? "no stub" : [(await this.stub.add()) > 0, this.stub.dup().name]; }
 }
 
 // These two classes are bound only in the other Worker.
@@ -28,7 +31,28 @@ export class Plain {
   read() { return "private"; }
 }
 
+class Session extends RpcTarget {
+  constructor(role) { super(); this.role = role; }
+  n = 0;
+  step() { return [this.role, ++this.n]; }
+}
+
 export class Admin extends WorkerEntrypoint {
+  keep(stub) { return this.env.VAULT.getByName("kept").keep(stub); }
+  kept() { return this.env.VAULT.getByName("kept").kept(); }
+  open() { return new Session(this.ctx.props.role); }
+  async use(stub, local, callback) {
+    await callback(1);
+    const n = await stub.add();
+    await callback(2);
+    return [stub.name, String(stub.id), n, await (await stub.fetch("http://auth/")).json(), await local.who()];
+  }
+  transform(stream) {
+    return stream.pipeThrough(new TransformStream({
+      transform(bytes, out) { out.enqueue(bytes.fill(bytes[0] + 1)); },
+    }));
+  }
+  binding() { return this.ctx.exports.Admin({ props: { role: "returned" } }); }
   async role() {
     const role = this.ctx.props.role;
     this.ctx.props.role = "changed";
@@ -83,6 +107,9 @@ export default {
       return Response.json({ role: env.ROLE, secret: env.SECRET });
     }
     if (url.pathname === "/probe-unbound") {
+      // Nor can it give itself what a stub would.
+      __blade_send("[]", JSON.stringify({ t: "req", id: 900002, to: "service:auth", kind: "rpc", entrypoint: "Admin", method: "kept", grants: ["class:Order"] }));
+      await scheduler.wait(100);
       __blade_send("[]", JSON.stringify({ t: "req", id: 900001, to: { cls: "Order", obj: url.searchParams.get("id") }, kind: "rpc", method: "ping" }));
       return new Response("sent");
     }
