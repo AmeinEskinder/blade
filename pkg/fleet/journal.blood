@@ -1,0 +1,118 @@
+/// Each vote has a file of its own. A rename publishes both the change and its alarm, which
+/// is in the name. The directory survives clear_data and belongs to just this bucket.
+namespace fleet
+
+pub struct Change {
+    object: ObjectId
+    epoch: u64
+    number: u64
+    alarm: Option<i64>
+}
+
+pub fn Change.name(c: Change) -> str {
+    let alarm = match c.alarm { .Some(due) => "${due}", .None => "none" }
+    "${c.object.cls}.${c.object.id}.e${c.epoch}.${alarm}.${ltx.file_name(c.number, c.number)}"
+}
+
+pub fn Change.parse(name: str) -> Option<Change> {
+    let parts = name.split(".")
+    if parts.len() != 6 || !parts[2].starts_with("e") || parts[5] != "ltx" { return .None }
+    let object = ObjectId.parse(parts[0], parts[1])?
+    let epoch = std.num.parse_u64(parts[2][1..parts[2].len()]) ?? return .None
+    let alarm: Option<i64> = if parts[3] == "none" { .None } else { .Some(std.num.parse_i64(parts[3]) ?? return .None) }
+    let (number, last) = ltx.parse_name("${parts[4]}.ltx")?
+    if epoch == 0 || number == 0 || number != last { return .None }
+    .Some(Change { object, epoch, number, alarm })
+}
+
+pub fn Change.fields(c: Change) -> str {
+    "${c.object.fields()},\"epoch\":${c.epoch},\"number\":${c.number},\"alarm\":${std.json.encode<Option<i64>>(c.alarm)}"
+}
+
+pub fn Change.read(frame: wire.Frame) -> Option<Change> {
+    let object = ObjectId.from_frame(frame)?
+    let epoch = frame.number("epoch")?
+    let number = frame.number("number")?
+    if epoch == 0 || number == 0 { return .None }
+    let alarm: Option<i64> = match frame.head.get_view("alarm")? { .Null => Option<i64>.None, v => .Some(v.as_i64()?) }
+    .Some(Change { object, epoch, number, alarm })
+}
+
+priv fn sound_change(bytes: [u8], number: u64) -> bool {
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(bytes)
+    let decoder = ltx.Decoder.new()
+    while (try decoder.next(mut input)) is .Ok(.Some(_)) {}
+    if !decoder.is_done() || !input.is_empty() { return false }
+    match decoder.header() { .Some(h) => h.min == number && h.max == number, .None => false }
+}
+
+/// Only the link reader writes here. Readers see either the complete file or no file.
+priv fn publish(dir: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = "${dir}/writing"
+    let fd = std.sys.Fs.open(tmp, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.rename(tmp, "${dir}/${name}")?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+priv fn scan(dir: str) -> Vec<Change> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let changes: Vec<Change> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name == "writing" || entry.name == "node" { continue }
+        let c = Change.parse(entry.name) ?? fail std.sys.io_of(std.os.EIO, entry.name)
+        changes.push(c)
+    }
+    changes
+}
+
+/// Pruning can race a scan. A missing file was uploaded before it was removed.
+priv fn read_change(dir: str, c: Change) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${dir}/${c.name()}"
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        e => {
+            if !std.sys.Fs.exists(path)? { return .None }
+            fail e
+        },
+    }
+    if !sound_change(bytes, c.number) { fail std.sys.io_of(std.os.EIO, path) }
+    .Some(bytes)
+}
+
+priv fn upload_vote(b: bucket.Bucket, c: Change, bytes: [u8]) needs { FleetServices } fails { bucket.Unavailable } {
+    if c.alarm is .Some(due) { let _ = b.put(Hint.new(c.object, due, c.epoch, c.number).key, "", .Any)? }
+    let _ = b.put("${c.object.epoch_prefix(c.epoch)}${ltx.file_name(c.number, c.number)}", bytes, .Any)?
+}
+
+/// A last resort for an alarm whose owner died, even when nobody asks for the object.
+priv fn repair(b: bucket.Bucket, dir: str, c: Change) needs { FleetServices } fails { std.sys.IoError, bucket.Unavailable } {
+    let bytes = read_change(dir, c)? ?? return
+    let record = b.get(c.object.owner_key())? ?? fail bucket.Unavailable { why: "a journal has no owner" }
+    let owner = Owner.parse(record.body) ?? fail bucket.Unavailable { why: "damaged ownership record" }
+    if owner.base == c.epoch { upload_vote(b, c, bytes)? }
+    let _ = try std.sys.Fs.remove("${dir}/${c.name()}")
+}
+
+/// Only after the last vote of this incarnation, under the data lock. Its receipt can stand in
+/// for this node in a later recovery, even though its next run has a different name.
+priv fn drain(b: bucket.Bucket, dir: str, node: str) needs { FleetServices } fails { std.sys.IoError, bucket.Unavailable } {
+    for c in scan(dir)? { repair(b, dir, c)? }
+    if node_name(node) {
+        let _ = b.put("drained/${node}", "", .Any)?
+        b.delete(lease_key(node))?
+    }
+}
+
+priv fn open_journal(b: bucket.Bucket, data: str, secret: str, node: str) -> str needs { FleetServices } fails { std.sys.IoError, bucket.Unavailable } {
+    let root = "${data}/peer-wal"
+    let dir = "${root}/${bucket.sha256_hex(std.bytes.of_str(secret))}"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(data))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+    let last = if std.sys.Fs.exists("${dir}/node")? { std.sys.Fs.read_text("${dir}/node") ?? fail std.sys.io_of(std.os.EIO, dir) } else { "" }
+    drain(b, dir, last)?
+    publish(dir, "node", std.bytes.of_str(node))?
+    dir
+}

@@ -51,6 +51,7 @@ pub struct Link {
     patience_ms: u64
     /// The object whose place this port keeps until it is found.
     finds: Option<Sought>
+    draining: bool = false
 }
 
 priv fn Link.new(patience_ms: u64) -> Link {
@@ -71,6 +72,7 @@ pub struct Switch {
     routes: Map<str, u64>
     /// The cell that got the last request for a worker.
     turn: u64
+    object_turns: u64 = 0
     last_number: u64
     /// By the switch's own numbers.
     requests: Map<u64, Request>
@@ -222,6 +224,7 @@ priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64)
     let cls = match to.get_view("cls") { .Some(v) => v.as_str() ?? "", .None => "" }
     if !wire.valid_object_id(obj) || cls.is_empty() { return .Err(wire.NO_OBJECT) }
     let port = s.port_of(cls, obj, now_ms)
+    if port < s.cells { s.object_turns += 1 }
     if s.links[port].finds is .None { s.redirect(from, port, Sought { cls, id: obj }, now_ms) }
     .Ok(port)
 }

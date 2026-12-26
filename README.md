@@ -102,10 +102,11 @@ blade serve app --host 0.0.0.0 --bucket s3://my-app --endpoint https://ACCOUNT.r
 Any node answers any request. It works as [Cello](https://github.com/ryuzcorp/cello) does with a bucket:
 
 - **One owner:** every object runs on one node, and the others pass its requests on. Nodes find each other through the
-  bucket; there is no other server.
+  bucket. A node with more objects than another gives it some, one at a time.
 - **Nothing is said before it is safe:** an object's changes go to the bucket as [LTX](https://github.com/superfly/ltx)
-  files. An answer, a call or a WebSocket message that depends on a write leaves once the bucket has it. A write
-  therefore takes as long as two requests to the bucket. A read need not wait for that.
+  files. An answer, a call or a WebSocket message that depends on a write can leave sooner, once enough nodes have
+  the change on disk. With two or three nodes that takes all of them, with more a majority. Otherwise the write
+  takes two requests to the bucket as on a node alone.
 - **A node that dies** loses nothing it confirmed. The others take over its objects as they are needed, after about ten
   seconds, or at once after a clean stop. Alarms that were due run then.
 - **A large database** comes back page by page. The new owner gets the pages the object asks for first, and the rest
@@ -116,8 +117,10 @@ Nodes prove to each other that they know a secret from the bucket, and encrypt w
 connection (X25519, AES-256-GCM). Nobody has audited Blood's cryptography, so use a private network for `--advertise`
 as well. All nodes of a fleet run the same version of BLADE.
 
-Cello can also confirm a write once other nodes have it, move objects to spread the load and deploy the app through
-the bucket. BLADE cannot yet.
+Keep each node's `--data` directory across restarts. Until a change reaches the bucket, the copies in
+`replicas/peer-wal` may be the only ones. If too few of those disks come back, the object waits.
+
+Cello can also deploy the app through the bucket. BLADE cannot yet.
 
 ## How it works
 

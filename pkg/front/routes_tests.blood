@@ -1,0 +1,24 @@
+namespace front
+
+test "a handoff holds a request and its body together and replies to the original port" {
+    let s = Switch.new(1, false, false, true)
+    s.set_ready(0)
+    let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let obj = "\"cls\":\"Thing\",\"obj\":\"${id}\""
+    s.routes.insert("Thing/${id}", 0)
+    let target = s.open_port(5000)
+    s.set_ready(target)
+    let q = wire.Frame { head: std.json.Value.parse("{\"t\":\"quiesce\",\"port\":0,${obj}}")?, payload: [] }
+    s.quiesce(q, 10)
+    let held = s.routes.lookup("Thing/${id}") ?? 0
+    assert held > target && s.is_finding(held, q)
+    assert s.out.pop_front() is .Some(start) && start.port == 0 && start.frame.number("port") == .Some(held)
+    s.accept(FIRST_CLIENT, move wire.Frame { head: std.json.Value.parse("{\"t\":\"req\",\"id\":9,\"to\":{${obj}},\"body\":4}")?, payload: [] }, 11)?
+    s.accept(FIRST_CLIENT, move wire.Frame { head: std.json.Value.parse("{\"t\":\"data\",\"sid\":4}")?, payload: [1u8] }, 12)?
+    assert s.out.is_empty()
+    s.found(held, target, 13)
+    assert s.out.pop_front() is .Some(req) && req.port == target && req.frame.number("body") == .Some(2)
+    assert s.out.pop_front() is .Some(data) && data.port == target && data.frame.number("sid") == .Some(2)
+    s.accept(target, move wire.Frame { head: std.json.Value.parse("{\"t\":\"res\",\"id\":1}")?, payload: [] }, 14)?
+    assert s.out.pop_front() is .Some(res) && res.port == FIRST_CLIENT && res.frame.number("id") == .Some(9)
+}

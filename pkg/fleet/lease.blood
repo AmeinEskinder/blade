@@ -37,6 +37,7 @@ pub linear struct Member {
     address: str
     secret: str
     lease: Held
+    journal: str
     /// Locked for as long as the process lives: the data directory has one user.
     lock: std.os.Fd
 }
@@ -58,20 +59,21 @@ pub fn join(s: Settings, data: str) -> Member needs { FleetServices } fails { Ca
         ?? fail CannotJoin { why: "The bucket's address or its credentials make no sense" }
     let node = random_hex(NAME_BYTES)?
     let lock = lock_data(data)?
-    let joined: Result<(str, Held), str> = try {
+    let joined: Result<(str, Held, str), str> = try {
         probe(b, node)?
         let secret = fleet_secret(b)?
+        let journal = open_journal(b, data, secret, node)?
         clear_data(b, data, node)?
         let held = Held.starting_now()
         let .Stored(etag) = b.put(lease_key(node), new_lease(node, s.address), .New)? else { fail CannotJoin { why: "Another node has the same name" } }
-        Result.Ok((secret, Held { etag, ..held }))
+        Result.Ok((secret, Held { etag, ..held }, journal))
     } catch {
         CannotJoin { why } => Result.Err(why),
         bucket.Unavailable { why } => Result.Err("Cannot use the bucket: ${why}"),
         std.sys.IoError { path, .. } => Result.Err("I/O error ${path}"),
     }
     match joined {
-        .Ok((secret, lease)) => Member { bucket: b, node, address: s.address.clone(), secret, lease, lock: move lock },
+        .Ok((secret, lease, journal)) => Member { bucket: b, node, journal, address: s.address.clone(), secret, lease, lock: move lock },
         .Err(why) => {
             std.sys.Fs.close_quiet(move lock)
             fail CannotJoin { why }
@@ -126,12 +128,12 @@ priv fn fleet_secret(b: bucket.Bucket) -> str needs { FleetServices } fails { Ca
 priv fn clear_data(b: bucket.Bucket, data: str, node: str) needs { FleetServices } fails { bucket.Unavailable, std.sys.IoError } {
     let last = std.sys.Fs.read_text("${data}/node") ?? ""
     for entry in std.sys.Fs.list(data)? {
-        if entry.name == "lock" { continue }
+        if entry.name == "lock" || entry.name == "peer-wal" { continue }
         if entry.name.starts_with("part-") {
             for inner in std.sys.Fs.list("${data}/${entry.name}")? { std.sys.Fs.remove_tree("${data}/${entry.name}/${inner.name}")? }
         } else { std.sys.Fs.remove_tree("${data}/${entry.name}")? }
     }
-    if last.len() == NAME_BYTES * 2 { b.delete(lease_key(last))? }
+    if node_name(last) { b.delete(lease_key(last))? }
     std.sys.Fs.write("${data}/node", std.bytes.of_str(node))?
 }
 

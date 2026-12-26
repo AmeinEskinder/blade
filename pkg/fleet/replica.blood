@@ -62,19 +62,21 @@ pub fn Fleet.find_owner(f: Fleet, o: ObjectId) -> Whereabouts needs { FleetServi
                     let address = f.address_of(owner.node)?
                     if address is .Some(at) { return .There { node: owner.node.clone(), address: at } }
                 }
-                Owner { node: f.node.clone(), epoch: owner.epoch + 1, base: owner.base }
+                let claim = owner.offered && owner.node == f.node
+                Owner { node: f.node.clone(), epoch: if claim { owner.epoch } else { owner.epoch + 1 }, base: owner.base, voters: owner.voters.clone() }
             },
             .None => {
                 // Never as if it were new: that would hide a database that may still be there.
                 if record is .Some(_) { fail BadChanges { why: "its ownership record is damaged" } }
-                Owner { node: f.node.clone(), epoch: 1, base: 1 }
+                Owner { node: f.node.clone(), epoch: 1, base: 1, voters: f.voters() }
             },
         }
         let condition: bucket.Condition = match record { .Some(r) => .Matches { etag: r.etag }, .None => .New }
         // `Refused`: another node was faster.
         let .Stored(etag) = f.bucket.put(o.owner_key(), next.encode(), condition)? else { continue }
+        if old is .Some(_) { f.recover(o, next)? }
         let (pieces, partial): (Vec<Piece>, Option<Hydration>) = if old is .None { ([], .None) } else { f.restore(o, next)? }
-        return .Here { mine: Owned { epoch: next.epoch, base: next.base, etag, pieces, partial, hint: .None } }
+        return .Here { mine: Owned { epoch: next.epoch, base: next.base, voters: next.voters, etag, pieces, partial, hint: .None } }
     }
     fail bucket.Unavailable { why: "too many nodes want the same object" }
 }
@@ -192,11 +194,14 @@ pub fn Fleet.adopt(f: Fleet, o: ObjectId, mine: Owned) -> Owned needs { FleetSer
         // Each remote file had a job of its own before this one.
         for p in pieces { if p.kept { f.copy_piece(o, mine, p)? } }
     }
-    let etag = f.swap_owner(o, Owner { node: f.node.clone(), epoch, base: epoch }, mine.etag)?
+    let voters = f.voters()
+    let etag = f.swap_owner(o, Owner { node: f.node.clone(), epoch, base: epoch, voters: voters.clone() }, mine.etag)?
     for p in mine.pieces { if p.level > KEPT_LEVEL || pieces.len() < mine.pieces.len() { f.remove_file(f.change_path(o, epoch, p)) } }
     for i in 0..pieces.len() { if pieces[i].level > KEPT_LEVEL { pieces[i].kept = false } }
     f.discard(.Older { object: o.clone(), epoch })
-    Owned { epoch, base: epoch, etag, pieces, hint: mine.hint.clone() }
+    let after = Owned { epoch, base: epoch, voters, etag, pieces, hint: mine.hint.clone() }
+    f.arm(o, after)
+    after
 }
 
 /// Whether this node still owns the object in `epoch`. Its ownership record had `etag`.
@@ -209,7 +214,7 @@ pub fn Fleet.is_owner(f: Fleet, o: ObjectId, epoch: u64, etag: str) -> bool need
 }
 
 /// Replaces the ownership record that has `etag`. Returns the new one's.
-priv fn Fleet.swap_owner(f: Fleet, o: ObjectId, next: Owner, etag: str) -> str needs { FleetServices } fails { Lost, bucket.Unavailable } {
+pub fn Fleet.swap_owner(f: Fleet, o: ObjectId, next: Owner, etag: str) -> str needs { FleetServices } fails { Lost, bucket.Unavailable } {
     if (try f.bucket.put(o.owner_key(), next.encode(), .Matches { etag: etag.clone() })) is .Ok(.Stored(new)) { return new }
     // It may have been written without an answer, now or in an earlier try.
     let record = f.bucket.get(o.owner_key())? ?? fail Lost {}
@@ -234,6 +239,7 @@ pub fn Fleet.commit(f: Fleet, o: ObjectId, mine: Owned, number: u64, alarm: Opti
     f.bucket.put_file(change_key(o, epoch, kept), path)?
     // One that stays is deleted when it is due.
     let hints: Vec<str> = match mine.hint { .Some(old) => if hint is .Some(new) && new.key == old.key { [] } else { [old.key.clone()] }, .None => [] }
+    f.uploaded(Change { object: o.clone(), epoch, number, alarm })
     f.check_later(o, Unchecked { epoch, number, etag: mine.etag.clone(), hints })
     f.send("{\"t\":\"stored\",${o.fields()},\"epoch\":${epoch},\"number\":${number}}")
     let size = std.sys.Fs.stat(path)?.len
@@ -314,6 +320,7 @@ priv fn Fleet.remove_file(_f: Fleet, path: str) needs { std.sys.Fs } { let _ = t
 
 /// Deletes everything this node has of the object in its epoch.
 pub fn Fleet.remove_files(f: Fleet, o: ObjectId, mine: Owned) needs { std.sys.Fs } {
+    f.disarm(o)
     let dir = "${wire.part_dir(f.data, wire.partition_of(o.id))}/${o.cls}"
     for entry in std.sys.Fs.list(dir) ?? [] {
         if entry.name.starts_with("${o.id}.${mine.epoch}.") { f.remove_file("${dir}/${entry.name}") }

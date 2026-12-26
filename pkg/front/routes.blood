@@ -23,6 +23,37 @@ pub fn Switch.port_of(mut s: Switch, cls: str, id: str, now_ms: u64) -> u64 {
     port
 }
 
+/// The cell sees this after all requests already sent. Later requests and their bodies
+/// use the same waiting port as a locate. Leave connected WebSockets where they are.
+pub fn Switch.quiesce(mut s: Switch, frame: wire.Frame, now: u64) {
+    let key = named_key(frame)
+    let id = frame.text("obj") ?? return
+    let cls = frame.text("cls") ?? return
+    let cell = wire.partition_of(id) % s.cells
+    let pinned = s.routes.lookup(key) != .Some(cell)
+    for ws in s.sockets.keys_view() { if ws.starts_with("${key}/") { pinned = true } }
+    if pinned {
+        s.say(wire.fleet_port(s.cells), "{\"t\":\"busy\",\"cls\":${std.json.encode<str>(cls)},\"obj\":\"${id}\",\"epoch\":${frame.number("epoch") ?? 0}}", now)
+        return
+    }
+    let port = s.open_port(MAX_FINDING_MS)
+    s.links[port].finds = .Some(Sought { cls, id })
+    s.links[port].draining = true
+    s.routes.insert(key, port)
+    s.send(cell, wire.Frame { head: wire.renumber(frame.head, "port", port), payload: [] }, now)
+}
+
+/// A cell that died while closing an object cannot say quiet. Its replacement
+/// gets the object through the usual takeover after the fleet has heard forget.
+pub fn Switch.resume_shard(mut s: Switch, shard: u64, now: u64) {
+    for port in 0..s.links.len() {
+        if s.links[port].draining && s.links[port].finds is .Some(o) && wire.partition_of(o.id) % s.cells == shard {
+            s.links[port].draining = false
+            s.locate(port, now)
+        }
+    }
+}
+
 /// Asks the fleet process where the object that `port` stands for is.
 pub fn Switch.locate(mut s: Switch, port: u64, now_ms: u64) {
     let .Some(Sought { cls, id }) = s.links[port].finds.clone() else { return }
@@ -50,9 +81,11 @@ pub fn Switch.here(mut s: Switch, port: u64, f: wire.Frame, now_ms: u64) {
 /// Everything that waits at `port` for its object goes to `to`.
 pub fn Switch.found(mut s: Switch, port: u64, to: u64, now_ms: u64) {
     let .Some(sought) = std.mem.replace(mut s.links[port].finds, .None) else { return }
+    s.links[port].draining = false
     s.routes.insert(route_key(sought.cls, sought.id), to)
     for number in s.requests.keys() {
         if s.requests.lookup(number) is .Some(r) && r.to == port {
+            if to < s.cells { s.object_turns += 1 }
             s.requests.insert(number, Request { to, ..r })
             s.redirect(r.from, to, sought, now_ms)
         }

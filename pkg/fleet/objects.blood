@@ -1,7 +1,6 @@
 /// The objects this node owns, and what it does for them, one job after another.
 namespace fleet
 
-@derive(Copy)
 pub enum Job {
     /// Says at `port` where the object is, after taking it over if nobody has it.
     Locate { port: u64 },
@@ -14,6 +13,8 @@ pub enum Job {
     Hydrate { epoch: u64, page: u64 },
     /// Makes one of many small changes.
     Merge,
+    Enlist { epoch: u64 },
+    Move { epoch: u64, port: u64, last: u64, node: str, address: str },
     /// Another node has the object, which this one owned in `epoch`.
     Lose { epoch: u64 },
     /// Gives up what this node knows about the object. It takes the object over again when needed.
@@ -39,6 +40,8 @@ pub struct Owned {
     base: u64
     /// Of the ownership record.
     etag: str
+    voters: str = ""
+    revision: u64 = 0
     /// The database, oldest change first. Each begins where the one before ends.
     pieces: Vec<Piece>
     hint: Option<Hint>
@@ -174,6 +177,7 @@ priv fn Fleet.take_unchecked(f: Fleet, key: str) -> Option<Unchecked> {
 priv fn Fleet.check(f: Fleet, o: ObjectId) needs { FleetServices } {
     while f.take_unchecked(o.key()) is .Some(Unchecked { epoch, number, etag, hints }) {
         if f.still_owns(o, epoch, etag) {
+            f.checked(o, epoch, number)
             f.send("{\"t\":\"durable\",${o.fields()},\"epoch\":${epoch},\"number\":${number}}")
             for hint in hints { f.discard(.One(hint.clone())) }
         } else { f.enqueue(o, .Lose { epoch }) }
@@ -213,13 +217,24 @@ priv fn Fleet.do_job(f: Fleet, o: ObjectId, move job: Job, move owned: Option<Ow
             if page != 0 { f.say_lost(o, epoch) }
             .None
         },
-        .Adopt { .. } | .Merge => match move owned { .Some(mine) => f.keep_trying(o, move mine, job), .None => .None },
+        .Enlist { .. } | .Adopt { .. } | .Merge => match move owned { .Some(mine) => f.keep_trying(o, move mine, job), .None => .None },
         .Commit { epoch, .. } => match move owned {
             .Some(mine) => if mine.epoch == epoch { f.keep_trying(o, move mine, job) } else { .Some(mine) },
             .None => {
                 f.say_lost(o, epoch)
                 .None
             },
+        },
+        .Move { epoch, port, last, node, address } => {
+            if move owned is .Some(mine) {
+                if epoch != mine.epoch {
+                    f.say_here(o, port, mine)
+                    return .Some(mine)
+                }
+                f.handoff(o, mine, port, last, node, address)
+                f.remove_files(o, mine)
+            } else { f.enqueue(o, .Locate(port)) }
+            .None
         },
         .Lose { epoch } => match move owned {
             .Some(mine) => if mine.epoch == epoch { f.give_up(o, mine, "another node has it now") } else { .Some(mine) },
@@ -243,6 +258,7 @@ priv fn Fleet.attempt(f: Fleet, o: ObjectId, mine: Owned, job: Job) -> Owned nee
             .None => f.adopt(o, mine)?,
         },
         .Merge => f.merge(o, mine)?,
+        .Enlist { .. } => f.enlist(o, mine)?,
         .Commit { number, alarm, .. } => f.commit(o, mine, number, alarm)?,
         _ => mine.clone(),
     }
@@ -256,6 +272,7 @@ priv enum Tried { Done { after: Owned }, Again, GivenUp { why: str } }
 priv fn Fleet.keep_trying(f: Fleet, o: ObjectId, move mine: Owned, job: Job) -> Option<Owned> needs { FleetServices } {
     // A cell may have gone away during Locate, with Forget and a new Locate ahead of this job.
     if job is .Adopt { epoch, .. } && epoch != mine.epoch { return .Some(mine) }
+    if job is .Enlist { epoch } && epoch != mine.epoch { return .Some(mine) }
     // Merging would retire the files that the page map names. A commit only appends.
     if job is .Merge && (mine.base != mine.epoch || mine.partial is .Some(_)) { return .Some(mine) }
     // Never clone a database's page map for a change to its ownership record or its log.
@@ -314,6 +331,7 @@ priv fn Fleet.locate(f: Fleet, o: ObjectId, port: u64) -> Option<Owned> needs { 
                 for p in mine.pieces { if !p.kept { f.enqueue(o, .Adopt { epoch: mine.epoch, piece: .Some(p) }) } }
                 f.enqueue(o, .Adopt { epoch: mine.epoch, piece: .None })
             }
+            if mine.base == mine.epoch { f.arm(o, mine) }
             f.say_here(o, port, mine)
             if mine.partial is .Some(_) { f.enqueue(o, .Hydrate { epoch: mine.epoch, page: 0 }) }
             .Some(mine)

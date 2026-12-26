@@ -71,6 +71,7 @@ pub struct Cell {
     replicated: bool
     /// The objects this node owns, by `class/id`. Empty without a bucket.
     replicas: Map<str, Replica>
+    draining: Option<Draining> = .None
     link: view std.os.Fd
     inbox: view std.sync.Shared<std.sync.Mutex<Inbox>>
     pages: view std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>
@@ -436,6 +437,8 @@ priv fn Cell.handle(mut c: Cell, f: wire.Frame) needs { CellServices } {
         c.handle_socket(f, t)
     } else if t == "own" {
         c.own(f)
+    } else if t == "quiesce" {
+        c.draining = .Some(Draining { request: f.clone(), until: mono_ms() + 750 })
     } else if t == "complete" {
         c.complete(f)
     } else if t == "stored" || t == "durable" {
@@ -692,7 +695,7 @@ priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u6
 }
 
 /// Whether the VM can be saved or dropped without anyone noticing.
-priv fn Cell.is_idle(c: Cell, at: u64) -> bool {
+pub fn Cell.is_idle(c: Cell, at: u64) -> bool {
     let vm = c.vms[at]
     if vm.alarm || c.waits(at) { return false }
     for serial in c.owed.values_view() { if serial == vm.serial { return false } }
@@ -712,7 +715,7 @@ priv fn Cell.make_room(mut c: Cell) -> bool needs { std.sys.Clock, std.sys.Fs, s
 }
 
 /// Removes an object from memory, first saving its VM beside its storage if it is idle.
-priv fn Cell.close_object(mut c: Cell, at: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+pub fn Cell.close_object(mut c: Cell, at: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     let workers = c.workers()
     if at < workers { return }
     let saved = c.vms[at].dead is .None && c.is_idle(at) && c.save_vm(at)
@@ -928,6 +931,7 @@ priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { CellServices, 
         let next = c.inbox.with_mutex(|mut i: Inbox| -> Option<wire.Frame> { i.waiting.pop_front() })
         if next is .Some(f) { c.handle(f) }
         c.run_due()
+        if c.draining is .Some(_) { c.drain() }
         c.sweep()
     }
 }

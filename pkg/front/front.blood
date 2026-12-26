@@ -112,7 +112,10 @@ priv fn Front.stop_process(mut f: Front, port: u64, why: str) needs { FrontServi
     std.sys.Net.send(f.keeper, [port.to_u8()])?
     std.sys.Stdio.eprintln("[blade] ${f.process_name(port)} ${why}; starting it again")
     f.switch.drop_port(port, f.now.ms)
-    if port < f.cells && f.switch.replicated { f.switch.say(wire.fleet_port(f.cells), "{\"t\":\"forget\",\"shard\":${port}}", f.now.ms) }
+    if port < f.cells && f.switch.replicated {
+        f.switch.say(wire.fleet_port(f.cells), "{\"t\":\"forget\",\"shard\":${port}}", f.now.ms)
+        f.switch.resume_shard(port, f.now.ms)
+    }
 }
 
 priv fn Front.process_name(f: Front, port: u64) -> str {
@@ -152,13 +155,19 @@ priv fn Front.take_from_process(mut f: Front, i: u64, port: u64, frame: wire.Fra
         return false
     }
     if is_fleet && f.take_from_fleet(t, frame) { return true }
-    if port < f.cells && f.switch.replicated && (t == "commit" || t == "lost" || t == "hydrate") {
+    if port < f.cells && f.switch.replicated && (t == "commit" || t == "lost" || t == "hydrate" || t == "quiet" || t == "busy") {
         // Only of its own objects.
         if wire.partition_of(frame.text("obj") ?? "") % f.cells != port {
             f.stop_process(port, "sent a frame that makes no sense")?
             return false
         }
         if t == "lost" { f.switch.lost(frame, f.now.ms) }
+        if t == "busy" || t == "quiet" {
+            let held = frame.number("port") ?? return true
+            if !f.switch.is_finding(held, frame) { return true }
+            f.switch.links[held].draining = false
+            if t == "busy" { f.switch.found(held, port, f.now.ms) }
+        }
         f.switch.send(wire.fleet_port(f.cells), frame.clone(), f.now.ms)
         return true
     }
@@ -295,7 +304,13 @@ priv fn Front.tick(mut f: Front) needs { FrontServices } fails { StartError, std
     if ping { f.pinged_ms = f.now.ms }
     let stuck: Vec<u64> = []
     for i in 0..f.processes.len() {
-        if ping && f.processes[i].ready { wire.push(mut f.processes[i].socket.output, "{\"t\":\"ping\"}", []) }
+        if ping && f.processes[i].ready {
+            let head = if f.processes[i].port == wire.fleet_port(f.cells) {
+                let turns = std.mem.replace(mut f.switch.object_turns, 0)
+                "{\"t\":\"ping\",\"turns\":${turns}}"
+            } else { "{\"t\":\"ping\"}" }
+            wire.push(mut f.processes[i].socket.output, head, [])
+        }
         if f.processes[i].is_stuck(f.now.ms) { stuck.push(f.processes[i].port) }
     }
     if !stuck.is_empty() && !f.serving { fail StartError { message: "The app did not start" } }

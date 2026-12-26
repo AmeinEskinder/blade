@@ -1,0 +1,69 @@
+namespace fleet
+
+test "a recovery intersects every winning set, even when only one of three comes back" {
+    assert votes_needed(2) == 2 && votes_needed(3) == 3
+    for n in 4..20 {
+        let q = votes_needed(n)
+        assert q == n / 2 + 1
+        let read = n - q + 1
+        assert read + q > n && read + q - 1 == n
+    }
+}
+
+test "only distinct peers of this epoch and change can confirm it" {
+    let v = Votes { epoch: 5, voters: "a,b,c,d", through: 41, pending: 42, heard: Set.new<str>() }
+    assert !v.count("b", 4, 42) && !v.count("b", 5, 41)
+    assert !v.count("a", 5, 42) && !v.count("z", 5, 42)
+    assert !v.count("b", 5, 42) && !v.count("b", 5, 42)
+    assert v.through == 41 && v.count("c", 5, 42)
+    assert v.through == 42 && !v.count("d", 5, 42)
+    v.voters = ""
+    v.pending = 43
+    assert !v.count("b", 5, 43)
+}
+
+test "an unfinished takeover keeps the previous voters" {
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let record = Owner { node: "new", epoch: 8, base: 6, voters: "${a},${b}" }
+    assert Owner.parse(std.bytes.of_str(record.encode())) == .Some(record.clone())
+    let again = Owner { revision: 2, ..record.clone() }
+    assert record.encode() != again.encode() && Owner.parse(std.bytes.of_str(again.encode())) == .Some(again)
+    assert Owner.parse(std.bytes.of_str(Owner { voters: "${a},${a}", ..record.clone() }.encode())) is .None
+    assert Owner.parse("{\"node\":\"old\",\"epoch\":7,\"base\":6}") is .Some(_)
+}
+
+test "a journal scan sees the alarm and complete change but never a torn write" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/blade-journal-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let c = Change { object: ObjectId { cls: "Thing", id: ID }, epoch: 5, number: 42, alarm: .Some(1234) }
+        let bytes = std.bytes.Bytes.new()
+        let writer = ltx.Encoder.new(ltx.Header { page_size: 512, pages: 1, min: 42, max: 42, timestamp_ms: 0 }, mut bytes)
+        writer.page(1, std.Vec.filled<u8>(512, 7), mut bytes)
+        writer.finish(mut bytes)
+        publish(dir, c.name(), bytes.view_of())?
+        std.sys.Fs.write("${dir}/writing", [1u8])?
+        let found = scan(dir)?
+        assert found.len() == 1 && found[0].number == 42 && found[0].epoch == 5 && found[0].alarm == .Some(1234)
+        assert read_change(dir, found[0])? is .Some(_)
+        assert !sound_change(bytes.view_of(), 43)
+        std.sys.Fs.write("${dir}/${c.name()}", [0u8])?
+        assert (try read_change(dir, c)).is_err()
+        assert Change.parse("../escape") is .None
+    }
+}
+
+test "move to the lightest recent peer, never move the odd object back" {
+    let loads = Map.new<str, Load>()
+    let a = Lease { node: "a", address: "", expires_ms: 10_000 }
+    let b = Lease { node: "b", address: "", expires_ms: 10_000 }
+    loads.insert("a", Load { objects: 1, turns: 0, moving: false, at: 100 })
+    loads.insert("b", Load { objects: 0, turns: 9, moving: false, at: 100 })
+    assert lightest(3, [a.clone(), b.clone()], loads, 101) == .Some(b.clone())
+    assert lightest(2, [a.clone()], loads, 101) is .None
+    assert lightest(3, [b.clone()], loads, 100 + FRESH_MS) is .None
+    loads.insert("b", Load { objects: 0, turns: 0, moving: true, at: 100 })
+    assert lightest(3, [b], loads, 101) is .None
+}

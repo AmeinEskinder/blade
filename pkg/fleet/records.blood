@@ -46,13 +46,33 @@ pub struct Owner {
     /// The epoch whose changes are the object's database. An owner starts with those of the one
     /// before, until it has copied them to its own.
     base: u64
+    /// The nodes allowed to confirm changes of base, owner first. Empty for bucket writes alone.
+    voters: str = ""
+    /// A set of voters can come back. Its old ETag must not come back with it.
+    revision: u64 = 0
+    /// A named recipient claims this epoch once, before it begins copying.
+    offered: bool = false
 }
 
-pub fn Owner.encode(o: Owner) -> str { "{\"node\":\"${o.node}\",\"epoch\":${o.epoch},\"base\":${o.base}}" }
+pub fn Owner.encode(o: Owner) -> str { "{\"node\":\"${o.node}\",\"epoch\":${o.epoch},\"base\":${o.base},\"voters\":\"${o.voters}\",\"revision\":${o.revision},\"offered\":${o.offered}}" }
 
 pub fn Owner.parse(bytes: [u8]) -> Option<Owner> {
     let v = (try std.json.Value.parse_bytes(bytes)).ok()?
-    .Some(Owner { node: v.get_view("node")?.as_str()?, epoch: v.get_view("epoch")?.as_u64()?, base: v.get_view("base")?.as_u64()? })
+    let voters = match v.get_view("voters") { .Some(x) => x.as_str()?, .None => "" }
+    if !voters.is_empty() {
+        let seen = Set.new<str>()
+        for name in voters.split(",") {
+            if !node_name(name) || seen.contains(name) { return .None }
+            seen.insert(name.clone())
+        }
+        if seen.len() < 2 { return .None }
+    }
+    let revision = match v.get_view("revision") { .Some(x) => x.as_u64()?, .None => 0 }
+    let offered = match v.get_view("offered") { .Some(x) => x.as_bool()?, .None => false }
+    .Some(Owner {
+        node: v.get_view("node")?.as_str()?, epoch: v.get_view("epoch")?.as_u64()?, base: v.get_view("base")?.as_u64()?,
+        voters, revision, offered,
+    })
 }
 
 /// A node's promise to be gone at `expires_ms` unless it renews it.

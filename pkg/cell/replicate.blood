@@ -1,7 +1,7 @@
-/// Keeps what an object says back until the bucket has everything it is based on.
+/// Keeps what an object says back until its changes are safe in the bucket or on other nodes.
 ///
-/// The changes of one object go out one file at a time. Whatever it commits meanwhile goes into the
-/// next one together. The first one waits for the event that the object was loaded for.
+/// Each change may follow a confirmation or an upload. Limit how far ahead of the bucket
+/// they may get. Whatever commits while they wait goes into the next change together.
 namespace cell
 
 /// An object this node owns, whether or not it is in memory.
@@ -14,11 +14,11 @@ priv struct Replica {
     captured: u64
     /// The number of the last change that is in the bucket.
     stored: u64
-    /// The number of the last change that counts: this node still owned the object once it was stored.
+    /// The number of the last change that counts, whichever way it was confirmed.
     durable: u64
 }
 
-/// A frame of an object that leaves once the change `after` is in the bucket.
+/// A frame of an object that leaves once the change `after` counts.
 priv struct Gated { after: u64, head: std.json.Value, payload: Vec<u8> }
 
 /// The local file of an object. Without a bucket it is the only one; with one, `None` means that
@@ -70,7 +70,7 @@ pub fn Cell.replicate(mut c: Cell, at: u64) -> Option<u64> needs { std.sys.Clock
     let key = c.vms[at].name()
     let Replica { captured, stored, durable, .. } = c.replicas.lookup(key) ?? return .None
     if !c.has_changes(at) { return if durable < captured { .Some(captured) } else { .None } }
-    if stored == captured && !c.vms[at].starting && !c.capture(at) { return .None }
+    if std.num.max(stored, durable) == captured && captured < stored + 16 && !c.vms[at].starting && !c.capture(at) { return .None }
     .Some(captured + 1)
 }
 
@@ -119,7 +119,8 @@ pub fn Cell.settle(mut c: Cell, f: wire.Frame) needs { CellServices } {
     if f.number("epoch") != .Some(r.epoch) { return }
     // The two are said by different threads, in any order.
     let durable = if f.text("t") == .Some("durable") { std.num.max(r.durable, number) } else { r.durable }
-    c.replicas.insert(key.clone(), Replica { stored: std.num.max(r.stored, number), durable, ..r })
+    let stored = if f.text("t") == .Some("stored") { std.num.max(r.stored, number) } else { r.stored }
+    c.replicas.insert(key.clone(), Replica { stored, durable, ..r })
     let at = c.place_of(key) ?? return
     while c.vms[at].gated.front() is .Some(g) && g.after <= durable {
         let .Some(Gated { head, payload, .. }) = c.vms[at].gated.pop_front() else { break }
@@ -143,6 +144,45 @@ pub fn Cell.lose(mut c: Cell, key: str, why: str) needs { std.sys.Fs, std.sys.Ne
         let _ = try std.sys.Fs.remove_tree(file)
     }
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.disk.used = std.u64.saturating_sub(h.disk.used, freed) })
+}
+
+/// The front has stopped sending requests for this object. Allow a short turn to finish,
+/// but leave a VM with a timer, a socket or a call it still needs on this node.
+priv struct Draining { request: wire.Frame, until: u64, closed: bool = false }
+
+pub fn Cell.drain(mut c: Cell) needs { CellServices } {
+    let move_out = std.mem.replace(mut c.draining, .None) ?? return
+    let f = move_out.request
+    let cls = f.text("cls") ?? ""
+    let id = f.text("obj") ?? ""
+    let key = "${cls}/${id}"
+    let epoch = f.number("epoch") ?? 0
+    let fields = "\"cls\":${std.json.encode<str>(cls)},\"obj\":\"${id}\",\"epoch\":${epoch},\"port\":${f.number("port") ?? 0}"
+    if c.replicas.lookup(key) is .Some(r) && r.epoch == epoch {
+        if !move_out.closed {
+            if c.place_of(key) is .Some(at) {
+                if !c.is_idle(at) || !c.vms[at].sockets.is_empty() {
+                    if mono_ms() < move_out.until && c.vms[at].sockets.is_empty() {
+                        c.draining = .Some(move move_out)
+                    } else { c.send("{\"t\":\"busy\",${fields}}", []) }
+                    return
+                }
+                c.close_object(at)
+            }
+            c.expect_alarm(key, .None)
+            move_out.closed = true
+        }
+        if c.replicas.lookup(key) is .Some(now) {
+            if now.stored < now.captured || now.durable < now.captured {
+                c.draining = .Some(move move_out)
+                return
+            }
+            c.lose(key, "")
+            c.send("{\"t\":\"quiet\",${fields},\"number\":${now.captured}}", [])
+            return
+        }
+    }
+    c.send("{\"t\":\"busy\",${fields}}", [])
 }
 
 priv fn Cell.place_of(c: Cell, key: str) -> Option<u64> {
