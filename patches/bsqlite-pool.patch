@@ -1,0 +1,27 @@
+The page pool of a connection starts with 16 KiB of frames instead of 64 and doubles, so that thousands of
+connections to small databases hold little memory.
+
+--- a/bsqlite/storage/pool.blood
++++ b/bsqlite/storage/pool.blood
+@@ -120,9 +120,9 @@
+     }
+ }
+ 
+-/// The first chunk of frames is small, so a short-lived handle zeroes
+-/// 64 KiB rather than a whole window.
+-priv const FIRST_FRAME_BYTES: u64 = 65_536
++/// The first chunk of frames is small and the pool doubles, so many handles of
++/// small databases hold little.
++priv const FIRST_FRAME_BYTES: u64 = 16_384
+ /// Bounded 32 KiB read-ahead window for stride-2 chains and reader scans.
+ priv const CHAIN_WINDOW_BYTES: u64 = 32_768
+ 
+@@ -482,7 +482,7 @@
+ priv fn grow_pool(mut pool: BufferPool) -> FrameId fails { Error } {
+     let first = pool.frames.len()
+     let size = pool.geometry.size
+-    let chunk = if first == 0 { FIRST_FRAME_BYTES / size } else { WINDOW_BYTES / size }
++    let chunk = std.num.min(WINDOW_BYTES / size, std.num.max(first, FIRST_FRAME_BYTES / size))
+     let n = std.num.min(pool.ceiling.to_u64(), first + std.num.max(1, chunk))
+     if first >= n { fail Error.ResourceLimit }
+     if first == 0 {

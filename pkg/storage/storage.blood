@@ -56,9 +56,13 @@ priv fn cell_int(rows: bsqlite.RowSet, column: u64) -> Option<i64> {
 pub fn Store.open(path: str, name: Option<str>, replicated: bool) -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_writer(path, std.path.parent(path) ?? ".")?
     let ready: Result<(bool, Option<i64>), bsqlite.Error> = try {
+        // One MiB. By default it is 16, with tables for that many pages from the start, for each object. First, because
+        // the first statement that reads makes them.
+        let _ = db.exec("PRAGMA cache_size=256")?
         let _ = db.exec("PRAGMA journal_mode=WAL")?
         if replicated { prepare_capture(mut db)? }
-        let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_meta(id INTEGER PRIMARY KEY, name TEXT, alarm INTEGER, attempts INTEGER NOT NULL, build TEXT, snapshot BLOB)")?
+        // For a column of type INTEGER, `bsqlite` keeps a table of 32 KiB in memory. These hold integers without one.
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_meta(id INTEGER PRIMARY KEY, name TEXT, alarm, attempts NOT NULL, build TEXT, snapshot BLOB)")?
         let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_kv(k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID")?
         let known: bsqlite.OwnedVal = match name { .Some(n) => bsqlite.OwnedVal.text(n), .None => .Null }
         let _ = db.exec_params("INSERT OR IGNORE INTO _blade_meta(id, name, attempts) VALUES (1, ?, 0)", [known])?
