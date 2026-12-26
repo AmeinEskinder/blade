@@ -435,7 +435,8 @@ async function bootWorkerd(dir) {
       "--control-fd", "3",
       "--experimental",
     ],
-    { cwd: dir, stdio: ["ignore", "ignore", "pipe", "pipe"] },
+    // Dates print in the machine's zone here, always in UTC in BLADE.
+    { cwd: dir, env: { ...process.env, TZ: "UTC" }, stdio: ["ignore", "ignore", "pipe", "pipe"] },
   );
   let stderr = "";
   child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
