@@ -410,9 +410,16 @@ def deployments():
     service.mkdir()
     (app / "src").mkdir()
     (app / "wrangler.jsonc").write_text(json.dumps({
-        "main": "src/main.js", "services": [{"binding": "AUTH", "service": "auth"}],
-        "durable_objects": {"bindings": [{"name": "THINGS", "class_name": "Thing"}]},
-        "assets": {"directory": "./public"},
+        "main": "src/main.js", "vars": {"SECRET": "SECRET_DEFAULT"},
+        "env": {
+            "dev": {"vars": {"SECRET": "SECRET_OTHER"}},
+            "prod": {
+                "services": [{"binding": "AUTH", "service": "auth"}],
+                "durable_objects": {"bindings": [{"name": "THINGS", "class_name": "Thing"}]},
+                "assets": {"directory": "./public"}, "vars": {"LABEL": "prod"},
+                "define": {"BUILD": '"deployed"'}, "limits": {"cpu_ms": 50, "subrequests": 5},
+            },
+        },
     }))
     (app / "public/deep").mkdir(parents=True)
     (app / "public/deep/index.html").write_text("a page")
@@ -449,6 +456,7 @@ export default {
     async fetch(request, env) {
         const [, method, name, value] = new URL(request.url).pathname.split("/");
         if (method === "up") return new Response(version);
+        if (method === "environment") return new Response(env.LABEL + ":" + BUILD);
         const object = env.THINGS.getByName(name);
         if (method === "ws") return object.fetch(request);
         if (method === "read") return Response.json(await object.read());
@@ -466,7 +474,7 @@ export default {
         (app / "public/version.txt").write_text(f"file {version}")
         (service / "worker.js").write_text('import { WorkerEntrypoint } from "cloudflare:workers";\n'
             'export default class extends WorkerEntrypoint { version() { return "' + str(version) + '"; } }')
-        done = subprocess.run([blade, "deploy", app, "--service", service, *flags], env=env, capture_output=True, text=True, check=True, timeout=30)
+        done = subprocess.run([blade, "deploy", app, "--env", "prod", "--service", service, *flags], env=env, capture_output=True, text=True, check=True, timeout=30)
         with urllib.request.urlopen(base + "/test/deploy/app.json") as answer:
             pointer = json.load(answer)
         sha = pointer["sha256"]
@@ -477,6 +485,7 @@ export default {
             check("deploy lists uploaded files and excludes secrets",
                   "src/main.js" in done.stderr and "wrangler.jsonc" in done.stderr
                   and ".env" not in done.stderr and ".dev.vars" not in done.stderr and ".git" not in done.stderr
+                  and b"SECRET_OTHER" not in data and b"SECRET_DEFAULT" not in data
                   and b"SECRET_ENV_VALUE" not in data and b"SECRET_DEV_VARS" not in data
                   and b"SECRET_GIT" not in data and b"SECRET_NODE_MODULES" not in data)
         return sha
@@ -493,6 +502,17 @@ export default {
     # Invalid input must not even probe the bucket.
     (service / "worker.js").write_text("export default {};")
     orig_config = (app / "wrangler.jsonc").read_text()
+    for name, cfg, reason in [
+        ("missing environment", "{}", b'no environment named "prod"'),
+        ("unknown limit", '{"env":{"prod":{"limits":{"memory":1}}}}', b"limits.memory"),
+        ("invalid limit", '{"env":{"prod":{"limits":{"cpu_ms":0}}}}', b"limits.cpu_ms"),
+        ("invalid define", '{"env":{"prod":{"define":{"X":1}}}}', b"define.X"),
+    ]:
+        (app / "wrangler.jsonc").write_text(cfg)
+        before = bucket()["requests"]
+        refused = subprocess.run([blade, "deploy", app, "--env", "prod", *flags], env=env, capture_output=True, timeout=30)
+        check("deploy refuses " + name + " before touching S3",
+              refused.returncode == 1 and reason in refused.stderr and bucket()["requests"] == before)
     (app / "wrangler.jsonc").write_text('{"main":".env"}')
     before = bucket()["requests"]
     secret_cfg = subprocess.run([blade, "deploy", app, *flags], env=env, capture_output=True, timeout=30)
@@ -500,7 +520,7 @@ export default {
     (app / "wrangler.jsonc").write_text(orig_config)
     (app / "src/version.js").symlink_to("/etc/hosts")
     before = bucket()["requests"]
-    bad = subprocess.run([blade, "deploy", app, "--service", service, *flags], env=env, capture_output=True, timeout=30)
+    bad = subprocess.run([blade, "deploy", app, "--env", "prod", "--service", service, *flags], env=env, capture_output=True, timeout=30)
     check("deploy refuses a link before touching S3", bad.returncode == 1 and b"regular file" in bad.stderr and bucket()["requests"] == before)
     (app / "src/version.js").unlink()
     local = Node(8, prefix="deploy", cells=1)
@@ -509,6 +529,7 @@ export default {
     end = time.monotonic() + 15
     while time.monotonic() < end and local.get("up") == "up": time.sleep(0.1)
     check("the first deploy replaces the local app", local.get("up"), "1")
+    check("the bucket runs the selected environment and defines", local.get("environment"), "prod:deployed")
     check("and brings its files", [local.get("version.txt"), local.get("deep/")], ["file 1", "a page"])
     local.stop()
     check("deploying the same files gives the same digest", deploy(1), first)

@@ -102,4 +102,60 @@ echo '{"main": "worker.js", "compatibility_flags": ["nodejs_compat"]}' >"$app/wr
 check "and with it" '["[ 1 ]"]'
 echo 'import { z } from "zod"; export default {};' >"$app/worker.js"
 check "a package without esbuild" "blade: worker.js imports zod: for packages, install esbuild in the app (npm i -D esbuild)"
+cat >"$app/wrangler.json" <<'EOF'
+{
+  "main":"index.ts", "no_bundle":true, "vars":{"SECRET":"UNSELECTED_SECRET"}, "services":[{"binding":"S","service":"missing"}],
+  "env":{"prod":{"vars":{"WORD":"here"},"define":{"MODE":"\"production build\"","process.env.DEBUG":"false","SIZE":"42"}}}
+}
+EOF
+cat >"$app/index.ts" <<'EOF'
+import { size } from "./size.js";
+export default {
+  fetch(_, env) {
+    // MODE in comments, object keys and literals must stay intact.
+    const fixed: string = "MODE";
+    const object = { MODE: "property" };
+    const BIGSIZE = 10;
+    const shadow = (SIZE) => SIZE + 1;
+    return Response.json([env.WORD, env.SECRET ?? null, MODE, process.env.DEBUG, size, fixed, object.MODE,
+      /MODE/.test("MODE"), `MODE ${SIZE}`, BIGSIZE, { SIZE }, shadow(2)]);
+  }
+};
+EOF
+echo 'export const size = SIZE /* SIZE */ + 1;' >"$app/size.js"
+want='["here",null,"production build",false,43,"MODE","property",true,"MODE 42",10,{"SIZE":42},3]'
+check "selected bindings and unbundled defines" "$want" --env prod
+check "unknown environment" 'blade: wrangler.json: no environment named "staging"' --env staging
+if [[ -d tests/npm/node_modules ]]; then
+    sed -i 's/"no_bundle":true/"no_bundle":false/' "$app/wrangler.json"
+    # esbuild can read JSON imports. The raw file would expose the default secret to the bundle.
+    echo 'import config from "./wrangler.json"; globalThis.buildConfig = config;' >>"$app/index.ts"
+    BLADE_ESBUILD=$(realpath tests/npm/node_modules/@esbuild/linux-*/bin/esbuild) check "selected bindings and bundled defines" "$want" --env prod
+    if [[ ! -f $app/data/.bundle/worker.js ]] || grep -qE 'SECRET|define' "$app/data/.bundle/wrangler.json" || grep -q 'UNSELECTED_SECRET' "$app/data/.bundle/worker.js"; then
+        echo "FAIL  config: bundled config retained unused settings or no bundle was made"
+        failed=1
+    fi
+fi
+echo '{"define":{"bad-key":"1"}}' >"$app/wrangler.json"
+check "invalid define" 'blade: wrangler.json: invalid define key "bad-key"'
+echo '{"limits":{"cpu_ms":9}}' >"$app/wrangler.json"
+check "invalid CPU limit" 'blade: wrangler.json: "limits.cpu_ms" must be an integer from 10 to 30000'
+echo '{"limits":{"subrequests":"5"}}' >"$app/wrangler.json"
+check "invalid subrequest limit" 'blade: wrangler.json: "limits.subrequests" must be an integer from 1 to 10000'
+echo '{"env":{"prod":{"limits":{"memory":20}}}}' >"$app/wrangler.json"
+check "unknown limit in an environment" 'blade: wrangler.json: "limits.memory" is not supported' --env prod
+cat >"$app/worker.js" <<'EOF'
+export default {
+  async fetch() {
+    let calls = 0;
+    try {
+      while (calls < 1002) { await fetch("data:,ok"); calls++; }
+    } catch (e) { return new Response(calls + ":" + e.message); }
+    return new Response(String(calls));
+  }
+};
+EOF
+echo '{"limits":{"subrequests":10000}}' >"$app/wrangler.json"
+check "a Worker cannot raise its own ceiling" '1000:Too many subrequests.'
+check "a host can raise the ceiling" '1002' --max-subrequests 10000
 exit $failed

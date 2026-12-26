@@ -9,6 +9,9 @@ export const cases = [
   { name: "rpc-streams", fixture: "services", path: "/rpc-streams" },
   { name: "rpc-bodies", fixture: "services", path: "/rpc-bodies" },
   { name: "rpc-stream-state", fixture: "services", path: "/rpc-stream-state" },
+  ...["301", "302", "303", "307", "308", "manual", "error", "location", "loop", "stream"].map(kind => ({
+    name: "services-redirect-" + kind, fixture: "services", path: "/redirect-" + kind,
+  })),
   { name: "services-object", fixture: "services", requests: [{ path: "/object" }, { path: "/object" }] },
   { name: "services-props", fixture: "services", path: "/props" },
   { name: "services-queue", fixture: "services", path: "/queue" },

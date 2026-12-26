@@ -421,25 +421,45 @@ _setTag(Response.prototype, "Response");
 // Sends `request` and resolves to the Response. `to` is where the frame goes.
 const _fetch = async (to: ObjectAddress | string, request: Request, service?: ServiceOptions): Promise<Response> => {
   const s = _reqStateOf(request);
-  const { url, method, redirect, signal } = s;
+  const { redirect, signal } = s;
+  let { url, method } = s;
   const bs = _bodyStateOf(request);
   if (bs.used || (bs.data instanceof ReadableStream && _disturbed(bs.data))) {
     throw new TypeError("Cannot reconstruct a Request with a used body.");
   }
-  const body = _takeBody(request);
-  signal?.throwIfAborted();
-  const sent = _call((id) => {
-    const head: FrameHead = { t: "req", id, to, kind: "http", url, method, redirect, headers: [...s.headers], ...service };
-    _sendBody(head, body);
-  });
-  try {
-    const { head, payload } = await (signal === null ? sent : _unlessAborted(signal, sent));
-    return _responseOf(head, payload);
-  } catch (e) {
-    if (e instanceof Error && e.message === 'fetch failed: Received a redirect response with redirect mode set to "error".') {
-      throw new TypeError('Received a redirect response with redirect mode set to "error".');
+  let body = _takeBody(request);
+  let headers = [...s.headers];
+  const visited: string[] = [];
+  if (service) url = url.split("#", 1)[0];
+  for (;;) {
+    signal?.throwIfAborted();
+    const sent = _call((id) => {
+      const head: FrameHead = { t: "req", id, to, kind: "http", url, method, redirect, headers, ...service };
+      _sendBody(head, body);
+    });
+    let answer: FrameAnswer;
+    try {
+      answer = await (signal === null ? sent : _unlessAborted(signal, sent));
+    } catch (e) {
+      if (e instanceof Error && e.message === 'fetch failed: Received a redirect response with redirect mode set to "error".') {
+        throw new TypeError('Received a redirect response with redirect mode set to "error".');
+      }
+      throw e;
     }
-    throw e;
+    const response = _responseOf(answer.head, answer.payload);
+    if (!service) return response;
+    const target = _serviceRedirect(response, url, redirect, visited);
+    if (!target) return response;
+    // workerd checks replayability before rewriting a POST on 301 or 302.
+    if (response.status !== 303 && body instanceof ReadableStream) {
+      throw new TypeError("A request with a one-time-use body (it was initialized from a stream, not a buffer) encountered a redirect requiring the body to be retransmitted. To avoid this error in the future, construct this request from a buffer-like body initializer.");
+    }
+    if ((response.status === 303 && method !== "HEAD") || ((response.status === 301 || response.status === 302) && method === "POST")) {
+      method = "GET";
+      body = null;
+    }
+    if (target.origin !== new URL(url).origin) headers = headers.filter(([name]) => name !== "authorization");
+    url = target.href;
   }
 };
 const _unlessAborted = async (signal: AbortSignal, sent: Promise<FrameAnswer>): Promise<FrameAnswer> => {
@@ -492,7 +512,7 @@ const _fetchData = (url: string): Response => {
 };
 const fetch = async (input: string | Request, init?: RequestInit): Promise<Response> => {
   const request = input instanceof Request && init === undefined ? input : new Request(input, init);
-  if (request.url.startsWith("data:")) return _fetchData(request.url);
+  if (request.url.startsWith("data:")) { _chargeSubrequest(); return _fetchData(request.url); }
   if (!/^https?:/.test(request.url)) throw new TypeError("fetch needs an http or https URL");
   return _fetch("net", request);
 };

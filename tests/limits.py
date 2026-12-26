@@ -544,9 +544,63 @@ export default { fetch: (r, env) => env.OBJ.getByName("a").fetch(r) };
         stop_clean(p)
 
 
+def test_worker_limits(work):
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    app = Path(work) / "worker-limits"
+    app.mkdir()
+    (app / "wrangler.json").write_text(json.dumps({
+        "name": "limits", "env": {"prod": {
+            "limits": {"cpu_ms": 50, "subrequests": 5},
+            "kv_namespaces": [{"binding": "KV"}],
+            "services": [{"binding": "SELF", "service": "limits"}],
+        }},
+    }))
+    (app / "worker.js").write_text("""
+export default {
+  async fetch(req, env) {
+    const path = new URL(req.url).pathname;
+    if (path === "/spin") { for (;;) {} }
+    if (path !== "/count") return new Response("up");
+    let completed = 0;
+    try {
+      await fetch("data:,one"); completed++;
+      await env.KV.get("key"); completed++;
+      await env.SELF.fetch("https://self/"); completed++;
+      await new Promise(resolve => setTimeout(resolve, 1));
+      await Promise.all([env.KV.get("a"), env.KV.get("b")]); completed += 2;
+      await env.SELF.fetch("https://self/");
+      return new Response("over budget");
+    } catch (e) { return new Response(completed + ":" + e.message); }
+  }
+};
+""")
+    with open(app / "log", "w+") as log:
+        proc = subprocess.Popen([BLADE, "serve", app, "--env", "prod", "--port", str(PORT), "--cells", "1"], stderr=log)
+        try:
+            if not wait_up(proc, f"http://127.0.0.1:{PORT}/"):
+                log.seek(0)
+                raise RuntimeError(log.read())
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(get, ["/count"] * 8))
+            check("each concurrent invocation gets five calls across awaits and bindings",
+                  results == [(200, "5:Too many subrequests.")] * 8, results)
+            start = time.monotonic()
+            code, _ = get("/spin")
+            elapsed = time.monotonic() - start
+            log.seek(0)
+            said = log.read()
+            check("50 ms CPU budget stops an endless turn before the one second default",
+                  code == 500 and elapsed < 0.9 and "exceeded a limit" in said, (code, elapsed, said))
+            check("fresh VM after CPU limit", get("/") == (200, "up"))
+        finally:
+            stop_clean(proc)
+
+
 def main():
     with tempfile.TemporaryDirectory() as work:
         test_signals_and_die_with_parent(work)
+        test_worker_limits(work)
         test_disk_limits(work)
         test_long_sql_and_regex(work)
         test_endless_iterable(work)

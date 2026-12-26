@@ -18,6 +18,16 @@ interface FrameHead {
 let _lastId = 0;
 const _send = (head: FrameHead, payload?: Uint8Array | string | null): void => { __blade_send(payload ?? null, JSON.stringify(head)); };
 
+const _BUDGET = {};
+let _subrequestLimit = 1000;
+const _chargeSubrequest = (): void => {
+  const ctx = __ps_async_ctx_get() as AsyncContext;
+  if (ctx?.[0] !== _BUDGET) return;
+  const budget = ctx[1] as { remaining: number };
+  if (budget.remaining === 0) throw new Error("Too many subrequests.");
+  budget.remaining--;
+};
+
 // Requests this VM is waiting for.
 interface FrameAnswer {
   head: FrameHead;
@@ -30,6 +40,7 @@ interface FrameCall {
 const _calls = new Map<number, FrameCall>();
 // `send` sends the request under the number it gets.
 const _call = (send: (id: number) => void): Promise<FrameAnswer> => {
+  _chargeSubrequest();
   const id = ++_lastId;
   send(id);
   return new Promise((resolve, reject) => { _calls.set(id, { resolve, reject }); });

@@ -1,8 +1,6 @@
 /// The other processes of this node, as `front` knows them: a link, and whether something is heard on it.
 namespace front
 
-/// Silence after which a process is stuck. A turn may begin just before the next ping, and overrun by a second.
-priv const MAX_SILENCE_MS: u64 = PING_MS + wire.LONGEST_TURN_MS + 1000
 /// Loading and compiling the app, or making sure of the bucket.
 priv const MAX_START_MS: u64 = 30_000
 
@@ -17,8 +15,10 @@ pub linear struct Process {
     heard_ms: u64
 }
 
-pub fn Process.is_stuck(p: Process, now_ms: u64) -> bool {
-    now_ms >= if p.ready { p.heard_ms + MAX_SILENCE_MS } else { p.started_ms + MAX_START_MS }
+pub fn Process.is_stuck(p: Process, now_ms: u64, max_cpu_ms: u64) -> bool {
+    // A turn may begin just before the next ping, and overrun by a second.
+    let silence_ms = PING_MS + wire.longest_turn_ms(std.num.max(1000, max_cpu_ms)) + 1000
+    now_ms >= if p.ready { p.heard_ms + silence_ms } else { p.started_ms + MAX_START_MS }
 }
 
 /// Roll forward in order. If a new cell cannot start, undo just those tried, in reverse order.

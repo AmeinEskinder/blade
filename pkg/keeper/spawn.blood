@@ -14,6 +14,7 @@ pub struct Directory { dir: str, hidden: Vec<str> }
 
 pub struct ServiceApp {
     code: Directory
+    environment: str = ""
     assets: Option<Directory>
 }
 
@@ -29,6 +30,7 @@ pub struct Options {
     /// What one object may keep, and all of them.
     max_object_bytes: u64
     max_data_bytes: u64
+    ceilings: config.Limits = config.Limits {}
     /// Hosts that programs may fetch from.
     allowed: Vec<str>
     /// Where programs may open sockets, each a host and a port.
@@ -126,7 +128,7 @@ priv fn front_jail(o: Options) -> Jailed {
         "${o.cells}",
         if o.allowed.is_empty() { "no-fetch" } else { "fetch" },
         if o.connect_allowed.is_empty() { "no-connect" } else { "connect" },
-        if nodes { "replicated" } else { "local" },
+        if nodes { "replicated" } else { "local" }, "${o.ceilings.cpu_ms}",
     ]
     Jailed { role: .Front { nodes }, memory: NETWORK_MEMORY_BYTES, max_file: 0, binds, args, env: [] }
 }
@@ -142,7 +144,8 @@ priv fn cell_jail(o: Options, shard: u64) -> Jailed {
     let binds: Vec<str> = []
     o.app.code.bind(mut binds, "/app")
     if o.app.assets is .Some(d) { d.bind(mut binds, "/assets") }
-    let args: Vec<str> = ["/app", "/data", "${shard}", "${o.cells}", if o.bucket is .Some(_) { "replicated" } else { "local" }, "${o.max_object_bytes}", "${o.max_data_bytes}"]
+    let args: Vec<str> = ["/app", "/data", "${shard}", "${o.cells}", if o.bucket is .Some(_) { "replicated" } else { "local" }, "${o.max_object_bytes}", "${o.max_data_bytes}",
+        "${o.ceilings.cpu_ms}", "${o.ceilings.subrequests}", o.app.environment.clone()]
     for i in 0..o.services.len() {
         o.services[i].code.bind(mut binds, "/services/${i}")
         if o.services[i].assets is .Some(d) { d.bind(mut binds, "/service-assets/${i}") }

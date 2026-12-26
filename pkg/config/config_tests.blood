@@ -116,3 +116,38 @@ test "the program learns its flags, each once" {
     let out = reading("{\"compatibility_flags\": [\"fetch_redirect_error\", \"nodejs_als\", \"fetch_redirect_error\"]}")
     assert out.contains(",\"flags\":[\"fetch_redirect_error\"]")
 }
+
+test "select keeps inherited options, replaces scoped fields and drops other environments" {
+    let source = r#"{
+        "main":"index.ts", "compatibility_date":"2025-01-02", "compatibility_flags":["nodejs_als"], "no_bundle":true, "rules":[],
+        "vars":{"SECRET":"default"}, "kv_namespaces":[], "r2_buckets":[], "d1_databases":[], "durable_objects":{},
+        "services":[], "queues":{}, "triggers":{}, "define":{"LEAK":"1"}, "limits":{"cpu_ms":99},
+        "env":{"prod":{"vars":{"WORD":"here"},"no_bundle":false},"dev":{"vars":{"SECRET":"other"}}}
+    }"#
+    let .Ok(root) = try std.json.Value.parse(source) else { assert false; return }
+    let .Ok(prod) = try select(root, "prod") else { assert false; return }
+    assert prod.encode() == r#"{"main":"index.ts","compatibility_date":"2025-01-02","compatibility_flags":["nodejs_als"],"rules":[],"vars":{"WORD":"here"},"no_bundle":false}"#
+    let .Ok(base) = try select(root, "") else { assert false; return }
+    assert base.encode().contains("default") && !base.encode().contains("other")
+    assert (try select(root, "staging")) is .Err(AppError { message }) && message.contains("staging")
+}
+
+test "define takes string expressions for whole identifiers or member accesses" {
+    assert reading(r#"{"define":{"DEBUG":"false","process.env.MODE":"\"prod\"","$alias":"globalThis.build"}}"#) == EMPTY
+    for bad in ["[]", r#"{"bad-name":"0"}"#, r#"{"x..y":"0"}"#, r#"{"x":true}"#, r#"{"x":""}"#, r#"{"x":"1; alert()"}"#] {
+        assert reading("{\"define\":${bad}}").contains("define")
+    }
+}
+
+test "limits are bounded integers, named on refusal and capped by the host" {
+    for bad in ["null", "true", "[]", "3"] { assert reading("{\"limits\":${bad}}").contains("limits must be an object") }
+    for bad in ["null", "false", "9", "30001", "10.5", "\"50\""] { assert reading("{\"limits\":{\"cpu_ms\":${bad}}}").contains("limits.cpu_ms") }
+    for bad in ["0", "-1", "10001", "1.5", "\"5\"", "null"] { assert reading("{\"limits\":{\"subrequests\":${bad}}}").contains("limits.subrequests") }
+    assert reading(r#"{"limits":{"memory":1}}"#).contains("limits.memory")
+    let .Ok(v) = try std.json.Value.parse(r#"{"limits":{"cpu_ms":30000,"subrequests":10000}}"#) else { assert false; return }
+    let .Ok(c) = try read(v) else { assert false; return }
+    assert c.limits.cpu_ms == 30_000 && c.limits.subrequests == 10_000
+    let safe = c.limits.capped(Limits {})
+    assert safe.cpu_ms == 1000 && safe.subrequests == 1000
+    assert reading(r#"{"limits":{"cpu_ms":10,"subrequests":1}}"#) == EMPTY
+}

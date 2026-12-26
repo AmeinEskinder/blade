@@ -22,8 +22,8 @@ priv fn endless(percent: u64) -> u64 needs { std.sys.Clock } {
     let looks = std.sync.Shared.new_mutex<u64>(0)
     let first: u64 = 0
     provide { BusyMachine(looks), Share(looks, percent), ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
-        let rt = new_runtime()
-        let began = begin_turn(std.time.Timestamp { ns: 0 })
+        let rt = new_runtime(TURN_TIMEOUT_MS)
+        let began = begin_turn(std.time.Timestamp { ns: 0 }, TURN_TIMEOUT_MS)
         first = began.clock_ns / 100_000_000
         let out = provide { TurnClock(began) } { ps.rt_session_start(mut rt, "for (;;) {}") }
         assert !out.ok

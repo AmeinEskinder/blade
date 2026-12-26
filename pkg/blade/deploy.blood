@@ -1,10 +1,11 @@
 namespace blade
 
 /// The app or one of its services, bundled when it has esbuild. Only the code moves into the bundle: assets stay where they are.
-pub fn prepare(dir: str, data: str, out: str, deploying: bool) -> keeper.ServiceApp needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, keeper.StartError, std.sys.IoError } {
-    let app = std.sys.Fs.resolve(dir)?
+priv fn prepare(worker: keeper.ServiceApp, data: str, out: str, deploying: bool) -> keeper.ServiceApp needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, keeper.StartError, std.sys.IoError } {
+    let app = std.sys.Fs.resolve(worker.code.dir)?
+    let environment = worker.environment
     let hidden = keeper.data_in_app(app, data)?
-    let options = config.read_file(app)?
+    let options = config.select(config.read_file(app)?, environment)?
     if deploying {
         let _ = config.read(options)?
         let main = config.main_of(options)
@@ -22,14 +23,15 @@ pub fn prepare(dir: str, data: str, out: str, deploying: bool) -> keeper.Service
     }
     let bundled = !config.main_of(options).is_empty() && bundle(app, options, hidden, data, out)?
     let code = if bundled { keeper.Directory { dir: out.clone(), hidden: [] } } else { keeper.Directory { dir: app, hidden } }
-    keeper.ServiceApp { code, assets }
+    keeper.ServiceApp { code, assets, environment: if bundled { "" } else { environment.clone() } }
 }
 
 /// Adds the files below `assets`, under the names that the config has for them, so that what is deployed is an app of its own.
 priv fn add_assets(assets: keeper.Directory, relative: str, below: str, mut to: config.Source) needs { std.sys.Fs } fails { config.AppError, std.sys.IoError } {
     for entry in std.sys.Fs.list(if below.is_empty() { assets.dir.clone() } else { "${assets.dir}/${below}" })? {
         let name = if below.is_empty() { entry.name.clone() } else { "${below}/${entry.name}" }
-        if assets.hidden.contains(name) { continue }
+        // An asset tree can contain a Worker project, even this app itself.
+        if assets.hidden.contains(name) || config.is_config(entry.name) { continue }
         if entry.kind == .Dir { add_assets(assets, relative, name, mut to)?; continue }
         config.regular(assets.dir, name, config.MAX_APP_BYTES)?
         let path = std.path.normalize("${relative}/${name}")
@@ -63,18 +65,19 @@ pub fn deploy(o: keeper.Options, data: str) -> u8 needs { std.sys.Clock, std.sys
     let stage = "${data}/deploy-${std.enc.hex_str(nonce)}"
     keeper.own_dir(stage)?
     defer { let _ = try std.sys.Fs.remove_tree(stage) }
-    let app = prepare(o.app.code.dir, data, "${stage}/app", true)?
+    let app = prepare(o.app, data, "${stage}/app", true)?
     let services: Vec<str> = []
     let assets: Vec<Option<keeper.Directory>> = [app.assets.clone()]
     for i in 0..o.services.len() {
-        let service = prepare(o.services[i].code.dir, data, "${stage}/${i}", true)?
+        let service = prepare(o.services[i], data, "${stage}/${i}", true)?
         services.push(service.code.dir)
         assets.push(service.assets)
     }
-    let files = cell.sources(app.code.dir, services)?
+    let files = cell.sources(app.code.dir, services, app.environment)?
     for i in 0..files.len() {
         if assets[i] is .Some(dir) {
-            let relative = config.assets_of(config.read_file(if i == 0 { app.code.dir } else { services[i - 1] })?)? ?? ""
+            let options = config.read_file(if i == 0 { app.code.dir } else { services[i - 1] })?
+            let relative = config.assets_of(config.select(options, if i == 0 { app.environment } else { "" })?)? ?? ""
             add_assets(dir, relative, "", mut files[i])?
         }
     }

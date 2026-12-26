@@ -2,7 +2,7 @@
   "name": "gateway",
   "main": "index.js",
   "compatibility_date": "2026-12-01",
-  "compatibility_flags": ["service_binding_extra_handlers"],
+  "compatibility_flags": ["service_binding_extra_handlers", "fetch_redirect_error"],
   "no_bundle": true,
   "services": [
     { "binding": "AUTH", "service": "auth", "props": { "role": "reader" } },

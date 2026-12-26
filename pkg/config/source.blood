@@ -35,6 +35,9 @@ pub fn regular(dir: str, file: str, limit: u64) needs { std.sys.Fs } fails { App
     }
 }
 
+/// Only the resolved configuration belongs in a deployment. Neither version is a public asset.
+pub fn is_config(name: str) -> bool { name == "wrangler.json" || name == "wrangler.jsonc" }
+
 /// What tools keep in a project and nobody should see: neither the bucket nor a visitor.
 pub fn is_secret(name: str) -> bool {
     name == ".env" || name.starts_with(".env.") || name == ".dev.vars" || name.starts_with(".dev.vars.") || name == ".git"

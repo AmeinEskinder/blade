@@ -4,9 +4,6 @@ namespace cell
 /// The processor time that one turn may spend inside the VM. The watchdog in `front` covers what the VM cannot
 /// interrupt (one regex match, one SQL statement).
 priv const TURN_TIMEOUT_MS: u64 = 1000
-/// SQLite statement deadline within a turn: stops slightly before `TURN_TIMEOUT_MS` so the query
-/// throws a catchable error in its own turn instead of killing the VM.
-priv const SQL_TIMEOUT_NS: u64 = 900_000_000
 priv const HEAP_BYTES: u64 = 67_108_864
 /// Log lines one turn may print.
 priv const MAX_LOG_LINES: u64 = 1000
@@ -65,6 +62,7 @@ pub linear struct Host {
     outbox: Vec<Posted>
     outbox_bytes: u64
     log_lines: u64
+    subrequests_left: u64 = 0
     /// An answer too long for the VM's buffer, until the VM fetches it.
     reply: std.bytes.Bytes
     /// Which objects may have an alarm due, by partition, so a restart need not open every file.
@@ -178,6 +176,11 @@ priv fn Host.send(mut h: Host, args: [std.json.Value], lent: Option<Vec<u8>>) ->
         fail HostError { message: "The message is too large: 1 MiB, and 32 KiB of headers, is the most" }
     }
     let head = try { std.json.Value.parse(text)? } catch { _ => fail HostError { message: "Bad frame" } }
+    // The JS counter spans awaits. Enforce the ceiling here too, even for raw host calls.
+    if head_text(head, "t") == "req" {
+        if h.subrequests_left == 0 { fail HostError { message: "Too many subrequests." } }
+        h.subrequests_left -= 1
+    }
     if head.get_view("streams") is .Some(_) || head.get_view("caps") is .Some(_) {
         // A VM has only the low 32 bits. Truncating a longer number could give two
         // attachments the same number on the link and cost the whole cell its port.
@@ -328,11 +331,11 @@ priv layer HostOs(state: std.sync.Shared<std.sync.Mutex<Host>>): ps.OsAbi needs 
     ..
 }
 
-priv fn new_runtime() -> ps.Runtime needs { std.sys.Clock } {
+priv fn new_runtime(cpu_ms: u64) -> ps.Runtime needs { std.sys.Clock } {
     let rt = ps.rt_new()
     let limits = ps.diag_limits_default()
     limits.has_timeout_ms = true
-    limits.timeout_ms = TURN_TIMEOUT_MS
+    limits.timeout_ms = cpu_ms
     limits.has_max_heap_bytes = true
     limits.max_heap_bytes = HEAP_BYTES
     limits.max_source_bytes = MAX_SOURCE_BYTES

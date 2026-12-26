@@ -15,6 +15,8 @@ pub struct BoundWorker { name: str, class_name: str }
 /// `json` goes to this Worker alone. The built-in objects take events from all the Workers.
 pub struct Config {
     json: str
+    limits: Limits
+    defines: Map<str, str>
     classes: Vec<str>
     services: Vec<BoundWorker>
     consumers: Vec<std.json.Value>
@@ -22,9 +24,9 @@ pub struct Config {
 }
 
 /// What BLADE reads at the top level.
-priv const TOP_LEVEL: [str; 14] = [
+priv const TOP_LEVEL: [str; 16] = [
     "main", "assets", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
-    "services", "compatibility_date", "compatibility_flags", "migrations", "rules",
+    "services", "compatibility_date", "compatibility_flags", "migrations", "rules", "define", "limits",
 ]
 /// Only about how Wrangler builds, deploys or serves a program: without them it does the same.
 priv const HARMLESS: [str; 25] = [
@@ -162,6 +164,87 @@ priv fn check_fields(v: std.json.Value, path: str, names: [str]) fails { AppErro
     }
 }
 
+/// Resolve before looking for the entry point, assets or esbuild. Never keep other environments
+/// in a deployment, including when deploying the default configuration.
+pub fn select(root: std.json.Value, name: str) -> std.json.Value fails { AppError } {
+    let .Object { keys, values } = root else { fail refused("the config must be an object") }
+    if root.get_view("env") is .Some(env) && !env.is_object() { fail refused("env must be an object") }
+    let overrides = if name.is_empty() { std.json.object().finish() } else {
+        let missing = refused("no environment named ${std.json.encode<str>(name)}")
+        let env = root.get_view("env") ?? fail missing
+        let section = env.get_view(name) ?? fail missing
+        if !section.is_object() { fail refused("env.${name} must be an object") }
+        section.to_owned()
+    }
+    let scoped: [str; 10] = ["vars", "kv_namespaces", "r2_buckets", "d1_databases", "durable_objects", "services", "queues", "triggers", "define", "limits"]
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key == "env" || (!name.is_empty() && holds(scoped, key)) || overrides.get_view(key) is .Some(_) { continue }
+        out.keys.push(key.clone())
+        out.values.push(values[i].clone())
+    }
+    if overrides is .Object { keys: names, values: fields } {
+        for i in 0..names.len() {
+            out.keys.push(names[i].clone())
+            out.values.push(fields[i].clone())
+        }
+    }
+    out.finish()
+}
+
+@derive(Copy)
+pub struct Limits { pub cpu_ms: u64 = 1000, pub subrequests: u64 = 1000 }
+
+pub fn Limits.capped(l: Limits, max: Limits) -> Limits {
+    Limits { cpu_ms: std.num.min(l.cpu_ms, max.cpu_ms), subrequests: std.num.min(l.subrequests, max.subrequests) }
+}
+
+priv fn limit(v: std.json.Value, key: str, least: u64, most: u64, fallback: u64) -> u64 fails { AppError } {
+    let .Some(field) = v.get_view(key) else { return fallback }
+    if field.as_u64() is .Some(n) && n >= least && n <= most { return n }
+    fail refused("\"limits.${key}\" must be an integer from ${least} to ${most}")
+}
+
+priv fn limits_of(options: std.json.Value) -> Limits fails { AppError } {
+    let defaults = Limits {}
+    let .Some(v) = options.get_view("limits") else { return defaults }
+    check_fields(v, "limits", ["cpu_ms", "subrequests"])?
+    Limits {
+        cpu_ms: limit(v, "cpu_ms", 10, 30_000, defaults.cpu_ms)?,
+        subrequests: limit(v, "subrequests", 1, 10_000, defaults.subrequests)?,
+    }
+}
+
+/// esbuild accepts JSON literals and references such as `globalThis.DEBUG`.
+priv fn reference(text: str) -> bool {
+    if text.is_empty() { return false }
+    for part in text.split(".") {
+        if part.is_empty() { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !(is_letter(b) || b == '_' || b == '$' || (i > 0 && b >= '0' && b <= '9')) { return false }
+        }
+    }
+    true
+}
+
+priv fn defines_of(options: std.json.Value) -> Map<str, str> fails { AppError } {
+    let out = Map.new<str, str>()
+    let .Some(v) = options.get_view("define") else { return out }
+    let .Object { keys, values } = v else { fail refused("define must be an object") }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !reference(key) { fail refused("invalid define key ${std.json.encode<str>(key)}") }
+        let value = values[i].as_str() ?? ""
+        if value.contains("\0") || (!reference(value) && (try std.json.Value.parse(value)).is_err()) {
+            fail refused("\"define.${key}\" must be a string containing JSON or an identifier expression")
+        }
+        out.insert(key.clone(), value.clone())
+    }
+    out
+}
+
 /// The file `main` names, relative to the app's directory.
 pub fn main_of(config: std.json.Value) -> str {
     if config.get_view("assets") is .Some(_) && config.get_view("main") is .None { return "" }
@@ -206,12 +289,12 @@ pub fn assets_of(config: std.json.Value) -> Option<str> fails { AppError } {
     .Some(dir)
 }
 
-/// `config` with another `main`.
+/// Bundled config. The new main has already had its defines applied.
 pub fn with_main(config: std.json.Value, main: str) -> std.json.Value {
     let out = std.json.object()
     if config is .Object { keys, values } {
         for i in 0..keys.len() {
-            if keys[i] == "main" { continue }
+            if keys[i] == "main" || keys[i] == "define" { continue }
             out.keys.push(keys[i].clone())
             out.values.push(values[i].clone())
         }
@@ -458,7 +541,7 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
     let date_json = if date_val.is_empty() { "" } else { ",\"date\":${std.json.encode<str>(date_val)}" }
     let assets_json = match config.get_view("assets") { .Some(a) => ",\"assets\":${a.encode()}", .None => "" }
     let json = "{\"bindings\":[${std.text.join(bindings, ",")}]${assets_json}${flags_json}${date_json}${node_json(config)}}"
-    Config { json, classes, services: bound, consumers, crons }
+    Config { json, classes, services: bound, consumers, crons, limits: limits_of(config)?, defines: defines_of(config)? }
 }
 
 priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }

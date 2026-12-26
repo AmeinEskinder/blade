@@ -294,6 +294,16 @@ services-loopback
 services-object
 services-props
 services-queue
+services-redirect-301
+services-redirect-302
+services-redirect-303
+services-redirect-307
+services-redirect-308
+services-redirect-error
+services-redirect-location
+services-redirect-loop
+services-redirect-manual
+services-redirect-stream
 sparse/holes, defineProperty
 sse
 static blocks

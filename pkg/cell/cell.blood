@@ -29,6 +29,7 @@ priv const WORKER: u64 = 0
 priv const SERIALS: u64 = 2_097_152
 
 pub struct Vm {
+    limits: config.Limits
     /// No other VM in this process has it. It is part of every number the VM sends on the link.
     serial: u64
     cls: str
@@ -130,6 +131,7 @@ priv fn Cell.add_vm(mut c: Cell, cls: str, obj: str, move rt: ps.Runtime) -> Vm 
         if c.by_serial(c.next_serial) is .None { break }
     }
     Vm {
+        limits: match owner_of_class(c.app, cls) { .Some(i) => c.app.programs[i].limits, .None => config.Limits {} },
         serial: c.next_serial, cls: cls.clone(), obj: obj.clone(), rt, dead: .None, calls: Set.new<u64>(),
         sending: Set.new<u64>(), exports: Set.new<u64>(), imports: Set.new<u64>(), granted: Set.new<str>(), sockets: Set.new<str>(), timers: Map.new<u64, u64>(), holds: 0, alarm: false, starting: false, gated: std.VecDeque.new<Gated>(), used_ms: mono_ms(),
     }
@@ -167,6 +169,7 @@ priv fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Cl
     let workers = c.workers()
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
         h.log_lines = 0
+        h.subrequests_left = if at < c.vms.len() { c.vms[at].limits.subrequests } else { 0 }
         h.assets = if at < c.vms.len() && owner_of_class(c.app, c.vms[at].cls) is .Some(i) { .Some(c.app.programs[i].assets.clone()) } else { .None }
         h.active = if at < workers { .None } else { .Some(at - workers) }
         // The top level runs before any VM exists; streams it opens wait under serial zero.
@@ -176,7 +179,8 @@ priv fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Cl
         if at >= workers {
             h.stores[at - workers].db.set_clock_wall_ns(now.ns)
             h.limit_disk(at - workers)
-            h.stores[at - workers].db.set_deadline_ns(std.sys.Clock.now() + SQL_TIMEOUT_NS)
+            // End SQL at 90% of the turn so the program can catch the error.
+            h.stores[at - workers].db.set_deadline_ns(std.sys.Clock.now() + c.vms[at].limits.cpu_ms * 900_000)
         }
     })
     now
@@ -187,7 +191,7 @@ priv fn Cell.turn(mut c: Cell, at: u64, export: str, args: str) needs { handover
     if c.vms[at].dead is .Some(_) { return }
     let now = c.activate(at)
     c.lend_program(at)
-    let began = begin_turn(now)
+    let began = begin_turn(now, c.vms[at].limits.cpu_ms)
     let out = provide { TurnClock(began) } { ps.rt_session_call(mut c.vms[at].rt, export, args) }
     c.take_program_back(at)
     let workers = c.workers()
@@ -630,7 +634,8 @@ priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { handover.Thr
         .None => if c.system_program is .Some(_) { return },
         .Some(i) => if c.worker_programs[i] is .Some(_) { return },
     }
-    let rt = new_runtime()
+    let cpu_ms = match owner { .Some(i) => c.app.programs[i].limits.cpu_ms, .None => TURN_TIMEOUT_MS }
+    let rt = new_runtime(cpu_ms)
     let _ = c.activate(WORKER)
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
         h.global = true
@@ -657,7 +662,7 @@ priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { handover.Thr
         return
     }
     // The same time for everyone, whenever that is. Cloudflare's is zero too.
-    let began = begin_turn(std.time.Timestamp { ns: 0 })
+    let began = begin_turn(std.time.Timestamp { ns: 0 }, cpu_ms)
     let out = provide { TurnClock(began) } { ps.rt_session_start(mut rt, src) }
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
         h.global = false
@@ -1148,13 +1153,13 @@ priv fn bytes_below(dir: str) -> u64 needs { std.sys.Fs } {
 
 /// The `blade cell` process: shard `shard` of `cells`, over its link to `front`.
 /// `replicated` ones own only the objects that `front` gives them.
-pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, service_dirs: Vec<str>) -> u8 needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, ceilings: config.Limits, environment: str, service_dirs: Vec<str>) -> u8 needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
     let link = std.os.from_raw(link_fd)
     let inbox = std.sync.Shared.new_mutex<Inbox>(Inbox { input: std.bytes.Bytes.new(), waiting: std.VecDeque.new<wire.Frame>() })
     let pages = std.sync.Shared.new_mutex<bsqlite.PagedFiles>(bsqlite.PagedFiles.new())
     // Also where no page is ever missing: with a second set of files, all of Bless and SQLite would be compiled twice.
     let done = provide { PageProvider.Link(link, inbox), bsqlite.PagedFs(pages) } {
-        try run_shard(link, inbox, pages, dir, data, shard, cells, replicated, max_object_bytes, max_data_bytes, service_dirs)
+        try run_shard(link, inbox, pages, dir, data, shard, cells, replicated, max_object_bytes, max_data_bytes, ceilings, environment, service_dirs)
     }
     std.sync.Shared.release_mutex(move inbox)
     std.sync.Shared.release_mutex(move pages)
@@ -1163,9 +1168,9 @@ pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated
     if done.is_ok() { 0 } else { 1 }
 }
 
-priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, pages: std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, service_dirs: [str]) needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
+priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, pages: std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, ceilings: config.Limits, environment: str, service_dirs: [str]) needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
     let inputs = Sources.new(false)
-    let app = load_app(dir, service_dirs, mut inputs)?
+    let app = load_app(dir, service_dirs, environment, ceilings, mut inputs)?
     let num_workers = app.programs.len()
     let index: Vec<bsqlite.Database> = Vec.new_linear<bsqlite.Database>()
     let alarms: Map<str, i64> = Map.new<str, i64>()

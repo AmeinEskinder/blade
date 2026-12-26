@@ -142,8 +142,9 @@ const _defineNodeGlobals = (require: ModuleRequire, node: NonNullable<AppConfig[
   _defineLazily(timers, () => require("node:timers") as Record<string, unknown>);
 };
 
-const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig, to: string, classes: string[]): typeof _exports => {
+const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig, to: string, classes: string[], subrequests: number): typeof _exports => {
   _localWorker = to;
+  _subrequestLimit = subrequests;
   for (const flag of config.flags ?? []) _flags.add(flag);
   _compatDate = config.date ?? "";
   for (const flag of _flags) _compatibilityFlags[flag] = true;
@@ -165,9 +166,9 @@ const _start = (modules: Record<string, ModuleFactory>, main: string, config: Ap
 // What the cell process calls.
 const _exports = {
   async deliver(head: FrameHead, payload: string): Promise<void> {
-    // Every event starts with the empty context: whatever a previous event installed stays
-    // with the work it queued, and handlers, alarms and sockets never inherit one.
-    __ps_async_ctx_swap(undefined);
+    // A fresh root for each event. Resumed promises and timers restore their own context,
+    // sharing one counter across awaits even when several requests overlap in this VM.
+    __ps_async_ctx_swap([_BUDGET, { remaining: _subrequestLimit }]);
     try { _DELIVER[head.t](head, payload); } catch (e) { console.error("Uncaught", e); }
   },
 };

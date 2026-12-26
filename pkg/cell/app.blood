@@ -11,6 +11,7 @@ priv const MAX_SOURCE_BYTES: u64 = 10_485_760
 
 /// One Worker's linked program: `programs[0]` is the main app, `programs[1..]` are `--service` Workers.
 priv struct WorkerProgram {
+    limits: config.Limits
     name: str
     assets: str
     source: str
@@ -97,9 +98,9 @@ pub fn Sources.add(mut s: Sources, at: u64, file: str, bytes: [u8]) fails { conf
 }
 
 /// Link exactly as a cell would, without running any of the program.
-pub fn sources(dir: str, services: [str]) -> Vec<config.Source> needs { std.sys.Clock, std.sys.Fs } fails { config.AppError } {
+pub fn sources(dir: str, services: [str], environment: str) -> Vec<config.Source> needs { std.sys.Clock, std.sys.Fs } fails { config.AppError } {
     let inputs = Sources.new(true)
-    let app = load_app(dir, services, mut inputs)?
+    let app = load_app(dir, services, environment, config.Limits {}, mut inputs)?
     for program in app.programs {
         if program.source.len() > MAX_SOURCE_BYTES { fail config.AppError { message: "The program is too large" } }
         let rt = ps.rt_new()
@@ -119,12 +120,12 @@ priv struct WorkerSpec {
     config: config.Config
 }
 
-priv fn read_worker(dir: str, mut inputs: Sources) -> WorkerSpec needs { std.sys.Fs } fails { config.AppError } {
-    let options = config.read_file(dir)?
+priv fn read_worker(dir: str, environment: str, mut inputs: Sources) -> WorkerSpec needs { std.sys.Fs } fails { config.AppError } {
+    let options = config.select(config.read_file(dir)?, environment)?
     if inputs.keep {
         let file = config.config_file(dir)
         inputs.workers.push(config.Source { name: config.text_of(options, "name"), files: Map.new<str, Vec<u8>>() })
-        inputs.add(inputs.workers.len() - 1, file, read_text(std.path.join(dir, file))?)?
+        inputs.add(inputs.workers.len() - 1, file, options.encode())?
     }
     WorkerSpec {
         name: config.text_of(options, "name"), dir: dir.clone(), main: config.main_of(options),
@@ -160,20 +161,20 @@ priv fn resolve_bindings(mut specs: Vec<WorkerSpec>) -> (Vec<Vec<str>>, Vec<Vec<
 /// Every class is known now, including those named only in another Worker's config.
 priv fn link_worker(spec: WorkerSpec, at: u64, runtime: str, to: str, move allowed_classes: Vec<str>, move allowed_workers: Vec<u64>, mut inputs: Sources) -> WorkerProgram needs { std.sys.Fs } fails { config.AppError } {
     let own: Vec<str> = [cls.clone() for cls in spec.config.classes if !is_system(cls)]
-    let (modules, wasms) = link_modules(spec.dir, spec.main, spec.node, at, mut inputs)?
-    let source = "${runtime}return __runtime.start(${modules}, ${std.json.encode<str>(spec.main)}, ${spec.config.json}, ${to}, ${std.json.encode<Vec<str>>(own)});\n"
+    let (modules, wasms) = link_modules(spec.dir, spec.main, spec.node, spec.config.defines, at, mut inputs)?
+    let source = "${runtime}return __runtime.start(${modules}, ${std.json.encode<str>(spec.main)}, ${spec.config.json}, ${to}, ${std.json.encode<Vec<str>>(own)}, ${spec.config.limits.subrequests});\n"
     let assets = if at == 0 { "/assets" } else { "/service-assets/${at - 1}" }
-    WorkerProgram { name: spec.name.clone(), assets, source, wasms, classes: own, allowed_classes, allowed_workers, build: "" }
+    WorkerProgram { limits: spec.config.limits, name: spec.name.clone(), assets, source, wasms, classes: own, allowed_classes, allowed_workers, build: "" }
 }
 
 /// Reads the app in `dir`, then the Workers in `service_dirs`.
-priv fn load_app(dir: str, service_dirs: [str], mut inputs: Sources) -> App needs { std.sys.Fs } fails { config.AppError } {
+priv fn load_app(dir: str, service_dirs: [str], environment: str, ceilings: config.Limits, mut inputs: Sources) -> App needs { std.sys.Fs } fails { config.AppError } {
     let runtime = strip_runtime(RUNTIME_JS, "the runtime")?
     let builtin = strip_runtime(SYSTEM_JS, "the built-in objects")?
     let specs: Vec<WorkerSpec> = []
     for at in 0..service_dirs.len() + 1 {
         let from = if at == 0 { dir } else { service_dirs[at - 1] }
-        let spec = match try read_worker(from, mut inputs) {
+        let spec = match try read_worker(from, if at == 0 { environment } else { "" }, mut inputs) {
             .Ok(spec) => spec,
             .Err(config.AppError { message }) => fail config.AppError { message: if at == 0 { message } else { "--service number ${at}: ${message}" } },
         }
@@ -181,6 +182,7 @@ priv fn load_app(dir: str, service_dirs: [str], mut inputs: Sources) -> App need
         for other in specs {
             if other.name == spec.name { fail config.AppError { message: "two Workers have the name \"${spec.name}\"" } }
         }
+        spec.config.limits = spec.config.limits.capped(ceilings)
         specs.push(spec)
     }
     let (allowed_classes, allowed_workers) = resolve_bindings(mut specs)?
@@ -212,7 +214,7 @@ priv fn load_app(dir: str, service_dirs: [str], mut inputs: Sources) -> App need
     let system = "${builtin}return _startSystem({consumers:[${std.text.join(consumers, ",")}],crons:[${std.text.join(crons, ",")}]});\n"
     for i in 0..programs.len() {
         let h = std.crypto.Sha256.new()
-        h.update("${HOST_BUILD}\n${ENGINE_PIN}\n${intl.DATA_PIN}\n${programs[i].source}${system}")
+        h.update("${HOST_BUILD}\n${ENGINE_PIN}\n${intl.DATA_PIN}\n${programs[i].limits.cpu_ms}\n${programs[i].source}${system}")
         for wi in 0..programs[i].wasms.len() {
             h.update(b"\0WASM\0")
             h.update(programs[i].wasms[wi].name)

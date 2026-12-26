@@ -26,3 +26,18 @@ test "deploy needs an app and a bucket and takes only its own options" {
         assert parse_options(["deploy", "app", "--cells", "1", "--bucket", "s3://test", "--endpoint", "http://localhost"]) is .None
     }
 }
+
+test "only a local app selects an environment and only serve sets host ceilings" {
+    provide { std.sys.SystemEnv } {
+        let .Some(s) = parse_options(["serve", "app", "--env", "prod", "--max-cpu-ms", "30000", "--max-subrequests", "10000"]) else { assert false; return }
+        assert s.app.environment == "prod" && s.ceilings.cpu_ms == 30_000 && s.ceilings.subrequests == 10_000
+        let .Some(d) = parse_options(["deploy", "app", "--env", "prod", "--bucket", "s3://test", "--endpoint", "http://localhost"]) else { assert false; return }
+        assert d.app.environment == "prod"
+        assert parse_options(["serve", "app", "--env", ""]) is .None
+        assert parse_options(["serve", "app", "--env", "a", "--env", "b"]) is .None
+        assert parse_options(["serve", "--env", "prod", "--bucket", "s3://test", "--endpoint", "http://localhost"]) is .None
+        assert parse_options(["serve", "app", "--max-cpu-ms", "30001"]) is .None
+        assert parse_options(["serve", "app", "--max-subrequests", "0"]) is .None
+        assert parse_options(["deploy", "app", "--max-cpu-ms", "2000", "--bucket", "s3://test", "--endpoint", "http://localhost"]) is .None
+    }
+}

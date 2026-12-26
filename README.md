@@ -42,6 +42,9 @@ With `--bucket` you can leave out the directory. Give the bucket its app first w
 
 | Option | Default | |
 |---|---|---|
+| `--env NAME` | top level | Select a named environment for the local app, also on `deploy` |
+| `--max-cpu-ms N` | 1000 | Ceiling for a Worker's processor time per turn, 10 to 30000 ms |
+| `--max-subrequests N` | 1000 | Ceiling for calls per invocation, 1 to 10000 |
 | `--port N` | 8787 | |
 | `--host ADDR` | 127.0.0.1 | The IPv4 address to serve on |
 | `--data DIR` | `APP/.blade` | Without a local app, `.blade` in the current directory |
@@ -80,6 +83,38 @@ It can ask for one itself with `env.ASSETS.fetch(request)`. For just the files, 
 ```json
 { "assets": { "directory": "./public" } }
 ```
+
+### Environments, constants and limits
+
+Both `blade serve app --env prod` and `blade deploy app --env prod --bucket … --endpoint …` select `env.prod`.
+A missing environment stops the command. Each `--service` directory uses its own top-level config.
+
+```json
+{
+  "main": "worker.ts",
+  "env": {
+    "prod": {
+      "vars": { "GREETING": "hello" },
+      "define": { "DEBUG": "false", "process.env.MODE": "\"production\"" },
+      "limits": { "cpu_ms": 50, "subrequests": 5 }
+    }
+  }
+}
+```
+
+The environment can override `main`, the compatibility date and flags, `no_bundle`, `rules` and assets. Give it
+its own `vars`, KV, R2, D1, Durable Object and service bindings, queues, triggers, `define` and `limits`.
+Deploy only sends the selected configuration. Its vars and constants are visible to anyone who can read the bucket.
+Keep secrets out of them.
+
+Each `define` value is a string containing JSON or an identifier such as `globalThis.VERSION`. Both esbuild and
+the built-in module loader substitute identifiers and dotted references in code. The example makes `DEBUG` a boolean
+and `process.env.MODE` a string.
+
+A Worker and its objects get 1000 ms per turn and 1000 subrequests per invocation by default.
+Set `cpu_ms` from 10 to 30000 and `subrequests` from 1 to 10000. Each value is capped by the corresponding
+`serve` option on each node. A larger ceiling alone leaves the default unchanged. Fetches and binding calls
+share the invocation's counter across awaits.
 
 ## Packages
 
@@ -150,7 +185,7 @@ stays closed. Older versions of BLADE cannot use such a bucket any more.
 - **`blade serve`** only starts and ends the others. Each gets a `bwrap` jail of its own: no capabilities, no files but
   those named here, no network unless it needs one, and a short list of system calls, any other of which ends it.
   With Ctrl-C or `SIGTERM` the objects in memory are saved first, for up to 12 seconds. When it is killed, all end at once.
-- **Front process:** serves HTTP and WebSockets, routes, and has any other process replaced that is silent for 4.5 seconds.
+- **Front process:** serves HTTP and WebSockets, routes, and has any other process replaced that is silent for 4.5 seconds by default.
   Runs no program code. It has no files, and can open no connection but to other nodes.
 - **Cell processes:** no network, 2 GB of address space, and only the app and the data of its own objects. A cell holds
   one VM per Worker and one per object, and owns its share of the objects. A full object still reads and deletes.
@@ -167,7 +202,7 @@ stays closed. Older versions of BLADE cannot use such a bucket any more.
 
 [docs/architecture.md](docs/architecture.md) has the rest, down to the protocol between the processes.
 
-A VM gets 1 second of processor time without an `await`, and 64 MB of memory. An SQL statement that takes 0.9 seconds and a regular
+By default a VM gets 1 second of processor time per turn and 64 MB of memory. An SQL statement that takes 90% of a turn and a regular
 expression that searches too long fail with an error that the program can catch. On a laptop: 0.2 ms for a call to an
 object that writes a row, 2 ms to create an object, 4 ms to wake one, 60 MB/s into R2. A cell takes 30 MB, and 0.4 MB
 more per object in memory.
@@ -190,7 +225,8 @@ more per object in memory.
   that has no file, `not_found_handling` can give it the nearest `404.html` or, for a single page app, `index.html`.
   `run_worker_first` for all requests or by path, with `*` and exceptions that begin with `!`.
 - **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
-  `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`. `ctx.props` from the binding or from
+  `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`. Service fetches follow up to 20 redirects,
+  with `manual` to return the redirect or `error` to throw (requires `fetch_redirect_error`). `ctx.props` from the binding or from
   `ctx.exports.Name({ props })`; `waitUntil`, also after the answer;
   streamed bodies both ways, also into buffers of your own (`mode: "byob"`); `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`, `brotli`); WebSockets,
   incoming, in pairs, and outgoing under the same allowlist as `fetch`; timers; `fetch` and `cloudflare:sockets`, each
@@ -225,7 +261,7 @@ more per object in memory.
 - Outbound `fetch`: IPv6. A redirect cannot repeat a body after more than 8 MiB have gone out.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - `_headers`, `_redirects` and `.assetsignore` among the static assets.
-- Config for anything else: AI, `define`, environments, limits, most compatibility flags.
+- AI bindings and most compatibility flags.
 - `crypto.subtle`: P-521, and RSA with less than 2048 bits or another public exponent than 65537.
 - `TextDecoder` for Chinese, Japanese and Korean encodings other than Unicode.
 - R2's SHA checksums and `ssecKey`. `ignoreSearch` and `ignoreVary` of `caches`.

@@ -56,6 +56,7 @@ const _assetBinding = (config: AssetConfig) => ({
   async fetch(input: string | Request | URL, init?: RequestInit): Promise<Response> {
     const request = input instanceof Request && init === undefined ? input : new Request(input instanceof URL ? input.href : input, init);
     request.signal.throwIfAborted();
+    _chargeSubrequest();
     const response = _serveAsset(config, request, new URL(request.url), true) ?? new Response(null, { status: 404 });
     _resStateOf(response).url = request.url;
     _freezeHeaders(response.headers);

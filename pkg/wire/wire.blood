@@ -13,9 +13,12 @@ pub const MAX_ATTACHMENTS: u64 = 32
 
 /// The largest head, and the headroom of a frame above its payload.
 pub const MAX_HEAD: u64 = 65_536
-/// How long one turn of a cell may take by the clock, during which the cell answers no ping.
+/// How long a default turn may take by the clock, during which the cell answers no ping.
 pub const LONGEST_TURN_MS: u64 = 2500
 priv const LENGTHS: u64 = 8
+
+/// The cell and its watchdog give a configured turn the same extra time to wait for a processor.
+pub fn longest_turn_ms(cpu_ms: u64) -> u64 { LONGEST_TURN_MS - 1000 + cpu_ms }
 
 pub struct Frame {
     /// Always a JSON object.

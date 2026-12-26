@@ -1,0 +1,139 @@
+--- a/bless/pkg/bless/src/compiler/esm.blood
++++ b/bless/pkg/bless/src/compiler/esm.blood
+@@ -36,6 +36,10 @@
+
+ /// Lowers one module source to CommonJS and collects its static dependencies.
+ pub fn ps_lower_esm_to_cjs(source: str, typescript: bool, max_source_bytes: u64) -> EsmLowered {
++    ps_lower_with_defines(source, typescript, max_source_bytes, Map.new<str, str>())
++}
++
++pub fn ps_lower_with_defines(source: str, typescript: bool, max_source_bytes: u64, defines: Map<str, str>) -> EsmLowered {
+     if max_source_bytes > 0u64 && source.len() > max_source_bytes {
+         return EsmLowered {
+             ok: false,
+@@ -89,6 +93,7 @@
+         error: "",
+     }
+     esm_walk_stmts(pr.arena, pr.body_start, pr.body_len, mut state)
++    if !defines.is_empty() { esm_defines(js, pr.arena, defines, parse_max, mut state) }
+     if state.has_err {
+         return EsmLowered {
+             ok: false,
+@@ -638,6 +643,117 @@
+         }
+     }
+ }
++
++priv struct DefineScope {
++    start: u32
++    end: u32
++    parent: u64
++    bound: Set<str>
++}
++
++/// The last scope starting before pos, or its innermost ancestor still open there.
++priv fn esm_scope_at(scopes: [DefineScope], pos: u32) -> u64 {
++    let lo: u64 = 0
++    let hi = scopes.len()
++    while lo + 1 < hi {
++        let mid = lo + (hi - lo) / 2
++        if scopes[mid].start <= pos { lo = mid } else { hi = mid }
++    }
++    while lo > 0 && scopes[lo].end <= pos { lo = scopes[lo].parent }
++    lo
++}
++
++priv fn esm_shadowed(scopes: [DefineScope], pos: u32, name: str) -> bool {
++    let at = esm_scope_at(scopes, pos)
++    loop {
++        if scopes[at].bound.contains(name) { return true }
++        if at == 0 { return false }
++        at = scopes[at].parent
++    }
++}
++
++priv fn esm_scopes(arena: AstArena, roots: Set<str>) -> Vec<DefineScope> {
++    let scopes: Vec<DefineScope> = [DefineScope { start: 0, end: AST_NONE, parent: 0, bound: Set.new<str>() }]
++    // The edit ordering puts outer ranges before nested ones, even at the same offset.
++    let ranges: Vec<EsmEdit> = []
++    for stmt in arena.stmts {
++        if stmt.kind == STMT_IMPORT {
++            for i in 0..stmt.d { scopes[0].bound.insert(arena.import_specs[stmt.c + i].local.clone()) }
++        }
++        if stmt.kind == STMT_FUNC || stmt.kind == STMT_BLOCK {
++            ranges.push(EsmEdit { start: stmt.pos, end: stmt.end_pos, text: "" })
++        }
++    }
++    for expr in arena.exprs {
++        if expr.kind == EXPR_FUNC || expr.kind == EXPR_ARROW || expr.kind == EXPR_CLASS {
++            ranges.push(EsmEdit { start: expr.pos, end: expr.end_pos, text: expr.str_val.clone() })
++        }
++    }
++    for i in esm_sort_edit_indices(ranges) {
++        let r = ranges[i]
++        let parent = esm_scope_at(scopes, r.start)
++        let bound = Set.new<str>()
++        if !r.text.is_empty() { bound.insert(r.text.clone()) }
++        scopes.push(DefineScope { start: r.start, end: r.end, parent, bound })
++    }
++    for stmt in arena.stmts {
++        if (stmt.kind == STMT_FUNC || stmt.kind == STMT_CLASS) && roots.contains(stmt.str_val) {
++            let at = esm_scope_at(scopes, stmt.pos)
++            if stmt.kind == STMT_FUNC { at = scopes[at].parent }
++            scopes[at].bound.insert(stmt.str_val.clone())
++        }
++    }
++    // Arrow parameters may have been parsed as expressions before the arrow.
++    for pat in arena.pats {
++        if pat.kind == PAT_IDENT && roots.contains(pat.str_val) {
++            let at = esm_scope_at(scopes, pat.pos)
++            scopes[at].bound.insert(pat.str_val.clone())
++        }
++    }
++    scopes
++}
++
++/// Substitute only expressions the parser identified. Re-lex the dotted suffix to get
++/// the exact token boundaries (member end_pos includes trailing trivia).
++priv fn esm_defines(js: str, arena: AstArena, defines: Map<str, str>, limit: u64, mut state: EsmState) {
++    let roots = Set.new<str>()
++    let longest: u64 = 0
++    for key in defines.keys() {
++        roots.insert(key.split(".")[0].clone())
++        longest = std.num.max(longest, key.len())
++    }
++    let scopes = esm_scopes(arena, roots)
++    let lex = lex_new(js)
++    let added: u64 = 0
++    for expr in arena.exprs {
++        if expr.kind != EXPR_IDENT && expr.kind != EXPR_IMPORT_META { continue }
++        let root = if expr.kind == EXPR_IMPORT_META { "import" } else { expr.str_val.clone() }
++        if !roots.contains(root) || esm_shadowed(scopes, expr.pos, root) { continue }
++        lex.pos = expr.pos.to_u64()
++        let first = lex_scan_next(mut lex)
++        if !lex_tok_is_ident_like(first.kind) { continue }
++        let key = root.clone()
++        let end = first.end
++        let hit: Option<EsmEdit> = .None
++        loop {
++            if defines.get_view(key) is .Some(value) {
++                let prefix = if expr.pos == expr.end_pos { "${root}: " } else { "" }
++                hit = .Some(EsmEdit { start: expr.pos, end, text: "${prefix}(${value})" })
++            }
++            if key.len() >= longest || lex_scan_next(mut lex).kind != TOK_DOT { break }
++            let prop = lex_scan_next(mut lex)
++            if !lex_tok_is_ident_like(prop.kind) { break }
++            end = prop.end
++            key.push(".")
++            key.push(pe_ident_text(move prop))
++        }
++        if hit is .Some(edit) {
++            added += edit.text.len()
++            if added > limit { esm_fail(mut state, "Source exceeds the maximum allowed size after define"); return }
++            state.edits.push(edit.clone())
++        }
++    }
++}
+
+ priv fn esm_walk_exprs(arena: AstArena, mut state: EsmState) {
+     let i: u64 = 0u64

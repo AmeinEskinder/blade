@@ -9,7 +9,7 @@ priv fn asset(root: Option<str>, args: [std.json.Value]) -> Option<str> needs { 
     let .Ok(file) = move (try std.sys.Fs.open(dir, .ReadNonBlockNoFollow)) else { return .None }
     for part in path.split("/") {
         if part.is_empty() { continue }
-        if part == "." || part == ".." || part == ".blade" || config.is_secret(part) {
+        if part == "." || part == ".." || part == ".blade" || config.is_secret(part) || config.is_config(part) {
             std.sys.Fs.close_quiet(move file)
             return .None
         }

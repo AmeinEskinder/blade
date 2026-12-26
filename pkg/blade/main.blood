@@ -13,10 +13,10 @@ priv const MIN_STORAGE_LIMIT_BYTES: u64 = 65_536
 priv const MAX_STORAGE_LIMIT_BYTES: u64 = 1_099_511_627_776
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: blade serve [APP_DIR] [--port N] [--host ADDR] [--data DIR] [--cells N] [--max-object-bytes N] [--max-data-bytes N]")
-    std.sys.Stdio.eprintln("                   [--service DIR]... [--allow-fetch HOST]... [--allow-connect HOST:PORT]...")
+    std.sys.Stdio.eprintln("usage: blade serve [APP_DIR] [--env NAME] [--port N] [--host ADDR] [--data DIR] [--cells N] [--max-object-bytes N] [--max-data-bytes N]")
+    std.sys.Stdio.eprintln("                   [--max-cpu-ms N] [--max-subrequests N] [--service DIR]... [--allow-fetch HOST]... [--allow-connect HOST:PORT]...")
     std.sys.Stdio.eprintln("                   [--bucket s3://NAME --endpoint URL [--region NAME] [--advertise ADDR:PORT] [--confirm bucket|peers]]")
-    std.sys.Stdio.eprintln("       blade deploy APP_DIR [--service DIR]... --bucket s3://NAME[/PREFIX] --endpoint URL [--region NAME]")
+    std.sys.Stdio.eprintln("       blade deploy APP_DIR [--env NAME] [--service DIR]... --bucket s3://NAME[/PREFIX] --endpoint URL [--region NAME]")
     std.sys.Stdio.eprintln("       blade --version")
     2
 }
@@ -53,8 +53,14 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
     }
     while i < args.len() {
         let value = args[i + 1]
-        if deploy && args[i] != "--service" && args[i] != "--bucket" && args[i] != "--endpoint" && args[i] != "--region" { return .None }
+        if deploy && args[i] != "--env" && args[i] != "--service" && args[i] != "--bucket" && args[i] != "--endpoint" && args[i] != "--region" { return .None }
         if args[i] == "--port" { o.port = (number(value, 0, 65535) ?? return .None).to_u16() }
+        else if args[i] == "--env" {
+            if !local || value.trim().is_empty() || value.starts_with("--") || !o.app.environment.is_empty() { return .None }
+            o.app.environment = value.clone()
+        }
+        else if args[i] == "--max-cpu-ms" { o.ceilings.cpu_ms = number(value, 10, 30_000) ?? return .None }
+        else if args[i] == "--max-subrequests" { o.ceilings.subrequests = number(value, 1, 10_000) ?? return .None }
         else if args[i] == "--host" { o.address = std.sys.Ipv4Addr.parse(value) ?? return .None }
         else if args[i] == "--data" { o.data = value.clone() }
         else if args[i] == "--cells" { o.cells = number(value, 1, wire.PARTITIONS) ?? return .None }
@@ -86,11 +92,12 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
 
 /// Runs the process `role`, over `link`.
 priv fn run_jailed(role: str, link: i32, args: Vec<str>) -> u8 needs { std.os.Libc, handover.Descriptors, handover.ThreadTime, front.FrontServices, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks } fails { front.StartError, std.sys.IoError } {
-    if role == "front" && args.len() == 4 { return front.run(link, std.num.parse_u64(args[0]) ?? 1, args[1] == "fetch", args[2] == "connect", args[3] == "replicated")? }
-    if role == "cell" && args.len() >= 7 {
+    if role == "front" && args.len() == 5 { return front.run(link, std.num.parse_u64(args[0]) ?? 1, args[1] == "fetch", args[2] == "connect", args[3] == "replicated", std.num.parse_u64(args[4]) ?? 1000)? }
+    if role == "cell" && args.len() >= 10 {
         let max_object_bytes = std.num.parse_u64(args[5]) ?? DEFAULT_MAX_OBJECT_BYTES
         let max_data_bytes = std.num.parse_u64(args[6]) ?? DEFAULT_MAX_DATA_BYTES
-        return cell.run(link, args[0], args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 1, args[4] == "replicated", max_object_bytes, max_data_bytes, args[7..args.len()].to_vec())
+        let ceilings = config.Limits { cpu_ms: std.num.parse_u64(args[7]) ?? 1000, subrequests: std.num.parse_u64(args[8]) ?? 1000 }
+        return cell.run(link, args[0], args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 1, args[4] == "replicated", max_object_bytes, max_data_bytes, ceilings, args[9], args[10..args.len()].to_vec())
     }
     if role == "egress" {
         if (try handover.limit_threads(egress.MAX_THREADS)) is .Err(_) { fail front.StartError { message: "Cannot limit threads" } }
@@ -125,9 +132,9 @@ priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, handover.ThreadTime, fron
     let app = o.app.clone()
     let services: Vec<keeper.ServiceApp> = []
     if !app.code.dir.is_empty() {
-        app = prepare(app.code.dir, data, "${data}/.bundle", false)?
+        app = prepare(app, data, "${data}/.bundle", false)?
         for i in 0..o.services.len() {
-            services.push(prepare(o.services[i].code.dir, data, "${data}/.bundle-service-${i}", false)?)
+            services.push(prepare(o.services[i], data, "${data}/.bundle-service-${i}", false)?)
         }
     }
     // A directory of its own: the copies there are deleted at every start.

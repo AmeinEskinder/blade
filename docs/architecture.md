@@ -75,11 +75,13 @@ says which Worker it belongs to.
 ## Turns
 
 A cell is single-threaded and runs one **turn** at a time: it delivers one message to one VM and lets every microtask
-settle. A turn has a second of processor time, and 2.5 by the clock, and the VM has 64 MB of memory. An `await` on anything outside the VM ends the
+settle. A turn has a second of processor time by default and up to 1.5 seconds more by the wall clock.
+Each Worker and its objects use the smaller of its `limits.cpu_ms` and the node's `--max-cpu-ms`.
+The VM has 64 MB of memory. An `await` on anything outside the VM ends the
 turn, and other events run meanwhile, in the same object too.
 
-Nothing interrupts a call from the VM into Blood, so the long ones limit themselves: an SQL statement ends 0.9 seconds
-after its turn began, and a regular expression after a number of steps. Both throw. For what is left there is the watchdog.
+Nothing interrupts a call from the VM into Blood, so the long ones limit themselves: an SQL statement ends at 90%
+of the turn’s budget measured from its start, and a regular expression after a number of steps. Both throw. For what is left there is the watchdog.
 
 What a turn did leaves the cell only when it succeeded:
 
@@ -98,6 +100,12 @@ owed an answer gets an error.
 The time of day stands still within a turn, as on Cloudflare: a program that can time its own work can learn what
 caches hold. A turn's time limit uses another clock.
 
+A handler can span many turns. Its subrequests share a counter in the VM's async context. Promises and
+timers carry that counter across turns. A new request has its own counter, even in the same VM. The node caps
+`limits.subrequests` at `--max-subrequests`. Each outgoing call, including each hop to a bound service, costs one.
+The service receives a new invocation at the same entrypoint with the same props. Relative redirects use the
+previous URL. When a redirect preserves the body, only a buffered body can be sent again.
+
 ## Programs and VMs
 
 The top level of a program, with the runtime before it, runs once per cell and program. Every VM starts as a copy of
@@ -105,6 +113,15 @@ the VM that ran it, which costs about a millisecond. So the top level cannot do 
 its result is everyone's. The compiled program and the strings that exist then are not copied: a cell runs one VM at a
 time and lends it both for that turn. Neither ever changes, so a VM holds, collects and saves only the strings it made
 itself.
+
+Before bundling, `config.select` resolves the main app's `--env`, discarding the other environments and
+taking bindings, queues, triggers, defines and limits only from the selected section. Unbundled cells select
+again when reading the local source. Deploy writes the resolved JSON into the archive even for unbundled apps.
+Nodes read the limits from that archive and apply their own ceilings. Both effective limits enter the snapshot key.
+
+Each define is one argument to jailed esbuild. The bundled config drops defines so the cell applies them only
+once. For unbundled modules the Bless ESM lowerer edits identifier expressions after stripping types. Its lexer
+finds the last token of a dotted reference. Strings, comments, regex literals and built-in modules are left alone.
 
 If the app has esbuild, `blade serve` bundles it into `DATA/.bundle` first and the cells run that. esbuild is a program
 that came with the app, so it has a jail too: the project read-only and without the data, no network, and an empty
@@ -321,8 +338,10 @@ and deletes its lease, so nobody waits for it to expire. Unlike with one node, o
 
 ## Watchdog
 
-`front` pings each cell every second. A cell answers between turns, so one that is silent for 4.5 seconds is stuck
-inside something the VM can't interrupt. It is killed and replaced; whatever was waiting for it gets an error.
+`front` pings each cell every second. A turn can begin just before a ping, so the watchdog allows a full
+ping interval, the longest turn by the wall clock, and a second of overrun. That is 4.5 seconds by default.
+Raising `--max-cpu-ms` extends the allowance by the same amount. A silent cell is killed and replaced
+and whatever was waiting for it gets an error.
 
 ## Frames
 
