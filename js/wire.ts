@@ -79,14 +79,14 @@ const _sendBody = (head: FrameHead, body: BodyData | undefined, signal?: AbortSi
     _stopBody(out, signal?.reason);
   };
   signal?.addEventListener("abort", abort);
-  const sending = _pump(sid, reader, response ? "response" : head.to === "net" ? "upload" : (head.to as Partial<ObjectAddress> | undefined)?.cls === "$Cache" ? "cache" : "bytes");
+  const sending = _pump(sid, reader, head.to === "net" ? "upload" : (head.to as Partial<ObjectAddress> | undefined)?.cls === "$Cache" ? "cache" : "bytes");
   if (signal) sending.finally(() => signal.removeEventListener("abort", abort));
 };
 const _wireBytes = (value: unknown): Uint8Array => {
   if (!ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer)) throw new TypeError("This ReadableStream did not return bytes.");
   return _view(value);
 };
-const _pump = async (sid: number, reader: ReadableStreamDefaultReader, mode: "bytes" | "values" | "upload" | "response" | "cache"): Promise<void> => {
+const _pump = async (sid: number, reader: ReadableStreamDefaultReader, mode: "bytes" | "values" | "upload" | "cache"): Promise<void> => {
   const out: OutgoingBody = { credit: _CREDIT, cancelled: false, wake: null, reader };
   _outgoing.set(sid, out);
   try {
@@ -97,7 +97,7 @@ const _pump = async (sid: number, reader: ReadableStreamDefaultReader, mode: "by
       // Cache.put accepts string chunks and copies views before their producer can reuse them.
       const bytes = mode === "values" ? _valuePiece(value)
         : mode === "cache" ? _chunkBytes(value)
-        : mode === "response" && typeof value === "string" ? _utf8(value)
+        : typeof value === "string" ? _utf8(value)
         : _wireBytes(value);
       for (let at = 0; at < bytes.length;) {
         const n = Math.min(_PIECE, bytes.length - at);

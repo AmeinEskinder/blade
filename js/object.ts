@@ -56,7 +56,7 @@ const _globalEvents = new EventTarget();
 const _addEventListener = (type: string, callback: unknown, options?: boolean | AddEventListenerOptions): void => {
   _globalEvents.addEventListener(type, callback, options);
 };
-const _removeEventListener = (type: string, callback: unknown, options?: boolean | { capture?: unknown }): void => {
+const _removeEventListener = (type: string, callback: unknown, options?: boolean | { capture?: boolean }): void => {
   _globalEvents.removeEventListener(type, callback, options);
 };
 
