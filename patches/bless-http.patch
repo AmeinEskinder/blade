@@ -1,0 +1,569 @@
+Keep HTTP body lengths on native streams and expose them to the sender.
+Match Workers on fixed-length errors, form entries and MIME parsing.
+
+--- a/bless/pkg/bless/src/lib/streams_readable.blood
++++ b/bless/pkg/bless/src/lib/streams_readable.blood
+@@ -8,6 +8,7 @@
+ priv const RS_READER: u64 = 3
+ priv const RS_STATE: u64 = 4
+ priv const RS_STORED_ERROR: u64 = 5
++priv const RS_LENGTH: u64 = 6
+
+ priv const RS_STATE_READABLE: i32 = 0
+ priv const RS_STATE_CLOSED: i32 = 1
+@@ -105,7 +106,7 @@
+ // ---------------------------------------------------------------------------
+
+ priv fn st_rs_alloc(mut vm: Vm, is_new: bool, nt: Slot) -> Option<Slot> needs { Js } {
+-    let made = js_new(mut vm, CLASS_RS, false, [SLOT_UNDEF, SLOT_FALSE, SLOT_FALSE, SLOT_UNDEF, val_int(RS_STATE_READABLE), SLOT_UNDEF]) ?? return .None
++    let made = js_new(mut vm, CLASS_RS, false, [SLOT_UNDEF, SLOT_FALSE, SLOT_FALSE, SLOT_UNDEF, val_int(RS_STATE_READABLE), SLOT_UNDEF, SLOT_UNDEF]) ?? return .None
+     if is_new {
+         let out = ops_over_target(mut vm, nt, made)
+         if vm.has_exception || vm.has_fatal { return .None }
+@@ -363,6 +364,16 @@
+     let strategy = bi_core_arg(args, 1)
+     if !st_require_dict(mut vm, strategy, "ReadableStream strategy") { return SLOT_UNDEF }
+     let stream = st_rs_alloc(mut vm, true, nt) ?? return SLOT_UNDEF
++    let expected = js_option(mut vm, src, "expectedLength") ?? return SLOT_UNDEF
++    if !val_is_undef(expected) {
++        let length = ops_to_number(mut vm, expected) ?? return SLOT_UNDEF
++        if !(length >= 0.0 && length <= 9007199254740991.0) || length.floor() != length {
++            vm_throw_range(mut vm, "expectedLength must be a non-negative integer")
++            return SLOT_UNDEF
++        }
++        let at = js_record(vm, stream, CLASS_RS) ?? return SLOT_UNDEF
++        js_set_field(mut vm, at, RS_LENGTH, val_num(length))
++    }
+     let kind_val = js_option(mut vm, src, "type") ?? return SLOT_UNDEF
+     if !val_is_undef(kind_val) {
+         let kind_str = js_to_text(mut vm, kind_val) ?? return SLOT_UNDEF
+@@ -817,10 +828,15 @@
+     }
+     let sat = js_record(vm, stream, CLASS_RS) ?? return SLOT_UNDEF
+     let ctrl = js_field(mut vm, sat, RS_CTRL)
+-    if js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) is .Some(_) {
+-        return st_byte_tee(mut vm, stream)
+-    }
+-    st_default_tee(mut vm, stream)
++    let length = js_field(mut vm, sat, RS_LENGTH)
++    let pair = if js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) is .Some(_) { st_byte_tee(mut vm, stream) } else { st_default_tee(mut vm, stream) }
++    if !val_is_undef(length) && !vm.has_exception {
++        for i in 0..2 {
++            let branch = array_item(mut vm, pair, i)
++            if js_record(vm, branch, CLASS_RS) is .Some(at) { js_set_field(mut vm, at, RS_LENGTH, length) }
++        }
++    }
++    pair
+ }
+
+ priv fn st_default_tee(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
+--- a/bless/pkg/bless/src/lib/streams_extra.blood
++++ b/bless/pkg/bless/src/lib/streams_extra.blood
+@@ -12,7 +12,7 @@
+ priv const CD_HANDLE: u64 = 6
+ priv const CD_FORMAT: u64 = 7
+ priv const CD_USABLE: u64 = 8
+-priv const CD_BYTES_STREAM: u64 = 9
++priv const CD_BYTES_OR_ERROR: u64 = 9
+
+ priv const CD_KIND_PASS: i32 = 0
+ priv const CD_KIND_COMPRESS: i32 = 1
+@@ -73,6 +73,7 @@
+ priv fn lib_streams_open(mut vm: Vm, host: Slot) -> Slot {
+     js_keep(mut vm, "streams", host)
+     let out = js_object(mut vm)
++    lib_put_function(mut vm, out, "expectedLength", st_data(ST_OPEN_HELPER, 5), 1u8)
+     lib_put_function(mut vm, out, "disturbed", st_data(ST_OPEN_HELPER, 0), 1u8)
+     lib_put_function(mut vm, out, "bytesStream", st_data(ST_OPEN_HELPER, 1), 1u8)
+     lib_put_function(mut vm, out, "closeBytes", st_data(ST_OPEN_HELPER, 2), 1u8)
+@@ -87,6 +88,10 @@
+         if js_record(vm, first, CLASS_RS) is .Some(_) { return val_bool(st_rs_is_disturbed(mut vm, first)) }
+         let d = js_get(mut vm, first, "_disturbed") ?? return SLOT_FALSE
+         return val_bool(ops_truthy(vm, d))
++    }
++    if which == 5 {
++        let at = js_record(vm, first, CLASS_RS) ?? return SLOT_UNDEF
++        return js_field(mut vm, at, RS_LENGTH)
+     }
+     if which == 1 { return st_bytes_stream(mut vm, first) }
+     if which == 4 { js_keep(mut vm, "branches cancel alone", SLOT_TRUE); return SLOT_UNDEF }
+@@ -321,6 +326,10 @@
+         SLOT_NULL, val_num(0.0), js_text(mut vm, ""), SLOT_TRUE, bytes,
+     ]) ?? return SLOT_UNDEF
+     let stream = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return SLOT_UNDEF
++    if bi_typed_view_of(vm, val_as_id(bytes)) is .Some(view) {
++        let at = js_record(vm, stream, CLASS_RS) ?? return SLOT_UNDEF
++        js_set_field(mut vm, at, RS_LENGTH, val_num(view.byte_len.to_f64()))
++    }
+     let ctrl = st_bctrl_setup_internal(mut vm, stream, 0.0, SLOT_UNDEF, state, BCTRL_INT_EXTRA) ?? return SLOT_UNDEF
+     if js_record(vm, state, CLASS_STREAM_CODEC_STATE) is .Some(sat) { js_set_field(mut vm, sat, CD_CTRL, ctrl) }
+     stream
+@@ -389,6 +398,10 @@
+         left, val_num(handle), js_text(mut vm, format), SLOT_TRUE, SLOT_UNDEF,
+     ]) ?? return .None
+     let readable = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return .None
++    if !val_is_null(left) {
++        let at = js_record(vm, readable, CLASS_RS) ?? return .None
++        js_set_field(mut vm, at, RS_LENGTH, left)
++    }
+     let rctrl = st_bctrl_setup_internal(mut vm, readable, room, SLOT_UNDEF, state, BCTRL_INT_EXTRA) ?? return .None
+     let sat = js_record(vm, state, CLASS_STREAM_CODEC_STATE) ?? return .None
+     js_set_field(mut vm, sat, CD_CTRL, rctrl)
+@@ -445,7 +458,7 @@
+     let at = js_record(vm, state, CLASS_STREAM_CODEC_STATE) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
+     if val_as_num(js_field(mut vm, at, CD_KIND)).to_i32() == CD_KIND_BYTES_STREAM {
+         let ctrl = js_field(mut vm, at, CD_CTRL)
+-        let bytes = js_field(mut vm, at, CD_BYTES_STREAM)
++        let bytes = js_field(mut vm, at, CD_BYTES_OR_ERROR)
+         if val_is_obj(bytes) && bi_typed_view_of(vm, val_as_id(bytes)) is .Some(v) && v.byte_len > 0 {
+             let _ = st_bctrl_enqueue(mut vm, ctrl, bytes)
+         }
+@@ -482,6 +495,8 @@
+     let at = js_record(vm, state, CLASS_STREAM_CODEC_STATE) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
+     let kind = val_as_num(js_field(mut vm, at, CD_KIND)).to_i32()
+     if kind == CD_KIND_PASS {
++        let error = js_field(mut vm, at, CD_BYTES_OR_ERROR)
++        if !val_is_undef(error) { return st_prom_rejected(mut vm, error) }
+         let left_slot = js_field(mut vm, at, CD_LEFT)
+         let close_now = false
+         if !val_is_null(left_slot) {
+@@ -489,8 +504,10 @@
+             let left = val_as_num(left_slot)
+             if blen > left {
+                 let err = st_type_error(mut vm, "Attempt to write too many bytes through a FixedLengthStream.")
++                // The write has been accepted. The reader and the next write or close see the failure.
++                js_set_field(mut vm, at, CD_BYTES_OR_ERROR, err)
+                 st_pair_fail(mut vm, state, err)
+-                return st_prom_rejected(mut vm, err)
++                return st_prom_resolved(mut vm, SLOT_UNDEF)
+             }
+             let next_left = left - blen
+             js_set_field(mut vm, at, CD_LEFT, val_num(next_left))
+@@ -515,11 +532,13 @@
+     let at = js_record(vm, state, CLASS_STREAM_CODEC_STATE) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
+     let kind = val_as_num(js_field(mut vm, at, CD_KIND)).to_i32()
+     if kind == CD_KIND_PASS {
++        let error = js_field(mut vm, at, CD_BYTES_OR_ERROR)
++        if !val_is_undef(error) { return st_prom_rejected(mut vm, error) }
+         let left = js_field(mut vm, at, CD_LEFT)
+         if !val_is_null(left) && val_as_num(left) > 0.0 {
+             let err = st_type_error(mut vm, "FixedLengthStream did not see all expected bytes before close().")
+             st_pair_fail(mut vm, state, err)
+-            return st_prom_rejected(mut vm, err)
++            return st_prom_resolved(mut vm, SLOT_UNDEF)
+         }
+         if st_pair_end(mut vm, state) { st_close_bytes(mut vm, js_field(mut vm, at, CD_CTRL)) }
+         return st_prom_resolved(mut vm, SLOT_UNDEF)
+--- a/bless/pkg/bless/src/lib/util.blood
++++ b/bless/pkg/bless/src/lib/util.blood
+@@ -125,6 +125,7 @@
+     for (name, field, has_set) in [("type", 0i64, true), ("subtype", 1, true), ("essence", 2, false), ("params", 3, false)] {
+         js_accessor(mut vm, mt_proto, name, util_data(UTIL_MIME_GET, field), if has_set { util_data(UTIL_MIME_SET, field) } else { 0 }, false)
+     }
++    js_method(mut vm, val_as_id(mt_ctor), "parse", util_data(UTIL_MIME_NEW, 1), 1u8, false)
+     js_method(mut vm, mt_proto, "toString", util_data(UTIL_MIME_STR, 0), 0u8, false)
+     js_method(mut vm, mt_proto, "toJSON", util_data(UTIL_MIME_STR, 0), 0u8, false)
+     lib_put(mut vm, out, "MIMEType", mt_ctor)
+@@ -165,7 +166,7 @@
+     if op == UTIL_CALL_SITES { return util_call_sites(mut vm, bi_core_arg(args, 0)) }
+     if op == UTIL_PARSE_ENV { return util_parse_env(mut vm, bi_core_arg(args, 0)) }
+     if op == UTIL_STUB { return lib_fail(mut vm, "ERR_METHOD_NOT_IMPLEMENTED", [js_text(mut vm, UTIL_STUBS[detail.to_u64()])]) }
+-    if op == UTIL_MIME_NEW { return mime_new(mut vm, bi_core_arg(args, 0), is_new) }
++    if op == UTIL_MIME_NEW { return mime_new(mut vm, bi_core_arg(args, 0), is_new, detail == 1) }
+     if op == UTIL_MIME_GET { return mime_get(mut vm, this_val, detail) }
+     if op == UTIL_MIME_SET { return mime_set(mut vm, this_val, detail, bi_core_arg(args, 0)) }
+     if op == UTIL_MIME_STR { return mime_to_str(mut vm, this_val) }
+@@ -771,23 +772,25 @@
+     js_text(mut vm, out)
+ }
+
+-priv fn mime_new(mut vm: Vm, input_arg: Slot, is_new: bool) -> Slot needs { Js } {
+-    if !js_is_new(mut vm, is_new, "MIMEType") { return SLOT_UNDEF }
++priv fn mime_new(mut vm: Vm, input_arg: Slot, is_new: bool, parse: bool) -> Slot needs { Js } {
++    if !parse && !js_is_new(mut vm, is_new, "MIMEType") { return SLOT_UNDEF }
+     let input = std.text.trim(js_to_text(mut vm, input_arg) ?? return SLOT_UNDEF)
+     let semi = pa_find(input, ";")
+     let essence = match semi { .Some(at) => pa_slice(input, 0, at), .None => input.clone() }
+     let slash = pa_find(essence, "/") ?? {
++        if parse { return SLOT_NULL }
+         return pa_throw(mut vm, "ERR_INVALID_MIME_SYNTAX", "Invalid MIME type: ${input}")
+     }
+     let mtype = bi_web_lower_ascii(std.text.trim(pa_slice(essence, 0, slash)))
+     let subtype = bi_web_lower_ascii(std.text.trim(pa_slice(essence, slash + 1, essence.len())))
+     if !mime_is_token(mtype) || !mime_is_token(subtype) {
++        if parse { return SLOT_NULL }
+         return pa_throw(mut vm, "ERR_INVALID_MIME_SYNTAX", "Invalid MIME type: ${input}")
+     }
+     let params = mime_params_new(mut vm, false) ?? return SLOT_UNDEF
+     let mp = mime_params_map(mut vm, params) ?? return SLOT_UNDEF
+     if semi is .Some(at) { mime_parse_params(mut vm, mp, pa_slice(input, at + 1, input.len())) }
+-    js_new(mut vm, CLASS_MIME_TYPE, true, [js_text(mut vm, mtype), js_text(mut vm, subtype), params]) ?? SLOT_UNDEF
++    js_new(mut vm, CLASS_MIME_TYPE, is_new, [js_text(mut vm, mtype), js_text(mut vm, subtype), params]) ?? SLOT_UNDEF
+ }
+
+ priv fn mime_parse_params(mut vm: Vm, mp: u64, raw: str) {
+--- a/bless/pkg/bless/src/lib/form.blood
++++ b/bless/pkg/bless/src/lib/form.blood
+@@ -132,7 +132,7 @@
+         if js_record(vm, value, CLASS_BLOB) is .Some(at) {
+             // A blob becomes a file, and a file gets the name that is given.
+             if js_record(vm, value, CLASS_FILE) is .None || !val_is_undef(given) {
+-                let shown = if val_is_undef(given) { js_text(mut vm, "blob") } else { js_string_of(mut vm, given) ?? return SLOT_UNDEF }
++                let shown = if val_is_undef(given) { name } else { js_string_of(mut vm, given) ?? return SLOT_UNDEF }
+                 let when = if js_record(vm, value, CLASS_FILE) is .Some(_) { js_field(mut vm, at, FILE_MODIFIED) } else { val_num(vm_now_ms().to_f64()) }
+                 value = js_new(mut vm, CLASS_FILE, false, [js_field(mut vm, at, BLOB_BYTES), js_field(mut vm, at, BLOB_TYPE), shown, when]) ?? return SLOT_UNDEF
+             }
+@@ -174,6 +174,7 @@
+     }
+     let parts = bi_core_arg(args, 0)
+     let whole: Vec<u8> = []
++    let strings: Vec<(u64, u64)> = []
+     if !val_is_undef(parts) {
+         if !val_is_obj(parts) { vm_throw_type(mut vm, "The parts of a Blob must be a sequence"); return SLOT_UNDEF }
+         // Each is taken before the next is asked for, which may change what comes.
+@@ -182,7 +183,8 @@
+         while true {
+             let (part, is_done) = iter_next(mut vm, iterator, SLOT_UNDEF) ?? return SLOT_UNDEF
+             if is_done { break }
+-            blob_part(mut vm, part, mut whole) ?? return SLOT_UNDEF
++            let start = whole.len()
++            if blob_part(mut vm, part, mut whole) ?? return SLOT_UNDEF { strings.push((start, whole.len())) }
+         }
+     }
+     let name = if is_file { js_string_of(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF } else { SLOT_UNDEF }
+@@ -190,6 +192,27 @@
+     if !val_is_nullish(options) && !val_is_obj(options) { vm_throw_type(mut vm, "The options of a Blob must be an object"); return SLOT_UNDEF }
+     let (kind, when) = (SLOT_UNDEF, SLOT_UNDEF)
+     if val_is_obj(options) {
++        let endings = js_get(mut vm, options, "endings") ?? return SLOT_UNDEF
++        if !val_is_undef(endings) {
++            let mode = js_to_text(mut vm, endings) ?? return SLOT_UNDEF
++            if mode != "native" && mode != "transparent" { vm_throw_type(mut vm, "Invalid line endings"); return SLOT_UNDEF }
++            if mode == "native" {
++                // Linux line endings. Only string parts are normalized, each independently.
++                let (read, write) = (0u64, 0u64)
++                for (start, end) in strings {
++                    while read < start { whole[write] = whole[read]; write += 1; read += 1 }
++                    while read < end {
++                        let b = whole[read]
++                        read += 1
++                        if b == 13 && read < end && whole[read] == 10 { read += 1 }
++                        whole[write] = if b == 13 { 10 } else { b }
++                        write += 1
++                    }
++                }
++                while read < whole.len() { whole[write] = whole[read]; write += 1; read += 1 }
++                whole.truncate(write)
++            }
++        }
+         if is_file { when = js_get(mut vm, options, "lastModified") ?? return SLOT_UNDEF }
+         kind = js_get(mut vm, options, "type") ?? return SLOT_UNDEF
+     }
+@@ -213,7 +236,7 @@
+     }
+     let range = buf_range(mut vm, from) ?? return .None
+     into.push_bytes(buf_view(vm, range))
+-    .Some(true)
++    .Some(false)
+ }
+
+ priv fn one_of(names: [str], name: str) -> bool {
+--- a/bless/js/streams.ts
++++ b/bless/js/streams.ts
+@@ -1,9 +1,10 @@
+ /// The web's streams are in Blood: pkg/bless/src/lib/streams*.blood.
+-const { disturbed: _disturbed, bytesStream: _bytesStream, closeBytes: _closeBytes, chunkBytes: _chunkBytes, cancelBranchesAlone: _cancelBranchesAlone } = __ps_lib("streams", undefined, {
++const { expectedLength: _expectedLength, disturbed: _disturbed, bytesStream: _bytesStream, closeBytes: _closeBytes, chunkBytes: _chunkBytes, cancelBranchesAlone: _cancelBranchesAlone } = __ps_lib("streams", undefined, {
+   TextDecoder,
+   compress: typeof __bless_compress === "function" ? __bless_compress : undefined,
+   hold: typeof __bless_hold === "function" ? __bless_hold : undefined,
+ }) as {
++  expectedLength: (stream: ReadableStream) => number | undefined;
+   disturbed: (stream: ReadableStream) => boolean;
+   bytesStream: (bytes: Uint8Array) => ReadableStream;
+   closeBytes: (controller: ReadableByteStreamController | ReadableStreamDefaultController) => void;
+--- a/bless/js/native.d.ts
++++ b/bless/js/native.d.ts
+@@ -66,6 +66,7 @@
+ interface ReadableStreamPipeOptions { preventClose?: boolean; preventAbort?: boolean; preventCancel?: boolean; signal?: AbortSignal }
+ interface ReadableWritablePair<R = unknown, W = unknown> { readable: ReadableStream<R>; writable: WritableStream<W> }
+ interface UnderlyingSource<R = unknown> {
++  expectedLength?: number;
+   type?: "bytes";
+   autoAllocateChunkSize?: number;
+   start?(controller: ReadableStreamDefaultController<R> | ReadableByteStreamController): unknown;
+--- a/bless/js/form.ts
++++ b/bless/js/form.ts
+@@ -3,7 +3,7 @@
+ interface Blob {
+   readonly size: number; readonly type: string;
+   slice(from?: number, to?: number, type?: string): Blob;
+-  stream(): ReadableStream; bytes(): Promise<Uint8Array>; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string>;
++  textStream(): ReadableStream<string>; stream(): ReadableStream; bytes(): Promise<Uint8Array>; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string>;
+ }
+ interface File extends Blob { readonly name: string; readonly lastModified: number }
+ interface FormData extends Iterable<[string, string | File]> {
+@@ -13,8 +13,8 @@
+ const {
+   Blob, File, FormData, sameBlob: _sameBlob, parseForm: _parseForm, encodeForm: _encodeForm, blobBytes: _blobBytes, blobOf: _blobOf,
+ } = __ps_lib("form") as {
+-  Blob: new (parts?: Iterable<BlobPart>, options?: { type?: unknown }) => Blob;
+-  File: new (parts: Iterable<BlobPart>, name: unknown, options?: { type?: unknown; lastModified?: unknown }) => File;
++  Blob: new (parts?: Iterable<BlobPart>, options?: { endings?: "transparent" | "native"; type?: unknown }) => Blob;
++  File: new (parts: Iterable<BlobPart>, name: unknown, options?: { endings?: "transparent" | "native"; type?: unknown; lastModified?: unknown }) => File;
+   FormData: new () => FormData;
+   /// Another object with what this one has.
+   sameBlob<T extends Blob>(blob: T): T;
+--- a/bless/pkg/bless/src/builtin/web.blood
++++ b/bless/pkg/bless/src/builtin/web.blood
+@@ -1410,7 +1410,6 @@
+
+ // Whether s is a valid header name token.
+ priv fn bi_web_header_name_ok(s: str) -> bool {
+-    if s.len() == 0u64 { return false }
+     let i: u64 = 0u64
+     while i < s.len() {
+         let b: u8 = s.byte(i)
+@@ -1503,32 +1502,16 @@
+     out
+ }
+
+-// Throws TypeError with message preserving raw UTF-16 units (e.g. lone surrogates) from `ksid`.
+-priv fn bi_web_throw_bad_header_name_id(mut vm: Vm, ksid: u32) {
+-    let pre: Vec<u16> = str_utf8_to_utf16("Invalid header name: '")
+-    let mid: Vec<u16> = str_to_utf16(vm.strs, ksid)
+-    let i: u64 = 0u64
+-    while i < mid.len() { pre.push(mid[i]); i += 1u64 }
+-    pre.push(39u16)
+-    let msg_id: u32 = str_alloc_utf16(mut vm.strs, pre)
+-    let kind_id: u32 = str_intern(mut vm.strs, "TypeError")
+-    let proto: i32 = vm.protos.type_error_proto.to_i32()
+-    let eid: u32 = heap_alloc_error(mut vm.heap, proto, kind_id, msg_id)
+-    obj_define_prop(mut vm.heap, eid, ATOM_MESSAGE, false, val_str(msg_id), PROP_HIDDEN)
+-    vm_capture_stack(mut vm, eid)
+-    vm_throw(mut vm, val_obj(eid))
+-}
+-
+ // Validate and normalize one header pair; None after a TypeError.
+ priv fn bi_web_header_pair(mut vm: Vm, key: str, val: str) -> Option<KeyValPair> {
+     let name: str = bi_web_lower_ascii(key)
+     if !bi_web_header_name_ok(name) {
+-        vm_throw_type(mut vm, "Invalid header name: '${key}'")
++        vm_throw_type(mut vm, "Invalid header name.")
+         return .None
+     }
+     let value: str = bi_web_header_trim(val)
+     if !bi_web_header_value_ok(value) {
+-        vm_throw_type(mut vm, "Header '${key}' has invalid value")
++        vm_throw_type(mut vm, "Invalid header value.")
+         return .None
+     }
+     .Some(KeyValPair { key: name, val: value })
+@@ -1558,19 +1541,10 @@
+     let entries: Vec<KeyValPair> = Vec.new<KeyValPair>()
+     if !val_is_undef(init) {
+         if !val_is_obj(init) {
+-            vm_throw_type(mut vm, "new Headers expects a record, iterable pairs or Headers")
++            vm_throw_type(mut vm, "Failed to construct 'Headers': constructor parameter 1 is not of type 'Headers or Sequence or object'.")
+             return SLOT_UNDEF
+         }
+-        let hid_opt: Option<u32> = bi_web_headers_of(vm, init)
+-        if hid_opt is .Some(hid) {
+-            let hp: u64 = vm.heap.objs[hid.to_u64()].payload.to_u64()
+-            let n: u64 = vm.heap.headers[hp].entries.len()
+-            let i: u64 = 0u64
+-            while i < n {
+-                entries.push(KeyValPair { key: vm.heap.headers[hp].entries[i].key.clone(), val: vm.heap.headers[hp].entries[i].val.clone() })
+-                i = i + 1u64
+-            }
+-        } else if bi_web_has_iter(mut vm, init) {
++        if bi_web_has_iter(mut vm, init) {
+             let it_opt: Option<Slot> = iter_get(mut vm, init)
+             if it_opt is .None { return SLOT_UNDEF }
+             let it_h: Slot = if it_opt is .Some(v) { v } else { return SLOT_UNDEF }
+@@ -1581,7 +1555,7 @@
+                 if done { break }
+                 if !val_is_obj(item) {
+                     iter_close(mut vm, it_h)
+-                    vm_throw_type(mut vm, "Headers init entry must be a [name, value] pair")
++                    vm_throw_type(mut vm, "To initialize a Headers object from a sequence, each inner sequence must have exactly two elements.")
+                     return SLOT_UNDEF
+                 }
+                 let p_it_opt: Option<Slot> = iter_get(mut vm, item)
+@@ -1598,7 +1572,7 @@
+                 }
+                 if parts.len() != 2u64 {
+                     iter_close(mut vm, it_h)
+-                    vm_throw_type(mut vm, "Headers init entry must be a [name, value] pair")
++                    vm_throw_type(mut vm, "To initialize a Headers object from a sequence, each inner sequence must have exactly two elements.")
+                     return SLOT_UNDEF
+                 }
+                 let ksid_o: Option<u32> = ops_to_string(mut vm, parts[0u64])
+@@ -1610,7 +1584,7 @@
+                 let raw_kn: str = bi_web_lower_ascii(str_get_utf8(vm.strs, ksid))
+                 if !bi_web_header_name_ok(raw_kn) {
+                     iter_close(mut vm, it_h)
+-                    bi_web_throw_bad_header_name_id(mut vm, ksid)
++                    vm_throw_type(mut vm, "Invalid header name.")
+                     return SLOT_UNDEF
+                 }
+                 let ok: Option<KeyValPair> = bi_web_header_pair(mut vm, raw_kn, str_get_utf8(vm.strs, vsid))
+@@ -1620,28 +1594,26 @@
+             }
+         } else {
+             let oid_h: u32 = val_as_id(init)
+-            let rks: Vec<PropKey> = obj_own_keys(vm.heap, oid_h, false, false)
+-            let i: u64 = 0u64
+-            while i < rks.len() {
+-                let rk: PropKey = rks[i]
+-                if !rk.is_sym {
+-                    let got: Option<Slot> = ops_get_prop(mut vm, init, rk.key, false)
+-                    if got is .None { return SLOT_UNDEF }
+-                    let raw_v: Slot = if got is .Some(x) { x } else { SLOT_UNDEF }
+-                    let vsid_o: Option<u32> = ops_to_string(mut vm, raw_v)
+-                    if vsid_o is .None { return SLOT_UNDEF }
+-                    let vsid: u32 = if vsid_o is .Some(v) { v } else { ATOM_EMPTY }
+-                    let raw_kn2: str = bi_web_lower_ascii(str_get_utf8(vm.strs, rk.key))
+-                    if !bi_web_header_name_ok(raw_kn2) {
+-                        bi_web_throw_bad_header_name_id(mut vm, rk.key)
++            let rks = ops_own_keys_full(mut vm, oid_h, true, true) ?? return SLOT_UNDEF
++            for rk in rks {
++                let desc = ops_get_own_desc(mut vm, init, rk.key, rk.is_sym) ?? return SLOT_UNDEF
++                if desc is .Some(d) && d.enumerable {
++                    if rk.is_sym {
++                        vm_throw_type(mut vm, "Invalid header name.")
+                         return SLOT_UNDEF
+                     }
++                    let raw_kn2 = bi_web_lower_ascii(str_get_utf8(vm.strs, rk.key))
++                    if !bi_web_header_name_ok(raw_kn2) {
++                        vm_throw_type(mut vm, "Invalid header name.")
++                        return SLOT_UNDEF
++                    }
++                    let raw_v = ops_get_prop(mut vm, init, rk.key, false) ?? return SLOT_UNDEF
++                    let vsid = ops_to_string(mut vm, raw_v) ?? return SLOT_UNDEF
+                     let ok: Option<KeyValPair> = bi_web_header_pair(mut vm, raw_kn2, str_get_utf8(vm.strs, vsid))
+                     if ok is .None { return SLOT_UNDEF }
+                     let pair: KeyValPair = if ok is .Some(v) { v } else { return SLOT_UNDEF }
+                     bi_web_headers_append(mut entries, pair)
+                 }
+-                i = i + 1u64
+             }
+         }
+     }
+@@ -1755,7 +1727,7 @@
+     let raw_key: str = str_get_utf8(vm.strs, ksid)
+     let key: str = bi_web_lower_ascii(raw_key)
+     if !bi_web_header_name_ok(key) {
+-        bi_web_throw_bad_header_name_id(mut vm, ksid)
++        vm_throw_type(mut vm, "Invalid header name.")
+         return SLOT_UNDEF
+     }
+     if native_id == BI_WEB_HEADERS_GET {
+@@ -2049,16 +2021,16 @@
+     vm_native_props(mut vm, ctor, ctor_name, 0u8)
+     obj_define_prop(mut vm.heap, ctor, ATOM_PROTOTYPE, false, val_obj(hp), 0u8)
+     obj_define_prop(mut vm.heap, hp, ATOM_CONSTRUCTOR, false, val_obj(ctor), PROP_WRIT)
+-    vm_define_native_method(mut vm, hp, "append", BI_WEB_HEADERS_APPEND, 0i64, 2u8)
+-    vm_define_native_method(mut vm, hp, "delete", BI_WEB_HEADERS_DELETE, 0i64, 1u8)
+-    vm_define_native_method(mut vm, hp, "get", BI_WEB_HEADERS_GET, 0i64, 1u8)
+-    vm_define_native_method(mut vm, hp, "getSetCookie", BI_WEB_HEADERS_GET_SET_COOKIE, 0i64, 0u8)
+-    vm_define_native_method(mut vm, hp, "has", BI_WEB_HEADERS_HAS, 0i64, 1u8)
+-    vm_define_native_method(mut vm, hp, "set", BI_WEB_HEADERS_SET, 0i64, 2u8)
+-    vm_define_native_method(mut vm, hp, "keys", BI_WEB_HEADERS_KEYS, 0i64, 0u8)
+-    vm_define_native_method(mut vm, hp, "values", BI_WEB_HEADERS_VALUES, 0i64, 0u8)
+-    vm_define_native_method(mut vm, hp, "entries", BI_WEB_HEADERS_ENTRIES, 0i64, 0u8)
+-    vm_define_native_method(mut vm, hp, "forEach", BI_WEB_HEADERS_FOR_EACH, 0i64, 1u8)
++    bi_web_enum_method(mut vm, hp, "append", BI_WEB_HEADERS_APPEND, 0i64, 2u8)
++    bi_web_enum_method(mut vm, hp, "delete", BI_WEB_HEADERS_DELETE, 0i64, 1u8)
++    bi_web_enum_method(mut vm, hp, "get", BI_WEB_HEADERS_GET, 0i64, 1u8)
++    bi_web_enum_method(mut vm, hp, "getSetCookie", BI_WEB_HEADERS_GET_SET_COOKIE, 0i64, 0u8)
++    bi_web_enum_method(mut vm, hp, "has", BI_WEB_HEADERS_HAS, 0i64, 1u8)
++    bi_web_enum_method(mut vm, hp, "set", BI_WEB_HEADERS_SET, 0i64, 2u8)
++    bi_web_enum_method(mut vm, hp, "keys", BI_WEB_HEADERS_KEYS, 0i64, 0u8)
++    bi_web_enum_method(mut vm, hp, "values", BI_WEB_HEADERS_VALUES, 0i64, 0u8)
++    bi_web_enum_method(mut vm, hp, "entries", BI_WEB_HEADERS_ENTRIES, 0i64, 0u8)
++    bi_web_enum_method(mut vm, hp, "forEach", BI_WEB_HEADERS_FOR_EACH, 0i64, 1u8)
+     let iter_name: u32 = str_intern(mut vm.strs, "[Symbol.iterator]")
+     let iter_fn: u32 = heap_alloc_native(mut vm.heap, fp, BI_WEB_HEADERS_ITER, iter_name, 0u8, false, false, 0u32)
+     vm_native_props(mut vm, iter_fn, iter_name, 0u8)
+--- a/bless/js/host.d.ts
++++ b/bless/js/host.d.ts
+@@ -84,6 +84,11 @@
+ type HeadersInit = Headers | [string, string][] | Record<string, string>;
+ declare class Headers {
+   constructor(init?: HeadersInit);
++  getSetCookie(): string[];
++  forEach<This = unknown>(callback: (this: This, value: string, key: string, parent: Headers) => void, thisArg?: This): void;
++  entries(): IterableIterator<[string, string]>;
++  keys(): IterableIterator<string>;
++  values(): IterableIterator<string>;
+   get(name: string): string | null;
+   set(name: string, value: string): void;
+   has(name: string): boolean;
+--- a/bless/pkg/bless/src/vm.blood
++++ b/bless/pkg/bless/src/vm.blood
+@@ -1830,11 +1830,11 @@
+     ""
+ }
+
+-/// Throws "<callee-site> is not a function." (matching Rust's `not_a_function`).
++/// Reports the callee site like V8.
+ priv fn vm_throw_not_fn(mut vm: Vm, callee: Slot) {
+     let label: str = vm_callee_site_name(vm)
+     let what: str = if label.len() > 0u64 { label } else { "The called value" }
+-    vm_throw_type(mut vm, "${what} is not a function.")
++    vm_throw_type(mut vm, "${what} is not a function")
+ }
+
+ // ---------------------------------------------------------------------------
+--- a/bless/pkg/bless/src/builtin/json.blood
++++ b/bless/pkg/bless/src/builtin/json.blood
+@@ -632,12 +632,30 @@
+     let cur: BiJsonRefCursor = BiJsonRefCursor { text: text.clone(), pos: 0u64, depth: 0u32 }
+     let t0: BiJsonRefTok = bi_jr_lex(mut cur)
+     let e: Option<str> = bi_jr_value(mut cur, t0)
+-    if e is .Some(msg) { return "JSON.parse received invalid JSON: JSON Parse error: ${msg}" }
+-    let tail: BiJsonRefTok = bi_jr_lex(mut cur)
+-    if tail.kind == BI_JR_EOF {
+-        return "JSON.parse received invalid JSON: JSON Parse error: Unable to parse JSON string"
+-    }
+-    "JSON.parse received invalid JSON: JSON Parse error: Unable to parse JSON string"
++    if e is .Some(msg) {
++        if msg == "Unexpected EOF" { return "Unexpected end of JSON input" }
++        if t0.kind == BI_JR_IDENT && text.len() <= 20 {
++            let start = cur.pos - t0.text.len()
++            let word = match text.byte(start) { 116 => "true", 102 => "false", 110 => "null", _ => "" }
++            let at = start
++            while at < text.len() && at - start < word.len() && text.byte(at) == word.byte(at - start) { at += 1 }
++            if at == text.len() { return "Unexpected end of JSON input" }
++            let bad = bi_jr_first_char(text, at)
++            return "Unexpected token '${bad}', \"${text}\" is not valid JSON"
++        }
++        return msg
++    }
++    let at = cur.pos
++    while at < text.len() && (text.byte(at) == 32 || text.byte(at) == 9 || text.byte(at) == 10 || text.byte(at) == 13) { at += 1 }
++    let units = str_utf8_to_utf16(text[0..at])
++    let (line, column) = (1u64, 1u64)
++    for i in 0..units.len() {
++        if units[i] == 10 || units[i] == 13 {
++            if units[i] != 10 || i == 0 || units[i - 1] != 13 { line += 1 }
++            column = 1
++        } else { column += 1 }
++    }
++    "Unexpected non-whitespace character after JSON at position ${units.len()} (line ${line} column ${column})"
+ }
+
+ /// Parses a whole document; raise selects whether an invalid document throws a SyntaxError.
+@@ -2803,6 +2821,11 @@
+             if (p.flags & PROP_ENUM) == 0u8 { continue }
+             if p.is_sym { continue }
+             let raw: Slot = p.val
++            if raw == value {
++                let key = str_get_utf8(vm.strs, p.key)
++                bi_json_raise_type(mut vm, st.raise, "Converting circular structure to JSON\n    --> starting at object with constructor 'Object'\n    --- property '${key}' closes the circle")
++                return false
++            }
+             if depth + 1u32 > st.max_depth {
+                 let dt: str = val_f64_to_str(st.max_depth.to_f64())
+                 bi_json_raise_range(mut vm, st.raise, "Value exceeds the maximum depth of ${dt}.")

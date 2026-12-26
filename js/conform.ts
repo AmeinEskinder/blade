@@ -20,6 +20,12 @@ const checkR2Checksums: CF.R2Checksums = r2Object.checksums;
 const checkR2Object: CF.R2Object = r2Object;
 declare const bucket: ReturnType<typeof _r2Bucket>;
 const checkR2Bucket: Omit<CF.R2Bucket, "get" | "put"> = bucket;
+declare const headers: Headers;
+const checkHeaders: Omit<CF.Headers, "getAll" | "forEach"> = headers;
+declare const request: Request;
+const checkRequest: Pick<CF.Request, "url" | "method" | "integrity" | "keepalive" | "bodyUsed"> = request;
+declare const response: Response;
+const checkResponse: Pick<CF.Response, "url" | "status" | "statusText" | "ok" | "redirected" | "bodyUsed"> = response;
 const checkScheduler: typeof CF.scheduler = scheduler;
 const checkSetInterval: typeof CF.setInterval = setInterval;
 const checkSetTimeout: typeof CF.setTimeout = setTimeout;
@@ -31,7 +37,7 @@ const checkHTMLTokens: [CF.Doctype, CF.Comment, CF.DocumentEnd] = htmlTokens;
 export const conformance: unknown[] = [
   checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkDurableObjectId, checkState, checkContext, checkObjectStub,
   checkR2Bucket, checkR2Checksums, checkR2Object, checkScheduler,
-  checkSetInterval, checkSetTimeout, checkStructuredClone, checkHTMLTokens,
+  checkHeaders, checkRequest, checkResponse, checkSetInterval, checkSetTimeout, checkStructuredClone, checkHTMLTokens,
 ];
 
 // What does not conform yet, sorted: names with what is missing.
@@ -57,12 +63,12 @@ export const conformance: unknown[] = [
 // Event: missing returnValue/srcElement/isTrusted/cancelBubble; composedPath may hold null.
 // EventTarget: not generic over an event map; listeners are loosely typed.
 // ExecutionContext: no mapVirtualHost, tracing or abort.
-// fetch: only http/https string | Request; Cloudflare takes RequestInfo | URL.
+// fetch: Request, URL and Response have BLADE’s own types.
 // Fetcher: the assets binding has fetch with BLADE's Request and Response, and no connect.
+// Headers: forEach passes the local Headers type, which lacks the legacy getAll method.
 // File: name/lastModified are loosely typed.
 // FixedLengthStream: readable lacks [Symbol.asyncIterator] at the type level; length is unknown.
 // FormData: names/values are unknown; no other methods differ.
-// Headers: the VM's own; missing getAll/getSetCookie/forEach/entries and the rest.
 // HTMLRewriter: transform and the content accepted by Element, EndTag and TextChunk use BLADE's
 // Response and ReadableStream. Cloudflare's Response lacks BLADE's required Symbol.toStringTag.
 // IdentityTransformStream: readable lacks [Symbol.asyncIterator] at the type level; two strategies, not one.
@@ -73,7 +79,7 @@ export const conformance: unknown[] = [
 // R2Bucket: get and put lack the overloads for unconditional requests.
 // R2ObjectBody: body and json have the types of BLADE’s Response.
 // ReadableStream: chunks are unknown; readable lacks [Symbol.asyncIterator] at the type level.
-// Request: no cf/credentials/integrity/mode; signal is always an AbortSignal.
+// Request: cf is unknown, the signal and body use the runtime’s own types.
 // Response: no extra init fields; webSocket is BLADE's own.
 // RpcStub: no nominal brand or static mapping of the target's methods and getters.
 // RpcTarget: lacks Cloudflare's nominal type brand.

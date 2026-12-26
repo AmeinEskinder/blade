@@ -1,0 +1,116 @@
+Write validated HTTP field octets directly in HttpStream and HttpUpload.
+The text API still takes UTF-8 headers. Both use the same head validation.
+
+--- a/http/client/client.blood
++++ b/http/client/client.blood
+@@ -244,8 +244,7 @@
+ priv const REQ_HDR_USER_AGENT: u8 = 16u8
+
+ @overflow(wrap)
+-priv fn scan_req_headers(headers: str) -> Option<u8> {
+-    let bs: [u8] = headers
++priv fn scan_req_headers(bs: [u8]) -> Option<u8> {
+     let hlen: u64 = bs.len
+     let flags: u8 = 0u8
+     let at: u64 = 0u64
+@@ -309,6 +308,13 @@
+ }
+
+ priv fn request_wire_head(method: Method, u: Url, accept: str, headers: str, framing: HeadFraming, keep_alive: bool, extra: u64) -> str fails { BadUrl } {
++    let out = request_wire_prefix(method, u, accept, headers, framing, keep_alive, extra)?
++    out.push(headers)
++    request_finish_head(mut out, method, framing)
++    out
++}
++
++priv fn request_wire_prefix(method: Method, u: Url, accept: str, headers: [u8], framing: HeadFraming, keep_alive: bool, extra: u64) -> str fails { BadUrl } {
+     let accept_ok: bool = (accept.len == 3u64 && accept.byte(0u64) == 42u8 && accept.byte(1u64) == 47u8 && accept.byte(2u64) == 42u8)
+         || scan_field_value_inner(accept, 0u64, accept.len) == accept.len
+     if !host_ok(u.host) || !request_target_ok(method, u.target) || !accept_ok {
+@@ -367,7 +373,10 @@
+     if (hflags & REQ_HDR_CONN) == 0u8 {
+         out.push(if keep_alive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" })
+     }
+-    if headers.len > 0 { out.push(headers) }
++    out
++}
++
++priv fn request_finish_head(mut out: str, method: Method, framing: HeadFraming) {
+     if framing is .Chunked {
+         out.push("Transfer-Encoding: chunked\r\n")
+     } else if framing is .Length(n) {
+@@ -378,7 +387,6 @@
+         }
+     }
+     out.push("\r\n")
+-    out
+ }
+
+ /// Shared writer for HTTP and HTTPS requests: validates and writes the closing head, then `body`.
+--- a/http/h1/stream_client.blood
++++ b/http/h1/stream_client.blood
+@@ -738,18 +738,35 @@
+     }
+ }
+
++// A ClientHeader value can contain obs-text. It need not be a UTF-8 string.
++priv fn stream_wire_head(req: ClientRequest, parsed: Url, accept: str, framing: HeadFraming) -> std.bytes.Bytes fails { ClientError } {
++    let fields = std.bytes.Bytes.new()
++    defer fields.zeroize()
++    for h in req.headers.entries() {
++        fields.push_str(h.name)
++        fields.push_str(": ")
++        fields.push_bytes(h.value.view_of())
++        fields.push_str("\r\n")
++    }
++    if !req.headers.contains("Content-Type") && req.body.default_content_type() is .Some(ct) {
++        fields.push_str("Content-Type: ")
++        fields.push_str(ct)
++        fields.push_str("\r\n")
++    }
++    let prefix = try { request_wire_prefix(req.method, parsed, accept, fields.view_of(), framing, false, 0)? }
++        catch { _ => fail stream_req_err(req.method, req.url, .InvalidUrl { detail: "invalid request" }) }
++    defer std.text.zeroize(mut prefix)
++    let suffix = ""
++    request_finish_head(mut suffix, req.method, framing)
++    let out = std.bytes.Bytes.with_capacity(prefix.len() + fields.len() + suffix.len() + req.body.len())
++    out.push_str(prefix)
++    out.push_bytes(fields.view_of())
++    out.push_str(suffix)
++    out
++}
++
+ priv fn stream_format_request(req: ClientRequest, parsed: Url, default_accept: str) -> std.bytes.Bytes fails { ClientError } {
+-    let headers: str = client_fetch_headers_str(req)?
+-    defer std.text.zeroize(mut headers)
+-    let body_len: u64 = req.body.len()
+-    let head: str = try {
+-        http.format_request_head(req.method, parsed, default_accept, headers, body_len, false)?
+-    } catch {
+-        http.BadUrl { url: bad } => fail stream_req_err(req.method, req.url, RequestError.InvalidUrl { detail: "bad request: $bad" }),
+-    }
+-    defer std.text.zeroize(mut head)
+-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head.len + body_len)
+-    out.push_str(head)
++    let out = stream_wire_head(req, parsed, default_accept, .Length(req.body.len()))?
+     match req.body {
+         ClientBody.Empty => (),
+         ClientBody.Text { data } => if data.len > 0u64 { out.push_str(data) },
+--- a/http/h1/upload.blood
++++ b/http/h1/upload.blood
+@@ -18,14 +18,8 @@
+ pub fn HttpUpload.open(move req: ClientRequest, cfg: StreamConfig, length: Option<u64>) -> HttpUpload from {}
+     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { ClientError } {
+     let url = client_fetch_parse_url(req.method, req.url)?
+-    let headers = client_fetch_headers_str(req)?
+-    defer std.text.zeroize(mut headers)
+     let framing: HeadFraming = match length { .Some(n) => .Length(n), .None => .Chunked }
+-    let head = try { request_wire_head(req.method, url, "*/*", headers, framing, false, 0)? }
+-        catch { _ => fail stream_req_err(req.method, req.url, .InvalidUrl { detail: "invalid request" }) }
+-    defer std.text.zeroize(mut head)
+-    let tx = std.bytes.Bytes.new()
+-    tx.push_str(head)
++    let tx = stream_wire_head(req, url, "*/*", framing)?
+     defer tx.zeroize()
+     provide { std.tasks.Tasks.Deterministic } {
+         let (transport, total) = stream_connect(req, cfg, move url, .None)?

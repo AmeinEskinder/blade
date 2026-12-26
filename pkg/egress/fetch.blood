@@ -26,16 +26,8 @@ pub fn Fetch.parse(f: wire.Frame, id: u64) -> Option<Fetch> {
         let pair = list.at_view(i)?
         headers.push((pair.at_view(0)?.as_str()?, pair.at_view(1)?.as_str()?))
     }
+    // A caller-supplied Content-Length cannot promise how many bytes a stream will yield.
     let length = f.number("bodyLength")
-    if length is .None && f.number("body") is .Some(_) {
-        for (name, value) in headers {
-            if !std.text.eq_ignore_ascii_case(name, "content-length") { continue }
-            let text = std.text.trim(value)
-            if length is .Some(_) || text.is_empty() { return .None }
-            for i in 0..text.len() { if text.byte(i) < 48 || text.byte(i) > 57 { return .None } }
-            length = .Some((try std.num.parse_u64(text)).ok()?)
-        }
-    }
     .Some(Fetch { id, length, url: f.text("url")?, method: f.text("method")?, headers, redirect: f.text("redirect") ?? "follow", body: [] })
 }
 
@@ -125,6 +117,11 @@ pub fn failure(e: http.ClientError) -> FetchFailed {
             .Cancelled => "cancelled",
             _ => "the connection broke",
         },
+        .Response { kind: .Malformed { detail }, .. } => {
+            // HTTP/1.x status digits occupy offsets 9 through 11.
+            let at = if detail.starts_with("bad reply at byte ") { std.num.parse_u64(detail[18..detail.len()]) ?? 12 } else { 12 }
+            if at >= 9 && at <= 11 { "invalid HTTP status-code" } else { "invalid HTTP header" }
+        },
         .Response { .. } => "the response is malformed",
     } }
 }
@@ -141,11 +138,15 @@ priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs
     let send_body = !f.body.is_empty()
     for _ in 0..=MAX_REDIRECTS {
         let at = try { http.parse_url(url)? } catch { _ => fail FetchFailed { why: "the URL is invalid" } }
+        // RFC 6761 reserves .invalid for names that always fail to resolve.
+        let host = plain_host(at.host)
+        if host == "invalid" || host.ends_with(".invalid") { fail FetchFailed { why: "no public address for ${at.host}" } }
         if !host_allowed(at.host, e.rules) { fail FetchFailed { why: "${at.host} is not allowed; start blade with --allow-fetch ${at.host}" } }
         let r = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 0, idle_ms: 60_000 })
         for i in 0..headers.len() {
             if is_connection_header(headers[i].0) { continue }
-            r = try { r.with_added_header(headers[i].0, headers[i].1)? } catch { _ => fail FetchFailed { why: "the header ${headers[i].0} is invalid" } }
+            let bytes = wire.header_bytes(headers[i].1) ?? fail FetchFailed { why: "the header ${headers[i].0} is invalid" }
+            try { r.headers.append_bytes(headers[i].0, bytes)? } catch { _ => fail FetchFailed { why: "the header ${headers[i].0} is invalid" } }
         }
         if send_body { r = r.with_bytes_body(f.body.clone()) }
         let config = http.StreamConfig { allow_http: true, allow_private_ips: true, ..http.StreamConfig.default() }
@@ -197,19 +198,26 @@ priv fn Egress.respond(e: Egress, f: Fetch, mut s: http.HttpStream, url: str, me
     let all = s.headers()
     for h in all.entries() {
         if is_connection_header(h.name) { continue }
-        let value = std.text.from_utf8_lossy(h.value.view_of())
+        let value = wire.header_text(h.value.view_of())
         if std.text.eq_ignore_ascii_case(h.name, "content-encoding") { encodings.push(value.clone()) }
         headers.push("[${std.json.encode<str>(h.name)},${std.json.encode<str>(value)}]")
     }
     // The request's own number is as unique as a stream's has to be.
     let has_body = f.method != "HEAD" && status != 204 && status != 205 && status != 304
     let body = if has_body { ",\"body\":${id}" } else { "" }
+    let decoding = decoder_for(encodings)
+    // A decoded body has a different length from the representation on the socket.
+    if has_body && decoding is .None {
+        if s.header("content-length") is .Some(text) {
+            if (try std.num.parse_u64(text)).ok() is .Some(size) && size <= 9007199254740991 { body.push(",\"bodyLength\":${size}") }
+        }
+    }
     let head = "{\"t\":\"res\",\"id\":${id},\"status\":${status},\"headers\":[${std.text.join(headers, ",")}],\"url\":${std.json.encode<str>(url)},\"redirected\":${url != f.url}${body}}"
     if status < 200 || head.len() > wire.MAX_HEAD { return e.refuse(id, "the response is malformed") }
     if !has_body { return e.send(head, []) }
     e.serving.with(|mut serving: Map<u64, u64>| { serving.insert(id, me) })
     e.send(head, [])
-    e.stream_body(id, mut s, decoder_for(encodings), e.notes[me])
+    e.stream_body(id, mut s, move decoding, e.notes[me])
     e.serving.with(|mut serving: Map<u64, u64>| { let _ = serving.remove(id) })
 }
 

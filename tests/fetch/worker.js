@@ -5,9 +5,9 @@ const fails = async (why, url, init) => equal(await failure(url, init), "TypeErr
 
 const COMPRESSED = "H4sIAAAAAAAC/0uqVMhIzEsBACxsj2oHAAAA"; // gzip of "by hand"
 const words = "information compression international development transformation dictionary example";
-const blocks = (count) => {
+const blocks = (count, expectedLength) => {
   const block = new Uint8Array(65536).fill(97);
-  return new ReadableStream({ pull(c) { if (count-- > 0) c.enqueue(block); else c.close(); } });
+  return new ReadableStream({ expectedLength, pull(c) { if (count-- > 0) c.enqueue(block); else c.close(); } });
 };
 const checks = {
   async "headers go out, but not those of the connection"(server) {
@@ -19,9 +19,24 @@ const checks = {
     const r = await fetch(server + "/x");
     return equal([r.status, r.ok, r.url, r.redirected, r.headers.getSetCookie()], [200, true, server + "/x", false, ["a=1", "b=2"]]);
   },
+  async "each header byte survives a round trip"(server) {
+    const value = "a\x80\xff\xc3\xa9z";
+    const results = [];
+    for (const body of ["hello", blocks(1)]) {
+      const reply = await fetch(server + "/headers", { method: "POST", body, headers: { "x-echo": value } });
+      results.push(reply.headers.get("x-echo"), await reply.text());
+    }
+    return equal(results, [value, value, value, value]);
+  },
   async "a body goes out"(server) {
     const text = await (await fetch(server + "/", { method: "POST", body: "h\u00e9llo" })).text();
     return equal([text.startsWith("POST /\n"), text.endsWith("\nh\u00e9llo")], [true, true]);
+  },
+  async "fetch snapshots a large buffer before the caller can change it"(server) {
+    const body = new Uint8Array(2 * 1024 * 1024).fill(97);
+    const reply = fetch(server + "/hash", { method: "POST", body });
+    body.fill(98);
+    return equal(await (await reply).text(), "2097152 2097152 5256ec18f11624025905d057d6befb03d77b243511ac5f77ed5e0221ce6d84b5");
   },
   async "a stream goes out"(server) {
     const stream = new ReadableStream({ start(c) { for (let i = 0; i < 40; i++) c.enqueue(new Uint8Array(50000)); c.close(); } });
@@ -32,8 +47,12 @@ const checks = {
     return equal(await reply.text(), "chunked 20971520 48b6fb8f1c2fec38d030604889d674722c4af237733c913b698400b59c9294b4");
   },
   async "a known length goes out only once"(server) {
-    const reply = await fetch(server + "/hash", { method: "POST", body: blocks(3), headers: { "content-length": "196608", "transfer-encoding": "chunked" } });
+    const reply = await fetch(server + "/hash", { method: "POST", body: blocks(3, 196608), headers: { "content-length": "196608", "transfer-encoding": "chunked" } });
     return equal((await reply.text()).split(" ").slice(0, 2), ["196608", "196608"]);
+  },
+  async "a header cannot set a stream's length"(server) {
+    const reply = await fetch(server + "/hash", { method: "POST", body: blocks(3), headers: { "content-length": "1" } });
+    return equal((await reply.text()).split(" ").slice(0, 2), ["chunked", "196608"]);
   },
   async "a rejected upload stops even while waiting for the next byte"(server) {
     const results = [];

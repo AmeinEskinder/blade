@@ -1,0 +1,10 @@
+namespace wire
+
+test "field octets round trip even when they form valid UTF-8" {
+    let all: Vec<u8> = []
+    for i in 0..256 { all.push(i.to_u8()) }
+    assert header_bytes(header_text(all)) == .Some(all)
+    assert header_text([0xc3, 0xa9]) == "Ã©"
+    assert header_bytes("é") == .Some([0xe9u8])
+    assert header_bytes("Ā") is .None
+}

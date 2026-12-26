@@ -13,29 +13,6 @@ interface ServiceOptions {
   props?: string;
 }
 
-// A redirect changes the URL, but the next hop still goes to this service and entrypoint.
-// The network has its own redirect loop in egress.
-const _serviceRedirect = (response: Response, url: string, redirect: string, visited: string[]): URL | null => {
-  const state = _resStateOf(response);
-  state.url = url;
-  state.redirected = visited.length > 0;
-  if (redirect === "manual" || !_REDIRECT_STATUSES.includes(response.status)) return null;
-  const location = response.headers.get("location");
-  if (redirect !== "error" && !location) return null;
-  const discarded = _bodyStateOf(response).data;
-  if (discarded instanceof ReadableStream) void discarded.cancel().catch(() => {});
-  if (redirect === "error") throw new TypeError('Received a redirect response with redirect mode set to "error".');
-  visited.push(url);
-  if (visited.length > 20) throw new TypeError("Too many redirects." + visited.join(", "));
-  try {
-    const target = new URL(location ?? "", url);
-    target.hash = "";
-    return target;
-  } catch {
-    throw new TypeError("Invalid Location header; unable to follow redirect.");
-  }
-};
-
 // The clone belongs to the stub. Each invocation gets its own decoding of it.
 const _makeServiceStub = (to: string, entrypoint: string, props?: unknown) => {
   const service: ServiceOptions = { entrypoint };
@@ -50,7 +27,7 @@ const _makeServiceStub = (to: string, entrypoint: string, props?: unknown) => {
   const binding = { $: "service", to, ...service };
   const stub = Object.assign(new Fetcher(binding), {
     fetch: async (input: string | Request, init?: RequestInit): Promise<Response> =>
-      _fetch(to, input instanceof Request && init === undefined ? input : new Request(input, init), service),
+      _fetch(to, _fetchRequest(input, init), service),
     scheduled: (options?: { cron?: unknown; scheduledTime?: unknown }): Promise<unknown> => {
       const cron = options?.cron === undefined ? "" : String(options.cron);
       const rawTime = options?.scheduledTime;
@@ -77,6 +54,10 @@ const _makeServiceStub = (to: string, entrypoint: string, props?: unknown) => {
 
 const _BINDINGS: Record<string, (value: never) => unknown> = {
   var: (value: unknown): unknown => value,
+  loader: () => {
+    const unsupported = () => { throw new Error("Dynamic Worker loading is not supported."); };
+    return { get: unsupported, load: unsupported };
+  },
   object({ class_name, script_name }: { class_name: string; script_name: string }): unknown {
     // The program, and with it the class, loads after its environment.
     return _makeNamespace(class_name, script_name ? undefined : () => _rpcNames(_exportedClass(class_name)));

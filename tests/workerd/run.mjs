@@ -510,15 +510,15 @@ async function bootBlade(dir) {
  * chunk; an empty array sends no body at all. A header value shaped
  * `{ bytes: [...] }` is sent as raw wire bytes, bypassing string encoding.
  */
-function exchange(addr, spec) {
+function exchange(addr, spec, timeoutMs = requestDeadlineMs) {
   const { method = "GET", path = "/", headers = {}, body = [], noFraming = false } = spec;
   const chunks = typeof body === "string" ? [body] : body;
   return new Promise((resolve, reject) => {
     const socket = createConnection(hostPort(addr));
     const timer = setTimeout(() => {
       socket.destroy();
-      reject(new Error(`${method} ${path}: no response within ${requestDeadlineMs} ms`));
-    }, requestDeadlineMs);
+      reject(new Error(`${method} ${path}: no response within ${timeoutMs} ms`));
+    }, timeoutMs);
     const received = [];
     socket.on("data", (chunk) => received.push(chunk));
     socket.once("error", (error) => {
@@ -843,7 +843,7 @@ async function runOn(boot, dir, items) {
         if (item.websocket !== undefined) {
           transcript.push(await websocketExchange(node.addr, item.websocket));
         } else {
-          for (const spec of item.requests) transcript.push(record(await exchange(node.addr, spec)));
+          for (const spec of item.requests) transcript.push(record(await exchange(node.addr, spec, item.timeoutMs)));
         }
       } catch (error) {
         transcript.push({ error: String(error.message ?? error) });

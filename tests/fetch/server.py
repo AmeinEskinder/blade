@@ -61,6 +61,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path == "/length": return self.answer(200, [], str(size).encode())
         else:
             body = b"".join(self.pieces())
+        if path == "/headers":
+            value = self.headers["x-echo"]
+            return self.answer(200, [("x-echo", value)], value.encode())
         if path.startswith("/redirect/"):
             status, target = path[len("/redirect/"):].split("/", 1)
             self.answer(int(status), [("location", target)])

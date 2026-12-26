@@ -247,6 +247,10 @@ more per object in memory.
   document-end handlers can be async. Select by tag, id, class, attribute, child or descendant, with `:not()`,
   `:first-child`, `:first-of-type`, `:nth-child()`, `:nth-of-type()` and selector lists. A transform preserves the
   content type and drops the old content length. [Parser limits](docs/architecture.md#htmlrewriter) bound unfinished markup.
+- **HTTP** supports streamed uploads to the network, services and Durable Objects. A buffer, a
+  `FixedLengthStream` or a stream with `expectedLength` supplies the length. Other streams use chunked
+  encoding even if the caller sets `Content-Length`. HTTP header values map each byte to the same code
+  point in the range U+0000 to U+00FF. BLADE rejects line breaks and NUL in field values.
 - **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
   `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`. Service fetches follow up to 20 redirects,
   with `manual` to return the redirect or `error` to throw (requires `fetch_redirect_error`). `ctx.props` from the binding or from
@@ -288,6 +292,7 @@ more per object in memory.
   bytes throws, as on Cloudflare.
 - Outbound `fetch`: IPv6. A redirect cannot repeat a body after more than 8 MiB have gone out.
 - AI bindings and most compatibility flags.
+- Dynamic Worker loading. Apps can declare `worker_loaders`, but calling a loader throws.
 - `crypto.subtle`: P-521, and RSA with less than 2048 bits or another public exponent than 65537.
 - `TextDecoder` for Chinese, Japanese and Korean encodings other than Unicode.
 
@@ -328,4 +333,4 @@ directory was inside the app. Service bindings are his too.
 ## License
 
 [Apache-2.0](LICENSE). The build fetches Bless, which has parts of PsychoScript and follows Node, web-streams-polyfill and urlpattern-polyfill
-(all MIT), and Blood packages under their own licenses. It changes `http` and `bsqlite` with [these patches](patches).
+(all MIT), and Blood packages under their own licenses. It changes Bless, `http` and `bsqlite` with [these patches](patches).
