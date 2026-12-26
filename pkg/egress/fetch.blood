@@ -11,10 +11,12 @@ pub struct Fetch {
     headers: Vec<(str, str)>
     redirect: str
     pub body: Vec<u8>
+    upload: Option<Pipe> = .None
+    length: Option<u64>
 }
 
 /// Why a request got no response, for the program to read.
-priv struct FetchFailed { why: str }
+pub struct FetchFailed { why: str }
 
 /// The fetch a `req` frame asks for, or `None` when its fields make no sense. The body is separate.
 pub fn Fetch.parse(f: wire.Frame, id: u64) -> Option<Fetch> {
@@ -24,7 +26,17 @@ pub fn Fetch.parse(f: wire.Frame, id: u64) -> Option<Fetch> {
         let pair = list.at_view(i)?
         headers.push((pair.at_view(0)?.as_str()?, pair.at_view(1)?.as_str()?))
     }
-    .Some(Fetch { id, url: f.text("url")?, method: f.text("method")?, headers, redirect: f.text("redirect") ?? "follow", body: [] })
+    let length = f.number("bodyLength")
+    if length is .None && f.number("body") is .Some(_) {
+        for (name, value) in headers {
+            if !std.text.eq_ignore_ascii_case(name, "content-length") { continue }
+            let text = std.text.trim(value)
+            if length is .Some(_) || text.is_empty() { return .None }
+            for i in 0..text.len() { if text.byte(i) < 48 || text.byte(i) > 57 { return .None } }
+            length = .Some((try std.num.parse_u64(text)).ok()?)
+        }
+    }
+    .Some(Fetch { id, length, url: f.text("url")?, method: f.text("method")?, headers, redirect: f.text("redirect") ?? "follow", body: [] })
 }
 
 priv fn parse_method(name: str) -> Option<http.Method> {
@@ -52,33 +64,56 @@ priv fn without(headers: [(str, str)], drop: [str]) -> Vec<(str, str)> {
     out
 }
 
-/// What decodes a body whose `content-encoding` headers are `values`. As in workerd that is one `gzip`;
-/// anything else reaches the program as it came.
-pub fn decoder_for(values: [str]) -> Option<std.compress.gzip.Decoder> {
-    if values.len() != 1 || !std.text.eq_ignore_ascii_case(std.text.trim(values[0]), "gzip") { return .None }
-    .Some(std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }))
+/// A single content coding is decoded. The response headers stay as they came.
+pub enum Decoding { Gzip(std.compress.gzip.Decoder), Brotli(brotli.Reader) }
+
+pub fn decoder_for(values: [str]) -> Option<Decoding> {
+    if values.len() != 1 { return .None }
+    let coding = std.text.trim(values[0])
+    if std.text.eq_ignore_ascii_case(coding, "br") { return .Some(.Brotli(brotli.Reader.new())) }
+    if !std.text.eq_ignore_ascii_case(coding, "gzip") { return .None }
+    .Some(.Gzip(std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })))
 }
 
-/// Decodes `chunk` from `at` into `out`, at most `wire.MAX_PIECE` bytes, however much it would expand to.
-/// Answers where to go on and whether the chunk is used up, or `None` for what is not gzip.
-pub fn decode_some(mut decoder: std.compress.gzip.Decoder, chunk: [u8], at: u64, mut out: Vec<u8>) -> Option<(u64, bool)> {
-    let (taken, made) = (try decoder.push_bounded(chunk[at..chunk.len()], wire.MAX_PIECE, mut out)).ok()?
-    let next = at + taken
-    if next < chunk.len() && taken == 0 && made == 0 { return .None }
-    .Some((next, next == chunk.len() && made == 0))
+/// Where to go on and whether this chunk is used up. A full slice may be only
+/// the beginning of a copy, so drain it before taking more input.
+pub fn decode_some(mut decoder: Decoding, chunk: [u8], at: u64, mut out: Vec<u8>) -> Option<(u64, bool)> {
+    match move decoder {
+        .Brotli(br) => {
+            let next = std.num.min(at + wire.MAX_PIECE, chunk.len())
+            let more = try br.push(chunk[at..next], mut out, wire.MAX_PIECE, false, false)
+            decoder = .Brotli(move br)
+            .Some((next, next == chunk.len() && !more.ok()?))
+        },
+        .Gzip(gz) => {
+            let result = try gz.push_bounded(chunk[at..chunk.len()], wire.MAX_PIECE, mut out)
+            decoder = .Gzip(move gz)
+            let (taken, made) = result.ok()?
+            let next = at + taken
+            if next < chunk.len() && taken == 0 && made == 0 { return .None }
+            .Some((next, next == chunk.len() && made == 0))
+        },
+    }
 }
 
-/// Decodes what is left after the last chunk, a piece at a time: whether that was all, or `None` when the
-/// body broke off or does not match its checksum.
-pub fn decode_rest(mut decoder: std.compress.gzip.Decoder, mut out: Vec<u8>) -> Option<bool> {
-    if decoder.is_finished() { return .Some(true) }
-    let made = (try decoder.finish_bounded(wire.MAX_PIECE, mut out)).ok()?
-    let done = decoder.is_finished()
-    if made == 0 && !done { return .None }
-    .Some(done)
+pub fn decode_rest(mut decoder: Decoding, mut out: Vec<u8>) -> Option<bool> {
+    match move decoder {
+        .Brotli(br) => {
+            let more = try br.push([], mut out, wire.MAX_PIECE, true, false)
+            decoder = .Brotli(move br)
+            .Some(!more.ok()?)
+        },
+        .Gzip(gz) => {
+            let made: Option<u64> = if gz.is_finished() { .Some(0u64) } else { (try gz.finish_bounded(wire.MAX_PIECE, mut out)).ok() }
+            let done = gz.is_finished()
+            decoder = .Gzip(move gz)
+            if made? == 0 && !done { return .None }
+            .Some(done)
+        },
+    }
 }
 
-priv fn failure(e: http.ClientError) -> FetchFailed {
+pub fn failure(e: http.ClientError) -> FetchFailed {
     FetchFailed { why: match e {
         .Request { kind, .. } => match kind {
             .InvalidUrl { .. } => "the URL is invalid",
@@ -95,7 +130,10 @@ priv fn failure(e: http.ClientError) -> FetchFailed {
 }
 
 /// Sends the request, following redirects as `f` says. Returns the response and the URL it is from.
-priv fn open(f: Fetch, rules: [str]) -> (http.HttpStream, str) from {} needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchFailed } {
+priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchFailed } {
+    defer { e.stop_upload(f.upload) }
+    let upload = f.upload
+    let replay = Replay { keep: f.redirect == "follow" }
     let url = f.url.clone()
     let method = parse_method(f.method) ?? fail FetchFailed { why: "the method ${f.method} is not supported" }
     // The HTTP client writes these itself, whatever it is given.
@@ -103,7 +141,7 @@ priv fn open(f: Fetch, rules: [str]) -> (http.HttpStream, str) from {} needs { h
     let send_body = !f.body.is_empty()
     for _ in 0..=MAX_REDIRECTS {
         let at = try { http.parse_url(url)? } catch { _ => fail FetchFailed { why: "the URL is invalid" } }
-        if !host_allowed(at.host, rules) { fail FetchFailed { why: "${at.host} is not allowed; start blade with --allow-fetch ${at.host}" } }
+        if !host_allowed(at.host, e.rules) { fail FetchFailed { why: "${at.host} is not allowed; start blade with --allow-fetch ${at.host}" } }
         let r = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 0, idle_ms: 60_000 })
         for i in 0..headers.len() {
             if is_connection_header(headers[i].0) { continue }
@@ -111,7 +149,11 @@ priv fn open(f: Fetch, rules: [str]) -> (http.HttpStream, str) from {} needs { h
         }
         if send_body { r = r.with_bytes_body(f.body.clone()) }
         let config = http.StreamConfig { allow_http: true, allow_private_ips: true, ..http.StreamConfig.default() }
-        let s = try { http.HttpStream.open(r, config)? } catch { e => fail failure(e) }
+        let s = if upload is .Some(pipe) {
+            e.upload(pipe, move r, config, f.length, mut replay)?
+        } else {
+            try { http.HttpStream.open(r, config)? } catch { err => fail failure(err) }
+        }
         let status = s.status()
         let location = s.header("location")
         if f.redirect == "error" && http.is_redirect(status) {
@@ -125,6 +167,9 @@ priv fn open(f: Fetch, rules: [str]) -> (http.HttpStream, str) from {} needs { h
         if http.redirects_to_get(status, method) {
             method = http.Method.Get
             send_body = false
+            e.stop_upload(upload)
+            upload = .None
+            replay.bytes = []
             headers = without(headers, ["content-type", "content-encoding", "content-language", "content-location"])
         }
         if !http.same_origin(at, to) { headers = without(headers, ["authorization", "cookie", "proxy-authorization"]) }
@@ -135,7 +180,7 @@ priv fn open(f: Fetch, rules: [str]) -> (http.HttpStream, str) from {} needs { h
 
 /// Makes the request and passes its response on. Worker `me` runs one at a time.
 pub fn Egress.fetch(e: Egress, f: Fetch, me: u64) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    match move (try open(f, e.rules)) {
+    match move (try e.open(f)) {
         .Err(FetchFailed { why }) => e.refuse(f.id, why),
         .Ok((s, url)) => {
             e.respond(f, mut s, url, me)
@@ -192,7 +237,7 @@ priv fn Egress.send_pieces(e: Egress, id: u64, bytes: [u8], mut credit: u64, not
 }
 
 /// Sends the body as the program makes room for it, until it ends or is not wanted any more.
-priv fn Egress.stream_body(e: Egress, id: u64, mut s: http.HttpStream, move decoding: Option<std.compress.gzip.Decoder>, notes: std.sync.Channel<Note>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Egress.stream_body(e: Egress, id: u64, mut s: http.HttpStream, move decoding: Option<Decoding>, notes: std.sync.Channel<Note>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let credit = wire.STREAM_CREDIT
     let decoder = move decoding
     let out: Vec<u8> = []

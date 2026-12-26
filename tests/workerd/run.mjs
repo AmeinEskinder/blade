@@ -15,7 +15,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { gzipSync } from "node:zlib";
+import { brotliCompressSync, gzipSync } from "node:zlib";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -140,6 +140,10 @@ function startHelper() {
     } else if (url.pathname === "/not-found") {
       res.writeHead(404, { "content-type": "text/plain" });
       res.end("missing-body");
+    } else if (url.pathname === "/br") {
+      const body = brotliCompressSync("information compression international development transformation dictionary example");
+      res.writeHead(200, { "content-encoding": "br", "content-length": String(body.length) });
+      res.end(body);
     } else if (url.pathname === "/gzip") {
       const body = gzipSync(Buffer.from("hello gzip"));
       res.writeHead(200, { "content-encoding": "gzip", "content-type": "text/plain", "content-length": String(body.length) });

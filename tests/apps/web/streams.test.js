@@ -654,7 +654,7 @@ export const checks = [
 
   ["compression and decompression streams", async () => {
     const text = "hello streaming compression ".repeat(400);
-    for (const format of ["gzip", "deflate", "deflate-raw"]) {
+    for (const format of ["gzip", "deflate", "deflate-raw", "brotli"]) {
       const packed = await new Response(
         new Response(text).body.pipeThrough(new CompressionStream(format)),
       ).bytes();
@@ -664,7 +664,10 @@ export const checks = [
       ).text();
       eq(back, text);
     }
-    await throws(() => new CompressionStream("brotli"), TypeError);
+    await throws(() => new CompressionStream("BROTLI"), TypeError);
+    const bytes = new Response(text).body.pipeThrough(new CompressionStream("brotli")).pipeThrough(new DecompressionStream("brotli"));
+    const chunks = await Array.fromAsync(bytes, async (chunk) => chunk.byteLength);
+    eq(chunks.reduce((sum, size) => sum + size, 0), text.length);
     const truncated = new DecompressionStream("gzip");
     const wr = truncated.writable.getWriter();
     const read = new Response(truncated.readable).arrayBuffer();

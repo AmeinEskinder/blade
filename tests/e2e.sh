@@ -37,13 +37,14 @@ crash() { # everything, at once, without a chance to save
     front=""
 }
 stop() { kill "$front"; wait "$front" 2>/dev/null; front=""; } # saves idle objects
-get() { curl -s -m 20 "localhost:$port/$1"; }
+get() { curl -s -m "${2:-20}" "localhost:$port/$1"; }
 check() { # name got want
     if [[ $2 == "$3" ]]; then echo "ok    $1"; else echo "FAIL  $1"; echo "      got:  $2"; echo "      want: $3"; failed=1; fi
 }
 # Checks an app whose answer is `{name: "ok" or what went wrong}`.
 check_app() { # name path
-    local answer; answer=$(get "$2")
+    # One request runs the whole app, including its multi-megabyte transfers.
+    local answer; answer=$(get "$2" 60)
     if ! jq -e 'type == "object" and length > 0' >/dev/null 2>&1 <<<"$answer"; then check "$1" "$answer" "a list of checks"; return; fi
     while IFS=$'\t' read -r name result; do check "$1: $name" "$result" ok; done < <(jq -r 'to_entries[] | [.key, .value] | @tsv' <<<"$answer")
 }
@@ -51,7 +52,7 @@ server=
 trap 'crash; kill $server 2>/dev/null; rm -rf "$work"' EXIT
 
 echo "# units"
-check "blood test" "$(BLOOD_NO_VERDICT_CACHE=1 blood test --engine native pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/config pkg/storage pkg/cell pkg/front pkg/keeper pkg/handover 2>&1 | grep -o 'passed=.*')" "passed=65 failed=0 skipped=0 refused=0"
+check "blood test" "$(BLOOD_NO_VERDICT_CACHE=1 blood test --engine native pkg/wire pkg/egress pkg/ltx pkg/delta pkg/bucket pkg/fleet pkg/config pkg/storage pkg/cell pkg/front pkg/keeper pkg/handover 2>&1 | grep -o 'passed=.*')" "passed=68 failed=0 skipped=0 refused=0"
 
 echo "# config"
 tests/config.sh "$port" || failed=1
@@ -178,21 +179,26 @@ for _ in $(seq 70); do [[ $(get runs | jq length) -ge 2 ]] && break; sleep 1; do
 check "a run that fails is made again" "$(get runs)" '[["* * * * *",0],["* * * * *",0]]'
 
 echo "# fetch"
-python3 tests/fetch/server.py 8790 &
+# Keep the helper on this run's ports. Another suite may have a bucket on 8790.
+mkdir "$work/fetch"
+cp tests/fetch/worker.js "$work/fetch/"
+jq --arg server "http://localhost:$echo_port" '.vars.SERVER = $server' tests/fetch/wrangler.json >"$work/fetch/wrangler.json"
+python3 tests/fetch/server.py "$echo_port" &
 server=$!
-for _ in $(seq 100); do curl -s -o /dev/null localhost:8790/length && break; sleep 0.05; done
-fresh tests/fetch --allow-fetch localhost
+for _ in $(seq 100); do curl -s -o /dev/null "localhost:$echo_port/length" && break; sleep 0.05; done
+fresh "$work/fetch" --allow-fetch localhost
 check_app fetch ""
+check "a decoded br body can be passed on" "$(curl -s --compressed "localhost:$port/proxy-br")" "information compression international development transformation dictionary example"
 for path in proxy again manual; do
     check "a client can read what was compressed: $path" "$(curl -s --compressed "localhost:$port/$path" || echo "curl: $?")" "$([[ $path = manual ]] && echo by hand || echo compressed text)"
 done
-fresh tests/fetch --allow-fetch '*'
+fresh "$work/fetch" --allow-fetch '*'
 check "* does not allow the operator's own network" "$(get alone)" "TypeError: fetch failed: no public address for localhost"
 egress=/proc/$(processes egress | tail -1)
 check "jail of egress: neither the app nor its data" "$(ls "$egress/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "blade etc "
-fresh tests/fetch
+fresh "$work/fetch"
 check "nothing is allowed unless it is asked for" "$(get alone)" "TypeError: Outbound fetch is disabled; start blade with --allow-fetch HOST"
-kill "$server"
+kill "$server"; wait "$server" 2>/dev/null; server=""
 
 echo "# sockets"
 fresh tests/apps/sockets

@@ -6,6 +6,8 @@
 // Exit 0 when every check answers "ok" on all three and every meta value agrees (blade against
 // workerd exactly; Node against workerd except the allowlisted identity values).
 
+import { brotliCompressSync, brotliDecompressSync } from "node:zlib";
+import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -47,6 +49,7 @@ function waitListening(addr) {
 async function bootWorkerd(dir) {
   const child = spawn(workerdBin, ["serve", "wrangler.json", "-s", "http=127.0.0.1:0", "--experimental"], {
     cwd: dir, stdio: ["ignore", "ignore", "pipe"],
+    env: { ...process.env, PATH: `${process.env.PATH}:${join(repo, "tests", "npm", "node_modules", ".bin")}` },
   });
   children.add(child);
   let stderr = "";
@@ -106,6 +109,27 @@ async function fetchJson(addr, path) {
   return response.json();
 }
 
+// Encoders choose different matches. Cross the streams instead of comparing their bytes.
+async function brotli(addr) {
+  const post = async (path, body) => {
+    const response = await fetch(`http://${addr}/${path}`, { method: "POST", body });
+    if (!response.ok) throw new Error(`Brotli ${path} returned ${response.status}`);
+    return Buffer.from(await response.arrayBuffer());
+  };
+  const words = Buffer.from("international information and development. ".repeat(4800));
+  for (const data of [Buffer.alloc(0), Buffer.of(255), words, randomBytes(130001), Buffer.concat([words, randomBytes(2000), words])]) {
+    for (const api of ["", "web-"]) {
+      const packed = await post(api + "pack", data);
+      if (!brotliDecompressSync(packed).equals(data)) throw new Error(`Node could not read ${api}pack output`);
+      if (data === words && packed.length >= data.length / 2) throw new Error(`${api}pack did not compress text`);
+      for (const quality of [0, 5, 11]) {
+        const bytes = brotliCompressSync(data, { params: { 1: quality } });
+        if (!(await post(api + "unpack", bytes)).equals(data)) throw new Error(`${api}unpack quality ${quality} failed`);
+      }
+    }
+  }
+}
+
 async function main() {
   // Node runs the check files directly; seed the vars the wrangler files set.
   process.env.FOO = "bar";
@@ -134,11 +158,13 @@ async function main() {
   const workerd = await bootWorkerd(dir);
   const workerdResults = await fetchJson(workerd.addr, "");
   const workerdMeta = await fetchJson(workerd.addr, "meta");
+  await brotli(workerd.addr);
   workerd.stop();
 
   const blade = await bootBlade(dir, 8971);
   const bladeResults = await fetchJson(blade.addr, "");
   const bladeMeta = await fetchJson(blade.addr, "meta");
+  await brotli(blade.addr);
   blade.stop();
 
   let failed = 0;

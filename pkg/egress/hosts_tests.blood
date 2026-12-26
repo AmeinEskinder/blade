@@ -41,8 +41,8 @@ test "connect rules match host and port" {
 }
 
 /// What a body of `values` encoding that arrives `step` bytes at a time decodes to.
-priv fn decode_in_pieces(compressed: [u8], step: u64) -> Option<Vec<u8>> {
-    let .Some(decoder) = decoder_for(["gzip"]) else { return .None }
+priv fn decode_in_pieces(coding: str, compressed: [u8], step: u64) -> Option<Vec<u8>> {
+    let .Some(decoder) = decoder_for([coding.clone()]) else { return .None }
     let result: Vec<u8> = []
     let out: Vec<u8> = []
     for start in 0..(compressed.len() + step - 1) / step {
@@ -66,10 +66,12 @@ priv fn decode_in_pieces(compressed: [u8], step: u64) -> Option<Vec<u8>> {
     }
 }
 
-test "only a body with one gzip encoding is decoded" {
+test "a single gzip or br encoding is decoded" {
     assert decoder_for(["gzip"]) is .Some(_)
     assert decoder_for([" GZIP "]) is .Some(_)
-    for other in ["", "identity", "br", "deflate", "zstd", "x-gzip", "gzip, gzip", "identity, gzip"] { assert decoder_for([other.clone()]) is .None }
+    for other in ["", "identity", "br, gzip", "deflate", "zstd", "x-gzip", "gzip, gzip", "identity, gzip"] { assert decoder_for([other.clone()]) is .None }
+    assert decoder_for(["  Br "]) is .Some(_)
+    assert decoder_for(["gzip", "br"]) is .None
     assert decoder_for([]) is .None
     assert decoder_for(["gzip", "gzip"]) is .None
 }
@@ -77,11 +79,20 @@ test "only a body with one gzip encoding is decoded" {
 test "a gzip body decodes in small pieces, and a broken one does not" {
     let plain = std.bytes.of_str("hello from a compressed answer, long enough to refer back to: hello from a compressed answer")
     let gz = std.compress.gzip.compress(plain)
-    for step in [1u64, 3, 1000] { assert decode_in_pieces(gz, step) == .Some(plain.clone()) }
-    assert decode_in_pieces([], 1) is .None
-    assert decode_in_pieces(gz[0..gz.len() - 4], 7) is .None
-    assert decode_in_pieces(plain, 7) is .None
+    for step in [1u64, 3, 1000] { assert decode_in_pieces("gzip", gz, step) == .Some(plain.clone()) }
+    assert decode_in_pieces("gzip", [], 1) is .None
+    assert decode_in_pieces("gzip", gz[0..gz.len() - 4], 7) is .None
+    assert decode_in_pieces("gzip", plain, 7) is .None
     let zeros: Vec<u8> = std.Vec.filled(20_000_000, 0)
-    let .Some(all) = decode_in_pieces(std.compress.gzip.compress(zeros), 65_536) else { assert false; return }
+    let .Some(all) = decode_in_pieces("gzip", std.compress.gzip.compress(zeros), 65_536) else { assert false; return }
     assert all.len() == 20_000_000
+}
+
+test "Brotli can stop in the middle of a copy and rejects unfinished streams" {
+    let packed = b"\x5b\xdf\x93\x84\x5f\x22\x2c\x1e\x0b\x04\x32\x17\x09\x00"
+    for step in [1u64, 5, 65_536] {
+        assert decode_in_pieces("br", packed, step) == .Some(Vec.filled(300_000, 97u8))
+        assert decode_in_pieces("br", packed[0..12], step) is .None
+    }
+    assert decode_in_pieces("br", b";junk", 1) is .None
 }

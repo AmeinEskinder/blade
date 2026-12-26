@@ -219,9 +219,9 @@ const traces = {
     const w = watch(log, sink(log, { construct(callback) { log.push("construct"); setTimeout(callback, 2); } }), "w", ["finish", "close"]);
     w.write("a");
     w.end("b");
-    await turn(15);
+    await finishedPromise(w);
     const r = watch(log, new Readable({ construct(callback) { setTimeout(() => callback(new Error("not built")), 1); }, read() { log.push("read"); } }), "r");
-    await turn(10);
+    await new Promise((resolve) => r.once("close", resolve));
     log.push(r.destroyed);
   },
   async "close without autoDestroy"(log) {

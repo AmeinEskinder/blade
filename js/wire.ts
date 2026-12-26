@@ -55,6 +55,7 @@ const _sendBody = (head: FrameHead, body: Uint8Array | string | ReadableStream |
   const bytes = typeof body === "string" ? new TextEncoder().encode(body) : body;
   if (bytes instanceof Uint8Array && bytes.length <= _INLINE) return _send({ ...head, body: true }, bytes);
   const sid = ++_lastId;
+  if (head.to === "net" && bytes instanceof Uint8Array) head.bodyLength = bytes.length;
   _send({ ...head, body: sid });
   _pump(sid, bytes instanceof Uint8Array ? ReadableStream.from([bytes]) : bytes);
 };

@@ -1,0 +1,956 @@
+Brotli for the streams of the web and node:zlib. The sliding window, current
+command and prefix codes survive a short read or a full output slice. Use the
+tables, dictionary, transforms and prefix reader of Blood's brotli, also for
+the decoder in egress. Write one LZ77 meta-block per 32 KiB of input.
+
+--- a/bless/js/node/zlib.ts
++++ b/bless/js/node/zlib.ts
+@@ -1,4 +1,4 @@
+-// `node:zlib`: DEFLATE/gzip/raw streams and whole-buffer helpers in Blood: pkg/bless/src/lib/zlib.blood.
++// `node:zlib`: DEFLATE/gzip/raw and Brotli streams and whole-buffer helpers in Blood: pkg/bless/src/lib/zlib.blood.
+ import { nextTick } from "node:internal/next_tick";
+ import { Buffer } from "node:buffer";
+ import { Transform, type TransformOptions } from "node:internal/stream_duplex";
+@@ -6,6 +6,7 @@
+ import "node:stream";
+
+ export interface ZlibOptions extends TransformOptions {
++  params?: Record<number, number | boolean>;
+   flush?: number; finishFlush?: number; chunkSize?: number; windowBits?: number; level?: number;
+   memLevel?: number; strategy?: number; dictionary?: unknown; info?: boolean; maxOutputLength?: number;
+ }
+@@ -35,8 +36,9 @@
+   deflate: AsyncFn; inflate: AsyncFn; gzip: AsyncFn; gunzip: AsyncFn;
+   deflateRaw: AsyncFn; inflateRaw: AsyncFn; unzip: AsyncFn;
+   crc32: (data: unknown, value?: unknown) => number;
+-  BrotliCompress: StubFn; BrotliDecompress: StubFn; createBrotliCompress: StubFn; createBrotliDecompress: StubFn;
+-  brotliCompress: StubFn; brotliCompressSync: StubFn; brotliDecompress: StubFn; brotliDecompressSync: StubFn;
++  BrotliCompress: ZlibCtor; BrotliDecompress: ZlibCtor;
++  createBrotliCompress: (options?: ZlibOptions) => Zlib; createBrotliDecompress: (options?: ZlibOptions) => Zlib;
++  brotliCompress: AsyncFn; brotliCompressSync: SyncFn; brotliDecompress: AsyncFn; brotliDecompressSync: SyncFn;
+   ZstdCompress: StubFn; ZstdDecompress: StubFn; createZstdCompress: StubFn; createZstdDecompress: StubFn;
+   zstdCompress: StubFn; zstdCompressSync: StubFn; zstdDecompress: StubFn; zstdDecompressSync: StubFn;
+ }
+--- a/bless/js/streams.ts
++++ b/bless/js/streams.ts
+@@ -12,3 +12,16 @@
+   /// would never end.
+   cancelBranchesAlone: () => void;
+ };
++
++/// The VM's Array.fromAsync reads the result of next() synchronously. A
++/// stream needs each read to settle before the next one is issued.
++const _arrayFromAsync = Array.fromAsync;
++Object.defineProperty(Array, "fromAsync", {
++  value: async function fromAsync(this: unknown, items: AsyncIterable<unknown>, map: ((v: unknown, i: number) => unknown) | undefined = undefined, receiver?: unknown) {
++    if (!(items instanceof ReadableStream)) return Reflect.apply(_arrayFromAsync, this, arguments);
++    if (map !== undefined && typeof map !== "function") throw new TypeError("Array.fromAsync expects a function callback.");
++    const out: unknown[] = [];
++    for await (const value of items) out.push(map === undefined ? value : await map.call(receiver, value, out.length));
++    return out;
++  },
++});
+--- a/bless/pkg/bless/src/lib/zlib.blood
++++ b/bless/pkg/bless/src/lib/zlib.blood
+@@ -1,4 +1,4 @@
+-/// `node:zlib` in Blood: DEFLATE/gzip/raw streams over Node streams and `__bless_compress`,
++/// `node:zlib` in Blood: DEFLATE/gzip/raw and Brotli streams over Node streams and `__bless_compress`,
+ /// sync/async whole-buffer helpers, crc32, constants and codes.
+ namespace ps
+
+@@ -19,6 +19,11 @@
+ priv const ZMODE_DEFLATERAW: i32 = 5
+ priv const ZMODE_INFLATERAW: i32 = 6
+ priv const ZMODE_UNZIP: i32 = 7
++priv const ZMODE_BROTLI_DECODE: i32 = 8
++priv const ZMODE_BROTLI_ENCODE: i32 = 9
++priv const BROTLI_OPERATION_FLUSH: i32 = 1
++priv const BROTLI_OPERATION_FINISH: i32 = 2
++priv const BROTLI_OPERATION_EMIT_METADATA: i32 = 3
+
+ // Codec record fields.
+ priv const ZC_MODE: u64 = 0
+@@ -55,20 +60,21 @@
+ priv const ZL_ASYNC_END: i64 = 25
+ priv const ZL_STUB: i64 = 26
+
+-priv const ZLIB_CONSTANTS: [(str, i32); 147] = [
++priv const ZLIB_CONSTANTS: [(str, i32); 172] = [
+     ("Z_NO_FLUSH", 0), ("Z_PARTIAL_FLUSH", 1), ("Z_SYNC_FLUSH", 2), ("Z_FULL_FLUSH", 3), ("Z_FINISH", 4),
+     ("Z_BLOCK", 5), ("Z_OK", 0), ("Z_STREAM_END", 1), ("Z_NEED_DICT", 2), ("Z_ERRNO", -1),
+     ("Z_STREAM_ERROR", -2), ("Z_DATA_ERROR", -3), ("Z_MEM_ERROR", -4), ("Z_BUF_ERROR", -5), ("Z_VERSION_ERROR", -6),
+     ("Z_NO_COMPRESSION", 0), ("Z_BEST_SPEED", 1), ("Z_BEST_COMPRESSION", 9), ("Z_DEFAULT_COMPRESSION", -1),
+     ("Z_FILTERED", 1), ("Z_HUFFMAN_ONLY", 2), ("Z_RLE", 3), ("Z_FIXED", 4), ("Z_DEFAULT_STRATEGY", 0),
+     ("ZLIB_VERNUM", 5120), ("DEFLATE", 1), ("INFLATE", 2), ("GZIP", 3), ("GUNZIP", 4),
+-    ("DEFLATERAW", 5), ("INFLATERAW", 6), ("UNZIP", 7), ("BROTLI_DECODE", 8), ("BROTLI_ENCODE", 9),
++    ("DEFLATERAW", 5), ("INFLATERAW", 6), ("UNZIP", 7), ("BROTLI_DECODE", ZMODE_BROTLI_DECODE), ("BROTLI_ENCODE", ZMODE_BROTLI_ENCODE),
+     ("Z_MIN_WINDOWBITS", 8), ("Z_MAX_WINDOWBITS", 15), ("Z_DEFAULT_WINDOWBITS", 15),
+     ("Z_MIN_CHUNK", 64), ("Z_MAX_CHUNK", 134217728), ("Z_DEFAULT_CHUNK", 16384),
+     ("Z_MIN_MEMLEVEL", 1), ("Z_MAX_MEMLEVEL", 9), ("Z_DEFAULT_MEMLEVEL", 8),
+     ("Z_MIN_LEVEL", -1), ("Z_MAX_LEVEL", 9), ("Z_DEFAULT_LEVEL", -1),
+-    ("BROTLI_OPERATION_PROCESS", 0), ("BROTLI_OPERATION_FLUSH", 1), ("BROTLI_OPERATION_FINISH", 2),
+-    ("BROTLI_OPERATION_EMIT_METADATA", 3), ("BROTLI_PARAM_MODE", 0), ("BROTLI_MODE_GENERIC", 0),
++    ("BROTLI_OPERATION_PROCESS", 0), ("BROTLI_OPERATION_FLUSH", BROTLI_OPERATION_FLUSH),
++    ("BROTLI_OPERATION_FINISH", BROTLI_OPERATION_FINISH), ("BROTLI_OPERATION_EMIT_METADATA", BROTLI_OPERATION_EMIT_METADATA),
++    ("BROTLI_PARAM_MODE", 0), ("BROTLI_MODE_GENERIC", 0),
+     ("BROTLI_MODE_TEXT", 1), ("BROTLI_MODE_FONT", 2), ("BROTLI_DEFAULT_MODE", 0), ("BROTLI_PARAM_QUALITY", 1),
+     ("BROTLI_MIN_QUALITY", 0), ("BROTLI_MAX_QUALITY", 11), ("BROTLI_DEFAULT_QUALITY", 11),
+     ("BROTLI_PARAM_LGWIN", 2), ("BROTLI_MIN_WINDOW_BITS", 10), ("BROTLI_MAX_WINDOW_BITS", 24),
+@@ -80,6 +86,31 @@
+     ("BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT", 2), ("BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT", 3),
+     ("BROTLI_DECODER_PARAM_DISABLE_RING_BUFFER_REALLOCATION", 0), ("BROTLI_DECODER_PARAM_LARGE_WINDOW", 1),
+     ("BROTLI_DECODER_NO_ERROR", 0), ("BROTLI_DECODER_SUCCESS", 1),
++    ("BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_NIBBLE", -1),
++    ("BROTLI_DECODER_ERROR_FORMAT_RESERVED", -2),
++    ("BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_META_NIBBLE", -3),
++    ("BROTLI_DECODER_ERROR_FORMAT_SIMPLE_HUFFMAN_ALPHABET", -4),
++    ("BROTLI_DECODER_ERROR_FORMAT_SIMPLE_HUFFMAN_SAME", -5),
++    ("BROTLI_DECODER_ERROR_FORMAT_CL_SPACE", -6),
++    ("BROTLI_DECODER_ERROR_FORMAT_HUFFMAN_SPACE", -7),
++    ("BROTLI_DECODER_ERROR_FORMAT_CONTEXT_MAP_REPEAT", -8),
++    ("BROTLI_DECODER_ERROR_FORMAT_BLOCK_LENGTH_1", -9),
++    ("BROTLI_DECODER_ERROR_FORMAT_BLOCK_LENGTH_2", -10),
++    ("BROTLI_DECODER_ERROR_FORMAT_TRANSFORM", -11),
++    ("BROTLI_DECODER_ERROR_FORMAT_DICTIONARY", -12),
++    ("BROTLI_DECODER_ERROR_FORMAT_WINDOW_BITS", -13),
++    ("BROTLI_DECODER_ERROR_FORMAT_PADDING_1", -14),
++    ("BROTLI_DECODER_ERROR_FORMAT_PADDING_2", -15),
++    ("BROTLI_DECODER_ERROR_FORMAT_DISTANCE", -16),
++    ("BROTLI_DECODER_ERROR_DICTIONARY_NOT_SET", -19),
++    ("BROTLI_DECODER_ERROR_INVALID_ARGUMENTS", -20),
++    ("BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MODES", -21),
++    ("BROTLI_DECODER_ERROR_ALLOC_TREE_GROUPS", -22),
++    ("BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MAP", -25),
++    ("BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_1", -26),
++    ("BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_2", -27),
++    ("BROTLI_DECODER_ERROR_ALLOC_BLOCK_TYPE_TREES", -30),
++    ("BROTLI_DECODER_ERROR_UNREACHABLE", -31),
+     ("BROTLI_DECODER_NEEDS_MORE_INPUT", 2), ("BROTLI_DECODER_NEEDS_MORE_OUTPUT", 3),
+     ("ZSTD_ENCODE", 10), ("ZSTD_DECODE", 11), ("ZSTD_COMPRESS", 10), ("ZSTD_DECOMPRESS", 11),
+     ("ZSTD_e_continue", 0), ("ZSTD_e_flush", 1), ("ZSTD_e_end", 2),
+@@ -112,14 +143,12 @@
+     ("Z_DATA_ERROR", -3), ("Z_MEM_ERROR", -4), ("Z_BUF_ERROR", -5), ("Z_VERSION_ERROR", -6),
+ ]
+
+-priv const ZLIB_STUBS: [str; 16] = [
+-    "BrotliCompress", "BrotliDecompress", "createBrotliCompress", "createBrotliDecompress",
+-    "brotliCompress", "brotliCompressSync", "brotliDecompress", "brotliDecompressSync",
++priv const ZLIB_STUBS: [str; 8] = [
+     "ZstdCompress", "ZstdDecompress", "createZstdCompress", "createZstdDecompress",
+     "zstdCompress", "zstdCompressSync", "zstdDecompress", "zstdDecompressSync",
+ ]
+
+-priv const ZLIB_CLASSES: [(str, i64, str, str, str); 7] = [
++priv const ZLIB_CLASSES: [(str, i64, str, str, str); 9] = [
+     ("Deflate", 1, "createDeflate", "deflateSync", "deflate"),
+     ("Inflate", 2, "createInflate", "inflateSync", "inflate"),
+     ("Gzip", 3, "createGzip", "gzipSync", "gzip"),
+@@ -127,16 +156,23 @@
+     ("DeflateRaw", 5, "createDeflateRaw", "deflateRawSync", "deflateRaw"),
+     ("InflateRaw", 6, "createInflateRaw", "inflateRawSync", "inflateRaw"),
+     ("Unzip", 7, "createUnzip", "unzipSync", "unzip"),
++    ("BrotliDecompress", 8, "createBrotliDecompress", "brotliDecompressSync", "brotliDecompress"),
++    ("BrotliCompress", 9, "createBrotliCompress", "brotliCompressSync", "brotliCompress"),
+ ]
+
+ priv fn zl_data(op: i64, detail: i64) -> i64 { lib_data(LIB_ZLIB, op, detail) }
+ priv fn zl_deps(mut vm: Vm) -> Slot { js_kept(mut vm, "zlib/deps") }
+-priv fn zl_is_encoder(mode: i32) -> bool { mode == ZMODE_DEFLATE || mode == ZMODE_GZIP || mode == ZMODE_DEFLATERAW }
++priv fn zl_is_encoder(mode: i32) -> bool {
++    mode == ZMODE_DEFLATE || mode == ZMODE_GZIP || mode == ZMODE_DEFLATERAW || mode == ZMODE_BROTLI_ENCODE
++}
++priv fn zl_is_brotli(mode: i32) -> bool { mode == ZMODE_BROTLI_ENCODE || mode == ZMODE_BROTLI_DECODE }
++priv fn zl_finish_flag(mode: i32) -> i32 { if zl_is_brotli(mode) { BROTLI_OPERATION_FINISH } else { Z_FINISH } }
+ priv fn zl_format(mode: i32) -> str {
+     match mode {
+         1 | 2 => "deflate"
+         3 | 4 => "gzip"
+         5 | 6 => "deflate-raw"
++        8 | 9 => "brotli"
+         _ => ""
+     }
+ }
+@@ -355,7 +391,7 @@
+         pos = end
+     }
+     let at4 = js_record(vm, codec, CLASS_ZLIB_CODEC) ?? return .None
+-    if flush == Z_FINISH || js_field(mut vm, at4, ZC_SURPLUS) == SLOT_TRUE {
++    if flush == zl_finish_flag(mode) || js_field(mut vm, at4, ZC_SURPLUS) == SLOT_TRUE {
+         if !zl_codec_pieces(mut vm, codec, "finish", Bytes { store: input.store, from: 0, to: 0 }, raw) { return .None }
+         let at5 = js_record(vm, codec, CLASS_ZLIB_CODEC) ?? return .None
+         js_set_field(mut vm, at5, ZC_OVER, SLOT_TRUE)
+@@ -488,14 +524,42 @@
+     val_obj(h)
+ }
+
++// The encoder uses one set of compression settings. Check the Node parameter names and types at construction.
++priv fn zl_brotli_params(mut vm: Vm, opts: Slot, decodes: bool) -> bool needs { Js } {
++    let params = js_get(mut vm, opts, "params") ?? return false
++    if !ops_truthy(vm, params) { return true }
++    let keys = bi_core_own_keys_vec(mut vm, params, false, false) ?? return false
++    for k in keys {
++        let n = ops_to_number(mut vm, val_str(k.key)) ?? return false
++        if n != n.floor() || n < 0.0 || n > 8.0 {
++            let name = str_get_utf8(vm.strs, k.key)
++            let _ = lib_throw_coded(mut vm, "RangeError", "ERR_BROTLI_INVALID_PARAM", "${name} is not a valid Brotli parameter")
++            return false
++        }
++        let value = js_get_key(mut vm, params, k.key, false) ?? return false
++        if !val_is_num(value) && !val_is_bool(value) {
++            let _ = lib_wrong_type(mut vm, "options.params[key]", "of type number", value)
++            return false
++        }
++        if decodes && n > 1.0 {
++            let _ = lib_throw_coded(mut vm, "Error", "ERR_ZLIB_INITIALIZATION_FAILED", "Initialization failed")
++            return false
++        }
++    }
++    true
++}
++
+ priv fn zl_init(mut vm: Vm, self_val: Slot, given: Slot, mode: i32) -> bool needs { Js } {
+     let opts = if val_is_nullish(given) { val_obj(js_object(mut vm)) } else { given }
+     let decodes = !zl_is_encoder(mode)
+     let dict = js_get(mut vm, opts, "dictionary") ?? return false
+     if !val_is_undef(dict) { let _ = zl_unsupported(mut vm, "The dictionary of node:zlib"); return false }
+     let chunk_size = zl_setting(mut vm, js_get(mut vm, opts, "chunkSize") ?? return false, "options.chunkSize", 64.0, 1.0 / 0.0, Z_DEFAULT_CHUNK.to_f64()) ?? return false
+-    let flush_flag = zl_setting(mut vm, js_get(mut vm, opts, "flush") ?? return false, "options.flush", 0.0, 5.0, 0.0) ?? return false
+-    let finish_flag = zl_setting(mut vm, js_get(mut vm, opts, "finishFlush") ?? return false, "options.finishFlush", 0.0, 5.0, 4.0) ?? return false
++    let br = zl_is_brotli(mode)
++    if br && !zl_brotli_params(mut vm, opts, decodes) { return false }
++    let last = if br { BROTLI_OPERATION_EMIT_METADATA } else { Z_BLOCK }
++    let flush_flag = zl_setting(mut vm, js_get(mut vm, opts, "flush") ?? return false, "options.flush", 0.0, last.to_f64(), 0.0) ?? return false
++    let finish_flag = zl_setting(mut vm, js_get(mut vm, opts, "finishFlush") ?? return false, "options.finishFlush", 0.0, last.to_f64(), zl_finish_flag(mode).to_f64()) ?? return false
+     let max_out = zl_setting(mut vm, js_get(mut vm, opts, "maxOutputLength") ?? return false, "options.maxOutputLength", 1.0, Z_MAX_LEN, Z_MAX_LEN) ?? return false
+     let wb = js_get(mut vm, opts, "windowBits") ?? return false
+     if !(decodes && val_is_num(wb) && val_as_num(wb) == 0.0) {
+@@ -767,7 +831,9 @@
+ }
+
+ priv fn zl_flush_op(mut vm: Vm, this_val: Slot, given: Slot, cb_in: Slot) -> Slot needs { Js } {
+-    let (kind, cb) = (if val_is_num(given) { given } else { val_int(Z_FULL_FLUSH) }, if js_is_function(vm, given) { given } else { cb_in })
++    let mode = val_as_num(js_get(mut vm, this_val, "_mode") ?? return SLOT_UNDEF).to_i32()
++    let kind = if val_is_num(given) { given } else if zl_is_brotli(mode) { val_int(BROTLI_OPERATION_FLUSH) } else { val_int(Z_FULL_FLUSH) }
++    let cb = if js_is_function(vm, given) { given } else { cb_in }
+     if (js_get(mut vm, this_val, "writableFinished") ?? SLOT_FALSE) == SLOT_TRUE {
+         if js_is_function(vm, cb) { let _ = js_call(mut vm, js_get(mut vm, zl_deps(mut vm), "nextTick") ?? return SLOT_UNDEF, SLOT_UNDEF, [cb]) }
+     } else if (js_get(mut vm, this_val, "writableEnded") ?? SLOT_FALSE) == SLOT_TRUE {
+--- a/bless/pkg/compress/compress.blood
++++ b/bless/pkg/compress/compress.blood
+@@ -1,16 +1,12 @@
+-/// Bounded streaming `gzip` (RFC 1952), `deflate` (RFC 1950) and `deflate-raw` (RFC 1951) codecs
++/// Bounded streaming `gzip` (RFC 1952), `deflate` (RFC 1950), `deflate-raw` and Brotli (RFC 7932) codecs
+ /// behind `__bless_compress`. Each host call moves at most one slice: the encoder emits what
+ /// one 32 KiB block gives, the decoder appends at most 64 KiB and says when more output waits.
+-/// Streams keep only a 32 KiB history window and small Huffman tables, never the whole input
+-/// or output.
++/// History grows with what has been decoded, up to 32 KiB for DEFLATE or 16 MiB for Brotli.
+ namespace compress
+
+ /// Active compression or decompression streams one table may hold at once. Cancelled, failed
+ /// and finished streams release their slot at once; the cell drops a VM's whole table with
+-/// the VM, so one VM can never see or break another's streams. An idle open stream keeps only
+-/// its history window (32 KiB once fed) and Huffman tables (a few KiB): 256 open streams cost
+-/// tens of MiB on the host side at most, outside any VM's heap, and a VM that never
+-/// compresses pays nothing because the table starts empty.
++/// the VM, so one VM can never see or break another's streams. The table starts empty.
+ pub const MAX_STREAMS: u64 = 256
+ /// Output bytes one `push` or `finish` call decodes at most. A 10 MiB bomb behind the input
+ /// decodes in bounded calls instead of one unbounded one; JavaScript loops the calls and
+@@ -48,12 +44,13 @@
+ priv const CL_ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+ @derive(Copy, Eq)
+-pub enum Format { Gzip, Zlib, Raw }
++pub enum Format { Gzip, Zlib, Raw, Brotli }
+
+ pub struct CodecError { pub kind: str, pub message: str }
+
+ pub fn parse_format(name: str) -> Option<Format> {
+-    if name == "gzip" { .Some(.Gzip) }
++    if name == "brotli" { .Some(.Brotli) }
++    else if name == "gzip" { .Some(.Gzip) }
+     else if name == "deflate" { .Some(.Zlib) }
+     else if name == "deflate-raw" { .Some(.Raw) }
+     else { .None }
+@@ -103,6 +100,7 @@
+     format: Format
+     header_sent: bool
+     bits: BitOut
++    br: brotli.Writer = brotli.Writer.new()
+     pending: Vec<u8>
+     win: Vec<u8>
+     head: Vec<u64>
+@@ -171,11 +169,12 @@
+     match e.format {
+         .Gzip => out.append_move([0x1fu8, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03]),
+         .Zlib => out.append_move([0x78u8, 0x9c]),
+-        .Raw => (),
++        .Raw | .Brotli => (),
+     }
+ }
+
+ priv fn Encoder.encode_piece(mut e: Encoder, piece: [u8], final_block: bool, mut out: Vec<u8>) {
++    if e.format is .Brotli { return e.br.block(piece, mut out) }
+     if piece.is_empty() {
+         if final_block {
+             e.bits.put(mut out, 3, 3)
+@@ -276,7 +275,7 @@
+             e.total_in = ((e.total_in.to_u64() + chunk.len()) & 0xffff_ffff).to_u32()
+         },
+         .Zlib => { e.adler = std.compress.deflate.adler32_from(e.adler, chunk) },
+-        .Raw => (),
++        .Raw | .Brotli => (),
+     }
+     let at: u64 = 0
+     while at < chunk.len() {
+@@ -300,6 +299,7 @@
+     e.emit_header(mut out)
+     let tail = std.mem.replace(mut e.pending, [])
+     e.encode_piece(tail, false, mut out)
++    if e.format is .Brotli { return e.br.flush(mut out) }
+     e.bits.put(mut out, 0, 3)
+     e.bits.align(mut out)
+     out.append_move([0x00u8, 0x00, 0xff, 0xff])
+@@ -309,6 +309,7 @@
+     e.emit_header(mut out)
+     let tail = std.mem.replace(mut e.pending, [])
+     e.encode_piece(tail, true, mut out)
++    if e.format is .Brotli { return e.br.finish(mut out) }
+     match e.format {
+         .Gzip => {
+             let c = e.crc.to_u64()
+@@ -320,7 +321,7 @@
+             let a = e.adler.to_u64()
+             for shift in [24u64, 16, 8, 0] { out.push(((a >> shift) & 0xff).to_u8()) }
+         },
+-        .Raw => (),
++        .Raw | .Brotli => (),
+     }
+ }
+
+@@ -449,6 +450,7 @@
+     /// Something was ignored.
+     surplus: bool
+     phase: Phase
++    br: Option<brotli.Reader> = .None
+     step: u64
+     feed: Vec<u8>
+     at: u64
+@@ -480,7 +482,7 @@
+     let phase: Phase = match format {
+         .Gzip => .GzipHeader,
+         .Zlib => .ZlibHeader,
+-        .Raw => .BlockHeader,
++        .Raw | .Brotli => .BlockHeader,
+     }
+     Decoder {
+         format, lenient, surplus: false, phase, step: 0, feed: [], at: 0, bit_acc: 0, bit_nb: 0,
+@@ -572,7 +574,7 @@
+             d.member_out += slice.len()
+         },
+         .Zlib => { d.adler = std.compress.deflate.adler32_from(d.adler, slice) },
+-        .Raw => (),
++        .Raw | .Brotli => (),
+     }
+ }
+
+@@ -582,7 +584,7 @@
+         d.phase = match d.format {
+             .Gzip => .GzipCrc,
+             .Zlib => .ZlibAdler,
+-            .Raw => .Done,
++            .Raw | .Brotli => .Done,
+         }
+     } else {
+         d.phase = .BlockHeader
+@@ -611,6 +613,17 @@
+ /// as more work left. One call is bounded in time and memory no matter how large the bomb
+ /// behind the input is.
+ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u64) -> bool fails { CodecError } {
++    if d.format is .Brotli {
++        let reader = std.mem.replace(mut d.br, .None) ?? brotli.Reader.new()
++        let more = try { reader.push(chunk, mut out, out_limit, false, d.lenient)? } catch {
++            brotli.Error.TrailingGarbage => fail trailing_data(),
++            _ => fail bad_data("Decompression failed."),
++        }
++        if reader.finished() { d.phase = .Done }
++        d.surplus = reader.surplus
++        d.br = .Some(move reader)
++        return more
++    }
+     if !chunk.is_empty() {
+         for i in 0..chunk.len() { d.feed.push(chunk[i]) }
+     }
+@@ -1037,6 +1050,10 @@
+     match move taken {
+         .Empty => fail closed_stream(),
+         .Encode(enc) => {
++            if chunk.len() > ENCODE_SLICE {
++                t.slots[idx].entry = .Encode(move enc)
++                fail CodecError { kind: "RangeError", message: "Too much input at once" }
++            }
+             enc.push(chunk, mut out)
+             t.slots[idx].entry = .Encode(move enc)
+             (out, false)
+--- a/bless/pkg/compress/compress_tests.blood
++++ b/bless/pkg/compress/compress_tests.blood
+@@ -248,6 +248,7 @@
+                 .Gzip => std.compress.gzip.compress(plain),
+                 .Zlib => std.compress.deflate.deflate_zlib(plain),
+                 .Raw => std.compress.deflate.deflate(plain),
++                .Brotli => packed.clone(),
+             }
+             assert decode_pieces(fmt, std_packed, step) == .Ok(plain.clone())
+         }
+@@ -262,6 +263,7 @@
+                 .Gzip => "gzip",
+                 .Zlib => "deflate",
+                 .Raw => "deflate-raw",
++                .Brotli => "brotli",
+             }
+             let t = Table.new(1)
+             let h = t.open("decompress", name)?
+@@ -438,3 +440,57 @@
+         assert (try t.flush(h)).is_err()
+     }
+ }
++
++test "Brotli dictionary words and transforms across single byte reads" {
++    // Node's reference encoder, quality 11.
++    let packed = b"\x1b\x52\x00\x00\x25\x00\x12\x98\x42\x84\x81\x8d\xb1\xb3\xdc\xb5\x42\x12\xdf\xd5\x54\x9b\x1a\xab\xa0\xc2\x86\x01"
++    let plain = b"information compression international development transformation dictionary example"
++    assert decode_pieces(.Brotli, packed, 1) == .Ok(plain.to_vec())
++    assert decode_pieces(.Brotli, packed[0..27], 3).is_err()
++    assert decode_pieces(.Brotli, b"\x11", 1).is_err()
++    assert decode_pieces(.Brotli, b";junk", 2).is_err()
++    let t = Table.new(1)
++    let h = t.open("decompress", "brotli")?
++    let extra = packed.to_vec()
++    extra.push(0)
++    let (bytes, more) = t.push(h, extra)?
++    assert bytes == plain.to_vec() && more
++    assert (try t.push(h, [])).is_err()
++}
++
++test "Brotli round trips stored blocks, matches and flushes" {
++    assert roundtrip(.Brotli, [], 1) == .Some([])
++    assert roundtrip(.Brotli, b"x", 1) == .Some(b"x".to_vec())
++    let seed: u64 = 12345
++    let noise: Vec<u8> = []
++    for _ in 0..100_001 {
++        seed = fuzz_step(seed)
++        noise.push((seed & 255).to_u8())
++    }
++    assert roundtrip(.Brotli, noise, 4096) == .Some(noise.clone())
++    let enc = Encoder.new(.Brotli)
++    let text = std.bytes.of_str("a word again, and again. ".repeat(100_000))
++    let packed: Vec<u8> = []
++    enc.push(text[0..101], mut packed)
++    enc.flush(mut packed)
++    enc.push(text[101..text.len()], mut packed)
++    enc.finish(mut packed)
++    assert packed.len() < text.len() / 4
++    assert decode_pieces(.Brotli, packed, 7) == .Ok(text.clone())
++    assert brotli.decompress(packed, text.len())? == text
++}
++
++test "Brotli stops inside a long match at exactly one output piece" {
++    let t = Table.new(1)
++    let h = t.open("decompress", "brotli")?
++    let (first, more) = t.push(h, b"\x5b\xdf\x93\x84\x5f\x22\x2c\x1e\x0b\x04\x32\x17\x09\x00")?
++    assert first.len() == OUT_PIECE && more
++    let total = first.len()
++    loop {
++        let (piece, again) = t.finish(h)?
++        assert piece.len() <= OUT_PIECE
++        total += piece.len()
++        if !again { break }
++    }
++    assert total == 300_000
++}
+--- a/bless/pkg/compress/package.blood
++++ b/bless/pkg/compress/package.blood
+@@ -1,7 +1,7 @@
+-/// `compress`: streaming `gzip`, `deflate` and `deflate-raw` for `CompressionStream` and
++/// `compress`: streaming `gzip`, `deflate`, `deflate-raw` and Brotli for `CompressionStream` and
+ /// `DecompressionStream`, in bounded sliding-window memory.
+ Package {
+     name: "compress"
+-    deps: []
++    deps: [Dep { name: "brotli", caps: [] }]
+     caps: []
+ }
+--- a/brotli/brotli/state.blood
++++ b/brotli/brotli/state.blood
+@@ -60,9 +60,10 @@
+         if sym - 2 >= b.ntypes { fail Error.InvalidStream }
+         sym - 2
+     }
++    let count = read_block_count(input, mut d, b.len_code)?
+     b.previous = b.current
+     b.current = next
+-    b.count = read_block_count(input, mut d, b.len_code)?
++    b.count = count
+ }
+
+ /// Reads a context map (RFC 7932 section 7.3) into `map[0..size]`: zero-run codes, then optional
+--- a/brotli/brotli_tests.blood
++++ b/brotli/brotli_tests.blood
+@@ -1068,3 +1068,32 @@
+     let c_all_fast: Vec<u8> = pad_zero_bytes(b"\xf0\x03\x00\x02\x44\x50\x09\x82\x52\xa0\x21\x90\x6e\x7d\x02", 160u64, true)
+     check_tiny_cmd_limit(c_all_fast.view_of(), 64u64, 2u64)?
+ }
++
++priv fn compare_stream(input: [u8]) fails { Error } {
++    let want = decompress(input, DEFAULT_MAX_OUT)?
++    for step in [1u64, 13, 4096] {
++        let reader = Reader.new()
++        let plain: Vec<u8> = []
++        let at: u64 = 0
++        while at < input.len() {
++            let end = std.num.min(at + step, input.len())
++            let more = reader.push(input[at..end], mut plain, plain.len() + 8191, false, false)?
++            at = end
++            while more { more = reader.push([], mut plain, plain.len() + 8191, false, false)? }
++        }
++        assert !reader.push([], mut plain, plain.len() + 8191, true, false)?
++        assert plain == want
++    }
++}
++
++test "streaming reference blocks, context maps, windows and dictionary transforms" {
++    compare_stream(WIN10_Q6_BR)?
++    compare_stream(WIN24_Q11_BR)?
++    compare_stream(MULTI1_BR)?
++    compare_stream(METADATA_BR)?
++    compare_stream(DICT24_BR)?
++    compare_stream(CHUNK_TREE_Q11_BR)?
++    compare_stream(CHUNK_BLOCKS_Q11_BR)?
++    compare_stream(ELF_Q9_BR)?
++    compare_stream(BIG_Q11_BR)?
++}
+--- a/brotli/encode.blood
++++ b/brotli/encode.blood
+@@ -0,0 +1,153 @@
++/// One independent LZ77 parse per 32 KiB meta-block. No promise about the next
++/// block is needed: the last, empty meta-block is written on close.
++namespace brotli
++
++@derive(Copy)
++pub struct Writer { priv bits: u64 = 11, priv count: u64 = 4 } // WBITS = 22
++pub fn Writer.new() -> Writer { Writer {} }
++
++priv fn Writer.put(mut w: Writer, mut out: Vec<u8>, bits: u64, n: u64) {
++    w.bits |= bits << w.count
++    w.count += n
++    while w.count >= 8 {
++        out.push((w.bits & 255).to_u8())
++        w.bits >>= 8
++        w.count -= 8
++    }
++}
++
++priv fn Writer.align(mut w: Writer, mut out: Vec<u8>) {
++    if w.count > 0 { w.put(mut out, 0, 8 - w.count) }
++}
++
++pub fn Writer.flush(mut w: Writer, mut out: Vec<u8>) {
++    // An empty metadata block ends on a byte boundary.
++    if w.count > 0 {
++        w.put(mut out, 6, 6)
++        w.align(mut out)
++    }
++}
++
++pub fn Writer.finish(mut w: Writer, mut out: Vec<u8>) {
++    w.put(mut out, 3, 2)
++    w.align(mut out)
++}
++
++@derive(Copy)
++priv struct Command {
++    start: u64
++    insert: u64
++    copy: u64
++    code: u64
++    distance: u64
++    extra: u64
++    width: u64
++}
++
++priv fn length_code(bases: [u16], n: u64) -> u64 {
++    let i: u64 = 0
++    while i < 23 && bases[i + 1].to_u64() <= n { i += 1 }
++    i
++}
++
++priv fn command(start: u64, insert: u64, copy: u64, dist: u64) -> Command {
++    let i = length_code(INSERT_OFF, insert)
++    let c = length_code(COPY_OFF, copy)
++    let cell: u64 = 2
++    while CMD_INSERT_BASE[cell].to_u64() != (i & 24) || CMD_COPY_BASE[cell].to_u64() != (c & 24) { cell += 1 }
++    let code = (cell << 6) | ((i & 7) << 3) | (c & 7)
++    // With no postfix or direct codes, distance + 3 begins with 10 or 11.
++    let width: u64 = 1
++    while (dist + 3) >> width > 3 { width += 1 }
++    let distance = 16 + 2 * (width - 1) + (((dist + 3) >> width) & 1)
++    Command { start, insert, copy, code, distance, extra: (dist + 3) & bits_mask(width), width }
++}
++
++priv fn parse_commands(src: [u8]) -> Vec<Command> {
++    let head = Vec.filled(4096, 0u16)
++    let commands: Vec<Command> = []
++    let start: u64 = 0
++    let at: u64 = 0
++    while at + 4 <= src.len() {
++        let v = std.bytes.load_u32_le(src, at).to_u64()
++        let hash = ((v * 2_654_435_761) >> 20) & 4095
++        let prev = head[hash].to_u64()
++        head[hash] = (at + 1).to_u16()
++        let n: u64 = 0
++        if prev > 0 {
++            while at + n < src.len() && src[prev - 1 + n] == src[at + n] { n += 1 }
++        }
++        if n < 4 { at += 1; continue }
++        commands.push(command(start, at - start, n, at + 1 - prev))
++        at += n
++        start = at
++    }
++    // A final insert ends the block without a distance or a copy.
++    if start < src.len() && !commands.is_empty() { commands.push(command(start, src.len() - start, 2, 1)) }
++    commands
++}
++
++/// A complex prefix code with one code length for every symbol. For the 704
++/// commands, give the first 320 nine bits and the other 384 ten bits.
++priv fn Writer.tree(mut w: Writer, mut out: Vec<u8>, width: u64) {
++    w.put(mut out, 0, 2)
++    for symbol in CL_ORDER {
++        if symbol.to_u64() == width || (width == 9 && symbol == 10) {
++            w.put(mut out, 7, 4) // code length 1
++            if symbol == 10 { break }
++        } else { w.put(mut out, 0, 2) }
++    }
++    if width == 9 {
++        for _ in 0..10 { w.put(mut out, 0, 32) }
++        for _ in 0..12 { w.put(mut out, 0xffff_ffff, 32) }
++    }
++}
++
++priv fn Writer.symbol(mut w: Writer, mut out: Vec<u8>, value: u64, width: u64) {
++    w.put(mut out, value.reverse_bits() >> (64 - width), width)
++}
++
++priv fn Writer.compressed(mut w: Writer, mut out: Vec<u8>, src: [u8], commands: [Command]) {
++    // ISLAST = 0, four nibbles, compressed, one block of each type, one tree
++    // of each kind, no context modeling and NPOSTFIX = NDIRECT = 0.
++    w.put(mut out, (src.len() - 1) << 3, 33)
++    w.tree(mut out, 8)
++    let single = commands.len() == 1
++    if single {
++        w.put(mut out, 1 | (commands[0].code << 4), 14)
++        w.put(mut out, 1 | (commands[0].distance << 4), 10)
++    } else {
++        w.tree(mut out, 9)
++        w.tree(mut out, 6)
++    }
++    for i in 0..commands.len() {
++        let c = commands[i]
++        if !single {
++            if c.code < 320 { w.symbol(mut out, c.code, 9) }
++            else { w.symbol(mut out, c.code + 320, 10) }
++        }
++        let packed = CMD_LUT[c.code]
++        w.put(mut out, c.insert - ((packed >> 16) & 0xffff), (packed >> 9) & 31)
++        w.put(mut out, c.copy - ((packed >> 32) & 0xffff), (packed >> 4) & 31)
++        for j in c.start..c.start + c.insert { w.put(mut out, src[j].reverse_bits().to_u64(), 8) }
++        if c.start + c.insert == src.len() { break }
++        if !single { w.symbol(mut out, c.distance, 6) }
++        w.put(mut out, c.extra, c.width)
++    }
++}
++
++pub fn Writer.block(mut w: Writer, src: [u8], mut out: Vec<u8>) {
++    if src.is_empty() { return }
++    let commands = parse_commands(src)
++    if !commands.is_empty() {
++        let saved = w
++        let at = out.len()
++        w.compressed(mut out, src, commands)
++        if out.len() - at < src.len() + 2 { return }
++        out.truncate(at)
++        w = saved
++    }
++    w.put(mut out, ((src.len() - 1) << 3) | (1u64 << 19), 20)
++    w.align(mut out)
++    out.push_bytes(src)
++}
+--- a/brotli/stream.blood
++++ b/brotli/stream.blood
+@@ -0,0 +1,265 @@
++/// RFC 7932 with a caller-sized output slice. Keep the bit reader, prefix codes and
++/// last window, and stop even in the middle of a literal run or a single long copy.
++namespace brotli
++
++@derive(Copy, Eq)
++priv enum Step { Window, Header, Skip, Raw, Maps, Trees, Command, Insert, Distance, Copy, Word, End, Done }
++
++priv struct Codes {
++    lit: BlockState
++    cmd: BlockState
++    dist: BlockState
++    postfix: u64
++    direct: u64
++    modes: Vec<u8>
++    literals: Vec<u8>
++    distances: Vec<u8>
++    nlit: u64
++    ndist: u64
++    trees: Vec<Huffman> = []
++}
++
++priv fn Codes.empty() -> Codes {
++    Codes {
++        lit: block_state_empty(), cmd: block_state_empty(), dist: block_state_empty(),
++        postfix: 0, direct: 0, modes: [], literals: [], distances: [], nlit: 0, ndist: 0,
++    }
++}
++
++pub struct Reader {
++    priv d: Decoder
++    priv codes: Codes
++    priv input: Vec<u8> = []
++    priv history: Vec<u8> = []
++    priv written: u64 = 0
++    priv step: Step = .Window
++    priv last: bool = false
++    priv left: u64 = 0
++    priv insert: u64 = 0
++    priv copy: u64 = 0
++    priv explicit: bool = false
++    priv distance: u64 = 0
++    priv word: [u8; 64] = [0u8; 64]
++    priv offset: u64 = 0
++    pub surplus: bool = false
++}
++
++pub fn Reader.new() -> Reader {
++    Reader { d: Decoder.new(std.u64.MAX, 0), codes: Codes.empty() }
++}
++
++pub fn Reader.finished(r: Reader) -> bool { r.step == .Done }
++
++priv fn Reader.put(mut r: Reader, byte: u8, mut out: Vec<u8>) {
++    let pos = r.written & (r.d.window + 15)
++    if pos == r.history.len() { r.history.push(byte) } else { r.history[pos] = byte }
++    r.written += 1
++    r.d.p2 = r.d.p1
++    r.d.p1 = byte
++    r.left -= 1
++    out.push(byte)
++}
++
++/// Only the header and maps are read together. Even with 256 block types, each
++/// map entry needs at most 15 bits (a run of 2 or more shares its extra bits).
++priv fn read_maps(input: [u8], mut d: Decoder) -> Codes fails { Error } {
++    let sc = huff_scratch_new()
++    let lit = read_block_state(input, mut d, mut sc)?
++    let cmd = read_block_state(input, mut d, mut sc)?
++    let dist = read_block_state(input, mut d, mut sc)?
++    let postfix = take(input, mut d.bits, 2)?
++    let direct = take(input, mut d.bits, 4)? << postfix
++    let modes: Vec<u8> = []
++    for _ in 0..lit.ntypes { modes.push(take(input, mut d.bits, 2)?.to_u8()) }
++    let nlit = read_ntypes(input, mut d)?
++    let literals = Vec.filled(lit.ntypes * 64, 0u8)
++    read_context_map_into(input, mut d, lit.ntypes * 64, nlit, mut sc, mut literals[..])?
++    let ndist = read_ntypes(input, mut d)?
++    let distances = Vec.filled(dist.ntypes * 4, 0u8)
++    read_context_map_into(input, mut d, dist.ntypes * 4, ndist, mut sc, mut distances[..])?
++    Codes { lit, cmd, dist, postfix, direct, modes, literals, distances, nlit, ndist }
++}
++
++priv fn read_tree(input: [u8], mut d: Decoder, mut c: Codes) -> bool fails { Error } {
++    let i = c.trees.len()
++    let alphabet = if i < c.nlit { 256u64 }
++        else if i < c.nlit + c.cmd.ntypes { CMD_SYMBOLS }
++        else { 16 + c.direct + (48u64 << c.postfix) }
++    let sc = huff_scratch_new()
++    c.trees.push(read_prefix_code(input, mut d, alphabet, mut sc)?)
++    c.trees.len() == c.nlit + c.cmd.ntypes + c.ndist
++}
++
++priv fn Reader.header(mut r: Reader, input: [u8]) fails { Error } {
++    match read_meta_header(input, mut r.d.bits)? {
++        .EmptyLast => { r.last = true; r.step = .End },
++        .Metadata { islast } => {
++            if take(input, mut r.d.bits, 1)? != 0 { fail Error.InvalidStream }
++            let n = take(input, mut r.d.bits, 2)?
++            let size = take(input, mut r.d.bits, n * 8)?
++            if n > 1 && size >> (8 * (n - 1)) == 0 { fail Error.InvalidStream }
++            align_checked(input, mut r.d.bits)?
++            r.last = islast
++            r.left = if n == 0 { 0 } else { size + 1 }
++            r.step = .Skip
++        },
++        .Uncompressed { mlen } => {
++            align_checked(input, mut r.d.bits)?
++            r.last = false
++            r.left = mlen
++            r.step = .Raw
++        },
++        .Compressed { mlen, islast } => {
++            r.last = islast
++            r.left = mlen
++            r.step = .Maps
++        },
++    }
++}
++
++priv fn Reader.command(mut r: Reader, input: [u8]) fails { Error } {
++    if r.codes.cmd.count == 0 { return block_switch(input, mut r.d, mut r.codes.cmd)? }
++    let tree = r.codes.nlit + r.codes.cmd.current
++    let cmd = hdecode(input, mut r.d.bits, r.codes.trees[tree])?.to_u64()
++    let packed = CMD_LUT[cmd]
++    let insert = ((packed >> 16) & 0xffff) + take(input, mut r.d.bits, (packed >> 9) & 31)?
++    let copy = ((packed >> 32) & 0xffff) + take(input, mut r.d.bits, (packed >> 4) & 31)?
++    if insert > r.left { fail Error.InvalidStream }
++    r.codes.cmd.count -= 1
++    r.insert = insert
++    r.copy = copy
++    r.explicit = cmd >= 128
++    r.step = .Insert
++}
++
++priv fn Reader.start_copy(mut r: Reader, input: [u8]) fails { Error } {
++    let dc: u64 = 0
++    if r.explicit {
++        if r.codes.dist.count == 0 { return block_switch(input, mut r.d, mut r.codes.dist)? }
++        let ctx = 4 * r.codes.dist.current + distance_context(r.copy)
++        let tree = r.codes.nlit + r.codes.cmd.ntypes + r.codes.distances[ctx].to_u64()
++        dc = hdecode(input, mut r.d.bits, r.codes.trees[tree])?.to_u64()
++    }
++    let recent = r.d.dist
++    let distance = resolve_distance(input, recent[0], recent[1], recent[2], recent[3], mut r.d.bits, dc, r.codes.postfix, r.codes.direct)?
++    if r.explicit { r.codes.dist.count -= 1 }
++    let limit = std.num.min(r.d.window, r.written)
++    if distance > limit {
++        let n = dict_step_inline(mut r.word, 0, distance, limit, r.copy, r.left, 64)
++        if n < 0 { fail Error.InvalidStream }
++        r.copy = n.to_u64()
++        r.offset = 0
++        r.step = .Word
++    } else {
++        if r.copy > r.left { fail Error.InvalidStream }
++        if dc != 0 { push_distance(mut r.d, distance) }
++        r.distance = distance
++        r.step = .Copy
++    }
++}
++
++/// A step commits at a symbol boundary. A short read rolls back just the bit
++/// reader. Block switches commit separately from the symbol that follows.
++priv fn Reader.advance(mut r: Reader, input: [u8], mut out: Vec<u8>, limit: u64) fails { Error } {
++    match r.step {
++        .Window => {
++            let width = read_wbits(input, mut r.d)?
++            r.d.window = (1u64 << width) - 16
++            r.step = .Header
++        },
++        .Header => r.header(input)?,
++        .End => {
++            align_checked(input, mut r.d.bits)?
++            r.step = .Done
++        },
++        .Done => (),
++        .Maps => {
++            r.codes = read_maps(input, mut r.d)?
++            r.step = .Trees
++        },
++        .Trees => {
++            if read_tree(input, mut r.d, mut r.codes)? { r.step = .Command }
++        },
++        .Skip => {
++            let available = (r.d.bits.count >> 3) + input.len() - r.d.bits.at
++            if available == 0 { fail Error.Truncated }
++            let n = std.num.min(available, r.left)
++            skip_bytes(input, mut r.d.bits, n)?
++            r.left -= n
++        },
++        .Raw => {
++            let byte = take(input, mut r.d.bits, 8)?.to_u8()
++            r.put(byte, mut out)
++        },
++        .Command => r.command(input)?,
++        .Insert => {
++            if r.insert == 0 { r.step = .Distance; return }
++            if r.codes.lit.count == 0 { return block_switch(input, mut r.d, mut r.codes.lit)? }
++            let block = r.codes.lit.current
++            let ctx = 64 * block + literal_context(r.codes.modes[block], r.d.p1, r.d.p2)
++            let tree = r.codes.literals[ctx].to_u64()
++            let byte = hdecode(input, mut r.d.bits, r.codes.trees[tree])?.to_u8()
++            r.codes.lit.count -= 1
++            r.insert -= 1
++            r.put(byte, mut out)
++        },
++        .Distance => r.start_copy(input)?,
++        .Copy => {
++            while r.copy > 0 && out.len() < limit {
++                let byte = r.history[(r.written - r.distance) & (r.d.window + 15)]
++                r.put(byte, mut out)
++                r.copy -= 1
++            }
++            if r.copy == 0 { r.step = .Command }
++        },
++        .Word => {
++            while r.offset < r.copy && out.len() < limit {
++                let byte = r.word[r.offset]
++                r.put(byte, mut out)
++                r.offset += 1
++            }
++            if r.offset == r.copy { r.step = .Command }
++        },
++    }
++}
++
++/// Append at most `limit` bytes in all to `out`. A full slice asks the caller to
++/// drain with empty input before sending more. A final short read is an error.
++pub fn Reader.push(mut r: Reader, chunk: [u8], mut out: Vec<u8>, limit: u64, final: bool, lenient: bool) -> bool fails { Error } {
++    if r.surplus && !lenient { fail Error.TrailingGarbage }
++    let start = out.len()
++    if r.input.len() > 65_536 && !chunk.is_empty() { fail Error.OutputTooLarge }
++    let input = std.mem.replace(mut r.input, [])
++    input.push_bytes(chunk)
++    while out.len() < limit && !r.finished() {
++        let before = r.d.bits
++        match try r.advance(input, mut out, limit) {
++            .Ok(_) => (),
++            .Err(.Truncated) => {
++                if final { fail Error.Truncated }
++                r.d.bits = before
++                break
++            },
++            .Err(err) => fail err,
++        }
++        if r.left == 0 && !(r.step is .Done) && !(r.step is .Header) {
++            r.step = if r.last { .End } else { .Header }
++        }
++    }
++    if r.finished() {
++        if r.d.bits.count >= 8 || r.d.bits.at < input.len() {
++            r.surplus = true
++            if !lenient {
++                // Return bytes that precede the error to the waiting reader.
++                if out.len() > start { return true }
++                fail Error.TrailingGarbage
++            }
++        }
++        r.d.bits = Bits.empty()
++        return false
++    }
++    input.consume(r.d.bits.at)
++    r.d.bits.at = 0
++    r.input = move input
++    out.len() >= limit
++}

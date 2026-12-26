@@ -1,0 +1,142 @@
+/// A pipe holds only what the sender still has credit for. The channel wakes
+/// the worker, the bytes stay together so even one-byte writes cost little.
+namespace egress
+
+pub const MAX_REPLAY: u64 = 8_388_608
+
+@derive(Copy)
+pub struct Pipe { sid: u64, slot: u64 }
+
+pub struct Upload {
+    sid: Option<u64> = .None
+    bytes: Vec<u8> = []
+    ended: bool = false
+    error: Option<str> = .None
+}
+
+pub enum Chunk { Data(Vec<u8>), Wait, End, Error(str) }
+
+pub fn Upload.take_chunk(mut u: Upload) -> Chunk {
+    if u.error is .Some(why) { return .Error(why.clone()) }
+    if u.bytes.is_empty() { return if u.ended { .End } else { .Wait } }
+    let n = std.num.min(wire.MAX_PIECE, u.bytes.len())
+    let data = u.bytes[0..n].to_vec()
+    u.bytes.consume(n)
+    .Data(move data)
+}
+
+pub fn Egress.start_upload(e: Egress, sid: u64) -> Option<Pipe> {
+    e.uploads.with(|mut all: Vec<Upload>| -> Option<Pipe> {
+        for slot in 0..all.len() {
+            if all[slot].sid is .None {
+                all[slot].sid = .Some(sid)
+                return .Some(Pipe { sid, slot })
+            }
+        }
+        .None
+    })
+}
+
+pub fn Egress.feed_upload(e: Egress, sid: u64, data: [u8], end: bool, error: Option<str>) {
+    e.uploads.with(|mut all: Vec<Upload>| {
+        for i in 0..all.len() {
+            if all[i].sid != .Some(sid) || all[i].ended { continue }
+            if data.len() > wire.STREAM_CREDIT - all[i].bytes.len() {
+                all[i].error = .Some("the body exceeded its credit")
+                all[i].ended = true
+            } else {
+                all[i].bytes.push_bytes(data)
+                all[i].ended = end
+                all[i].error = error.clone()
+            }
+            let _ = e.ready[i].try_send(())
+            break
+        }
+    })
+}
+
+/// Also runs after a failed dial, a redirect to GET or an early response.
+pub fn Egress.stop_upload(e: Egress, body: Option<Pipe>) needs { std.sys.Net } {
+    let .Some(pipe) = body else { return }
+    let cancel = e.uploads.with(|mut all: Vec<Upload>| -> bool {
+        if all[pipe.slot].sid != .Some(pipe.sid) { return false }
+        let old = std.mem.replace(mut all[pipe.slot], Upload {})
+        !old.ended
+    })
+    if cancel { e.send("{\"t\":\"cancel\",\"sid\":${pipe.sid}}", []) }
+}
+
+pub struct Replay {
+    keep: bool
+    pending: Option<Vec<u8>> = .None
+    bytes: Vec<u8> = []
+    sent: u64 = 0
+    ended: bool = false
+}
+
+pub fn Replay.wrote(mut r: Replay, data: [u8]) {
+    r.sent += data.len()
+    if !r.keep { return }
+    if r.sent > MAX_REPLAY {
+        r.keep = false
+        r.bytes = []
+    } else {
+        r.bytes.push_bytes(data)
+    }
+}
+
+/// A redirect may come before the sender has finished. Repeat the prefix,
+/// then carry on with the same pipe. Only the first send earns credit.
+priv fn Egress.write_upload(e: Egress, pipe: Pipe, mut u: http.HttpUpload, mut replay: Replay, length: Option<u64>) -> bool
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchFailed } {
+    let at: u64 = 0
+    loop {
+        if try { u.answered()? } catch { err => fail failure(err) } { return true }
+        if at < replay.sent {
+            let next = std.num.min(at + wire.MAX_PIECE, replay.sent)
+            if try { u.write(replay.bytes[at..next])? } catch { err => fail failure(err) } { return true }
+            at = next
+            continue
+        }
+        if replay.ended { return false }
+        let chunk: Chunk = match move std.mem.replace(mut replay.pending, .None) {
+            .Some(data) => .Data(move data),
+            .None => e.uploads.with(|mut all: Vec<Upload>| -> Chunk { all[pipe.slot].take_chunk() }),
+        }
+        match move chunk {
+            .Wait => {
+                // Check for a reply even if the program never writes again.
+                let _ = e.ready[pipe.slot].recv_timeout(20_000_000)
+            },
+            .Error(why) => fail FetchFailed { why },
+            .End => {
+                if (length ?? at) != at { fail FetchFailed { why: "the body is shorter than Content-Length" } }
+                replay.ended = true
+                return false
+            },
+            .Data(data) => {
+                if at + data.len() > (length ?? std.u64.MAX) { fail FetchFailed { why: "the body is longer than Content-Length" } }
+                if try { u.write(data)? } catch { err => fail failure(err) } {
+                    replay.pending = .Some(move data)
+                    return true
+                }
+                at += data.len()
+                replay.wrote(data)
+                e.send("{\"t\":\"credit\",\"sid\":${pipe.sid},\"bytes\":${data.len()}}", [])
+            },
+        }
+    }
+}
+
+pub fn Egress.upload(e: Egress, pipe: Pipe, move req: http.ClientRequest, config: http.StreamConfig, length: Option<u64>, mut replay: Replay) -> http.HttpStream from {}
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchFailed } {
+    if replay.sent > 0 && !replay.keep { fail FetchFailed { why: "cannot replay a streamed body over 8 MiB after a redirect" } }
+    let u = try { http.HttpUpload.open(move req, config, length)? } catch { err => fail failure(err) }
+    let early = try { e.write_upload(pipe, mut u, mut replay, length)? } catch {
+        err => {
+            u.abort()
+            fail err
+        },
+    }
+    try { u.finish(early)? } catch { err => fail failure(err) }
+}

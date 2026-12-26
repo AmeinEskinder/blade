@@ -4,6 +4,11 @@ const failure = async (url, init) => { try { await fetch(url, init); } catch (e)
 const fails = async (why, url, init) => equal(await failure(url, init), "TypeError: fetch failed: " + why);
 
 const COMPRESSED = "H4sIAAAAAAAC/0uqVMhIzEsBACxsj2oHAAAA"; // gzip of "by hand"
+const words = "information compression international development transformation dictionary example";
+const blocks = (count) => {
+  const block = new Uint8Array(65536).fill(97);
+  return new ReadableStream({ pull(c) { if (count-- > 0) c.enqueue(block); else c.close(); } });
+};
 const checks = {
   async "headers go out, but not those of the connection"(server) {
     const lines = (await (await fetch(server + "/x?y=1", { headers: { "x-a": "b", host: "evil", connection: "x-a", "content-length": "9" } })).text()).split("\n");
@@ -22,8 +27,44 @@ const checks = {
     const stream = new ReadableStream({ start(c) { for (let i = 0; i < 40; i++) c.enqueue(new Uint8Array(50000)); c.close(); } });
     return equal(await (await fetch(server + "/length", { method: "POST", body: stream })).text(), "2000000");
   },
-  "a body over 8 MiB is refused": (server) =>
-    fails("the body is larger than 8388608 bytes", server + "/length", { method: "POST", body: new Uint8Array(9000000) }),
+  async "20 MiB goes out in chunks with every byte in place"(server) {
+    const reply = await fetch(server + "/hash", { method: "POST", body: blocks(320) });
+    return equal(await reply.text(), "chunked 20971520 48b6fb8f1c2fec38d030604889d674722c4af237733c913b698400b59c9294b4");
+  },
+  async "a known length goes out only once"(server) {
+    const reply = await fetch(server + "/hash", { method: "POST", body: blocks(3), headers: { "content-length": "196608", "transfer-encoding": "chunked" } });
+    return equal((await reply.text()).split(" ").slice(0, 2), ["196608", "196608"]);
+  },
+  async "a rejected upload stops even while waiting for the next byte"(server) {
+    const results = [];
+    for (const path of ["/reject", "/rewrite"]) {
+      let cancelled = false;
+      const body = new ReadableStream({ start(c) { c.enqueue(Uint8Array.of(1)); }, cancel() { cancelled = true; } });
+      const reply = await fetch(server + path, { method: "POST", body });
+      const text = await reply.text();
+      results.push(reply.status, cancelled, text.startsWith("GET /x"));
+    }
+    return equal(results, [413, true, false, 200, true, true]);
+  },
+  async "a server can refuse the body while its socket is full"(server) {
+    const piece = new Uint8Array(65536);
+    let count = 0, cancelled = false;
+    const body = new ReadableStream({
+      pull(c) { if (count++ < 512) c.enqueue(piece); else c.close(); },
+      cancel() { cancelled = true; },
+    });
+    const reply = await fetch(server + "/pause", { method: "POST", body });
+    return equal([reply.status, count < 512, cancelled], [413, true, true]);
+  },
+  async "307 and 308 replay up to 8 MiB"(server) {
+    const reply = await fetch(server + "/redirect/307//length", { method: "POST", body: blocks(128) });
+    const large = await failure(server + "/redirect/308//length", { method: "POST", body: blocks(129) });
+    return equal([await reply.text(), large], ["8388608", "TypeError: fetch failed: cannot replay a streamed body over 8 MiB after a redirect"]);
+  },
+  async "an early 307 repeats the prefix and finishes on the next connection"(server) {
+    const reply = await fetch(server + "/early", { method: "POST", body: blocks(40) });
+    return equal(await reply.text(), "chunked 2621440 b19fda75b6c96f0cd6a27a6c371352dbe76e5a5f4ac1a10fb1352df725eb04be");
+  },
   async "20 MB comes back whole"(server) {
     let size = 0;
     let wrong = 0;
@@ -47,6 +88,11 @@ const checks = {
     const r = await fetch(server + "/gzip");
     const broken = await (await fetch(server + "/bad-gzip")).text().catch((e) => e.name);
     return equal([r.headers.get("content-encoding"), await r.text(), broken], ["gzip", "compressed text", "TypeError"]);
+  },
+  async "br is decoded with its original headers"(server) {
+    const reply = await fetch(server + "/br");
+    const broken = await (await fetch(server + "/bad-br")).text().catch((e) => e.name);
+    return equal([reply.headers.get("content-encoding"), reply.headers.get("content-length"), await reply.text(), broken], ["br", "28", words, "TypeError"]);
   },
   async "other encodings arrive as they are"(server) {
     const bytes = await (await fetch(server + "/deflate")).bytes();
@@ -98,6 +144,8 @@ const checks = {
 export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
+    if (pathname === "/up") return new Response("up");
+    if (pathname === "/proxy-br") return fetch(env.SERVER + "/br");
     if (pathname === "/alone") return new Response(await failure(env.SERVER));
     if (pathname === "/proxy") return fetch(env.SERVER + "/gzip", request);
     if (pathname === "/again") { const r = await fetch(env.SERVER + "/gzip"); return new Response(r.body, r); }

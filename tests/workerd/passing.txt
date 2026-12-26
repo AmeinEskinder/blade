@@ -78,6 +78,7 @@ cloudflare:sockets connect
 codegen-eval
 codegen-wasm-import
 codegen-wasm-runtime
+compression-brotli-roundtrip
 compression-cancel-releases-slot
 compression-gzip-header-crc
 compression-pipe-fail-releases-slot
@@ -127,6 +128,7 @@ error-in-stream
 eval is refused
 extends Array/Map/Promise
 extends Error cause
+fetch-brotli
 fetch-cache-option
 fetch-cf-option
 fetch-echo
@@ -140,6 +142,7 @@ fetch-reframe
 fetch-request-redirect-manual-override
 fetch-request-redirect-propagation
 fetch-self
+fetch-upload-large
 file-basics
 fixed-length
 generators
