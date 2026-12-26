@@ -197,7 +197,35 @@ const d1 = {
     }
     return equal([start, (await failure(async () => DB.prepare("SELECT ?").bind(undefined))).includes("D1_TYPE_ERROR")], [Array(5).fill(true), true]);
   },
-  async "sessions"({ DB }) { return equal(await DB.withSession("first-primary").prepare("SELECT 1 AS n").first("n"), 1); },
+  async "sessions"({ DB }) {
+    const session = DB.withSession("first-primary");
+    const initial = session.getBookmark();
+    const read = (s) => s.prepare("SELECT count(*) AS n FROM users").first("n");
+    await read(session);
+    const before = session.getBookmark();
+    await session.batch([DB.prepare("INSERT INTO users(name) VALUES ('extra')"), DB.prepare("DELETE FROM users WHERE name = 'extra'")]);
+    const written = session.getBookmark();
+    const sequence = (bookmark) => Number.parseInt(bookmark.slice(9), 16);
+    const resumed = DB.withSession(before);
+    await read(resumed);
+    const caughtUp = resumed.getBookmark();
+    const failed = await failure(() => resumed.batch([DB.prepare("DELETE FROM users"), DB.prepare("INSERT INTO missing VALUES (1)")]));
+    const other = DB.withSession("first-unconstrained");
+    const rows = await read(other);
+    const afterRollback = other.getBookmark();
+    const future = DB.withSession("00000001-ffffffffffffffff");
+    const refused = await failure(() => future.prepare("DELETE FROM users").run());
+    const invalid = await failure(() => DB.withSession("not-a-bookmark"));
+    await DB.exec("CREATE TABLE bookmark_test(n); DROP TABLE bookmark_test; SELECT 1");
+    await read(other);
+    const script = other.getBookmark();
+    await DB.prepare("UPDATE users SET name='Ann' WHERE id=1").run();
+    const final = await read(other);
+    return equal([initial, /^00000001-[0-9a-f]{16}$/.test(before), sequence(written) - sequence(before), caughtUp, resumed.getBookmark(),
+      failed.startsWith("Error: D1_ERROR"), rows, afterRollback, refused.startsWith("Error: D1_ERROR"), invalid.startsWith("Error: D1_ERROR"),
+      sequence(script) - sequence(written), sequence(other.getBookmark()) - sequence(script), final],
+      [null, true, 1, written, written, true, 2, written, true, true, 1, 1, 2]);
+  },
 };
 
 const run = async (checks, env, results, prefix) => {
@@ -208,6 +236,40 @@ const run = async (checks, env, results, prefix) => {
 
 export default {
   async fetch(request, env) {
+    if (new URL(request.url).pathname === "/up") return new Response("ok");
+    if (new URL(request.url).pathname === "/bookmark") {
+      const session = env.DB.withSession();
+      await session.prepare("SELECT 1").run();
+      return new Response(session.getBookmark());
+    }
+    if (new URL(request.url).pathname === "/fill") {
+      await env.DB.exec("CREATE TABLE large(id INTEGER PRIMARY KEY, b BLOB); INSERT INTO large(b) VALUES (zeroblob(80000)), (zeroblob(80000)), (zeroblob(80000))");
+      return new Response("filled");
+    }
+    if (new URL(request.url).pathname === "/shrink") {
+      const state = async () => {
+        const session = env.DB.withSession();
+        const count = await session.prepare("SELECT count(*) AS n FROM large").first("n");
+        return [count, session.getBookmark()];
+      };
+      const [before, first] = await state();
+      await env.DB.prepare("DELETE FROM large WHERE id=1").run();
+      const [middle, second] = await state();
+      await env.DB.exec("DELETE FROM large WHERE id=2");
+      const [after, third] = await state();
+      const refused = await failure(() => env.DB.prepare("INSERT INTO large DEFAULT VALUES").run());
+      return Response.json({
+        "partial deletes commit": equal([before, middle, after], [3, 2, 1]),
+        "both bookmarks advance": equal(first < second && second < third, true),
+        "still full": equal(refused.includes("SQLITE_FULL"), true),
+      });
+    }
+    if (new URL(request.url).pathname === "/dump") {
+      await env.DB.exec("CREATE VIEW names AS SELECT name FROM users; CREATE TABLE payload(b BLOB); INSERT INTO payload VALUES (zeroblob(12000))");
+      const image = await env.DB.dump();
+      if (!(image instanceof ArrayBuffer)) throw new Error("Expected an ArrayBuffer");
+      return new Response(image);
+    }
     if (request.method === "PUT") return Response.json(await env.R2.put("upload", request.body));
     if (new URL(request.url).pathname === "/upload") return new Response((await env.R2.get("upload"))?.body);
     if (new URL(request.url).pathname === "/after-restart") {

@@ -7,10 +7,28 @@ for app in tests/apps/*/; do
     check_app "$name" ""
     check_app "$name again" ""
     if grep -q after-restart "$app/worker.js"; then
+        if [[ $name == storage ]]; then first=$(get bookmark); fi
         crash; start "$app"
         check_app "$name after a crash" after-restart
+        if [[ $name == storage ]]; then
+            second=$(get bookmark)
+            if [[ "$first" =~ ^00000001-[0-9a-f]{16}$ && "$second" == "$first" ]]; then
+                echo "ok    D1 bookmark survives a crash"
+            else
+                echo "FAIL  D1 bookmark survives a crash: '$first' then '$second'"
+                failed=1
+            fi
+            get dump >"$work/dump.sqlite"
+            python3 tests/sql/dump.py "$work/dump.sqlite" || failed=1
+        fi
     fi
 done
+
+echo "# D1 over its storage limit"
+fresh tests/apps/storage
+check "fill D1" "$(get fill)" filled
+crash; start tests/apps/storage --max-object-bytes 65536
+check_app "full D1" shrink
 
 echo "# RPC disposal and hibernation"
 fresh tests/apps/rpc

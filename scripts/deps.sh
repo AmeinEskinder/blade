@@ -34,5 +34,5 @@ sed -i 's|"pkg/http/|"vendor/http/|g' vendor/http/package.blood
 sed -i -E 's/Dep \{ name: "(tls|tls.io|schedule|verify)"/&, source: .Blood/' vendor/http/{,tls/}package.blood
 # Their batches name files from the root of the workspace.
 sed -i 's|"pkg/|"vendor/bless/pkg/|g' vendor/bless/pkg/{regex,brotli}/package.blood
-for patch in patches/*.patch; do patch -s --no-backup-if-mismatch -d vendor -p1 <"$patch"; done
+for patch in patches/*.patch; do patch -s -F0 --no-backup-if-mismatch -d vendor -p1 <"$patch"; done
 echo "$pin" > vendor/.pin

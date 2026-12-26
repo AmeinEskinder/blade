@@ -76,10 +76,10 @@ priv fn open_store(path: str, name: Option<str>, replicated: bool, partial: bool
         let _ = db.exec("PRAGMA journal_mode=WAL")?
         if replicated { prepare_capture(mut db, partial)? }
         // For a column of type INTEGER, `bsqlite` keeps a table of 32 KiB in memory. These hold integers without one.
-        let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_meta(id INTEGER PRIMARY KEY, name TEXT, alarm, attempts NOT NULL, build TEXT, snapshot BLOB)")?
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_meta(id INTEGER PRIMARY KEY, name TEXT, alarm, attempts NOT NULL, build TEXT, snapshot BLOB, sequence NOT NULL DEFAULT 0)")?
         let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_kv(k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID")?
         let known: bsqlite.OwnedVal = match name { .Some(n) => bsqlite.OwnedVal.text(n), .None => .Null }
-        let _ = db.exec_params("INSERT OR IGNORE INTO _blade_meta(id, name, attempts) VALUES (1, ?, 0)", [known])?
+        db.exec_internal("INSERT OR IGNORE INTO _blade_meta(id, name, attempts) VALUES (1, ?, 0)", [known])?
         let rows = db.query("SELECT build IS NOT NULL, alarm FROM _blade_meta")?
         // Any build's: it could come back into use when that build is deployed again.
         (cell_int(rows, 0) == .Some(1), cell_int(rows, 1))
@@ -145,7 +145,7 @@ priv fn Store.begin(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
     if s.in_tx { return }
     let _ = s.db.exec("BEGIN IMMEDIATE")?
     s.in_tx = true
-    if s.snapshot_stale && (try s.db.exec("UPDATE _blade_meta SET build = NULL, snapshot = NULL")) is .Err(e) {
+    if s.snapshot_stale && (try s.db.exec_internal("UPDATE _blade_meta SET build = NULL, snapshot = NULL", [])) is .Err(e) {
         // The program may catch this and write again. That must not go into a transaction without it.
         s.rollback()
         fail e
@@ -335,6 +335,7 @@ priv fn missing_table(sql: str) -> Option<str> {
 
 priv fn stmt_fail(mut db: bsqlite.Database, sql: str, e: bsqlite.Error) -> Error {
     match e {
+        .NaturalConstraint => Error { message: "${bsqlite.error_text(e)}: SQLITE_ERROR" },
         .NotFound => match missing_table(sql) {
             .Some(t) => Error { message: "no such table: ${t}: SQLITE_ERROR" },
             .None => store_fail("SQL error", e),
@@ -345,7 +346,10 @@ priv fn stmt_fail(mut db: bsqlite.Database, sql: str, e: bsqlite.Error) -> Error
             store_fail("SQL error", e)
         },
         .Constraint => match db.last_constraint_kind() {
-            .Some(.PrimaryKey) => Error { message: "UNIQUE constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)" },
+            .Some(.PrimaryKey) => {
+                let key = if db.last_primary_key() is .Some(name) { "${name}: " } else { "" }
+                Error { message: "UNIQUE constraint failed: ${key}SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)" }
+            }
             .Some(.Unique) => Error { message: "UNIQUE constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_UNIQUE)" },
             _ => store_fail("SQL error", e),
         },
@@ -487,8 +491,14 @@ priv fn collect(mut st: bsqlite.Statement, mut db: bsqlite.Database, sql: str, p
 priv fn Store.sql(mut s: Store, sql: str, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     let statements = split_sql(sql)?
     let last = statements.len() - 1
-    for i in 0..last { let _ = s.run_statement(statements[i], [])? }
-    let out = s.run_statement(statements[last], params)?
+    let any_change = false
+    for i in 0..last {
+        let (_, changed) = s.run_statement(statements[i], [])?
+        if changed { any_change = true }
+    }
+    let (out, changed) = s.run_statement(statements[last], params)?
+    out.push_str(",\"d\":")
+    out.push_str(if changed || any_change { "true" } else { "false" })
     out.push_str(",\"n\":${statements.len()}}")
     out
 }
@@ -505,7 +515,7 @@ priv fn Store.database_size(mut s: Store) -> i64 needs { std.sys.Fs } fails { Er
     } catch { e => fail store_fail("SQL error", e) }
 }
 
-priv fn Store.run_statement(mut s: Store, statement: SqlStatement, params: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+priv fn Store.run_statement(mut s: Store, statement: SqlStatement, params: [std.json.Value]) -> (std.bytes.Bytes, bool) needs { std.sys.Fs } fails { Error } {
     if statement.writes { try { s.begin()? } catch { e => fail store_fail("SQL error", e) } }
     if statement.writes && s.is_full() {
         if statement.grows { fail store_fail("SQL error", .Full) }
@@ -530,9 +540,7 @@ priv fn Store.run_statement(mut s: Store, statement: SqlStatement, params: [std.
     let changed = written > 0 || (statement.writes && s.schema_version() != before_schema)
     out.push_str("],\"w\":")
     out.push_i64(written)
-    out.push_str(",\"d\":")
-    out.push_str(if changed { "true" } else { "false" })
-    out
+    (out, changed)
 }
 
 // ---------------------------------------------------------------------------
@@ -646,6 +654,46 @@ priv fn Store.savepoint(mut s: Store, args: [std.json.Value]) -> str needs { std
     "null"
 }
 
+/// The sequence shares the user's transaction. Even on a full object the
+/// single metadata row has room for this integer once begin clears the snapshot.
+priv fn Store.sequence(mut s: Store, advance: bool) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let current = match try s.scalar("SELECT sequence FROM _blade_meta") {
+        .Ok(v) => v.as_i64() ?? fail bsqlite.Error.Corrupt,
+        .Err(.NotFound) => {
+            // Upgrade only D1 files. Earlier builds kept the sequence as a number in KV.
+            let old = s.scalar("SELECT v FROM _blade_kv WHERE k = 'sequence'")?.as_str() ?? "0"
+            let value = std.num.parse_i64(old) ?? fail bsqlite.Error.Corrupt
+            if !advance { return value }
+            s.begin()?
+            let _ = s.db.exec("ALTER TABLE _blade_meta ADD COLUMN sequence NOT NULL DEFAULT 0")?
+            value
+        },
+        .Err(e) => fail e,
+    }
+    if !advance { return current }
+    s.begin()?
+    s.db.exec_internal("UPDATE _blade_meta SET sequence = ?", [.Int(current + 1)])?
+    current + 1
+}
+
+/// Only the private copy loses the object's state. VACUUM rebuilds the trees,
+/// so no free page in the exported file can contain a snapshot or a KV value.
+priv fn Store.dump(mut s: Store) -> std.bytes.Bytes needs { std.sys.Fs } fails { bsqlite.Error } {
+    let image = s.db.export_image(MAX_RESULT_BYTES)?
+    let copy = bsqlite.Database.open_memory(image.view_of(), .Exclusive)?
+    let result = try {
+        let _ = copy.exec("DROP TABLE _blade_meta")?
+        let _ = copy.exec("DROP TABLE _blade_kv")?
+        let _ = copy.exec("VACUUM")?
+        copy.export_image(MAX_RESULT_BYTES)?
+    }
+    bsqlite.Database.close(move copy)
+    let bytes = match move result { .Ok(b) => move b, .Err(e) => fail e }
+    let out = std.bytes.Bytes.new()
+    out.push_str(std.json.encode<str>(std.enc.base64_str(bytes.view_of(), .Standard)))
+    out
+}
+
 /// The host functions that need an open object.
 @derive(Copy, Eq)
 pub enum Op { Sql, Kv, Alarm, Savepoint }
@@ -653,7 +701,16 @@ pub enum Op { Sql, Kv, Alarm, Savepoint }
 /// Runs one storage call and returns its answer as JSON.
 pub fn Store.call(mut s: Store, op: Op, args: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     if op == .Sql {
+        if args.len() == 2 && args[0].as_str() == .Some("sequence") && args[1].as_bool() is .Some(advance) {
+            let sequence = try { s.sequence(advance)? } catch { e => fail store_fail("D1 sequence", e) }
+            let out = std.bytes.Bytes.new()
+            out.push_i64(sequence)
+            return out
+        }
         if args.len() == 2 && args[1].is_null() {
+            if args[0].as_str() == .Some("dump") {
+                return try { s.dump()? } catch { e => fail store_fail("D1 export", e) }
+            }
             let out = std.bytes.Bytes.new()
             out.push_i64(s.database_size()?)
             return out

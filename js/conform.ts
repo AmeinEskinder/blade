@@ -37,7 +37,7 @@ export const conformance: unknown[] = [
 // console: only log/info/debug/warn/error; Cloudflare also has assert/clear/count/debug/table/time/....
 // CryptoKey: constructor takes BLADE's KeyAlgorithm and unknown usages; Cloudflare types both.
 // CustomEvent: detail is unknown; Cloudflare's is generic.
-// D1Database: no dump; sessions ignore their constraint; exec takes any SQL.
+// D1Database: exec takes any SQL.
 // D1PreparedStatement: bind takes unknown; first/raw/all answer unknown rows; success is boolean, not true.
 // DecompressionStream: readable lacks [Symbol.asyncIterator] at the type level.
 // DOMException: legacy codes also sit on the prototype, which Cloudflare omits.
