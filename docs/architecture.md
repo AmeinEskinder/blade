@@ -108,8 +108,34 @@ itself.
 
 If the app has esbuild, `blade serve` bundles it into `DATA/.bundle` first and the cells run that. esbuild is a program
 that came with the app, so it has a jail too: the project read-only and without the data, no network, and an empty
-environment. It can write only to an empty directory made for it, and from there BLADE takes `worker.js` and `.wasm` files,
+environment. It can write only to an empty directory made for it, and from there BLADE takes `worker.js` and the modules it imports,
 no links and nothing larger than 16 MiB, once every process of the jail has ended.
+
+### Module registry
+
+`pkg/config/rules.blood` matches each path against the ordered module rules. The linker in `pkg/cell/modules.blood`
+walks the same imports for startup and deploy. It keeps the original bytes for upload. When esbuild copies an asset,
+its metafile maps the generated name back to the path that selects the rule. The linker emits a separate entry for
+each script, text string, binary file, or compiled Wasm module.
+
+`js/modules.ts` caches the module record before executing a CommonJS factory. A circular `require()` sees the
+exports assigned so far. The new registry uses `file:///bundle/` URLs and keeps query strings in the cache key.
+The legacy registry uses paths. The selected registry also determines `import.meta` and what a CommonJS caller sees
+when it loads an ES module. The linker records the source offsets changed by lowering so a stack can report the
+original file, line, and column. Only linker-created entries have access to internal Node modules.
+
+### Worker Loaders
+
+A loader call carries a module table and a separate list of bindings. The cell checks the loader binding and each
+delegated destination against the sending VM. It builds the child from the supplied modules entirely in memory.
+The child owns its program, heap, and globals. It has no object store, assets directory, or direct network route.
+A delegated Fetcher handles global HTTP requests, including each redirect. The cell enforces these restrictions even
+when a program calls a host function directly.
+
+The switch returns loader calls to the originating cell through the usual request and stream protocol. The cell stamps
+the sender's VM serial on the request. Only that parent or the child itself can address the child. Cells with loaders
+reserve eight slots before the Durable Objects. A load replaces the least recently used idle child. If all slots have
+outstanding work, the load fails. A new serial prevents a stale stub from reaching the replacement.
 
 ## Static assets
 
@@ -507,7 +533,7 @@ flowchart TD
 | `pkg/keeper` | `keeper.blood` starting, replacing and ending processes, `spawn.blood` and `seccomp.blood` jails, `data.blood` the data directory |
 | `pkg/handover` | Open descriptors for other processes. A few lines of C, the only ones, for what Blood's library lacks |
 | `pkg/front` | `front.blood` main loop, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `process.blood` the other processes; for several nodes `routes.blood` where objects are, `nodes.blood` and `fleet.blood` the links to other nodes |
-| `pkg/cell` | `cell.blood` main loop and turns, `clock.blood` the time a turn has, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `modules.blood` its files and the `node:` modules it imports, `assets.blood`, `replicate.blood` waiting for confirmation |
+| `pkg/cell` | `cell.blood` main loop and turns, `clock.blood` the time a turn has, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `modules.blood` its imports, `loader.blood` the dynamic Worker VMs, `assets.blood`, `replicate.blood` waiting for confirmation |
 | `pkg/fleet` | `fleet.blood` the link and the threads, `apps.blood` deployments, `bundle.blood` their format, `objects.blood` one job after another per object, `replica.blood` taking over, committing and merging, `lease.blood`, `peers.blood` votes, `journal.blood`, `recovery.blood`, `balance.blood` moving objects, `wake.blood` alarms, `sweep.blood` deleting, `records.blood` what the bucket holds |
 | `pkg/bucket` | An S3 client, on connections that it keeps |
 | `pkg/delta` | Bytes as their differences from others |

@@ -69,14 +69,23 @@ priv fn find_bundler(app: str) -> Option<Bundler> needs { std.sys.Env, std.sys.F
     .Some(Bundler { esbuild: found, project })
 }
 
-/// Wrangler's options. The script is `/out/worker.js`, beside the `.wasm` files it imports.
-priv fn esbuild_options(main: str) -> Vec<str> {
+/// Copy non-script modules so the cell creates their exports, including ArrayBuffers.
+priv fn esbuild_options(main: str, rules: [config.ModuleRule]) -> Vec<str> {
     let options: Vec<str> = [
         main.clone(), "--bundle", "--format=esm", "--platform=browser", "--target=es2024", "--conditions=workerd,worker,browser",
-        "--log-level=warning", "--color=false", "--outdir=/out", "--entry-names=worker", "--asset-names=[name]-[hash]",
+        "--log-level=warning", "--color=false", "--outdir=/out", "--metafile=/out/meta.json", "--entry-names=worker", "--asset-names=[name]-[hash]",
         "--loader:.txt=text", "--loader:.html=text", "--loader:.sql=text", "--loader:.bin=binary",
         "--loader:.wasm=copy", "--loader:.css=empty", "--external:node:*", "--external:cloudflare:*",
     ]
+    for rule in rules {
+        for pattern in rule.globs {
+            let parts = pattern.split(".")
+            let ext = parts[parts.len() - 1]
+            if parts.len() < 2 || ext.is_empty() || ext.contains("/") || ext.contains("*") || ext.contains("?") { continue }
+            let loader = if rule.kind == .ESModule || rule.kind == .CommonJS { "js" } else { "copy" }
+            options.push("--loader:.${ext}=${loader}")
+        }
+    }
     for name in NODE_MODULES { options.append_move(["--external:${name}", "--external:${name}/*"]) }
     options
 }
@@ -84,7 +93,7 @@ priv fn esbuild_options(main: str) -> Vec<str> {
 /// esbuild and the packages it reads come from the app, and run before any jail of `front` does. So
 /// they get one of their own: the project to read without what is in `hidden`, the empty `stage` to
 /// write to, no network, and none of the environment.
-priv fn jailed(b: Bundler, app: str, hidden: [str], data: str, stage: str, main: str) -> std.sys.Command {
+priv fn jailed(b: Bundler, app: str, hidden: [str], data: str, stage: str, main: str, rules: [config.ModuleRule]) -> std.sys.Command {
     let argv: Vec<str> = [
         "/usr/bin/prlimit", "--core=0", "--fsize=${MAX_BUNDLE_BYTES}", "--", "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL",
         "--ro-bind", b.project.clone(), b.project.clone(), "--ro-bind", b.esbuild.clone(), "/esbuild",
@@ -93,7 +102,7 @@ priv fn jailed(b: Bundler, app: str, hidden: [str], data: str, stage: str, main:
     // The project may be larger than the app.
     if data.starts_with("${b.project}/") { argv.append_move(["--tmpfs", data.clone()]) }
     argv.append_move(["--dir", "/out", "--remount-ro", "/", "--bind", stage.clone(), "/out", "--chdir", app.clone(), "--", "/esbuild"])
-    argv.append_move(esbuild_options(main))
+    argv.append_move(esbuild_options(main, rules))
     let command = std.sys.argv_command(argv)
     command.stdout = .Capture
     command.timeout_ns = MAX_BUNDLE_NS
@@ -107,7 +116,7 @@ priv fn take_files(stage: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails
         let path = "${stage}/${entry.name}"
         // Of a link itself, not of the file it leads to, which may be anything on this machine.
         let found = std.sys.Fs.stat(path)?
-        if files.len() == MAX_BUNDLE_FILES || found.kind != .File || found.len > MAX_BUNDLE_BYTES || (entry.name != "worker.js" && !entry.name.ends_with(".wasm")) {
+        if files.len() == MAX_BUNDLE_FILES || found.kind != .File || found.len > MAX_BUNDLE_BYTES || !config.relative(entry.name) || config.is_secret(entry.name) {
             fail config.AppError { message: "esbuild left ${entry.name}, which is not part of a program" }
         }
         files.push((entry.name.clone(), std.sys.Fs.read(path)?))
@@ -115,9 +124,37 @@ priv fn take_files(stage: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails
     files
 }
 
+/// The metafile gives the original path for each hashed copy. Never open a path
+/// from the metafile. The only files we take are the regular files checked above.
+priv fn copied_rules(files: [(str, Vec<u8>)], rules: [config.ModuleRule]) -> std.json.Value fails { config.AppError } {
+    // A single-script bundler has no copied files to map to source paths.
+    if files.len() == 1 && files[0].0 == "worker.js" { return .List { items: std.buf.new<std.json.Value>() } }
+    let bad = config.AppError { message: "Invalid esbuild output" }
+    let metadata = for (name, bytes) in files {
+        if name == "meta.json" { break std.json.Value.parse_bytes(bytes) ?? fail bad }
+    } else { fail bad }
+    let .Some(.Object { keys, values }) = metadata.get_view("outputs") else { fail bad }
+    let found = std.buf.new<std.json.Value>()
+    for (name, _) in files {
+        if name == "meta.json" || name == "worker.js" { continue }
+        let info = for i in 0..keys.len() {
+            if keys[i].ends_with("/${name}") { break values[i].clone() }
+        } else { fail bad }
+        let .Some(.Object { keys: inputs, .. }) = info.get_view("inputs") else { fail bad }
+        if inputs.len() != 1 { fail bad }
+        let kind = match config.module_kind(rules, inputs[0].split("?")[0]) {
+            .Text => "Text", .Data => "Data", .CompiledWasm => "CompiledWasm",
+            _ => fail config.AppError { message: "No module rule matches ${inputs[0]}" },
+        }
+        let item = "{\"type\":\"${kind}\",\"globs\":[${std.json.encode<str>(name)}],\"fallthrough\":true}"
+        found.push(std.json.Value.parse(item) ?? fail bad)
+    }
+    .List { items: found }
+}
+
 /// Bundles the app in `app` into `out`, and answers whether it did. `out` is then an app of its own:
-/// the script, `.wasm` files and the config. Without an esbuild, or with `no_bundle`, the app runs as it is.
-priv fn bundle(app: str, options: std.json.Value, hidden: [str], data: str, out: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, std.sys.IoError } {
+/// the script, copied modules and the config. Without an esbuild, or with `no_bundle`, the app runs as it is.
+priv fn bundle(app: str, options: std.json.Value, rules: [config.ModuleRule], hidden: [str], data: str, out: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, std.sys.IoError } {
     if options.get_view("no_bundle") is .Some(v) && v.as_bool() == .Some(true) { return false }
     let bundler = find_bundler(app)? ?? return false
     let stage = "${out}.stage"
@@ -125,7 +162,7 @@ priv fn bundle(app: str, options: std.json.Value, hidden: [str], data: str, out:
     if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
     if std.sys.Fs.exists(out)? { std.sys.Fs.remove_tree(out)? }
     std.sys.Fs.make_dir_all(stage)?
-    let made = try { std.sys.Process.run(jailed(bundler, app, hidden, data, stage, config.main_of(options)))? } catch {
+    let made = try { std.sys.Process.run(jailed(bundler, app, hidden, data, stage, config.main_of(options), rules))? } catch {
         std.sys.Nonzero { output } => fail config.AppError { message: "esbuild cannot bundle the app\n${std.text.from_utf8_lossy(output.stderr).trim()}" },
         std.sys.IoError { .. } => fail config.AppError { message: "Cannot run ${bundler.esbuild}" },
     }
@@ -133,8 +170,9 @@ priv fn bundle(app: str, options: std.json.Value, hidden: [str], data: str, out:
     if !warnings.is_empty() { std.sys.Stdio.eprintln("[blade] ${warnings}") }
     let files = take_files(stage)?
     std.sys.Fs.make_dir_all(out)?
-    for (name, bytes) in files { std.sys.Fs.write("${out}/${name}", bytes)? }
-    std.sys.Fs.write("${out}/wrangler.json", std.bytes.of_str(config.with_main(options, "worker.js").encode()))?
+    let staged = config.bundled(options, copied_rules(files, rules)?)
+    for (name, bytes) in files { if name != "meta.json" { std.sys.Fs.write("${out}/${name}", bytes)? } }
+    std.sys.Fs.write("${out}/wrangler.json", std.bytes.of_str(staged.encode()))?
     std.sys.Fs.remove_tree(stage)?
     true
 }

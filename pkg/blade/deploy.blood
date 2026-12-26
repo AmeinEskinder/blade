@@ -5,14 +5,15 @@ pub fn prepare(dir: str, data: str, out: str, deploying: bool) -> keeper.Service
     let app = std.sys.Fs.resolve(dir)?
     let hidden = keeper.data_in_app(app, data)?
     let options = config.read_file(app)?
-    if deploying {
-        let _ = config.read(options)?
+    let rules = if deploying {
+        let cfg = config.read(options)?
         let main = config.main_of(options)
         if config.text_of(options, "main").split("/").contains("..") || main.starts_with("-") {
             fail config.AppError { message: "Bad main path ${main}" }
         }
         if !main.is_empty() { config.regular(app, main, config.MAX_APP_BYTES)? }
-    }
+        cfg.rules
+    } else { config.module_rules(options)? }
     let assets: Option<keeper.Directory> = match config.assets_of(options)? {
         .Some(relative) => {
             let from = keeper.assets_dir(app, relative)?
@@ -20,7 +21,7 @@ pub fn prepare(dir: str, data: str, out: str, deploying: bool) -> keeper.Service
         },
         .None => .None,
     }
-    let bundled = !config.main_of(options).is_empty() && bundle(app, options, hidden, data, out)?
+    let bundled = !config.main_of(options).is_empty() && bundle(app, options, rules, hidden, data, out)?
     let code = if bundled { keeper.Directory { dir: out.clone(), hidden: [] } } else { keeper.Directory { dir: app, hidden } }
     keeper.ServiceApp { code, assets }
 }

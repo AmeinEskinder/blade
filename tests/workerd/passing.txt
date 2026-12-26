@@ -136,8 +136,17 @@ fetch-echo
 fetch-gzip
 fetch-not-found
 fetch-null-body
+fetch-redirect-error-targets/loader-entry
+fetch-redirect-error-targets/loader-global
+fetch-redirect-error-targets/service
+fetch-redirect-error-targets/stub
 fetch-redirect-error/construct
 fetch-redirect-error/modes
+fetch-redirect-follow-targets/loader-global
+fetch-redirect-follow-targets/loader-global-wrapper
+fetch-redirect-follow-targets/service-stream
+fetch-redirect-follow-targets/stub
+fetch-redirect-follow-targets/wrapper
 fetch-redirect-modes
 fetch-reframe
 fetch-request-redirect-manual-override
@@ -193,6 +202,29 @@ kv-string-chunk
 kv-view-shadow
 label, comma, exponent, nullish
 localeCompare, normalize
+module-registry-builtins
+module-registry-cjs-cycle
+module-registry-data-legacy
+module-registry-explicit-legacy
+module-registry-explicit-new
+module-registry-explicit-py
+module-registry-forged-marker
+module-registry-internals
+module-registry-legacy
+module-registry-legacy-dot-module
+module-registry-loader-names
+module-registry-new
+module-registry-node-compat
+module-registry-node-matrix
+module-registry-predate
+module-registry-python
+module-registry-query-cjs
+module-registry-require-flags
+module-registry-shadow
+module-registry-synthetic-query
+module-registry-tla-require
+module-registry-wasm-many
+module-registry-wasm-query
 new on functions
 node:assert
 node:async_hooks
@@ -308,6 +340,7 @@ text-encoder-stream
 thenable await
 timingSafeEqual, DigestStream
 toLocaleString
+top-level await
 transform-backpressure
 transform-error
 transform-flush-cancel-drain

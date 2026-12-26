@@ -15,6 +15,8 @@ pub struct BoundWorker { name: str, class_name: str }
 /// `json` goes to this Worker alone. The built-in objects take events from all the Workers.
 pub struct Config {
     json: str
+    rules: Vec<ModuleRule>
+    loaders: Vec<str>
     classes: Vec<str>
     services: Vec<BoundWorker>
     consumers: Vec<std.json.Value>
@@ -22,9 +24,9 @@ pub struct Config {
 }
 
 /// What BLADE reads at the top level.
-priv const TOP_LEVEL: [str; 14] = [
+priv const TOP_LEVEL: [str; 15] = [
     "main", "assets", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
-    "services", "compatibility_date", "compatibility_flags", "migrations", "rules",
+    "services", "compatibility_date", "compatibility_flags", "migrations", "rules", "worker_loaders",
 ]
 /// Only about how Wrangler builds, deploys or serves a program: without them it does the same.
 priv const HARMLESS: [str; 25] = [
@@ -33,16 +35,21 @@ priv const HARMLESS: [str; 25] = [
     "keep_vars", "no_bundle", "base_dir", "find_additional_modules", "preserve_file_names", "tsconfig", "jsx_factory", "jsx_fragment",
 ]
 /// Flags for what BLADE does anyway, does when it is set, or has none of. `node:` modules are refused where they are imported.
-priv const FLAGS: [str; 16] = [
+priv const FLAGS: [str; 27] = [
+    "python_workers", "python_workers_20250116", "python_workflows",
     "assets_navigation_prefers_asset_serving", "assets_navigation_has_no_effect",
+    "new_module_registry", "legacy_module_registry", "export_commonjs_namespace", "require_returns_namespace",
+    "enable_top_level_await_in_require", "disable_top_level_await_in_require", "enable_nodejs_fs_module", "disable_nodejs_fs_module",
     "nodejs_compat", "nodejs_compat_v2", "no_nodejs_compat", "no_nodejs_compat_v2", "nodejs_als",
     "formdata_parser_supports_files", "streams_enable_constructors", "offpeak_location_hint", "fetch_redirect_error",
     "rpc_dispose_cancels_call", "no_rpc_dispose_cancels_call", "service_binding_extra_handlers",
     "websocket_standard_url_and_extensions", "websocket_legacy_url_and_extensions",
 ]
 /// Those that js/ looks at.
-priv const RUNTIME_FLAGS: [str; 9] = [
+priv const RUNTIME_FLAGS: [str; 17] = [
     "assets_navigation_prefers_asset_serving", "assets_navigation_has_no_effect",
+    "new_module_registry", "legacy_module_registry", "export_commonjs_namespace", "require_returns_namespace",
+    "enable_top_level_await_in_require", "disable_top_level_await_in_require", "enable_nodejs_fs_module", "disable_nodejs_fs_module",
     "offpeak_location_hint", "fetch_redirect_error", "rpc_dispose_cancels_call", "no_rpc_dispose_cancels_call",
     "service_binding_extra_handlers", "websocket_standard_url_and_extensions", "websocket_legacy_url_and_extensions",
 ]
@@ -206,24 +213,37 @@ pub fn assets_of(config: std.json.Value) -> Option<str> fails { AppError } {
     .Some(dir)
 }
 
-/// `config` with another `main`.
-pub fn with_main(config: std.json.Value, main: str) -> std.json.Value {
+/// The generated script and the exact names esbuild gave its copied modules.
+pub fn bundled(config: std.json.Value, rules: std.json.Value) -> std.json.Value {
     let out = std.json.object()
     if config is .Object { keys, values } {
         for i in 0..keys.len() {
-            if keys[i] == "main" { continue }
+            if keys[i] == "main" || keys[i] == "rules" { continue }
             out.keys.push(keys[i].clone())
             out.values.push(values[i].clone())
         }
     }
     out.keys.push("main")
-    out.values.push(.Str { value: main.clone() })
+    out.values.push(.Str { value: "worker.js" })
+    out.push("rules", rules.clone())
     out.finish()
 }
 
 /// The string in field `key` of a config object, or `""`.
 pub fn text_of(v: std.json.Value, key: str) -> str {
     match v.get_view(key) { .Some(field) => field.as_str() ?? "", .None => "" }
+}
+
+pub fn modern_registry(options: std.json.Value) -> bool {
+    let modern = text_of(options, "compatibility_date") >= "2026-11-17"
+    if options.get_view("compatibility_flags") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let flag = items[i]
+            if flag.as_str() == .Some("legacy_module_registry") || flag.as_str() == .Some("python_workers") { return false }
+            if flag.as_str() == .Some("new_module_registry") { modern = true }
+        }
+    }
+    modern
 }
 
 /// Which `node:` modules an app may import, from its compatibility flags and date.
@@ -305,22 +325,6 @@ priv fn check_config(config: std.json.Value) fails { AppError } {
         for change in CLASS_CHANGES { if list_of(migrations[i], "", change)?.is_empty() { names.push(change.clone()) } }
         check_fields(migrations[i], "migrations[${i}]", names)?
     }
-    let rules = list_of(config, "", "rules")?
-    for i in 0..rules.len() {
-        check_fields(rules[i], "rules[${i}]", ["type", "globs", "fallthrough"])?
-        if text_of(rules[i], "type") != "CompiledWasm" {
-            fail refused("\"rules[${i}].type\" is not supported")
-        }
-        let globs = list_of(rules[i], "", "globs")?
-        if globs.is_empty() { fail refused("\"rules[${i}].globs\" must not be empty") }
-        for g in globs {
-            let pat = g.as_str() ?? fail refused("\"rules[${i}].globs\" must be strings")
-            if !pat.ends_with(".wasm") { fail refused("\"rules[${i}].globs\" entry ${std.json.encode<str>(pat)} is not supported") }
-        }
-        if rules[i].get_view("fallthrough") is .Some(v) && v.as_bool() is .None {
-            fail refused("\"rules[${i}].fallthrough\" must be a boolean")
-        }
-    }
 }
 
 /// Whether `text` is a real date, as `YYYY-MM-DD`.
@@ -363,6 +367,15 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
     let bindings: Vec<str> = []
     let classes: Vec<str> = []
     let bound: Vec<BoundWorker> = []
+    let rules = module_rules(config)?
+    let loaders: Vec<str> = []
+    for entry in list_of(config, "", "worker_loaders")? {
+        check_fields(entry, "worker_loaders", ["binding"])?
+        let name = text_of(entry, "binding")
+        if name.is_empty() || loaders.contains(name) { fail refused("worker_loaders needs distinct, non-empty binding names") }
+        loaders.push(name.clone())
+        bindings.push(binding_json("loader", name, .Str { value: name.clone() }))
+    }
     match config.get_view("vars") {
         .None => (),
         .Some(.Object { keys, values }) => { for i in 0..keys.len() { bindings.push(binding_json("var", keys[i], values[i])) } },
@@ -457,8 +470,13 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
     let date_val = text_of(config, "compatibility_date")
     let date_json = if date_val.is_empty() { "" } else { ",\"date\":${std.json.encode<str>(date_val)}" }
     let assets_json = match config.get_view("assets") { .Some(a) => ",\"assets\":${a.encode()}", .None => "" }
-    let json = "{\"bindings\":[${std.text.join(bindings, ",")}]${assets_json}${flags_json}${date_json}${node_json(config)}}"
-    Config { json, classes, services: bound, consumers, crons }
+    let node_flags = list_of(config, "", "compatibility_flags")?
+    let v2 = node_flags.any(|v: std.json.Value| -> bool { v.as_str() == .Some("nodejs_compat_v2") })
+        || ((date_val.is_empty() || date_val >= "2024-09-23") && !node_flags.any(|v: std.json.Value| -> bool { v.as_str() == .Some("no_nodejs_compat_v2") }))
+    let mode = if node_of(config) == .AsyncContext { ",\"als\":true" } else if node_of(config) == .All && !v2 { ",\"legacyNode\":true" } else { "" }
+    let registry = if modern_registry(config) { ",\"modern\":true" } else { "" }
+    let json = "{\"bindings\":[${std.text.join(bindings, ",")}]${registry}${mode}${assets_json}${flags_json}${date_json}${node_json(config)}}"
+    Config { json, rules, loaders, classes, services: bound, consumers, crons }
 }
 
 priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }

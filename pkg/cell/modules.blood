@@ -1,14 +1,7 @@
 /// Finds the modules of an app: its files, and the `node:` modules that it imports.
 namespace cell
 
-/// The `node:` modules BLADE has, by the name after the prefix.
-priv const NODE_SUPPORTED: [str; 28] = [
-    "assert", "assert/strict", "async_hooks", "buffer", "constants", "crypto", "diagnostics_channel", "events", "net", "os",
-    "path", "path/posix", "path/win32", "process", "punycode", "querystring", "stream", "stream/consumers", "stream/promises",
-    "stream/web", "string_decoder", "timers", "timers/promises", "tls", "url", "util", "util/types", "zlib",
-]
-
-/// Every other module Node has, by the name `import ... from "..."` uses without `node:`.
+/// Every module Node has, by the name `import ... from "..."` uses without `node:`.
 priv const NODE_BUILTINS: [str; 40] = [
     "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram", "diagnostics_channel",
     "dns", "domain", "events", "fs", "http", "http2", "https", "inspector", "module", "net",
@@ -39,49 +32,19 @@ priv struct WasmAsset {
     bytes: Vec<u8>
 }
 
-/// `spec` without the `?module` that some packages put behind a `.wasm` file.
-priv fn strip_query(spec: str) -> str {
-    match (try spec.find("?")) {
-        .Ok(i) => spec[0..i].clone(),
-        .Err(_) => spec.clone(),
-    }
+/// The registry keeps queries in its cache keys. File I/O uses just the path.
+priv fn module_path(spec: str) -> str {
+    spec[0..std.num.min(spec.find("?") ?? spec.len(), spec.find("#") ?? spec.len())].clone()
 }
 
-/// The module `spec` names when `from` imports it: a file of the app, or a `node:` module when the
-/// config turns them on.
-priv fn resolve_module(from_file: str, spec: str, node: config.Node) -> str fails { config.AppError } {
-    if from_file.starts_with("node:") && (spec.starts_with("./") || spec.starts_with("../")) {
-        let base = from_file[5..from_file.len()].clone()
-        return "node:${std.path.normalize(std.path.join(std.path.parent(base) ?? ".", spec))}"
-    }
-    if from_file.starts_with("node:") && spec.starts_with("node:internal/") {
-        return spec.clone()
-    }
-    if spec.starts_with("node:") || holds(NODE_BUILTINS, node_short(spec).split("/")[0]) {
-        let name = node_short(spec)
-        // With `nodejs_compat` one that BLADE lacks loads all the same, see `_missingModule` in js/main.ts.
-        if !holds(NODE_SUPPORTED, name) && node != .All { fail config.AppError { message: "${from_file} imports ${spec}, which is not supported" } }
-        if node == .None || (node == .AsyncContext && name != "async_hooks") {
-            fail config.AppError { message: "${from_file} imports ${spec}, which needs \"nodejs_compat\" in compatibility_flags" }
-        }
-        return "node:${name}"
-    }
-    if !(spec.starts_with("./") || spec.starts_with("../")) {
-        fail config.AppError { message: "${from_file} imports ${spec}: for packages, install esbuild in the app (npm i -D esbuild)" }
-    }
-    let clean = strip_query(spec)
-    let target = if clean.ends_with(".wasm") { clean } else { spec.clone() }
-    let path = std.path.normalize(std.path.join(std.path.parent(from_file) ?? ".", target))
-    if path.starts_with("..") || path.starts_with("/") {
-        fail config.AppError { message: "${from_file} imports ${spec}, which is outside the app" }
-    }
-    path
+priv fn node_name(spec: str) -> Option<str> {
+    let name = node_short(module_path(spec))
+    if name == "sys" { return .Some("node:util") }
+    if spec.starts_with("node:") || holds(NODE_BUILTINS, name.split("/")[0]) { return .Some("node:${name}") }
+    .None
 }
 
-/// With `nodejs_compat`, the program always holds the three modules behind the globals the flag
-/// adds, though it runs them only for an app that uses one; every other `node:` module joins it only when the
-/// app imports it.
-priv const NODE_CORE: [str; 3] = ["node:buffer", "node:process", "node:timers"]
+priv const NODE_CORE: [str; 4] = ["node:buffer", "node:process", "node:timers", "node:util"]
 
 /// The embedded source of the `node:` module `name`.
 priv fn node_source(name: str) -> Option<str> {
@@ -139,87 +102,115 @@ priv fn node_source(name: str) -> Option<str> {
     .None
 }
 
-/// The `node:` modules that `text` asks for with `require("...")`, as code from packages does. One in a comment
-/// counts too: it costs memory, nothing else. A module BLADE does not have throws when the program gets there.
-priv fn required(text: str) -> Vec<str> {
-    let found: Vec<str> = []
-    for part in text.split("require(") {
-        if !part.starts_with("\"") && !part.starts_with("'") { continue }
-        let name = node_short(part.split(part[0..1])[1])
-        if holds(NODE_SUPPORTED, name) { found.push("node:${name}") }
+/// Both disk and in-memory bundles use these factories. Builtins have a separate namespace
+/// so a user module can shadow a public name without becoming a trusted internal module.
+pub struct Bundle {
+    source: str
+    spans: Vec<ps.SourceSpan> = []
+    wasms: Vec<WasmAsset> = []
+    builtins: Vec<str> = []
+    modern: bool
+}
+
+priv fn bundle_start(runtime: str, options: std.json.Value) -> Bundle {
+    let modern = config.modern_registry(options)
+    let builtins: Vec<str> = []
+    if config.node_of(options) == .All { builtins = NODE_CORE.to_vec() }
+    Bundle { source: "return (${runtime})([\n", modern, builtins }
+}
+
+pub fn Bundle.asset(mut b: Bundle, name: str, kind: str, encoded: str) {
+    b.source.push("[${std.json.encode<str>(name)},{kind:\"${kind}\",value:${encoded}}],\n")
+}
+
+pub fn Bundle.wasm(mut b: Bundle, name: str, move bytes: Vec<u8>) fails { config.AppError } {
+    if b.wasms.len() >= MAX_WASM_MODULES { fail config.AppError { message: "Too many WebAssembly modules" } }
+    b.asset(name, "wasm", "${b.wasms.len()}")
+    b.wasms.push(WasmAsset { name: if b.modern { "file:///bundle/${name}" } else { name.clone() }, bytes })
+}
+
+pub fn Bundle.script(mut b: Bundle, name: str, text: str, kind: str, ts: bool) -> Vec<ps.EsmDep> fails { config.AppError } {
+    let lowered = ps.ps_lower_esm_to_cjs(text, ts, MAX_SOURCE_BYTES)
+    if !lowered.ok { fail config.AppError { message: "${name}: ${lowered.error}" } }
+    let deps: Vec<str> = []
+    for dep in lowered.deps {
+        if !dep.is_dynamic && !dep.is_require { deps.push(dep.specifier.clone()) }
+        if node_name(dep.specifier) is .Some(target) { b.builtins.push(target) }
     }
-    found
+    let prefix = if lowered.top_await { "async " } else { "" }
+    let req = if kind == "esm" && !text.contains("var __require =") { "__unused" } else { "require" }
+    b.source.push("[${std.json.encode<str>(name)},{kind:\"${kind}\",tla:${lowered.top_await},deps:${std.json.encode<Vec<str>>(deps)},run:${prefix}function(exports,${req},module,__filename,__dirname,__static,__import,__import_meta){\n")
+    let start = b.source.len()
+    b.source.push(lowered.code)
+    if kind != "node" {
+        let display = if b.modern { "file:///bundle/${name}" } else { name.clone() }
+        b.spans.push(ps.SourceSpan { name: display, start, end: b.source.len(), source: text.clone(), offsets: lowered.offsets })
+    }
+    b.source.push("\n}}],\n")
+    if b.source.len() > MAX_SOURCE_BYTES { fail config.AppError { message: "The program is too large" } }
+    lowered.deps
 }
 
-priv fn read_wasm_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { config.AppError } {
-    let st = try { std.sys.Fs.stat(path)? } catch { _ => fail config.AppError { message: "Cannot read ${path}" } }
-    if st.kind != .File { fail config.AppError { message: "${path} is not a regular file" } }
-    if st.len > MAX_WASM_BYTES { fail config.AppError { message: "${path} exceeds the 16 MiB WebAssembly module limit" } }
-    try { std.sys.Fs.read(path)? } catch { _ => fail config.AppError { message: "Cannot read ${path}" } }
+pub fn Bundle.finish(mut b: Bundle, main: str, json: str, to: str, classes: [str]) fails { config.AppError } {
+    let seen = Set.new<str>()
+    while !b.builtins.is_empty() {
+        let name = b.builtins.pop() ?? ""
+        if !seen.insert(name.clone()) { continue }
+        let .Some(text) = node_source(name) else { continue }
+        let _ = b.script(name, text, "node", true)?
+    }
+    b.source.push("],${std.json.encode<str>(main)},JSON.parse(${std.json.encode<str>(json)}),${to},${std.json.encode<Vec<str>>(classes.to_vec())});\n")
+    if b.source.len() > MAX_SOURCE_BYTES { fail config.AppError { message: "The program is too large" } }
 }
 
-/// Every module `main` reaches, as the JavaScript object `js/main.ts` loads them from,
-/// along with the raw bytes of any imported `.wasm` files.
-priv fn link_modules(dir: str, main: str, node: config.Node, at: u64, mut inputs: Sources) -> (str, Vec<WasmAsset>) needs { std.sys.Fs } fails { config.AppError } {
-    let out = "{"
-    let wasms: Vec<WasmAsset> = []
+/// Walk the disk graph for both local runs and deploy. Dynamic workers never use this path.
+priv fn link_modules(mut b: Bundle, spec: WorkerSpec, at: u64, mut inputs: Sources) needs { std.sys.Fs } fails { config.AppError } {
     let queue: Vec<str> = []
-    if node == .All {
-        for core in NODE_CORE { queue.push(core.clone()) }
-    }
-    if !main.is_empty() { queue.push(main.clone()) }
-    let seen: Set<str> = Set.new<str>()
+    if !spec.main.is_empty() { queue.push(spec.main.clone()) }
+    let seen = Set.new<str>()
     while !queue.is_empty() {
         let file = queue.pop() ?? ""
         if !seen.insert(file.clone()) { continue }
-        if inputs.keep && !file.starts_with("node:") {
-            config.regular(dir, file, if file.ends_with(".wasm") { MAX_WASM_BYTES } else { MAX_SOURCE_BYTES })?
-        }
-        if !file.starts_with("node:") && file.ends_with(".wasm") {
-            if wasms.len() >= MAX_WASM_MODULES {
-                fail config.AppError { message: "Too many WebAssembly modules" }
-            }
-            let bytes = read_wasm_bytes(std.path.join(dir, file))?
+        let kind = config.module_kind(spec.config.rules, file)
+        let limit = if kind == .CompiledWasm { MAX_WASM_BYTES } else { MAX_SOURCE_BYTES }
+        if inputs.keep { config.regular(spec.dir, file, limit)? }
+        let path = std.path.join(spec.dir, file)
+        let st = try { std.sys.Fs.stat(path)? } catch { _ => fail config.AppError { message: "Cannot read ${path}" } }
+        if st.kind != .File || st.len > limit { fail config.AppError { message: "${path} is too large or not a regular file" } }
+        if kind == .CompiledWasm || kind == .Data {
+            let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail config.AppError { message: "Cannot read ${path}" } }
             inputs.add(at, file, bytes)?
-            let idx = wasms.len()
-            wasms.push(WasmAsset { name: file.clone(), bytes })
-            out.push("${std.json.encode<str>(file)}: ${idx},\n")
+            if kind == .Data { b.asset(file, "data", "\"${std.enc.base64_str(bytes, .Standard)}\"") }
+            else { b.wasm(file, move bytes)? }
             continue
         }
-        let text = if file.starts_with("node:") {
-            match node_source(file) {
-                .Some(source) => source,
-                .None => fail config.AppError { message: "${file} is not supported" },
+        let text = read_text(path)?
+        inputs.add(at, file, text)?
+        if kind == .Text { b.asset(file, "text", std.json.encode<str>(text)); continue }
+        let format = if kind == .CommonJS { "cjs" } else { "esm" }
+        for dep in b.script(file, text, format, file.ends_with(".ts"))? {
+            let name = module_path(dep.specifier)
+            let optional = dep.is_dynamic || dep.is_require
+            if name == "cloudflare:workers" || name == "cloudflare:sockets" { continue }
+            if node_name(name) is .Some(target) {
+                if !optional && target != "node:process" && spec.node != .All && !(spec.node == .AsyncContext && target == "node:async_hooks") {
+                    if target != "node:async_hooks" && node_source(target) is .None {
+                        fail config.AppError { message: "${file} imports ${name}, which is not supported" }
+                    }
+                    fail config.AppError { message: "${file} imports ${name}, which needs \"nodejs_compat\" in compatibility_flags" }
+                }
+                continue
             }
-        } else {
-            let source = read_text(std.path.join(dir, file))?
-            inputs.add(at, file, source)?
-            source
-        }
-        let lowered = ps.ps_lower_esm_to_cjs(text, file.ends_with(".ts") || file.starts_with("node:"), MAX_SOURCE_BYTES)
-        if !lowered.ok { fail config.AppError { message: "${file}: ${lowered.error}" } }
-        out.push("${std.json.encode<str>(file)}: (module, exports, __outer) => {\nconst __names = {")
-        for dep in lowered.deps {
-            if dep.specifier == "cloudflare:workers" || dep.specifier == "cloudflare:sockets" { continue }
-            if inputs.keep && !file.starts_with("node:") && dep.specifier.split("/").contains("..") {
-                fail config.AppError { message: "${file} imports ${dep.specifier} with .. in its path" }
+            if !name.starts_with("./") && !name.starts_with("../") {
+                if optional { continue }
+                fail config.AppError { message: "${file} imports ${name}: for packages, install esbuild in the app (npm i -D esbuild)" }
             }
-            let target = try { resolve_module(file, dep.specifier, node)? } catch { e => {
-                if dep.is_dynamic { continue }
-                fail e
-            } }
-            if dep.is_dynamic && !target.starts_with("node:") && (try std.sys.Fs.stat(std.path.join(dir, target))).is_err() { continue }
-            out.push("${std.json.encode<str>(dep.specifier)}: ${std.json.encode<str>(target)}, ")
-            // The runtime itself has `async_hooks`, which needs the engine, and stands in for those it lacks.
-            if target != "node:async_hooks" && (!target.starts_with("node:") || node_source(target) is .Some) { queue.push(target) }
+            let target = std.path.normalize(std.path.join(std.path.parent(file) ?? ".", name))
+            if !config.relative(target) || inputs.keep && name.split("/").contains("..") {
+                fail config.AppError { message: "${file} imports ${name} with .. in its path or outside the app" }
+            }
+            if optional && (try std.sys.Fs.stat(std.path.join(spec.dir, target))).is_err() { continue }
+            queue.push(target)
         }
-        if node == .All && !file.starts_with("node:") {
-            for name in required(text) { if name != "node:async_hooks" { queue.push(name.clone()) } }
-        }
-        out.push("};\nconst require = (n) => __outer(Object.hasOwn(__names, n) ? __names[n] : n);\nconst __import = (n) => __runtime.load(require, n);\n")
-        out.push(lowered.code)
-        out.push("\n},\n")
     }
-    out.push("}")
-    (out, wasms)
 }

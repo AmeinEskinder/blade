@@ -53,6 +53,7 @@ const _makeServiceStub = (to: string, entrypoint: string, props?: unknown) => {
 };
 
 const _BINDINGS: Record<string, (value: never) => unknown> = {
+  loader: _workerLoader,
   var: (value: unknown): unknown => value,
   object({ class_name, script_name }: { class_name: string; script_name: string }): unknown {
     // The program, and with it the class, loads after its environment.

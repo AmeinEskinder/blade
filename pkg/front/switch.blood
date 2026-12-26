@@ -256,6 +256,9 @@ priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64)
     // Another node has a worker and a way out of its own.
     if s.is_node(from) && !to.is_object() { return .Err(wire.NO_OBJECT) }
     let target = to.as_str() ?? ""
+    // Loader addresses are local to the originating cell. Keep the usual
+    // request and stream numbering, credit and cancellation on this route.
+    if from < s.cells && (target == "loader" || target.starts_with("dynamic:")) { return .Ok(from) }
     if target == "worker" || target.starts_with("service:") {
         for _ in 0..s.cells {
             s.turn = (s.turn + 1) % s.cells

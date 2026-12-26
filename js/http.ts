@@ -426,20 +426,55 @@ const _fetch = async (to: ObjectAddress | string, request: Request, service?: Se
   if (bs.used || (bs.data instanceof ReadableStream && _disturbed(bs.data))) {
     throw new TypeError("Cannot reconstruct a Request with a used body.");
   }
-  const body = _takeBody(request);
-  signal?.throwIfAborted();
-  const sent = _call((id) => {
-    const head: FrameHead = { t: "req", id, to, kind: "http", url, method, redirect, headers: [...s.headers], ...service };
-    _sendBody(head, body);
-  });
-  try {
-    const { head, payload } = await (signal === null ? sent : _unlessAborted(signal, sent));
-    return _responseOf(head, payload);
-  } catch (e) {
-    if (e instanceof Error && e.message === 'fetch failed: Received a redirect response with redirect mode set to "error".') {
-      throw new TypeError('Received a redirect response with redirect mode set to "error".');
+  let body = _takeBody(request);
+  let current = url;
+  let verb = method;
+  const visited: string[] = [];
+  const headers = new Headers(s.headers);
+  for (;;) {
+    signal?.throwIfAborted();
+    const sent = _call((id) => {
+      const head: FrameHead = { t: "req", id, to, kind: "http", url: current, method: verb, redirect, headers: [...headers], ...service };
+      _sendBody(head, body);
+    });
+    let response: Response;
+    try {
+      const answer = await (signal === null ? sent : _unlessAborted(signal, sent));
+      response = _responseOf(answer.head, answer.payload);
+    } catch (e) {
+      if (e instanceof Error && e.message === 'fetch failed: Received a redirect response with redirect mode set to "error".') {
+        throw new TypeError('Received a redirect response with redirect mode set to "error".');
+      }
+      throw e;
     }
-    throw e;
+    // Egress follows network redirects. For a Fetcher every hop must go back
+    // through the same binding, even when the new URL has a different origin.
+    if (to === "net") return response;
+    const state = _resStateOf(response);
+    state.url = current;
+    state.redirected = visited.length !== 0;
+    const status = response.status;
+    if (redirect === "manual" || !_REDIRECT_STATUSES.includes(status)) return response;
+    const location = response.headers.get("location");
+    if (redirect === "follow" && location === null) return response;
+    response.body?.cancel().catch(() => {});
+    if (redirect === "error") throw new TypeError('Received a redirect response with redirect mode set to "error".');
+    let next: URL;
+    try {
+      next = new URL(String(location), current);
+      if (!/^https?:/.test(next.href)) throw new TypeError();
+    } catch { throw new TypeError("Invalid Location header; unable to follow redirect."); }
+    visited.push(current);
+    if (visited.length > 20) throw new TypeError("Too many redirects." + visited.join(", "));
+    if (body instanceof ReadableStream && status !== 303) {
+      throw new TypeError("A request with a one-time-use body (it was initialized from a stream, not a buffer) encountered a redirect requiring the body to be retransmitted. To avoid this error in the future, construct this request from a buffer-like body initializer.");
+    }
+    if ((status === 303 && verb !== "HEAD") || ((status === 301 || status === 302) && verb === "POST")) {
+      verb = "GET";
+      body = null;
+    }
+    if (next.origin !== new URL(current).origin) headers.delete("authorization");
+    current = next.href;
   }
 };
 const _unlessAborted = async (signal: AbortSignal, sent: Promise<FrameAnswer>): Promise<FrameAnswer> => {
@@ -494,6 +529,8 @@ const fetch = async (input: string | Request, init?: RequestInit): Promise<Respo
   const request = input instanceof Request && init === undefined ? input : new Request(input, init);
   if (request.url.startsWith("data:")) return _fetchData(request.url);
   if (!/^https?:/.test(request.url)) throw new TypeError("fetch needs an http or https URL");
+  if (_outbound === null) throw _outboundDenied();
+  if (_outbound) return _outbound.fetch(request);
   return _fetch("net", request);
 };
 

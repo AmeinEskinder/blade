@@ -1,0 +1,171 @@
+/// A bounded set of Worker slots precedes the objects, so loading a Worker
+/// never moves an object's storage. Each slot owns its program and VM.
+namespace cell
+
+priv const MAX_DYNAMIC_VMS: u64 = 8
+
+pub fn Cell.dynamic_target(c: Cell, target: str, parent: u64) -> Result<u64, str> {
+    let serial = std.num.parse_u64(target[8..target.len()]) ?? 0
+    if parent != 0 && c.by_serial(serial) is .Some(at) && c.vms[at].parent != 0 && c.vms[at].dead is .None {
+        if c.vms[at].parent == parent || serial == parent { return .Ok(at) }
+    }
+    .Err("The loaded Worker has been evicted")
+}
+
+priv fn Cell.dynamic_slot(c: Cell) -> Option<u64> {
+    let oldest: Option<u64> = .None
+    for at in c.app.programs.len()..c.workers() {
+        if c.vms[at].dead is .Some(_) { return .Some(at) }
+        if !c.is_idle(at) || !c.vms[at].sockets.is_empty() { continue }
+        if oldest is .Some(i) && c.vms[i].used_ms <= c.vms[at].used_ms { continue }
+        oldest = .Some(at)
+    }
+    oldest
+}
+
+priv fn invalid_loader() -> config.AppError { config.AppError { message: "Invalid Worker Loader configuration" } }
+
+/// Recheck the target at the cell boundary, including when a program calls the
+/// host directly. Only a service or object the parent can call may cross.
+priv fn Cell.delegate(c: Cell, parent: u64, stub: std.json.Value, mut allowed: Set<str>) fails { config.AppError } {
+    let target = match head_text(stub, "$$") {
+        "service" => {
+            let to = head_text(stub, "to")
+            if to != "worker" && !to.starts_with("service:") { fail invalid_loader() }
+            to
+        },
+        "objectStub" => "class:${head_text(stub, "cls")}",
+        _ => fail invalid_loader(),
+    }
+    let request = std.json.object()
+    if target.starts_with("class:") { request.push("to", stub.clone()) }
+    else { request.push("to", .Str { value: target.clone() }) }
+    if !c.may_send_req(parent, request.finish()) { fail config.AppError { message: "The parent cannot delegate this binding" } }
+    let _ = allowed.insert(target)
+}
+
+/// A storage binding is identified by its complete configured value, including
+/// the namespace or database id. Being able to reach the class alone is insufficient.
+priv fn Cell.resources(c: Cell, parent: u64, supplied: std.json.Value, mut allowed: Set<str>) fails { config.AppError } {
+    let .List { items } = supplied else { fail invalid_loader() }
+    if items.len() == 0 { return }
+    let owner = owner_of_class(c.app, c.vms[parent].cls) ?? fail invalid_loader()
+    let cfg = std.json.Value.parse(c.app.programs[owner].binding_config) ?? fail invalid_loader()
+    let .Some(.List { items: bindings }) = cfg.get_view("bindings") else { fail invalid_loader() }
+    for i in 0..items.len() {
+        let binding = items[i].get_view("binding") ?? fail invalid_loader()
+        let value = binding.get_view("value") ?? fail invalid_loader()
+        let cls = match head_text(binding, "type") {
+            "kv" => "$$KV", "d1" => "$$D1", "queue" => "$$Queue", "r2" => "$$R2",
+            "object" => head_text(value, "class_name"),
+            _ => fail invalid_loader(),
+        }
+        let target = std.json.object()
+        target.push("cls", .Str { value: cls.clone() })
+        let request = std.json.object()
+        request.push("to", target.finish())
+        let encoded = binding.encode()
+        let found = for j in 0..bindings.len() {
+            if bindings[j].encode() == encoded { break true }
+        } else { false }
+        if !found || !c.may_send_req(parent, request.finish()) { fail invalid_loader() }
+        let _ = allowed.insert("class:${cls}")
+    }
+}
+
+priv fn Cell.dynamic_bundle(c: Cell, parent: u64, code: std.json.Value, move_to: str, mut allowed: Set<str>) -> Bundle fails { config.AppError } {
+    let options = code.get_view("options") ?? fail invalid_loader()
+    let date = options.get_view("compatibility_date") ?? fail invalid_loader()
+    let flags = options.get_view("compatibility_flags") ?? fail invalid_loader()
+    let vars = options.get_view("vars") ?? fail invalid_loader()
+    // Never pass unchecked config keys (bindings, assets, etc.) through to the linker.
+    let clean = std.json.object()
+    clean.push("compatibility_date", date.to_owned())
+    clean.push("compatibility_flags", flags.to_owned())
+    clean.push("vars", vars.to_owned())
+    let options_json = clean.finish()
+    let cfg = config.read(options_json)?
+    let main = std.path.normalize(head_text(code, "mainModule"))
+    let bundle = bundle_start(c.app.runtime, options_json)
+    let .Some(.List { items }) = code.get_view("modules") else { fail invalid_loader() }
+    if items.len() > config.MAX_FILES { fail invalid_loader() }
+    let seen = Set.new<str>()
+    for i in 0..items.len() {
+        let name = std.path.normalize(head_text(items[i], "name"))
+        if !config.relative(name) || !seen.insert(name.clone()) { fail invalid_loader() }
+        if bundle.modern {
+            let scheme = name.split(":")[0]
+            if name.contains(":") && (scheme == "workerd" || scheme == "cloudflare" || scheme == "data") {
+                let reason = if scheme == "data" { "" } else { "is reserved and " }
+                fail config.AppError { message: "The ${scheme}: protocol ${reason}cannot be used in module bundles" }
+            }
+        }
+        let value = items[i].get_view("value") ?? fail invalid_loader()
+        let text = value.as_str() ?? fail invalid_loader()
+        let kind = head_text(items[i], "kind")
+        if kind == "wasm" {
+            let bytes = std.enc.base64_decode_vec(text, .Standard) ?? fail invalid_loader()
+            bundle.wasm(name, move bytes)?
+        } else if kind == "js" || kind == "cjs" {
+            let _ = bundle.script(name, text, if kind == "js" { "esm" } else { "cjs" }, false)?
+        } else if kind == "json" || kind == "text" || kind == "data" {
+            bundle.asset(name, kind, value.encode())
+        } else { fail invalid_loader() }
+    }
+    if !seen.contains(main) { fail config.AppError { message: "Missing Worker main module ${main}" } }
+    let resources = code.get_view("resources") ?? fail invalid_loader()
+    c.resources(parent, resources, mut allowed)?
+    let capabilities = code.get_view("capabilities") ?? fail invalid_loader()
+    let .List { items: caps } = capabilities else { fail invalid_loader() }
+    for i in 0..caps.len() {
+        let stub = caps[i].get_view("stub") ?? fail invalid_loader()
+        c.delegate(parent, stub, mut allowed)?
+    }
+    let outbound = match code.get_view("outbound") {
+        .Some(stub) => { c.delegate(parent, stub, mut allowed)?; stub.encode() },
+        .None => "null",
+    }
+    let json = "${cfg.json[0..cfg.json.len() - 1]},\"resources\":${resources.encode()},\"capabilities\":${capabilities.encode()},\"outbound\":${outbound}}"
+    bundle.finish(main, json, std.json.encode<str>(move_to), [])?
+    bundle
+}
+
+priv fn Cell.instantiate(mut c: Cell, f: wire.Frame) -> str needs { handover.ThreadTime, CellServices } fails { config.AppError } {
+    let serial = f.number("parent") ?? fail invalid_loader()
+    let parent = c.by_serial(serial) ?? fail invalid_loader()
+    if c.vms[parent].dead is .Some(_) || !c.may_send_req(parent, f.head) { fail invalid_loader() }
+    let at = c.dynamic_slot() ?? fail config.AppError { message: "Too many active loaded Workers" }
+    let code = std.json.Value.parse_bytes(f.payload) ?? fail invalid_loader()
+    let child = c.add_vm("@dynamic", "", move new_runtime())
+    child.parent = serial
+    child.obj = "${child.serial}"
+    let address = "dynamic:${child.serial}"
+    let bundle = c.dynamic_bundle(parent, code, address, mut child.granted)?
+    for wasm in bundle.wasms {
+        if ps.rt_add_named_wasm(mut child.rt, wasm.bytes, wasm.name) is .Err(why) { fail config.AppError { message: "${wasm.name}: ${why}" } }
+    }
+    let _ = c.activate(at)
+    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.global = true; h.vm_serial = 0 })
+    let began = begin_turn(std.time.Timestamp { ns: 0 })
+    let result = provide { TurnClock(began) } { ps.rt_session_start_mapped(mut child.rt, bundle.source, bundle.spans) }
+    std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
+        h.global = false
+        h.drop_codecs(0)
+        h.drop_codecs(c.vms[at].serial)
+    })
+    if !result.ok { fail config.AppError { message: result.error.message.clone() } }
+    let _ = ps.abi_gc_collect(mut child.rt)
+    c.vms[at] = move child
+    c.start_vm(at, .None)
+    if c.vms[at].dead is .Some(message) { fail config.AppError { message: message.clone() } }
+    address
+}
+
+pub fn Cell.load_worker(mut c: Cell, f: wire.Frame) needs { handover.ThreadTime, CellServices } {
+    let id = f.number("id") ?? return
+    c.discard(f)
+    match try c.instantiate(f) {
+        .Ok(address) => c.send("{\"t\":\"res\",\"id\":${id},\"address\":\"${address}\"}", []),
+        .Err(config.AppError { message }) => c.refuse(id, printable(message)),
+    }
+}

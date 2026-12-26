@@ -100,6 +100,48 @@ esbuild is not required. Any bundler will do that makes one ES module, for examp
 [rolldown](https://rolldown.rs) with `transform: { target: "es2024" }` and `cloudflare:*` as external. Point `main` at
 what it makes and set `"no_bundle": true`. An app that was not bundled can only import its own files.
 
+## Module rules and Worker Loaders
+
+Use `rules` to choose how imports load. For example, a Worker can import SQL as a UTF-8 string and a binary file as an
+`ArrayBuffer`. Both are default exports. The same rules apply to `blade serve` and `blade deploy`.
+
+```json
+{
+  "main": "worker.js",
+  "no_bundle": true,
+  "rules": [
+    { "type": "Text", "globs": ["**/*.sql", "**/*.html"], "fallthrough": true },
+    { "type": "Text", "globs": ["*.txt"] },
+    { "type": "Data", "globs": ["**/*.bin"] },
+    { "type": "CommonJS", "globs": ["lib/*.cjs"] },
+    { "type": "ESModule", "globs": ["src/*.js"] },
+    { "type": "CompiledWasm", "globs": ["**/*.wasm"] }
+  ],
+  "worker_loaders": [{ "binding": "LOADER" }]
+}
+```
+
+Paths start at the app directory. `*` matches within a path component and `**/` matches zero or more directories.
+The first match wins. A rule disables later rules of the same type, including defaults, unless it sets `fallthrough` to
+`true`. Without esbuild, BLADE follows literal imports and `require()` calls from `main`.
+
+A Worker Loader runs code in a separate VM. Use a new ID when the code or its bindings change.
+
+```js
+const child = env.LOADER.get("greeting-v1", async () => ({
+  compatibilityDate: "2026-12-14",
+  mainModule: "child.js",
+  modules: { "child.js": "export default { fetch(req, env) { return new Response(env.MSG) } }" },
+  env: { MSG: "hello" },
+  globalOutbound: null
+}));
+return child.getEntrypoint().fetch(request);
+```
+
+The child receives only the values and bindings you pass in `env`. With `globalOutbound: null` it cannot open a socket
+or make an outbound HTTP request. Pass a service binding as `globalOutbound` to send its global `fetch` calls there.
+Each cell caches up to eight loaded Workers. It evicts idle Workers first, so the callback can run again.
+
 ## More than one machine
 
 Give the app to a bucket on an S3 server that supports conditional writes (tested with RustFS and Cloudflare R2).
@@ -214,12 +256,12 @@ more per object in memory.
   `net.createServer` and `tls.createServer`. `node:zlib` has no Zstandard or custom dictionaries. Every `level` gives
   the same, and so do the Brotli compression settings.
 - TLS older than 1.3 for sockets.
-- Top-level `await`, and classes that extend `Function`. A `FinalizationRegistry` never calls back. `eval` and
+- Classes that extend `Function`. A `FinalizationRegistry` never calls back. `eval` and
   `new Function` throw, as they do on Cloudflare, so template engines that make code from text need their precompiled form.
 - In regular expressions, properties of strings (`\p{RGI_Emoji}`). `\p{…}` knows Unicode 16.
 - In `Intl`: Persian, calendars other than the Gregorian and the Buddhist, and `v8BreakIterator`. `Segmenter` finds no
   words in Thai, Chinese and Japanese, only characters.
-- WebAssembly: threads, exceptions, `promising` and `Suspending`. Of `rules` only `CompiledWasm`. Compiling from
+- WebAssembly: threads, exceptions, `promising` and `Suspending`. Compiling from
   bytes throws, as on Cloudflare.
 - SQL: `RIGHT`, `FULL` and `NATURAL JOIN`, and `ORDER BY` inside a `WITH RECURSIVE`.
 - Outbound `fetch`: IPv6. A redirect cannot repeat a body after more than 8 MiB have gone out.

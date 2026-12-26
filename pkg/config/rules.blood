@@ -1,0 +1,82 @@
+/// Module rules are ordered. A rule closes its own type to later rules (including defaults),
+/// unless it asks to fall through. The first matching rule supplies the module's type.
+namespace config
+
+@derive(Copy, Eq)
+pub enum ModuleKind { ESModule, CommonJS, CompiledWasm, Text, Data }
+
+pub struct ModuleRule { kind: ModuleKind, globs: Vec<str> }
+
+pub fn module_rules(options: std.json.Value) -> Vec<ModuleRule> fails { AppError } {
+    let rules = list_of(options, "", "rules")?
+    let closed: Vec<ModuleKind> = []
+    let out: Vec<ModuleRule> = []
+    for i in 0..rules.len() {
+        let rule = rules[i]
+        check_fields(rule, "rules[${i}]", ["type", "globs", "fallthrough"])?
+        let kind: ModuleKind = match text_of(rule, "type") {
+            "ESModule" => .ESModule, "CommonJS" => .CommonJS, "Text" => .Text,
+            "Data" => .Data, "CompiledWasm" => .CompiledWasm,
+            _ => fail refused("rules[${i}].type is not supported"),
+        }
+        let globs: Vec<str> = []
+        for g in list_of(rule, "", "globs")? {
+            let pat = g.as_str() ?? ""
+            if pat.is_empty() || pat.len() > 1024 || pat.contains("\0") {
+                fail refused("rules[${i}].globs must contain non-empty patterns of at most 1024 bytes")
+            }
+            globs.push(pat.clone())
+        }
+        if globs.is_empty() { fail refused("rules[${i}].globs must not be empty") }
+        let more = match rule.get_view("fallthrough") {
+            .None => false,
+            .Some(v) => v.as_bool() ?? fail refused("rules[${i}].fallthrough must be a boolean"),
+        }
+        if closed.contains(kind) { continue }
+        out.push(ModuleRule { kind, globs })
+        if !more { closed.push(kind) }
+    }
+    if !closed.contains(.CompiledWasm) { out.push(ModuleRule { kind: .CompiledWasm, globs: ["**/*.wasm"] }) }
+    if !closed.contains(.CommonJS) { out.push(ModuleRule { kind: .CommonJS, globs: ["**/*.cjs"] }) }
+    out
+}
+
+/// Match a path without recursion or exponential backtracking. After each token, matches[j]
+/// says whether the pattern so far matches the first j bytes. A **/ may match no directories.
+priv fn glob(pattern: str, file: str) -> bool {
+    let matches: Vec<bool> = [i == 0 for i in 0..=file.len()]
+    let i: u64 = if pattern.starts_with("./") { 2 } else { 0 }
+    while i < pattern.len() {
+        let token = pattern.byte(i)
+        i += 1
+        if token == '*' {
+            let deep = i < pattern.len() && pattern.byte(i) == '*'
+            if deep { i += 1 }
+            let dirs = deep && i < pattern.len() && pattern.byte(i) == '/'
+            if dirs { i += 1 }
+            let active = matches[0]
+            for j in 0..file.len() {
+                let slash = file.byte(j) == '/'
+                if !deep && slash { active = false }
+                matches[j + 1] = matches[j + 1] || (active && (!dirs || slash))
+                active = active || matches[j + 1]
+            }
+        } else {
+            let j = file.len()
+            while j > 0 {
+                let b = file.byte(j - 1)
+                matches[j] = matches[j - 1] && (if token == '?' { b != '/' } else { token == b })
+                j -= 1
+            }
+            matches[0] = false
+        }
+    }
+    matches[file.len()]
+}
+
+pub fn module_kind(rules: [ModuleRule], file: str) -> ModuleKind {
+    for rule in rules {
+        for pattern in rule.globs { if glob(pattern, file) { return rule.kind } }
+    }
+    .ESModule
+}

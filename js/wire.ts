@@ -16,7 +16,10 @@ interface FrameHead {
 }
 
 let _lastId = 0;
-const _send = (head: FrameHead, payload?: Uint8Array | string | null): void => { __blade_send(payload ?? null, JSON.stringify(head)); };
+const _send = (head: FrameHead, payload?: Uint8Array | string | null): void => {
+  if (typeof head.to === "string" && head.to.startsWith("dynamic:")) head.parent = 0;
+  __blade_send(payload ?? null, JSON.stringify(head));
+};
 
 // Requests this VM is waiting for.
 interface FrameAnswer {

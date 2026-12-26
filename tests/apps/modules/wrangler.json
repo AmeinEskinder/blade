@@ -1,0 +1,15 @@
+{
+  "name": "modules",
+  "main": "worker.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-12-14",
+  "vars": { "SECRET": "parent only" },
+  "worker_loaders": [{ "binding": "LOADER" }],
+  "services": [{ "binding": "SELF", "service": "modules" }],
+  "rules": [
+    { "type": "ESModule", "globs": ["*.mjs"] },
+    { "type": "Text", "globs": ["**/*.sql"] },
+    { "type": "Data", "globs": ["*.bin"] },
+    { "type": "CommonJS", "globs": ["*.common"] }
+  ]
+}

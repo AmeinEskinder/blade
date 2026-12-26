@@ -381,6 +381,7 @@ class Socket {
 }
 
 const _connect = (address: string | SocketAddressInput, options?: SocketOptionsInput): Socket => {
+  if (_outbound !== undefined) throw _outboundDenied();
   // Rejects in global scope with workerd's exact error, and prevents DO hibernation while open.
   __bless_hold(true);
   let addr: { hostname: string; port: number };

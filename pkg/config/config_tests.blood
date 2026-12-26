@@ -108,11 +108,52 @@ test "without an id, a name says what is bound" {
 }
 
 test "the flags say which node modules there are, and process.env holds the vars as text" {
-    assert reading("{\"compatibility_flags\": [\"nodejs_als\"]}") == EMPTY
+    assert reading("{\"compatibility_flags\": [\"nodejs_als\"]}").contains("\"als\":true")
     assert reading("{\"compatibility_date\": \"2026-01-01\", \"compatibility_flags\": [\"nodejs_compat\"], \"vars\": {\"A\": 1, \"B\": \"x\", \"C\": {}}}").ends_with(",\"node\":{\"date\":\"2026-01-01\",\"env\":{\"A\":\"1\",\"B\":\"x\"}}}")
 }
 
 test "the program learns its flags, each once" {
     let out = reading("{\"compatibility_flags\": [\"fetch_redirect_error\", \"nodejs_als\", \"fetch_redirect_error\"]}")
     assert out.contains(",\"flags\":[\"fetch_redirect_error\"]")
+}
+
+test "module rules close one type at a time and match whole paths" {
+    let opts = std.json.Value.parse(r#"{"rules":[
+        {"type":"Text","globs":["*.txt"],"fallthrough":true},
+        {"type":"Text","globs":["sql/**/*.sql","**/*.html"],"fallthrough":false},
+        {"type":"Text","globs":["**/*.bin"]},
+        {"type":"Data","globs":["**/*.bin"]},
+        {"type":"CommonJS","globs":["lib/?.js"]},
+        {"type":"ESModule","globs":["*.cjs"]},
+        {"type":"CompiledWasm","globs":["wasm/*.mod"],"fallthrough":true}
+    ]}"#) ?? .Null
+    let rules = module_rules(opts) ?? []
+    assert module_kind(rules, "x.txt") == .Text
+    assert module_kind(rules, "sub/x.txt") == .ESModule
+    assert module_kind(rules, "sql/create.sql") == .Text
+    assert module_kind(rules, "sql/one/two/create.sql") == .Text
+    assert module_kind(rules, "index.html") == .Text
+    assert module_kind(rules, "a/b.bin") == .Data
+    assert module_kind(rules, "lib/z.js") == .CommonJS
+    assert module_kind(rules, "lib/zz.js") == .ESModule
+    assert module_kind(rules, "other.cjs") == .ESModule
+    assert module_kind(rules, "wasm/a.mod") == .CompiledWasm
+    assert module_kind(rules, "a.wasm") == .CompiledWasm
+}
+
+test "invalid module rules and loader bindings stop the start" {
+    for rule in [r#"{"type":"Other","globs":["*"]}"#, r#"{"type":"Data","globs":[]}"#,
+                 r#"{"type":"Text","globs":[3]}"#, r#"{"type":"CommonJS","globs":["*.cjs"],"fallthrough":1}"#] {
+        assert reading("{\"rules\":[${rule}]}").contains("rules[0]")
+    }
+    assert reading(r#"{"worker_loaders":[{"binding":"B"}]}"#) == binding("loader", "\"B\"")
+    assert reading(r#"{"worker_loaders":[{}]}"#).contains("worker_loaders")
+    assert reading(r#"{"worker_loaders":[{"binding":"L"},{"binding":"L"}]}"#).contains("worker_loaders")
+}
+
+test "the date or an explicit flag selects the registry" {
+    assert !modern_registry(std.json.Value.parse(r#"{"compatibility_date":"2026-11-16"}"#) ?? .Null)
+    assert modern_registry(std.json.Value.parse(r#"{"compatibility_date":"2026-11-17"}"#) ?? .Null)
+    assert modern_registry(std.json.Value.parse(r#"{"compatibility_flags":["new_module_registry"]}"#) ?? .Null)
+    assert !modern_registry(std.json.Value.parse(r#"{"compatibility_date":"2026-12-14","compatibility_flags":["legacy_module_registry"]}"#) ?? .Null)
 }

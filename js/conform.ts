@@ -18,12 +18,14 @@ const checkObjectStub: Pick<CF.DurableObjectStub, "id" | "name"> = objectStub;
 const checkScheduler: typeof CF.scheduler = scheduler;
 const checkSetInterval: typeof CF.setInterval = setInterval;
 const checkSetTimeout: typeof CF.setTimeout = setTimeout;
+declare const loaderCode: LoaderCode;
+const checkLoaderCode: Pick<CF.WorkerLoaderWorkerCode, "compatibilityDate" | "compatibilityFlags" | "mainModule"> = loaderCode;
 const checkStructuredClone: typeof CF.structuredClone = structuredClone;
 
 // Reports the checks as one suite: every line above is used here.
 export const conformance: unknown[] = [
   checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkDurableObjectId, checkState, checkContext, checkObjectStub, checkScheduler,
-  checkSetInterval, checkSetTimeout, checkStructuredClone,
+  checkSetInterval, checkSetTimeout, checkStructuredClone, checkLoaderCode,
 ];
 
 // What does not conform yet, sorted: names with what is missing.
@@ -78,6 +80,7 @@ export const conformance: unknown[] = [
 // URLSearchParams: missing size/append/delete/get and the rest; init is not an iterable of iterables.
 // WebSocket: server-side only (accept/send/close/serializeAttachment); no client constructor.
 // WebSocketPair: indexed ends with BLADE's server class.
+// WorkerLoader: entrypoints support fetch and RPC. No getDurableObjectClass, tails, or per-stub resource limits.
 // WritableStream: chunks and reasons are unknown.
 // queueMicrotask: takes TimerFn; Cloudflare takes Function.
 // subtle: methods take unknown algorithms/keys/data; timingSafeEqual is Workers-only.

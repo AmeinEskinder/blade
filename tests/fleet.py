@@ -413,13 +413,18 @@ def deployments():
         "main": "src/main.js", "services": [{"binding": "AUTH", "service": "auth"}],
         "durable_objects": {"bindings": [{"name": "THINGS", "class_name": "Thing"}]},
         "assets": {"directory": "./public"},
+        "rules": [{"type": "Text", "globs": ["**/*.sql"]}, {"type": "Data", "globs": ["**/*.bin"]}],
     }))
+    (app / "src/data.bin").write_bytes(bytes([0, 255, 42, 128]))
+    (app / "src/query.sql").write_text("SELECT 42")
     (app / "public/deep").mkdir(parents=True)
     (app / "public/deep/index.html").write_text("a page")
     (service / "wrangler.json").write_text('{"name":"auth"}')
     (app / "src/main.js").write_text("""
 import { DurableObject } from "cloudflare:workers";
 import { version } from "./version.js";
+import query from "./query.sql";
+import data from "./data.bin";
 // <Error> is part of the program, not an S3 error.
 export class Thing extends DurableObject {
     constructor(ctx, env) {
@@ -449,6 +454,7 @@ export default {
     async fetch(request, env) {
         const [, method, name, value] = new URL(request.url).pathname.split("/");
         if (method === "up") return new Response(version);
+        if (method === "modules") return new Response(query + ":" + String(new Uint8Array(data)));
         const object = env.THINGS.getByName(name);
         if (method === "ws") return object.fetch(request);
         if (method === "read") return Response.json(await object.read());
@@ -509,6 +515,7 @@ export default {
     end = time.monotonic() + 15
     while time.monotonic() < end and local.get("up") == "up": time.sleep(0.1)
     check("the first deploy replaces the local app", local.get("up"), "1")
+    check("deploy preserves text and binary module bytes", local.get("modules"), "SELECT 42:0,255,42,128")
     check("and brings its files", [local.get("version.txt"), local.get("deep/")], ["file 1", "a page"])
     local.stop()
     check("deploying the same files gives the same digest", deploy(1), first)
