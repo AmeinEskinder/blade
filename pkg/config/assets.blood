@@ -112,6 +112,9 @@ priv fn header_rules(text: str) -> str fails { AppError } {
             (line[0..at].clone(), std.json.encode<str>(line[at + 1..line.len()].trim()))
         }
         if !header_name(name) { fail AppError { message: "${where}invalid header name" } }
+        for c in line.chars() {
+            if c > 255 { fail AppError { message: "${where}a header takes only characters up to U+00FF" } }
+        }
         changes.push("[${std.json.encode<str>(name)},${value}]")
     }
     if !pattern.is_empty() {

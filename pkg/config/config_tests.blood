@@ -137,7 +137,7 @@ test "ignore patterns are relative to the asset root or match a basename" {
 
 test "header and redirect syntax, statuses and destinations" {
     assert (try header_rules("# hi\n/a/*\n  Link: </:splat>\n  ! Content-Type\n")).is_ok()
-    for bad in ["missing\n  X: a", "  X: a", "/a\n  ! ", "/a\n  Bad Name: value", "/a\n  no colon", "/a\n  X: a\rb", "/a"] {
+    for bad in ["missing\n  X: a", "  X: a", "/a\n  ! ", "/a\n  Bad Name: value", "/a\n  no colon", "/a\n  X: a\rb", "/a\n  X: 5 €", "/a"] {
         assert (try header_rules(bad)).is_err()
     }
     assert (try redirect_rules("/a /b\n/b /c 200\n/a/:id/* https://example.com/:id/:splat 308")).is_ok()
