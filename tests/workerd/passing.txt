@@ -290,6 +290,7 @@ rpc-dispose/using
 rpc-stream-state
 rpc-streams
 rpc-target
+services-connect
 services-loopback
 services-object
 services-props
@@ -332,6 +333,7 @@ ws-hib-pair-server-close
 ws-hib-pair-throw
 ws-hibernation
 ws-legacy-pair
+ws-legacy-urls
 ws-pair
 ws-pair-close-peer
 ws-pair-close-state
@@ -339,5 +341,6 @@ ws-pair-close-unaccepted
 ws-send-blob
 ws-send-blob-peer
 ws-send-connecting
+ws-standard-urls
 ws-upgrade
 ws-upgrade-close-state

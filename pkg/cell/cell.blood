@@ -346,6 +346,9 @@ priv fn Cell.may_send_req(c: Cell, at: u64, head: std.json.Value) -> bool {
     if head_text(head, "kind") == "event" { return false }
     let .Some(to) = head.get_view("to") else { return false }
     let target = if to.is_object() { "class:${head_text(to, "cls")}" } else { to.as_str() ?? "" }
+    // A binding connection has the same authority as a fetch on that stub, including a
+    // grant received over RPC. Its address is metadata for the handler, never a route.
+    if head_text(head, "kind") == "connect" { return c.may_reach(at, target) }
     target == "net" || target == "cap" || c.may_reach(at, target)
 }
 

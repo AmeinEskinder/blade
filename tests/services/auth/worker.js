@@ -14,6 +14,10 @@ export class Vault extends DurableObject {
 
 // These two classes are bound only in the other Worker.
 export class Remote extends DurableObject {
+  async connect(socket) {
+    const { localAddress } = await socket.opened;
+    await socket.writable.getWriter().write(new TextEncoder().encode(this.ctx.id.name + ":" + localAddress));
+  }
   add() {
     const n = (this.ctx.storage.kv.get("n") ?? 0) + 1;
     this.ctx.storage.kv.put("n", n);
@@ -38,6 +42,9 @@ class Session extends RpcTarget {
 }
 
 export class Admin extends WorkerEntrypoint {
+  async connectThrough(stub) {
+    return await new Response(stub.connect("echo.test:99").readable).text();
+  }
   keep(stub) { return this.env.VAULT.getByName("kept").keep(stub); }
   kept() { return this.env.VAULT.getByName("kept").kept(); }
   open() { return new Session(this.ctx.props.role); }
@@ -111,6 +118,7 @@ export default {
       __blade_send("[]", JSON.stringify({ t: "req", id: 900002, to: "service:auth", kind: "rpc", entrypoint: "Admin", method: "kept", grants: ["class:Order"] }));
       await scheduler.wait(100);
       __blade_send("[]", JSON.stringify({ t: "req", id: 900001, to: { cls: "Order", obj: url.searchParams.get("id") }, kind: "rpc", method: "ping" }));
+      __blade_send(null, JSON.stringify({ t: "req", id: 900003, to: { cls: "Order", obj: url.searchParams.get("id") }, kind: "connect", host: "x", port: 80, body: 900004 }));
       return new Response("sent");
     }
     if (url.pathname === "/echo-stream") {

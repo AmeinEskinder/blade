@@ -9,6 +9,7 @@ export const cases = [
   { name: "rpc-streams", fixture: "services", path: "/rpc-streams" },
   { name: "rpc-bodies", fixture: "services", path: "/rpc-bodies" },
   { name: "rpc-stream-state", fixture: "services", path: "/rpc-stream-state" },
+  { name: "services-connect", fixture: "services", path: "/connect" },
   { name: "services-object", fixture: "services", requests: [{ path: "/object" }, { path: "/object" }] },
   { name: "services-props", fixture: "services", path: "/props" },
   { name: "services-queue", fixture: "services", path: "/queue" },

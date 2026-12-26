@@ -108,7 +108,7 @@ priv fn make_tls_handshake(server_host: str, move roots: tls.TrustStore, move fd
 /// Active transport state of one outbound socket.
 pub enum TcpState {
     WaitingDns,
-    Connecting { fd: std.os.Fd, addrs: Vec<std.sys.SocketAddr>, next_addr: u64, deadline_ms: u64 },
+    Connecting { fd: std.os.Fd, addrs: Vec<std.sys.SocketAddr>, next_addr: u64, connect_by_ms: u64, deadline_ms: u64 },
     Plain { fd: std.os.Fd },
     Handshaking { hs: tls.io.Handshake, deadline_ms: u64, is_starttls: bool },
     Tls { stream: tls.io.Stream },
@@ -408,10 +408,20 @@ priv fn Reactor.linger(mut r: Reactor, idx: u64) needs { std.sys.Clock } {
     if r.conns[idx].answer_by is .None { r.conns[idx].answer_by = .Some(now_ms() + LINGER_MS) }
 }
 
+/// A slow address gets a share of the remaining time. A quick refusal leaves the rest for later addresses.
+priv fn connect_deadline(now: u64, connect_by_ms: u64, remaining: u64) -> Option<u64> {
+    if now >= connect_by_ms { return .None }
+    .Some(now + std.num.max(1u64, (connect_by_ms - now) / remaining))
+}
+
 /// Attempts dialing `addrs[start..]` until one connects immediately or goes `InProgress`.
-priv fn Reactor.dial_next(mut r: Reactor, e: Egress, idx: u64, addrs: Vec<std.sys.SocketAddr>, start: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn Reactor.dial_next(mut r: Reactor, e: Egress, idx: u64, addrs: Vec<std.sys.SocketAddr>, start: u64, connect_by_ms: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let i = start
     while i < addrs.len() {
+        let .Some(deadline_ms) = connect_deadline(now_ms(), connect_by_ms, addrs.len() - i) else {
+            r.fail_conn(e, idx, "connection timed out")
+            return
+        }
         let addr = addrs[i]
         let started = try std.sys.Net.connect_start(addr)
         match move started {
@@ -420,8 +430,7 @@ priv fn Reactor.dial_next(mut r: Reactor, e: Egress, idx: u64, addrs: Vec<std.sy
                 return
             },
             .Ok(.InProgress { fd }) => {
-                let deadline_ms = now_ms() + CONNECT_TIMEOUT_MS
-                let old = std.mem.replace(mut r.conns[idx].state, .Connecting { fd: move fd, addrs: addrs.clone(), next_addr: i + 1, deadline_ms })
+                let old = std.mem.replace(mut r.conns[idx].state, .Connecting { fd: move fd, addrs: addrs.clone(), next_addr: i + 1, connect_by_ms, deadline_ms })
                 close_state(move old)
                 r.sync_interest(idx)
                 return
@@ -763,7 +772,7 @@ priv fn Reactor.handle_cmd(mut r: Reactor, e: Egress, move cmd: TcpCmd) needs { 
         .Resolved { id, addrs } => {
             let .Some(idx) = r.find_by_id(id) else { return }
             match addrs {
-                .Ok(list) => r.dial_next(e, idx, list.clone(), 0),
+                .Ok(list) => r.dial_next(e, idx, list.clone(), 0, now_ms() + CONNECT_TIMEOUT_MS),
                 .Err(why) => r.fail_conn(e, idx, why),
             }
         },
@@ -846,8 +855,8 @@ priv fn Reactor.handle_event(mut r: Reactor, e: Egress, token: u64) needs { std.
     if kind == 1 {
         r.deregister_current(idx)
         let st = std.mem.replace(mut r.conns[idx].state, .Closed)
-        let (fd, addrs, next_addr) = match move st {
-            .Connecting { fd, addrs, next_addr, .. } => (move fd, addrs, next_addr),
+        let (fd, addrs, next_addr, connect_by_ms) = match move st {
+            .Connecting { fd, addrs, next_addr, connect_by_ms, .. } => (move fd, addrs, next_addr, connect_by_ms),
             other => { close_state(move other); return },
         }
         if (try std.sys.Net.connect_finish(fd)).is_ok() {
@@ -855,7 +864,7 @@ priv fn Reactor.handle_event(mut r: Reactor, e: Egress, token: u64) needs { std.
             r.on_tcp_connected(e, idx, move fd, remote)
         } else {
             std.sys.Net.close_quiet(move fd)
-            r.dial_next(e, idx, addrs, next_addr)
+            r.dial_next(e, idx, addrs, next_addr, connect_by_ms)
         }
     } else if kind == 2 { r.drive_plain(e, idx) }
     else if kind == 3 { r.drive_handshake(e, idx) }
@@ -877,13 +886,20 @@ priv fn Reactor.has_deadlines(r: Reactor) -> bool {
     false
 }
 
-priv fn Reactor.check_deadlines(mut r: Reactor, e: Egress) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+priv fn Reactor.check_deadlines(mut r: Reactor, e: Egress) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let now = now_ms()
     // From the end, as the last one takes the place of one that goes.
     let i = r.conns.len()
     while i > 0 {
         i -= 1
-        if r.conns[i].deadline() is .Some((until, why)) && now >= until { r.fail_conn(e, i, why) }
+        let .Some((until, why)) = r.conns[i].deadline() else { continue }
+        if now < until { continue }
+        if r.conns[i].state is .Connecting { addrs, next_addr, connect_by_ms, .. } && next_addr < addrs.len() {
+            let rest = addrs.clone()
+            r.deregister_current(i)
+            close_state(std.mem.replace(mut r.conns[i].state, .Closed))
+            r.dial_next(e, i, rest, next_addr, connect_by_ms)
+        } else { r.fail_conn(e, i, why) }
     }
 }
 

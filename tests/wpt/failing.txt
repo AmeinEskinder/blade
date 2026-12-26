@@ -1747,3 +1747,4 @@ webidl/ecmascript-binding/no-regexp-special-casing.any.js	Can be used as an obje
 webidl/ecmascript-binding/no-regexp-special-casing.any.js	Conversion to a sequence works
 webidl/idlharness.any.js	idl_test setup
 webmessaging/message-channels/close.any.js	close() detaches a MessagePort (but not the one its entangled with)
+websockets/Send-before-open.any.js?default	Send data on a WebSocket before connection is opened - INVALID_STATE_ERR is returned

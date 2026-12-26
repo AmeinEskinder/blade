@@ -46,6 +46,24 @@ export default {
       reader.releaseLock();
       return Response.json([locked, await attempt(() => stub.echo(stream))]);
     }
+    if (path === "/connect") {
+      const out = [];
+      const message = (e) => [e.name, e.message];
+      for (const stub of [env.LOG.getByName("log"), env.ADMIN]) {
+        const socket = stub.connect({ hostname: "echo.test", port: 4321 });
+        const writer = socket.writable.getWriter();
+        await writer.write(new Uint8Array([37]));
+        out.push([socket.constructor.name, await socket.opened, JSON.parse(await new Response(socket.readable).text())]);
+        await socket.closed;
+        try { stub.connect("echo.test:4321", { secureTransport: "on" }); } catch (e) { out.push(message(e)); }
+        const upgrade = stub.connect("echo.test:4321", { secureTransport: "starttls" });
+        await upgrade.opened;
+        out.push(await upgrade.startTls().opened.catch(message));
+      }
+      const refused = env.AUTH.connect("echo.test:4321");
+      out.push(await refused.opened.catch(message), await refused.closed.catch(message));
+      return Response.json(out);
+    }
     if (path === "/object") {
       const stub = env.LOG.getByName("log");
       const n = await stub.add();

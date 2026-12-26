@@ -26,6 +26,7 @@ const _makeServiceStub = (to: string, entrypoint: string, props?: unknown) => {
   const canceled = "The RPC call was canceled because its promise was disposed.";
   const binding = { $: "service", to, ...service };
   const stub = Object.assign(new Fetcher(binding), {
+    connect: _bindingConnect(to, service),
     fetch: async (input: string | Request, init?: RequestInit): Promise<Response> =>
       _fetch(to, input instanceof Request && init === undefined ? input : new Request(input, init), service),
     scheduled: (options?: { cron?: unknown; scheduledTime?: unknown }): Promise<unknown> => {

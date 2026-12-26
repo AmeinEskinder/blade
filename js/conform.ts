@@ -15,6 +15,15 @@ declare const context: WorkerContext;
 const checkContext: Pick<CF.ExecutionContext, "props" | "exports" | "waitUntil" | "passThroughOnException"> = context;
 declare const objectStub: ReturnType<typeof _makeStub>;
 const checkObjectStub: Pick<CF.DurableObjectStub, "id" | "name"> = objectStub;
+type SocketSurface = Pick<CF.Socket, "closed" | "opened" | "protocol" | "secureTransport" | "upgraded" | "close"> & {
+  readonly readable: Pick<CF.Socket["readable"], "locked" | "cancel">;
+  readonly writable: Pick<CF.Socket["writable"], "locked" | "abort" | "close">;
+  startTls(...args: Parameters<CF.Socket["startTls"]>): SocketSurface;
+};
+const checkStubConnect: (...args: Parameters<CF.DurableObjectStub["connect"]>) => SocketSurface = objectStub.connect;
+const checkServiceConnect: typeof checkStubConnect = _makeServiceStub("worker", "").connect;
+const checkWebSocket: new (...args: ConstructorParameters<typeof CF.WebSocket>) =>
+  Pick<CF.WebSocket, "url" | "readyState" | "protocol" | "extensions" | "binaryType" | "accept" | "close" | "send"> = WebSocket;
 const checkScheduler: typeof CF.scheduler = scheduler;
 const checkSetInterval: typeof CF.setInterval = setInterval;
 const checkSetTimeout: typeof CF.setTimeout = setTimeout;
@@ -23,7 +32,7 @@ const checkStructuredClone: typeof CF.structuredClone = structuredClone;
 // Reports the checks as one suite: every line above is used here.
 export const conformance: unknown[] = [
   checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkDurableObjectId, checkState, checkContext, checkObjectStub, checkScheduler,
-  checkSetInterval, checkSetTimeout, checkStructuredClone,
+  checkSetInterval, checkSetTimeout, checkStructuredClone, checkStubConnect, checkServiceConnect, checkWebSocket,
 ];
 
 // What does not conform yet, sorted: names with what is missing.
@@ -44,7 +53,7 @@ export const conformance: unknown[] = [
 // DurableObject: instances lack fetch (subclasses add it); ctx is BLADE's own.
 // DurableObjectNamespace: no jurisdiction; get takes only DurableObjectId.
 // DurableObjectState: storage, facets, WebSockets and blockConcurrencyWhile have different types.
-// DurableObjectStub: fetch takes string | Request; no connect; RPC methods are per-class and untyped.
+// DurableObjectStub: fetch takes string | Request; Socket uses BLADE streams; RPC methods are per-class and untyped.
 // ErrorEvent: message/filename/lineno/colno/error are unknown or loosely typed.
 // Event: missing returnValue/srcElement/isTrusted/cancelBubble; composedPath may hold null.
 // EventTarget: not generic over an event map; listeners are loosely typed.
@@ -76,7 +85,7 @@ export const conformance: unknown[] = [
 // TransformStream: sides are unknown; readable lacks [Symbol.asyncIterator] at the type level.
 // URL: only href; Cloudflare also has canParse/parse/createObjectURL/revokeObjectURL.
 // URLSearchParams: missing size/append/delete/get and the rest; init is not an iterable of iterables.
-// WebSocket: server-side only (accept/send/close/serializeAttachment); no client constructor.
+// WebSocket: event handlers use BLADE events and loosely typed listeners.
 // WebSocketPair: indexed ends with BLADE's server class.
 // WritableStream: chunks and reasons are unknown.
 // queueMicrotask: takes TimerFn; Cloudflare takes Function.

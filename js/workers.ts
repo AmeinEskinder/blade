@@ -54,6 +54,7 @@ const _workerContext = (props: unknown): WorkerContext => ({
 type WorkerHandler = (...args: unknown[]) => unknown;
 interface WorkerHandlers {
   fetch?: WorkerHandler;
+  connect?: WorkerHandler;
   scheduled?: WorkerHandler;
   queue?: WorkerHandler;
 }
@@ -69,7 +70,7 @@ class RpcTarget {}
 
 const _WORKERS_MODULE = { DurableObject, WorkerEntrypoint, RpcTarget, env: _env, waitUntil: _waitUntil };
 
-const _ENTRYPOINT_HANDLERS = ["constructor", "fetch", "scheduled", "queue", "tail", "trace", "email", "test"];
+const _ENTRYPOINT_HANDLERS = ["constructor", "fetch", "connect", "scheduled", "queue", "tail", "trace", "email", "test"];
 
 const _entrypointRpcNames = (Class: unknown): string[] => {
   if (typeof Class !== "function" || !(Class.prototype instanceof WorkerEntrypoint)) return [];
@@ -92,5 +93,5 @@ const _workerHandlers = (exported: unknown, ctx: WorkerContext): WorkerHandlers 
   // It has the environment and the context already, so a handler gets its event alone.
   const bound = (name: keyof WorkerHandlers): WorkerHandler | undefined =>
     typeof instance[name] === "function" ? (event) => instance[name]!(event) : undefined;
-  return { fetch: bound("fetch"), scheduled: bound("scheduled"), queue: bound("queue") };
+  return { fetch: bound("fetch"), connect: bound("connect"), scheduled: bound("scheduled"), queue: bound("queue") };
 };

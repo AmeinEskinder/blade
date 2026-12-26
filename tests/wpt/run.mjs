@@ -4,6 +4,7 @@
 // Usage: node run.mjs [--update] [--verbose] [path-prefix ...]     (prefixes below the suite, as url/)
 // BLADE names the binary (default: the repo's bin/blade), WPT_JOBS how many run at once.
 
+import { attachWebSocketPeer } from "../ws-peer.mjs";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -16,7 +17,7 @@ const directories = [
   "FileAPI", "WebCryptoAPI", "compression", "console", "dom/abort", "dom/events", "encoding", "fetch/api/abort", "fetch/api/basic",
   "fetch/api/body", "fetch/api/headers", "fetch/api/request", "fetch/api/response", "fetch/data-urls", "hr-time",
   "html/infrastructure/safe-passing-of-structured-data", "html/webappapis", "mimesniff", "streams", "url", "urlpattern", "webidl",
-  "webmessaging/message-channels",
+  "webmessaging/message-channels", "websockets",
 ];
 // Of those, what Workers do not have.
 const absent = ["FileAPI/fileReader", "FileAPI/reading-data-section/filereader", "FileAPI/url/", "WebCryptoAPI/modern-algos/"];
@@ -43,6 +44,12 @@ const metas = (code, key) => [...code.matchAll(/^\/\/ META: (\w+)=(.*)$/gm)].fil
 
 /** Why no Worker can be asked for this test, or undefined. */
 const outOfScope = (path, code) => {
+  if (path.startsWith("websockets/")) {
+    // The local peer speaks the default HTTP/1.1 echo protocol. Other handlers
+    // require WPT's server, browser globals, or the separate WebSocketStream API.
+    if (!/^websockets\/(Create-|Send-|Close-|constructor\.|eventhandlers\.|binaryType-)/.test(path)
+      || /on-worker-shutdown|non-absolute-url|Close-delayed|Close-server-initiated/.test(path)) return "needs the suite's server or a browser";
+  }
   if (absent.some((p) => path.startsWith(p)) || /(FileReader|OffscreenCanvas|Ed448|X448|curve448)/.test(path)) return "not in Workers";
   if (heavy.test(path)) return "more than a second of work";
   const globals = metas(code, "global").join().split(",");
@@ -79,7 +86,10 @@ export default {
 /** The test and the scripts it names, as one module. */
 const bundle = (path, code) => {
   const scripts = metas(code, "script").map((s) => read(s.startsWith("/") ? s.slice(1) : join(dirname(path), s)));
-  const all = [...scripts, code].join("\n");
+  let all = [...scripts, code].join("\n");
+  if (path.startsWith("websockets/")) {
+    all = all.replaceAll("{{host}}", "127.0.0.1").replaceAll("{{ports[ws][0]}}", String(files.address().port));
+  }
   // Scripts share their functions, and the names they assign without declaring them, through the global object.
   const named = (pattern) => [...new Set([...all.matchAll(pattern)].map((m) => m[1]))];
   return ["export default function () {", ...named(/^(\w+) = /gm).map((name) => `globalThis.${name} ??= undefined;`),
@@ -94,6 +104,7 @@ const files = createServer((request, response) => {
     response.writeHead(404).end();
   }
 });
+attachWebSocketPeer(files);
 await new Promise((done) => files.listen(0, "127.0.0.1", done));
 const origin = `http://127.0.0.1:${files.address().port}`;
 const work = mkdtempSync(join(tmpdir(), "wpt-"));
@@ -106,7 +117,7 @@ const run = async (path, variant, code, number) => {
   writeFileSync(join(app, "worker.js"), worker);
   writeFileSync(join(app, "harness.js"), harness);
   writeFileSync(join(app, "test.js"), bundle(path, code));
-  writeFileSync(join(app, "wrangler.json"), JSON.stringify({ main: "worker.js", compatibility_date: "2026-01-01", vars: { LOCATION: `${origin}/${path.replace(/\.js$/, ".worker.html")}${variant}` } }));
+  writeFileSync(join(app, "wrangler.json"), JSON.stringify({ main: "worker.js", compatibility_date: path.startsWith("websockets/") ? "2026-12-01" : "2026-01-01", vars: { LOCATION: `${origin}/${path.replace(/\.js$/, ".worker.html")}${variant}` } }));
   const child = spawn(binary, ["serve", app, "--port", "0", "--cells", "1", "--data", join(app, "data"), "--allow-fetch", "127.0.0.1"], { stdio: ["ignore", "ignore", "pipe"] });
   let said = "";
   const { promise: base, resolve, reject } = Promise.withResolvers();
@@ -137,7 +148,11 @@ for (const directory of directories) {
     if (prefixes.length && !prefixes.some((p) => path.startsWith(p))) continue;
     const code = read(path), why = outOfScope(path, code);
     if (why) { skipped.set(why, (skipped.get(why) ?? 0) + 1); continue; }
-    for (const variant of metas(code, "variant").concat(metas(code, "variant").length ? [] : [""])) queue.push({ path, variant, code });
+    const variants = metas(code, "variant");
+    for (const variant of variants.length ? variants : [""]) {
+      if (path.startsWith("websockets/") && variant && variant !== "?default") continue;
+      queue.push({ path, variant, code });
+    }
   }
 }
 

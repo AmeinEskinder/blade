@@ -162,13 +162,30 @@ const _start = (modules: Record<string, ModuleFactory>, main: string, config: Ap
   return _exports;
 };
 
+// Bless drains microtasks after deliver returns its promise, then serializes its
+// result just before Cell.turn takes the outbox. A finally in deliver itself
+// would run before those microtasks, including sends from an open handler.
+const _turnEnd: (() => void)[] = [];
+const _turnResult = {
+  __proto__: null,
+  toJSON(): null {
+    try {
+      for (let i = 0; i < _turnEnd.length; i++) _turnEnd[i]();
+    } finally {
+      _turnEnd.length = 0;
+    }
+    return null;
+  },
+};
+
 // What the cell process calls.
 const _exports = {
-  async deliver(head: FrameHead, payload: string): Promise<void> {
+  async deliver(head: FrameHead, payload: string): Promise<typeof _turnResult> {
     // Every event starts with the empty context: whatever a previous event installed stays
     // with the work it queued, and handlers, alarms and sockets never inherit one.
     __ps_async_ctx_swap(undefined);
     try { _DELIVER[head.t](head, payload); } catch (e) { console.error("Uncaught", e); }
+    return _turnResult;
   },
 };
 
@@ -369,7 +386,9 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
   const owner = head.kind === "cap-rpc" && typeof head.cap === "number" ? _capExports.get(head.cap) : undefined;
   if (owner) owner.refs++;
   let rpc: RpcValue | undefined;
+  let socket: Socket | undefined;
   try {
+    if (head.kind === "connect") socket = _incomingSocket(head);
     if (head.kind === "rpc" || head.kind === "cap-rpc") {
       const read = _rpcDecode(head, payload);
       rpc = read instanceof Promise ? await read : read;
@@ -388,6 +407,10 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
     }
     if (_object !== null) {
       const object = _object as unknown as Record<string, ObjectMethod>;
+      if (socket) {
+        if (typeof object.connect !== "function") throw new Error(_CONNECT_REFUSED);
+        return await _serveSocket(head, socket, (s) => object.connect(s));
+      }
       if (head.kind === "http") {
         if (typeof object.fetch !== "function") throw new Error("The Durable Object has no fetch handler");
         return await _serveHttp(head, payload, (request) => object.fetch(request) as Promise<Response>);
@@ -427,6 +450,10 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
       });
     }
     const target = _workerHandlers(exported, ctx);
+    if (socket) {
+      if (typeof target?.connect !== "function") throw new Error(_CONNECT_REFUSED);
+      return await _serveSocket(head, socket, (s) => target.connect!(s, _env, ctx));
+    }
     const eventArgs = _decode(await _textOf(head, payload)) as unknown[];
     if (head.kind === "event") return _answer(head, await _WORKER_EVENTS[head.method as string](target, ctx, ...eventArgs));
     if (head.kind === "queue") return _answer(head, await _serviceQueue(target, ctx, who, ...(eventArgs as [string, QueueMessage[]])));
@@ -436,7 +463,11 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
     await target.scheduled({ cron, scheduledTime, type: "scheduled", noRetry() { noRetry = true; } }, _env, ctx);
     _answer(head, _hasExtraHandlers() ? { outcome: "ok", noRetry } : undefined);
   } catch (e) {
-    console.error("Uncaught", e);
+    if (socket) {
+      // No response stream has been advertised, so only cancel the request stream.
+      socket._state.txEnded = true;
+      await socket.close();
+    } else console.error("Uncaught", e);
     _send({ t: "res", id: head.id, error: _failure(e) });
   } finally {
     rpc?.dispose();

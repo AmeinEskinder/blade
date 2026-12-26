@@ -256,6 +256,8 @@ priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64)
     // Another node has a worker and a way out of its own.
     if s.is_node(from) && !to.is_object() { return .Err(wire.NO_OBJECT) }
     let target = to.as_str() ?? ""
+    // A binding socket always carries a request stream and terminates at a VM.
+    if f.text("kind") == .Some("connect") && (target == "net" || f.number("body") is .None) { return .Err(NO_CONNECT) }
     if target == "worker" || target.starts_with("service:") {
         for _ in 0..s.cells {
             s.turn = (s.turn + 1) % s.cells

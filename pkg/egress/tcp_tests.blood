@@ -1,0 +1,10 @@
+namespace egress
+
+test "a quick refusal leaves its unused connect time for the remaining addresses" {
+    assert connect_deadline(1000, 11000, 3) == .Some(4333)
+    assert connect_deadline(1100, 11000, 2) == .Some(6050)
+    assert connect_deadline(1200, 11000, 1) == .Some(11000)
+    assert connect_deadline(10999, 11000, 2) == .Some(11000)
+    assert connect_deadline(11000, 11000, 1) is .None
+    assert connect_deadline(11001, 11000, 1) is .None
+}

@@ -48,13 +48,18 @@ With `--bucket` you can leave out the directory. Give the bucket its app first w
 | `--cells N` | 4 | Processes that run the app, 1 to 16. May change between runs |
 | `--max-object-bytes N` | 10 GiB | What one object may keep. Then its writes fail with `SQLITE_FULL` |
 | `--max-data-bytes N` | 50 GiB | What all objects may keep, each cell an equal part of it |
-| `--allow-fetch HOST` | none | A host that programs may `fetch`, or `*.example.com`, or `*` for all public ones. Repeatable |
+| `--allow-fetch HOST` | none | A host for `fetch` and client WebSockets, or `*.example.com`, or `*` for all public ones. Repeatable |
 | `--allow-connect HOST:PORT` | none | Where programs may open sockets, or `*.example.com:PORT`, `HOST:*`, or `*:*` for all public ones. Repeatable |
 | `--service DIR` | none | Another Worker. `services` and `script_name` refer to the `name` in its config. Repeatable |
 | `--bucket s3://NAME[/PREFIX]` | none | Keep all data in this bucket, and share it with every other node that uses it |
 | `--endpoint URL` | | Of the S3 server. Needed with `--bucket` |
 | `--region NAME` | `AWS_REGION`, or `auto` | |
 | `--advertise ADDR:PORT` | 127.0.0.1:8788 | Where the other nodes reach this one |
+
+Outbound connections try both IPv4 and IPv6. Quote bracketed addresses in the shell, for example
+`--allow-fetch '[::1]'` or `--allow-connect '[2001:db8::1]:443'`. To allow a single HTTP or WebSocket port on an
+IPv6 host, use `--allow-fetch '[::1]:8080'`. Only an explicit address or `localhost` can allow a private destination.
+Wildcards check each DNS answer and each redirect, including the IPv4 address inside an IPv4-mapped IPv6 address.
 
 An app is a directory with JavaScript or TypeScript modules and a `wrangler.json` or `wrangler.jsonc`. A binding without
 an id goes by its name. Keys that only concern deploying to Cloudflare have no effect, and any other that BLADE doesn't
@@ -193,13 +198,16 @@ more per object in memory.
   `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`. `ctx.props` from the binding or from
   `ctx.exports.Name({ props })`; `waitUntil`, also after the answer;
   streamed bodies both ways, also into buffers of your own (`mode: "byob"`); `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`, `brotli`); WebSockets,
-  incoming, in pairs, and outgoing under the same allowlist as `fetch`; timers; `fetch` and `cloudflare:sockets`, each
+  incoming, in pairs, and outgoing with `new WebSocket(url, protocols?)` under the same allowlist as `fetch`; timers; `fetch` and `cloudflare:sockets`, each
   with an allowlist, gzip and Brotli in the answers to `fetch`, and `data:` URLs; all of `crypto.subtle` but P-521, with `DigestStream`; `URL` and `URLPattern`;
   `TextDecoder` for UTF-8, UTF-16 and the encodings of one byte per character; `FormData` and `Blob`; `structuredClone`;
   `MessageChannel`; `reportError`; the whole `console`; `caches`, in the memory of one VM.
 - **RPC** to objects and Workers, with everything a structured clone can carry, and also `ReadableStream`, `Request`,
   `Response`, stubs of objects and services, functions and instances of `RpcTarget`. Arguments and answers alike.
   `using session = await stub.open()` gives a handle back when it goes out of scope.
+- **Binding sockets** connect a Worker to a Durable Object or service. `stub.connect("echo:1234")` returns a
+  `Socket` and calls the bound object's or Worker's `connect(socket)` handler. The address identifies the
+  connection to the handler. No external TCP connection is made. Binding sockets do not support TLS.
 - **Durable Objects:** also those of another Worker (`script_name`).
   `sql.exec`, `kv` and async storage, `transaction` and `transactionSync`; alarms; hibernating WebSockets with tags,
   attachments and automatic answers.
@@ -222,7 +230,7 @@ more per object in memory.
 - WebAssembly: threads, exceptions, `promising` and `Suspending`. Of `rules` only `CompiledWasm`. Compiling from
   bytes throws, as on Cloudflare.
 - SQL: `RIGHT`, `FULL` and `NATURAL JOIN`, and `ORDER BY` inside a `WITH RECURSIVE`.
-- Outbound `fetch`: IPv6. A redirect cannot repeat a body after more than 8 MiB have gone out.
+- A `fetch` redirect cannot repeat a body after more than 8 MiB have gone out.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - `_headers`, `_redirects` and `.assetsignore` among the static assets.
 - Config for anything else: AI, `define`, environments, limits, most compatibility flags.

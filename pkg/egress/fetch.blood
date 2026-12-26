@@ -130,7 +130,7 @@ pub fn failure(e: http.ClientError) -> FetchFailed {
 }
 
 /// Sends the request, following redirects as `f` says. Returns the response and the URL it is from.
-priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchFailed } {
+priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs { http.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchFailed } {
     defer { e.stop_upload(f.upload) }
     let upload = f.upload
     let replay = Replay { keep: f.redirect == "follow" }
@@ -141,7 +141,8 @@ priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs
     let send_body = !f.body.is_empty()
     for _ in 0..=MAX_REDIRECTS {
         let at = try { http.parse_url(url)? } catch { _ => fail FetchFailed { why: "the URL is invalid" } }
-        if !host_allowed(at.host, e.rules) { fail FetchFailed { why: "${at.host} is not allowed; start blade with --allow-fetch ${at.host}" } }
+        let hosts = fetch_hosts_for_port(e.rules, at.port)
+        if !host_allowed(at.host, hosts) { fail FetchFailed { why: "${at.host} is not allowed; start blade with --allow-fetch ${at.host}" } }
         let r = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 0, idle_ms: 60_000 })
         for i in 0..headers.len() {
             if is_connection_header(headers[i].0) { continue }
@@ -149,10 +150,12 @@ priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs
         }
         if send_body { r = r.with_bytes_body(f.body.clone()) }
         let config = http.StreamConfig { allow_http: true, allow_private_ips: true, ..http.StreamConfig.default() }
-        let s = if upload is .Some(pipe) {
-            e.upload(pipe, move r, config, f.length, mut replay)?
-        } else {
-            try { http.HttpStream.open(r, config)? } catch { err => fail failure(err) }
+        let s = provide { PublicLookup(address_allowed(at.host, hosts)) } {
+            if upload is .Some(pipe) {
+                e.upload(pipe, move r, config, f.length, mut replay)?
+            } else {
+                try { http.HttpStream.open(r, config)? } catch { err => fail failure(err) }
+            }
         }
         let status = s.status()
         let location = s.header("location")
@@ -179,7 +182,7 @@ priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs
 }
 
 /// Makes the request and passes its response on. Worker `me` runs one at a time.
-pub fn Egress.fetch(e: Egress, f: Fetch, me: u64) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Egress.fetch(e: Egress, f: Fetch, me: u64) needs { http.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     match move (try e.open(f)) {
         .Err(FetchFailed { why }) => e.refuse(f.id, why),
         .Ok((s, url)) => {

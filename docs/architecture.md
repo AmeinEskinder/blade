@@ -192,10 +192,16 @@ that nothing names, old ones and unfinished ones, are deleted ten minutes later.
 
 ## Outbound fetch and sockets
 
-A cell has no network, so `fetch`, `new WebSocket` and `cloudflare:sockets`, with `node:net` and `node:tls` on top of it, go to `egress`, a
-process with neither the app nor its data. It connects only to the hosts that `--allow-fetch` and the hosts and ports that
-`--allow-connect` name, and checks every address it resolved: `*` never covers private, loopback or link-local ones. It
-checks redirects the same way. TLS is always verified, against the system's certificates or those in `SSL_CERT_FILE`.
+A cell has no network. `fetch`, `new WebSocket` and `cloudflare:sockets` (also used by `node:net` and
+`node:tls`) go to `egress`, a process with neither the app nor its data. Each HTTP hop and WebSocket handshake
+checks `--allow-fetch`. A TCP socket checks `--allow-connect` for the requested port.
+
+Both paths resolve A and AAAA records once and dial the checked addresses in resolver order, sharing the
+connect timeout between them. A literal skips DNS. An explicit address or `localhost` can allow a private
+destination. For every other rule, including an exact DNS name, the resolver drops non-public addresses
+before dialing. It checks IPv4-mapped addresses against the IPv4 policy and excludes NAT64, transition,
+documentation, local and multicast ranges. A redirect repeats these checks at the new host and port.
+TLS verifies the original host against the system's certificates or those in `SSL_CERT_FILE`.
 
 A request goes out as soon as its head arrives. The thread that writes the body to the socket grants credit for
 what it wrote. A body of known length goes with `Content-Length`, any other in chunks. Only a request that follows
@@ -210,9 +216,24 @@ thread of `egress` serves all sockets, at most 128, and each waits for no more t
 `starttls` stands between the last byte in the clear and the first for TLS; `egress` answers with the same frame in the
 other stream. An object with an open socket stays in memory.
 
-An outgoing WebSocket is dialled under the rules of `fetch`. After that `egress` is to the cell what `front` is for an
-incoming one: messages are `ws-msg` and `ws-close` frames, for a socket with the name `net/ID`. There are at most 32, each
-with its own thread, and one that does not take 256 messages in time is closed.
+A client WebSocket starts connecting in its constructor. HTTP and HTTPS URLs map to WS and WSS by default.
+The socket reactor offers the protocols and validates the server's choice before the VM fires `open`.
+After that, `ws-msg` and `ws-close` frames name the socket as `net/ID`. Only a socket obtained from a
+fetch upgrade or a pair needs `accept()`. Calling `send()` before `open` throws a `TypeError`, as in
+workerd. Browsers throw an `InvalidStateError` instead.
+
+## Binding sockets
+
+A service or Durable Object stub's `connect(address, options)` sends a request to the same target as its
+`fetch`. The cell checks the binding or a grant received with a delegated stub. The address is passed to the
+handler as `localAddress`, and the caller sees it as `remoteAddress`. Neither end resolves it. These calls
+work with network egress disabled.
+
+The request and response each open a byte stream with independent credit. The VM registers the input stream
+before it waits for an object's gate. It answers as soon as it finds a handler, so the caller can await
+`opened` before writing. A missing handler rejects the connection. Once open, a handler error travels on the
+response stream. Returning from the handler closes the socket. Immediate TLS throws, and a STARTTLS upgrade's
+`opened` promise rejects.
 
 ## Alarms
 
@@ -365,6 +386,9 @@ call gets a fresh copy as `ctx.props`, or an empty object without it.
 | `kind` | `req` fields | `res` fields |
 |---|---|---|
 | `http` | `url`, `method`, `headers`: `[[name, value]]`, `body`, optional `entrypoint` | `status`, `headers`, `body`, optional `length`, `ws` with status 101 |
+| `connect` | `host`, `port`, `body` stream, optional `entrypoint` on a binding | `body` stream |
+| `tcp` | `to` is `"net"`, `host`, `port`, `secure`, `allowHalfOpen`, `body` stream | `remoteAddress`, `body` stream |
+| `ws` | `to` is `"net"`, `url`, `headers` | `status`, `headers`, `ws`, `protocol` |
 | `rpc` | `method`, optional `entrypoint`; payload: the encoded argument list, or `body` when it is over 1 MiB | the encoded value, likewise |
 | `cap-rpc` | `to` is `"cap"`, `cap` the handle, `method` the name or `null` to call the function itself, `get` to read a property | as for `rpc` |
 | `scheduled` | optional `entrypoint`; payload: `[cron, scheduledTime]` | `undefined` |

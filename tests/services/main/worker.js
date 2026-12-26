@@ -4,6 +4,7 @@ export class Order extends DurableObject {
   async verifyThroughService(token) {
     return await this.env.ADMIN.verify(token);
   }
+  connect() { this.ping(); }
   ping() {
     this.ctx.storage.kv.put("pings", (this.ctx.storage.kv.get("pings") ?? 0) + 1);
   }
@@ -115,6 +116,11 @@ export default class extends WorkerEntrypoint {
       await this.env.AUTH.fetch("http://auth/probe-unbound?id=" + stub.id);
       await scheduler.wait(100);
       if (await stub.pings() !== before) throw new Error("auth reached Order without a binding");
+    });
+
+    await check("a delegated stub grants connect to its receiver", async () => {
+      const got = await this.env.ADMIN.connectThrough(this.env.REMOTE.getByName("gift"));
+      if (got !== "gift:echo.test:99") throw new Error(got);
     });
 
     await check("shared KV across services", async () => {

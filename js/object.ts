@@ -35,7 +35,7 @@ class DurableObjectId {
 }
 
 // Handlers the runtime calls, which a stub must not.
-const _HANDLERS = ["constructor", "fetch", "alarm", "webSocketMessage", "webSocketClose", "webSocketError"];
+const _HANDLERS = ["constructor", "fetch", "connect", "alarm", "webSocketMessage", "webSocketClose", "webSocketError"];
 
 // The methods a caller may use: those of the program's classes, not of Object or DurableObject.
 // A class that does not extend DurableObject answers null so stubs report RPC is unsupported.
@@ -96,6 +96,7 @@ const _rpc = (to: ObjectAddress, method: string, args: unknown[]): Promise<unkno
 interface RpcStub {
   id: DurableObjectId;
   name: string | undefined;
+  connect: typeof _connect;
   fetch: (input: string | Request, init?: RequestInit) => Promise<Response>;
 }
 const _NO_DO_RPC =
@@ -117,6 +118,7 @@ const _makeStub = (cls: string, id: DurableObjectId, names: string[] | null | un
   const stub = new Fetcher(to) as Fetcher & RpcStub;
   stub.id = id;
   stub.name = id.name;
+  stub.connect = _bindingConnect(to);
   stub.fetch = async (input: string | Request, init?: RequestInit): Promise<Response> =>
     _fetch(to, input instanceof Request && init === undefined ? input : new Request(input, init));
   if (names === undefined) return _bindingProxy(_rpcProxy(stub, (method, args) => _rpc(to, method, args)), to);

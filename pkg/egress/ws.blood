@@ -133,7 +133,8 @@ priv fn chosen_protocol(answer: [u8]) -> str {
 pub fn Egress.open_ws(e: Egress, move d: WsDial) needs { std.sys.Net, std.sys.Random } {
     let id = d.id
     let .Some(to) = (try http.ws_parse_url(d.url)).ok() else { return e.ws_refuse(id, "SyntaxError", "Invalid WebSocket URL.") }
-    if !host_allowed(to.host, e.rules) {
+    let hosts = fetch_hosts_for_port(e.rules, to.port)
+    if !host_allowed(to.host, hosts) {
         return e.ws_refuse(id, "TypeError", "fetch failed: ${to.host} is not allowed; start blade with --allow-fetch ${to.host}")
     }
     let host = if to.port == http.default_port(to.scheme) { to.host.clone() } else { "${to.host}:${to.port}" }
@@ -161,7 +162,7 @@ pub fn Egress.open_ws(e: Egress, move d: WsDial) needs { std.sys.Net, std.sys.Ra
         offers = .Some(WsOffers { names: d.protocols.clone(), nonce })
     }
     e.push_tcp(.Open { req, ws: .Some(client), offers, hello })
-    e.look_up(id, to.host, to.port, e.rules.clone())
+    e.look_up(id, to.host, to.port, move hosts)
 }
 
 /// Tells the program how its WebSocket ended, or that it could not open. Then nothing more is read, and the
