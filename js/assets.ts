@@ -1,11 +1,124 @@
 // Static files of this Worker. The binding uses the same lookup as an incoming request,
 // but never falls through to the Worker that called it.
-interface AssetConfig {
+interface AssetOptions {
   binding?: string;
   html_handling?: "auto-trailing-slash" | "force-trailing-slash" | "drop-trailing-slash" | "none";
   not_found_handling?: "none" | "404-page" | "single-page-application";
   run_worker_first?: boolean | string[];
 }
+type AssetChanges = [name: string, value: string | null][];
+interface AssetRules {
+  headers: [pattern: string, changes: AssetChanges][];
+  redirects: [pattern: string, target: string, status: number][];
+}
+
+interface AssetPattern {
+  host: boolean;
+  names: string[];
+  regex: RegExp;
+}
+interface AssetRedirect { target: string; status: number; order: number }
+interface AssetConfig extends AssetOptions {
+  headers: { pattern: AssetPattern; changes: AssetChanges }[];
+  exact: Map<string, AssetRedirect>;
+  dynamic: { pattern: AssetPattern; rule: AssetRedirect }[];
+}
+
+// Escape literal text before inserting captures. Match the encoded pathname so a
+// captured %2F cannot turn into a slash or a header value into a line break.
+const _assetPattern = (source: string): AssetPattern => {
+  const names: string[] = [];
+  const host = source.startsWith("https://");
+  const path = host ? source.indexOf("/", 8) : 0;
+  const pattern = source.replace(/:[A-Za-z]\w*|\*|[.+?^$\x7b\x7d()|[\]\\]/g, (token, at) => {
+    if (token === "*") {
+      names.push("splat");
+      return "(.*)";
+    }
+    if (token.startsWith(":")) {
+      names.push(token.slice(1));
+      return host && (path === -1 || at < path) ? "([^./]+)" : "([^/]+)";
+    }
+    return "\\" + token;
+  });
+  return { host, names, regex: new RegExp("^" + pattern + (path === -1 ? "/" : "") + "$") };
+};
+
+const _configureAssets = (options: AssetOptions, rules: AssetRules): AssetConfig => {
+  const headers = rules.headers.map(([source, changes]) => ({ pattern: _assetPattern(source), changes }));
+  const exact = new Map<string, AssetRedirect>();
+  const dynamic: AssetConfig["dynamic"] = [];
+  rules.redirects.forEach(([source, target, status], order) => {
+    const rule = { target, status, order };
+    if (/\*|:[A-Za-z]/.test(source)) dynamic.push({ pattern: _assetPattern(source), rule });
+    else if (!exact.has(source)) exact.set(source, rule);
+  });
+  return { ...options, headers, exact, dynamic };
+};
+
+const _assetCaptures = (pattern: AssetPattern, url: URL): RegExpExecArray | null =>
+  pattern.regex.exec(pattern.host ? "https://" + url.hostname + url.pathname : url.pathname);
+
+const _assetSubstitute = (text: string, pattern: AssetPattern, matched: RegExpExecArray): string =>
+  text.replace(/:([A-Za-z]\w*)/g, (token, name) => {
+    const index = pattern.names.indexOf(name);
+    return index === -1 ? token : matched[index + 1];
+  });
+
+const _assetHeaders = (config: AssetConfig, headers: Headers, request: URL, target: URL): void => {
+  const assigned = new Set<string>();
+  for (const { pattern, changes } of config.headers) {
+    const matched = _assetCaptures(pattern, request) ?? (target !== request && _assetCaptures(pattern, target));
+    if (!matched) continue;
+    for (const [key, value] of changes) {
+      const name = key.toLowerCase();
+      if (value === null) {
+        headers.delete(name);
+        assigned.delete(name);
+      } else {
+        const expanded = _assetSubstitute(value, pattern, matched);
+        if (assigned.has(name)) headers.append(name, expanded);
+        else headers.set(name, expanded);
+        assigned.add(name);
+      }
+    }
+  }
+};
+
+// Look up literal paths once, checking only dynamic rules that precede that entry.
+const _assetRedirect = (config: AssetConfig, url: URL): Response | URL => {
+  let redirect = config.exact.get(url.pathname);
+  for (const { pattern, rule } of config.dynamic) {
+    if (redirect && rule.order > redirect.order) break;
+    const matched = _assetCaptures(pattern, url);
+    if (matched) {
+      redirect = { ...rule, target: _assetSubstitute(rule.target, pattern, matched) };
+      break;
+    }
+  }
+  if (!redirect) return url;
+  const { target, status } = redirect;
+  // A splat can supply a second leading slash, even after normalizing dot segments.
+  const local = target.startsWith("/");
+  if (target.startsWith("//") || target.includes("\\")) return new Response(null, { status: 404 });
+  let dest: URL;
+  try { dest = new URL(target, url.href); }
+  catch { return new Response(null, { status: 404 }); }
+  if (local ? dest.origin !== url.origin || dest.pathname.startsWith("//") :
+      (dest.protocol !== "http:" && dest.protocol !== "https:") || dest.username || dest.password) {
+    return new Response(null, { status: 404 });
+  }
+  // One lookup only. A rewrite never restarts redirect processing.
+  if (status === 200) return dest;
+  if (!dest.search) dest.search = url.search;
+  else {
+    const fixed = new Set(dest.searchParams.keys());
+    for (const [key, value] of url.searchParams) if (!fixed.has(key)) dest.searchParams.append(key, value);
+  }
+  const location = local ? dest.pathname + dest.search + dest.hash : dest.href;
+  return new Response(null, { status, headers: { location } });
+};
+
 let _assets: AssetConfig | undefined;
 
 const _assetTypes: Record<string, string> = {
@@ -94,7 +207,9 @@ const _findAsset = (path: string, mode: AssetConfig["html_handling"]): AssetMatc
   return match ?? exact;
 };
 
-const _serveAsset = (config: AssetConfig, request: Request, url: URL, fallback: boolean): Response | null => {
+const _serveAsset = (config: AssetConfig, request: Request, original: URL, fallback: boolean): Response | null => {
+  const url = _assetRedirect(config, original);
+  if (url instanceof Response) return url;
   let path: string;
   try { path = decodeURIComponent(url.pathname).replace(/\/+/g, "/"); }
   catch { return null; }
@@ -117,8 +232,10 @@ const _serveAsset = (config: AssetConfig, request: Request, url: URL, fallback: 
     return new Response(null, { status: 405, headers: { allow: "GET, HEAD" } });
   }
   const canonical = match.canonical.split("/").map(encodeURIComponent).join("/");
-  if (canonical !== url.pathname) return new Response(null, { status: 307, headers: { location: canonical + url.search } });
-  return _assetResponse(request, match, status);
+  if (url === original && canonical !== url.pathname) return new Response(null, { status: 307, headers: { location: canonical + url.search } });
+  const response = _assetResponse(request, match, status);
+  _assetHeaders(config, response.headers, original, url);
+  return response;
 };
 
 // A single inclusive range, an unsatisfiable one, or a header to ignore.

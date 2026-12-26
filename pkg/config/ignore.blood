@@ -1,0 +1,95 @@
+namespace config
+
+/// Both the host and deploy walk from the root, testing a directory before entering it.
+/// As in gitignore, a negation can restore a child only if its parent is visible.
+pub struct Ignore {
+    parts: Vec<str>
+    anchored: bool
+    directory: bool
+    keep: bool
+}
+
+pub fn private_asset(name: str) -> bool {
+    is_secret(name) || name == ".blade" || name == ".DS_Store" || name == ".assetsignore" || name == "_headers" || name == "_redirects"
+}
+
+priv fn ignore_rules(text: str) -> Vec<Ignore> fails { AppError } {
+    let rules: Vec<Ignore> = []
+    for line in text.lines() {
+        let pattern = line.trim()
+        if pattern.is_empty() || pattern.starts_with("#") { continue }
+        let keep = pattern.starts_with("!")
+        let start = if keep || pattern.starts_with("\\!") || pattern.starts_with("\\#") { 1 } else { 0 }
+        let directory = pattern.ends_with("/")
+        let end = if directory { pattern.len() - 1 } else { pattern.len() }
+        if start >= end { continue }
+        let body = pattern[start..end].clone()
+        let anchored = body.contains("/")
+        let parts = [part.clone() for part in body.split("/") if !part.is_empty()]
+        if parts.is_empty() { continue }
+        if rules.len() == 4096 || pattern.len() > 4096 || pattern.contains("\0") {
+            fail AppError { message: ".assetsignore: expected at most 4096 patterns of up to 4096 bytes without NUL" }
+        }
+        rules.push(Ignore { parts, anchored, directory, keep })
+    }
+    rules
+}
+
+/// A single star stays within the name. Retry only the last star, never all partitions.
+priv fn name_matches(pattern: str, name: str) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    let after_star: u64 = 0
+    let retry: u64 = 0
+    while n < name.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            p += 1
+            after_star = p
+            retry = n
+        } else if p < pattern.len() && pattern.byte(p) == name.byte(n) {
+            p += 1
+            n += 1
+        } else if after_star != 0 {
+            retry += 1
+            n = retry
+            p = after_star
+        } else { return false }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
+/// A whole ** component between slashes can skip zero or more directories.
+/// A trailing /** matches the contents, leaving the directory itself open to negations.
+priv fn path_matches(pattern: [str], path: [str]) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    let after_star: u64 = 0
+    let retry: u64 = 0
+    while n < path.len() {
+        if p < pattern.len() && pattern[p] == "**" {
+            p += 1
+            if p == pattern.len() { return true }
+            after_star = p
+            retry = n
+        } else if p < pattern.len() && name_matches(pattern[p], path[n]) {
+            p += 1
+            n += 1
+        } else if after_star != 0 {
+            retry += 1
+            n = retry
+            p = after_star
+        } else { return false }
+    }
+    p == pattern.len()
+}
+
+pub fn ignored(rules: [Ignore], path: [str], directory: bool) -> bool {
+    let skip = false
+    for rule in rules {
+        if rule.directory && !directory { continue }
+        let matches = if rule.anchored { path_matches(rule.parts, path) } else { name_matches(rule.parts[0], path[path.len() - 1]) }
+        if matches { skip = !rule.keep }
+    }
+    skip
+}

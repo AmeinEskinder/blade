@@ -26,15 +26,17 @@ pub fn prepare(dir: str, data: str, out: str, deploying: bool) -> keeper.Service
 }
 
 /// Adds the files below `assets`, under the names that the config has for them, so that what is deployed is an app of its own.
-priv fn add_assets(assets: keeper.Directory, relative: str, below: str, mut to: config.Source) needs { std.sys.Fs } fails { config.AppError, std.sys.IoError } {
+priv fn add_assets(assets: keeper.Directory, relative: str, below: str, ignore: [config.Ignore], mut to: config.Source) needs { std.sys.Fs } fails { config.AppError, std.sys.IoError } {
     for entry in std.sys.Fs.list(if below.is_empty() { assets.dir.clone() } else { "${assets.dir}/${below}" })? {
         let name = if below.is_empty() { entry.name.clone() } else { "${below}/${entry.name}" }
-        if assets.hidden.contains(name) { continue }
-        if entry.kind == .Dir { add_assets(assets, relative, name, mut to)?; continue }
+        if assets.hidden.contains(name) || config.private_asset(entry.name) || config.ignored(ignore, name.split("/"), entry.kind == .Dir) { continue }
+        if entry.kind == .Dir { add_assets(assets, relative, name, ignore, mut to)?; continue }
         config.regular(assets.dir, name, config.MAX_APP_BYTES)?
+        if std.sys.Fs.stat("${assets.dir}/${name}")?.nlink != 1 { fail config.AppError { message: "Refusing to deploy hard link ${name}" } }
         let path = std.path.normalize("${relative}/${name}")
         if to.files.len() == config.MAX_FILES { fail config.AppError { message: "More than ${config.MAX_FILES} files" } }
-        to.files.insert(path, std.sys.Fs.read("${assets.dir}/${name}")?)
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("${assets.dir}/${name}", config.MAX_APP_BYTES)?
+        to.files.insert(path, bytes.into_vec())
     }
 }
 
@@ -71,11 +73,12 @@ pub fn deploy(o: keeper.Options, data: str) -> u8 needs { std.sys.Clock, std.sys
         services.push(service.code.dir)
         assets.push(service.assets)
     }
-    let files = cell.sources(app.code.dir, services)?
+    let dirs = [match a { .Some(d) => d.dir.clone(), .None => "" } for a in assets]
+    let (files, mounts) = cell.sources(app.code.dir, services, dirs)?
     for i in 0..files.len() {
         if assets[i] is .Some(dir) {
             let relative = config.assets_of(config.read_file(if i == 0 { app.code.dir } else { services[i - 1] })?)? ?? ""
-            add_assets(dir, relative, "", mut files[i])?
+            add_assets(dir, relative, "", mounts[i].ignore, mut files[i])?
         }
     }
     let bytes = fleet.pack(files)?

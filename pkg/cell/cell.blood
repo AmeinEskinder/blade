@@ -167,7 +167,7 @@ priv fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Cl
     let workers = c.workers()
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
         h.log_lines = 0
-        h.assets = if at < c.vms.len() && owner_of_class(c.app, c.vms[at].cls) is .Some(i) { .Some(c.app.programs[i].assets.clone()) } else { .None }
+        h.assets = if at < c.vms.len() { owner_of_class(c.app, c.vms[at].cls) } else { .None }
         h.active = if at < workers { .None } else { .Some(at - workers) }
         // The top level runs before any VM exists; streams it opens wait under serial zero.
         // They belong to no VM: the worker that runs the module keeps using them.
@@ -1165,7 +1165,7 @@ pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated
 
 priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, pages: std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, service_dirs: [str]) needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
     let inputs = Sources.new(false)
-    let app = load_app(dir, service_dirs, mut inputs)?
+    let app = load_app(dir, service_dirs, [], mut inputs)?
     let num_workers = app.programs.len()
     let index: Vec<bsqlite.Database> = Vec.new_linear<bsqlite.Database>()
     let alarms: Map<str, i64> = Map.new<str, i64>()
@@ -1184,7 +1184,7 @@ priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>
             index.push_linear(move db)
         }
     }
-    let host = std.sync.Shared.new_mutex<Host>(Host.new(move index, cells, disk))
+    let host = std.sync.Shared.new_mutex<Host>(Host.new(move index, cells, disk, inputs.mounts))
     let ran = try {
         opened?
         provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {

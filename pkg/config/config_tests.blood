@@ -116,3 +116,46 @@ test "the program learns its flags, each once" {
     let out = reading("{\"compatibility_flags\": [\"fetch_redirect_error\", \"nodejs_als\", \"fetch_redirect_error\"]}")
     assert out.contains(",\"flags\":[\"fetch_redirect_error\"]")
 }
+
+test "ignore patterns are relative to the asset root or match a basename" {
+    let rules = ignore_rules("# ignored\n\n/root\ncache/\n*.txt\n!keep.txt\nsrc/**/test*.js\nfiles/*/a\n") ?? []
+    assert ignored(rules, ["root"], false)
+    assert !ignored(rules, ["a", "root"], false)
+    assert !ignored(rules, ["cache"], false)
+    assert ignored(rules, ["a", "cache"], true)
+    assert ignored(rules, ["a", "a.txt"], false)
+    assert !ignored(rules, ["a", "keep.txt"], false)
+    assert ignored(rules, ["src", "test.js"], false)
+    assert ignored(rules, ["src", "a", "b", "test1.js"], false)
+    assert !ignored(rules, ["src", "a", "b", "test1.js.map"], false)
+    assert ignored(rules, ["files", "one", "a"], false)
+    assert !ignored(rules, ["files", "one", "two", "a"], false)
+    for name in [".env", ".envrc", ".dev.vars", ".dev.vars.local", ".git", ".DS_Store", ".assetsignore", "_headers", "_redirects"] {
+        assert private_asset(name)
+    }
+}
+
+test "header and redirect syntax, statuses and destinations" {
+    assert (try header_rules("# hi\n/a/*\n  Link: </:splat>\n  ! Content-Type\n")).is_ok()
+    for bad in ["missing\n  X: a", "  X: a", "/a\n  ! ", "/a\n  Bad Name: value", "/a\n  no colon", "/a\n  X: a\rb", "/a"] {
+        assert (try header_rules(bad)).is_err()
+    }
+    assert (try redirect_rules("/a /b\n/b /c 200\n/a/:id/* https://example.com/:id/:splat 308")).is_ok()
+    for bad in ["/from", "from /to", "/from /to 404", "/from /to 301 extra", "/x javascript:alert(1)", "/x data:text/plain,bad",
+                "/x //evil", "/x /\\evil", "/x https://evil 200", "/a/:x/:x /b", "/*/* /b"] {
+        assert (try redirect_rules(bad)).is_err()
+    }
+}
+
+test "static and dynamic redirects have separate budgets" {
+    let lines: Vec<str> = []
+    for i in 0..2000 { lines.push("/a${i} /b") }
+    for i in 0..100 { lines.push("/b${i}/* /:splat") }
+    let full = std.text.join(lines, "\n")
+    assert (try redirect_rules(full)).is_ok()
+    assert (try redirect_rules("${full}\n/last /b")).is_err()
+    assert (try redirect_rules("${full}\n/:id /b")).is_err()
+    let headers = std.text.join(["/path${i}\n  X: a" for i in 0..100], "\n")
+    assert (try header_rules(headers)).is_ok()
+    assert (try header_rules("${headers}\n/*\n  X: b")).is_err()
+}

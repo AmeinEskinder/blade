@@ -26,7 +26,7 @@ interface ConsumerConfig {
   dead_letter_queue?: unknown;
 }
 interface AppConfig {
-  assets?: AssetConfig;
+  assets?: AssetOptions;
   bindings: ConfigBinding[];
   date?: string;
   flags?: string[];
@@ -142,15 +142,15 @@ const _defineNodeGlobals = (require: ModuleRequire, node: NonNullable<AppConfig[
   _defineLazily(timers, () => require("node:timers") as Record<string, unknown>);
 };
 
-const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig, to: string, classes: string[]): typeof _exports => {
+const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig, to: string, classes: string[], rules: AssetRules | null): typeof _exports => {
   _localWorker = to;
   for (const flag of config.flags ?? []) _flags.add(flag);
   _compatDate = config.date ?? "";
   for (const flag of _flags) _compatibilityFlags[flag] = true;
   _compatibilityFlags.rpc_dispose_cancels_call = _rpcDisposeCancels();
   for (const { type, name, value } of config.bindings) _env[name] = _BINDINGS[type](value as never);
-  if (config.assets) {
-    _assets = config.assets;
+  if (config.assets && rules) {
+    _assets = _configureAssets(config.assets, rules);
     if (_assets.binding) Object.defineProperty(_env, _assets.binding, { value: _assetBinding(_assets), enumerable: true, writable: true, configurable: true });
   }
   const require = _require(modules, config.node);

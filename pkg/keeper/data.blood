@@ -53,10 +53,6 @@ pub fn assets_dir(app: str, relative: str) -> str needs { std.sys.Fs } fails { S
             fail StartError { message: "assets.directory must name a directory in the app, without links or .blade" }
         }
     }
-    // Rules for these files, not files. Without the last one, what it names would be public.
-    for name in ["_headers", "_redirects", ".assetsignore"] {
-        if (try std.sys.Fs.stat("${dir}/${name}")).is_ok() { fail StartError { message: "${name} in the assets is not supported" } }
-    }
     dir
 }
 

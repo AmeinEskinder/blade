@@ -150,6 +150,7 @@ with tempfile.TemporaryDirectory() as work:
     service = app / "service"
     (service / "public").mkdir(parents=True)
     (service / "public/same.txt").write_text("other")
+    (service / "public/_headers").write_text("/same.txt\n  X-Service: other\n")
     (service / "wrangler.json").write_text(json.dumps({"name": "other", "main": "worker.js",
         "assets": {"directory": "public", "binding": "FILES"}}))
     (service / "worker.js").write_text("""
@@ -170,8 +171,8 @@ with tempfile.TemporaryDirectory() as work:
         check("/api/static/logo.svg", 200, b"logo", content_type="image/svg+xml")
         check("/elsewhere", 200, b"worker GET")
         check("/same.txt", 200, b"main")
-        check("/service", 200, b"other")
-        check("/object", 200, b"other")
+        check("/service", 200, b"other", x_service="other")
+        check("/object", 200, b"other", x_service="other")
         check("/raw", 200, b"[null,null,null,null,null,null]")
         assert (public / "state/part-0/alarms.sqlite").read_bytes().startswith(b"SQLite")
         for path in [".env", ".dev.vars", "state/part-0/alarms.sqlite", ".blade/secret", "link", "dir/part-0/alarms.sqlite", "alias",
@@ -179,3 +180,94 @@ with tempfile.TemporaryDirectory() as work:
             check("/" + path, 200, b"worker GET")
             check("/binding/" + path, 404)
         print("ok    assets: Worker first, binding, services, object, mounted data and links, bundled =", bundled)
+
+    (public / ".assetsignore").write_text("""
+# Ignore at any depth, except this basename.
+*.txt
+!keep.txt
+/root-only
+private/
+build/**/debug.*
+!.env
+!_headers
+""")
+    (public / "_headers").write_text("""
+# Header actions run in order, even across blocks.
+/*
+  X-Asset: yes
+  X-Remove: old
+  Link: </a>; rel=preload
+  Cache-Control: public
+/api/:kind/:file
+  X-Kind: :kind
+  X-File: :file
+  ! X-Remove
+  ! Accept-Ranges
+  Link: </b>; rel=preload
+  cache-control: max-age=60
+/docs/*
+  X-Docs: :splat
+/alias
+  X-Source: yes
+""")
+    (public / "_redirects").write_text("""
+# Redirect before exact matches, clean URLs and fallbacks.
+/app.css /new 301
+/about.html /new-about
+/old/* /archive/:splat 307
+/user/:id https://example.com/users/:id?fixed=1#bio 308
+/see /docs/ 303
+/alias /api/static/logo.svg 200
+/manual /docs/index.html 200
+/first /second 200
+/second /missing
+/self /self 200
+/api/app /redirected
+/go/* /:splat
+/order/* /first-match
+/order/test /second-match
+""")
+    hidden = ["same.txt", "deep/drop.txt", "root-only", "private/item", "deep/private/item", "build/debug.log",
+              "build/a/b/debug.js", ".env", ".envrc", ".env.local", ".dev.vars", ".dev.vars.dev", ".git/config",
+              ".DS_Store", "nested/_headers", "_headers", "_redirects", ".assetsignore"]
+    for path in hidden[:-3]:
+        (public / path).parent.mkdir(exist_ok=True, parents=True)
+        (public / path).write_text("private")
+    for path in ["keep.txt", "deep/keep.txt", "deep/root-only", "second", "self"]:
+        (public / path).write_text(path)
+    with serve(app, {}):
+        for path in hidden:
+            check("/" + path, 404)
+        for path in ["keep.txt", "deep/keep.txt", "deep/root-only"]:
+            check("/" + path, 200, path.encode())
+        check("/%5fheaders", 404)
+        check("/app.css?x=1", 301, location="/new?x=1", x_asset=None)
+        check("/about.html", 302, location="/new-about")
+        check("/old/a/b%20c?key=value", 307, location="/archive/a/b%20c?key=value")
+        check("/user/alice?x=one&fixed=2&x=two", 308, location="https://example.com/users/alice?fixed=1&x=one&x=two#bio")
+        check("/see", 303, location="/docs/")
+        check("/order/test", 302, location="/first-match")
+        check("/go//evil.example", 404, location=None)
+        check("/first", 200, b"second")
+        check("/self", 200, b"self")
+        check("/manual", 200, b"docs", x_docs="index.html")
+        custom = dict(x_asset="yes", x_kind="static", x_file="logo.svg", x_remove=None, accept_ranges=None,
+                      link="</a>; rel=preload, </b>; rel=preload", cache_control="public, max-age=60")
+        check("/alias", 200, b"logo", x_source="yes", **custom)
+        check("/api/static/logo.svg", 200, b"logo", **custom)
+        check("/api/static/logo.svg", 200, method="HEAD", **custom)
+        check("/api/static/logo.svg", 304, headers={"If-None-Match": "*"}, **custom)
+        check("/api/static/logo.svg", 206, b"og", headers={"Range": "bytes=1-2"}, **custom)
+    with serve(app, {"not_found_handling": "404-page"}):
+        check("/docs/absent", 404, b"local", x_docs="absent")
+    with serve(app, {"not_found_handling": "single-page-application"}):
+        check("/_headers", 200, b"home", x_asset="yes")
+        check("/docs/missing", 200, b"home", x_docs="missing")
+    with serve(app, {"run_worker_first": ["/api/*"]}, worker=True, bundle=bundled):
+        check("/api/app", 200, b"worker GET", x_asset=None)
+        check("/binding/api/app", 302, location="/redirected")
+        check("/binding/alias", 200, b"logo", **custom)
+        check("/binding/deep/drop.txt", 404)
+        check("/raw-private", 200, b"[null,null,null,null,null,null]")
+        check("/missing", 200, b"worker GET", x_asset=None)
+    print("ok    assets: ignore, private files, custom headers, redirects and single-hop rewrites")
