@@ -1017,13 +1017,20 @@ priv fn bytes_below(dir: str) -> u64 needs { std.sys.Fs } {
 /// `replicated` ones own only the objects that `front` gives them.
 pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, service_dirs: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
     let link = std.os.from_raw(link_fd)
-    let done = try run_shard(link, dir, data, shard, cells, replicated, max_object_bytes, max_data_bytes, service_dirs)
+    let inbox = std.sync.Shared.new_mutex<Inbox>(Inbox { input: std.bytes.Bytes.new(), waiting: std.VecDeque.new<wire.Frame>() })
+    let pages = std.sync.Shared.new_mutex<bsqlite.PagedFiles>(bsqlite.PagedFiles.new())
+    // Also where no page is ever missing: with a second set of files, all of Bless and SQLite would be compiled twice.
+    let done = provide { PageProvider.Link(link, inbox), bsqlite.PagedFs(pages) } {
+        try run_shard(link, inbox, pages, dir, data, shard, cells, replicated, max_object_bytes, max_data_bytes, service_dirs)
+    }
+    std.sync.Shared.release_mutex(move inbox)
+    std.sync.Shared.release_mutex(move pages)
     if done is .Err(config.AppError { message }) { send_frame(link, "{\"t\":\"failed\",\"message\":${std.json.encode<str>(message)}}", []) }
     std.sys.Net.close_quiet(move link)
     if done.is_ok() { 0 } else { 1 }
 }
 
-priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, service_dirs: [str]) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
+priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, pages: std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, service_dirs: [str]) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
     let inputs = Sources.new(false)
     let app = load_app(dir, service_dirs, mut inputs)?
     let num_workers = app.programs.len()
@@ -1045,8 +1052,6 @@ priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64, 
         }
     }
     let host = std.sync.Shared.new_mutex<Host>(Host.new(move index, cells, disk))
-    let inbox = std.sync.Shared.new_mutex<Inbox>(Inbox { input: std.bytes.Bytes.new(), waiting: std.VecDeque.new<wire.Frame>() })
-    let pages = std.sync.Shared.new_mutex<bsqlite.PagedFiles>(bsqlite.PagedFiles.new())
     let ran = try {
         opened?
         provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
@@ -1071,14 +1076,10 @@ priv fn run_shard(link: std.os.Fd, dir: str, data: str, shard: u64, cells: u64, 
                 }
                 c.send("{\"t\":\"ready\"}", [])
                 c.start_cron()
-                if replicated {
-                    provide { PageProvider.Link(link, inbox), bsqlite.PagedFs(pages), HostOs(host) } { c.serve()? }
-                } else { c.serve()? }
+                c.serve()?
             }
         }
     }
-    std.sync.Shared.release_mutex(move inbox)
-    std.sync.Shared.release_mutex(move pages)
     std.sync.Shared.release_mutex_with<Host>(move host) { move h => Host.close(move h) }
     locks.drain_with() { move fd => std.sys.Fs.close_quiet(move fd) }
     ran?
