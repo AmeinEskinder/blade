@@ -66,10 +66,12 @@ priv fn decode_in_pieces(coding: str, compressed: [u8], step: u64) -> Option<Vec
     }
 }
 
-test "a single gzip or br encoding is decoded" {
+test "a single supported content coding is decoded" {
     assert decoder_for(["gzip"]) is .Some(_)
     assert decoder_for([" GZIP "]) is .Some(_)
-    for other in ["", "identity", "br, gzip", "deflate", "zstd", "x-gzip", "gzip, gzip", "identity, gzip"] { assert decoder_for([other.clone()]) is .None }
+    assert decoder_for(["deflate"]) is .Some(_)
+    assert decoder_for([" Zstd "]) is .Some(_)
+    for other in ["", "identity", "br, gzip", "x-gzip", "gzip, gzip", "identity, gzip"] { assert decoder_for([other.clone()]) is .None }
     assert decoder_for(["  Br "]) is .Some(_)
     assert decoder_for(["gzip", "br"]) is .None
     assert decoder_for([]) is .None

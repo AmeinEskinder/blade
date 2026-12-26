@@ -1,0 +1,82 @@
+/// The two LZ77 encoders share a 32 KiB hash chain. DEFLATE retains
+/// it across blocks. Each Brotli meta-block starts with an empty chain.
+namespace codecs
+
+priv const WINDOW: u64 = 32_768
+priv const MASK: u64 = WINDOW - 1
+priv const DEPTH: [u64; 12] = [0, 1, 2, 3, 4, 6, 12, 24, 48, 96, 128, 192]
+
+@derive(Copy)
+pub struct Match { pub at: u64, pub length: u64, pub distance: u64 }
+
+pub struct Matches {
+    priv pos: u64 = 0
+    priv head: Vec<u64> = []
+    priv prev: Vec<u16> = []
+    priv win: Vec<u8> = []
+}
+
+pub fn Matches.new() -> Matches { Matches {} }
+
+priv fn Matches.insert(mut m: Matches, input: [u8], i: u64) -> u64 {
+    let pos = m.pos + i
+    m.win[pos & MASK] = input[i]
+    if i + 4 > input.len() { return 0 }
+    let word = std.bytes.load_u32_le(input, i).to_u64()
+    let h = ((word * 2_654_435_761) >> 20) & 4095
+    let before = m.head[h]
+    m.head[h] = pos + 1
+    let distance = pos + 1 - before
+    let link = if before == 0 || distance >= WINDOW { 0u64 } else { distance }
+    m.prev[pos & MASK] = link.to_u16()
+    link
+}
+
+/// Fast levels skip indexing the interiors of matches and pass over
+/// short matches. Higher levels examine more candidates for each prefix.
+pub fn Matches.scan(mut m: Matches, input: [u8], level: u64, longest: u64) -> Vec<Match> {
+    if level == 0 {
+        m = Matches.new()
+        return []
+    }
+    let depth = DEPTH[std.num.min(level, 11u64)]
+    if m.win.is_empty() {
+        m.win = Vec.filled(WINDOW, 0u8)
+        m.prev = Vec.filled(WINDOW, 0u16)
+        m.head = Vec.filled(4096, 0u64)
+    }
+    let found: Vec<Match> = []
+    let i = 0u64
+    while i < input.len() {
+        let dist = m.insert(input, i)
+        let best = Match { at: i, length: 0, distance: 0 }
+        let limit = std.num.min(longest, input.len() - i)
+        for _ in 0..depth {
+            if dist == 0 || dist >= WINDOW { break }
+            let start = m.pos + i - dist
+            let n = 0u64
+            while n < limit {
+                let b = if n < dist { m.win[(start + n) & MASK] } else { input[i + n - dist] }
+                if b != input[i + n] { break }
+                n += 1
+            }
+            if n > best.length {
+                best = Match { at: i, length: n, distance: dist }
+                if n == limit { break }
+            }
+            let link = m.prev[start & MASK].to_u64()
+            if link == 0 { break }
+            dist += link
+        }
+        let minimum = if level < 4 { 8u64 - level } else { 4u64 }
+        if best.length < minimum { i += 1; continue }
+        found.push(best)
+        for j in i + 1..i + best.length {
+            if level < 4 { m.win[(m.pos + j) & MASK] = input[j] }
+            else { let _ = m.insert(input, j) }
+        }
+        i += best.length
+    }
+    m.pos += input.len()
+    found
+}

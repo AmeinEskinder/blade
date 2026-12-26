@@ -17,6 +17,9 @@ const checkTextEncoderStream: typeof CF.TextEncoderStream = TextEncoderStream;
 const checkTextDecoderStream: typeof CF.TextDecoderStream = TextDecoderStream;
 const checkByteLengthQueuingStrategy: typeof CF.ByteLengthQueuingStrategy = ByteLengthQueuingStrategy;
 const checkCountQueuingStrategy: typeof CF.CountQueuingStrategy = CountQueuingStrategy;
+declare const cryptoKey: CryptoKey;
+const checkCryptoKey: CF.CryptoKey = cryptoKey;
+const checkSubtle: Pick<CF.SubtleCrypto, "generateKey" | "sign" | "verify" | "deriveBits" | "deriveKey" | "importKey"> = crypto.subtle;
 declare const objectId: DurableObjectId;
 const checkDurableObjectId: CF.DurableObjectId = objectId;
 declare const state: DurableObjectState;
@@ -47,7 +50,7 @@ const checkHTMLTokens: [CF.Doctype, CF.Comment, CF.DocumentEnd] = htmlTokens;
 export const conformance: unknown[] = [
   checkBlob, checkCompressionStream, checkDecompressionStream, checkFixedLengthStream, checkIdentityTransformStream,
   checkReadableStream, checkWritableStream, checkTransformStream, checkTextEncoderStream, checkTextDecoderStream,
-  checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkDurableObjectId, checkState, checkContext, checkObjectStub,
+  checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkCryptoKey, checkSubtle, checkDurableObjectId, checkState, checkContext, checkObjectStub,
   checkR2Bucket, checkR2Checksums, checkR2Object, checkScheduler,
   checkHeaders, checkRequest, checkResponse, checkSetInterval, checkSetTimeout, checkStructuredClone, checkHTMLTokens,
 ];
@@ -59,7 +62,6 @@ export const conformance: unknown[] = [
 // clearTimeout: does not take null.
 // CloseEvent: missing returnValue/srcElement/isTrusted/cancelBubble.
 // console: only log/info/debug/warn/error; Cloudflare also has assert/clear/count/debug/table/time/....
-// CryptoKey: constructor takes BLADE's KeyAlgorithm and unknown usages; Cloudflare types both.
 // CustomEvent: detail is unknown; Cloudflare's is generic.
 // D1Database: exec takes any SQL.
 // D1PreparedStatement: bind takes unknown; first/raw/all answer unknown rows; success is boolean, not true.
@@ -98,6 +100,6 @@ export const conformance: unknown[] = [
 // WebSocket: server-side only (accept/send/close/serializeAttachment); no client constructor.
 // WebSocketPair: indexed ends with BLADE's server class.
 // queueMicrotask: takes TimerFn; Cloudflare takes Function.
-// subtle: methods take unknown algorithms/keys/data; timingSafeEqual is Workers-only.
+// subtle: exportKey can return a loose JsonWebKey without a typed kty. Named curves are checked at runtime.
 // crypto: a plain object, not a Crypto instance; getRandomValues takes any view.
 // DurableObjectId: no jurisdiction shown; name is string | undefined.

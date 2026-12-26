@@ -2,7 +2,7 @@
 Package {
     name: "egress"
     deps: [
-        Dep { name: "brotli", caps: [] }
+        Dep { name: "compress", caps: [] }
         Dep { name: "wire", caps: [] }
         Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http.tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

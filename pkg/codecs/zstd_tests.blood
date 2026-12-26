@@ -1,0 +1,47 @@
+namespace codecs
+
+priv fn read_frames(bytes: [u8], step: u64) -> Option<Vec<u8>> {
+    let reader = ZstdReader.new()
+    let out: Vec<u8> = []
+    let at = 0u64
+    let drain = false
+    while at < bytes.len() || drain {
+        let piece: Vec<u8> = []
+        let next = if drain { at } else { std.num.min(at + step, bytes.len()) }
+        drain = (try reader.push(bytes[at..next], mut piece, 997)).ok()?
+        assert piece.len() <= 997
+        out.append_copy(piece)
+        at = next
+    }
+    let rest: Vec<u8> = []
+    assert !(try reader.finish(mut rest, 997)).ok()?
+    assert rest.is_empty()
+    .Some(out)
+}
+
+test "partial reads, a flush, concatenated frames and a split checksum" {
+    let plain = Vec.filled(200_000, 98u8)
+    let stream = zstd_writer()
+    let packed: Vec<u8> = []
+    stream.push(b"prefix", mut packed)
+    stream.flush(mut packed)
+    assert packed.len() > 6
+    stream.push(plain, mut packed)
+    assert packed.len() < 1500
+    assert (try stream.finish_reuse(mut packed)) is .Ok(_)
+    packed.append_move(std.compress.zstd.compress(b"suffix"))
+    let expected = b"prefix".to_vec()
+    expected.append_copy(plain)
+    expected.push_bytes(b"suffix")
+    for step in [1u64, 7, 65_536] { assert read_frames(packed, step) == .Some(expected.clone()) }
+    assert read_frames(packed[0..packed.len() - 1], 1) is .None
+    packed[packed.len() - 1] ^= 1
+    assert read_frames(packed, 7) is .None
+}
+
+test "reject an empty frame requesting a 16 MiB window before allocating history" {
+    let frame: [u8; 9] = [40, 181, 47, 253, 0, 112, 1, 0, 0]
+    assert read_frames(frame, 1) is .None
+    frame[5] = 104
+    assert read_frames(frame, 1) == .Some([])
+}

@@ -1,0 +1,49 @@
+--- a/bless/js/node/crypto.ts
++++ b/bless/js/node/crypto.ts
+@@ -1,3 +1,4 @@
+ // `node:crypto`, implemented in Blood: pkg/bless/src/lib/node_crypto.blood.
++import { asymmetric } from "node:internal/asymmetric";
+ import { Buffer } from "node:buffer";
+ import { fail } from "node:internal/codes";
+@@ -39,6 +40,4 @@
+   DiffieHellmanGroup: new (sizeOrKey: unknown) => unknown;
+   ECDH: new (curve: unknown) => unknown;
+-  Sign: new (algorithm: unknown) => unknown;
+-  Verify: new (algorithm: unknown) => unknown;
+   getHashes: () => string[];
+   getCiphers: () => string[];
+@@ -55,6 +54,4 @@
+   createDecipher: () => never;
+   createDecipheriv: (algorithm: unknown) => never;
+-  createSign: (algorithm: unknown) => never;
+-  createVerify: (algorithm: unknown) => never;
+   createECDH: (curve: unknown) => never;
+   createDiffieHellman: () => never;
+@@ -62,13 +59,8 @@
+   getDiffieHellman: () => never;
+   createSecretKey: (key: unknown, encoding?: string) => unknown;
+-  createPublicKey: (key: unknown) => never;
+-  createPrivateKey: (key: unknown) => never;
+   publicEncrypt: (key: unknown) => never;
+   privateDecrypt: (key: unknown) => never;
+   privateEncrypt: (key: unknown) => never;
+   publicDecrypt: (key: unknown) => never;
+-  sign: (data: unknown) => never;
+-  verify: (data: unknown) => never;
+-  diffieHellman: (options: unknown) => never;
+   checkPrime: (candidate: unknown) => never;
+   checkPrimeSync: (candidate: unknown) => never;
+@@ -77,11 +69,10 @@
+   generateKey: () => never;
+   generateKeySync: (type: unknown) => never;
+-  generateKeyPair: () => never;
+-  generateKeyPairSync: (type: unknown) => never;
+   scrypt: (password: unknown, salt?: unknown, keylen?: unknown, options?: unknown, callback?: unknown) => never;
+   scryptSync: (password: unknown, salt?: unknown, keylen?: unknown, options?: unknown) => never;
+ }
+
+-const _native = __ps_lib("crypto", fail, { mode: "node", Buffer, Transform, nextTick }) as CryptoNative;
++const _base = __ps_lib("crypto", fail, { mode: "node", Buffer, Transform, nextTick }) as CryptoNative;
++const _native = Object.assign(_base, asymmetric(_base));
+
+ export const {

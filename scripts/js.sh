@@ -12,7 +12,7 @@ system=(system/classes system/queue system/schedule system/cron system/blobs sys
 # may import; their constants carry the INTERNAL_ mark.
 node=(buffer events util path posix path_win32 assert strict url querystring string_decoder process timers promises os diagnostics_channel punycode constants crypto
     stream stream_promises stream_consumers stream_web util_types zlib net tls)
-nodeinternal=(addresses errors codes system host path assert_error equal callable inspect types events next_tick buffer querystring url
+nodeinternal=(addresses asymmetric key_encoding errors codes system host path assert_error equal callable inspect types events next_tick buffer querystring url
     stream_state stream_finished stream_readable stream_writable stream_duplex stream_web stream_pipeline stream_operators)
 nodeconst() {
     case $1 in

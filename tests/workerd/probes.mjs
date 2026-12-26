@@ -51,7 +51,12 @@ const groups = {
   web: {
     "URLPattern": "return new URLPattern({pathname:'/a/:b'}).exec('https://x/a/c').pathname.groups.b==='c'",
     "HTMLRewriter": "return (await new HTMLRewriter().on('p',{element(e){e.setAttribute('a','b')}}).transform(new Response('<p>x</p>')).text())==='<p a=\"b\">x</p>'",
-    "CompressionStream": "const s=new Blob(['aaaa']).stream().pipeThrough(new CompressionStream('gzip')).pipeThrough(new DecompressionStream('gzip'));return await new Response(s).text()==='aaaa'",
+    "CompressionStream": `
+      for (const Stream of [CompressionStream, DecompressionStream]) {
+        try { new Stream("zstd"); return false; } catch (e) { if (!(e instanceof TypeError)) throw e; }
+      }
+      const s = new Blob(["aaaa"]).stream().pipeThrough(new CompressionStream("gzip")).pipeThrough(new DecompressionStream("gzip"));
+      return await new Response(s).text() === "aaaa";`,
     "MessageChannel": "const{port1,port2}=new MessageChannel();return await new Promise(r=>{port2.onmessage=e=>r(e.data===1);port1.postMessage(1)})",
     "EventTarget, CustomEvent": "const t=new EventTarget();let n=0;t.addEventListener('a',e=>n+=e.detail);t.dispatchEvent(new CustomEvent('a',{detail:2}));return n===2",
     "TransformStream": "const t=new TransformStream({transform(c,k){k.enqueue(c.toUpperCase())}});const w=t.writable.getWriter();w.write('a');w.close();return (await t.readable.getReader().read()).value==='A'",
@@ -76,6 +81,23 @@ const groups = {
     "FinalizationRegistry": "return !!new FinalizationRegistry(()=>{})",
   },
   crypto: {
+    "P-521 signing and agreement": `
+      const curve = { name: "ECDSA", namedCurve: "P-521" }, msg = new Uint8Array([12, 34]);
+      const kp = await crypto.subtle.generateKey(curve, true, ["sign", "verify"]);
+      const key = await crypto.subtle.importKey("pkcs8", await crypto.subtle.exportKey("pkcs8", kp.privateKey), curve, true, ["sign"]);
+      const raw = await crypto.subtle.exportKey("raw", kp.publicKey);
+      const point = await crypto.subtle.importKey("raw", raw, curve, true, ["verify"]);
+      for (const hash of ["SHA-256", "SHA-384", "SHA-512"]) {
+        const alg = { name: "ECDSA", hash };
+        const sig = await crypto.subtle.sign(alg, key, msg);
+        if (sig.byteLength !== 132 || !await crypto.subtle.verify(alg, point, sig, msg)) return false;
+      }
+      const ecdh = { name: "ECDH", namedCurve: "P-521" };
+      const a = await crypto.subtle.generateKey(ecdh, true, ["deriveBits", "deriveKey"]);
+      const b = await crypto.subtle.generateKey(ecdh, true, ["deriveBits"]);
+      const bits = await crypto.subtle.deriveBits({ name: "ECDH", public: a.publicKey }, b.privateKey, 256);
+      const aes = await crypto.subtle.deriveKey({ name: "ECDH", public: b.publicKey }, a.privateKey, { name: "AES-GCM", length: 256 }, true, ["encrypt"]);
+      return crypto.subtle.timingSafeEqual(bits, await crypto.subtle.exportKey("raw", aes));`,
     "AES-CBC, AES-CTR": "for(const n of ['AES-CBC','AES-CTR']){const k=await crypto.subtle.generateKey({name:n,length:256},true,['encrypt','decrypt']);await crypto.subtle.encrypt(n==='AES-CBC'?{name:n,iv:new Uint8Array(16)}:{name:n,counter:new Uint8Array(16),length:64},k,new Uint8Array(5))} return true",
     "AES-KW wrap": "const k=await crypto.subtle.generateKey({name:'AES-KW',length:256},true,['wrapKey']);const h=await crypto.subtle.generateKey({name:'AES-GCM',length:256},true,['encrypt']);return (await crypto.subtle.wrapKey('raw',h,k,'AES-KW')).byteLength===40",
     "RSA sign": "const k=await crypto.subtle.generateKey({name:'RSASSA-PKCS1-v1_5',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['sign','verify']);return (await crypto.subtle.sign('RSASSA-PKCS1-v1_5',k.privateKey,new Uint8Array(1))).byteLength===256",

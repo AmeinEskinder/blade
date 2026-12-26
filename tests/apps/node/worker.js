@@ -1,6 +1,8 @@
 // Runs every node check and answers {"group: name": "ok" or what went wrong}.
 // "/meta" answers the values the runner compares across runtimes instead.
-import { brotliCompressSync, brotliDecompressSync } from "node:zlib";
+import { brotliCompressSync, brotliDecompressSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
+import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
+import { Buffer } from "node:buffer";
 import { checks as assertChecks, meta as assertMeta } from "./assert.test.js";
 import { checks as bufferChecks, meta as bufferMeta } from "./buffer.test.js";
 import { checks as constantsChecks, meta as constantsMeta } from "./constants.test.js";
@@ -50,6 +52,22 @@ export default {
     if (path === "pack" || path === "unpack") {
       const input = new Uint8Array(await request.arrayBuffer());
       return new Response(path === "pack" ? brotliCompressSync(input) : brotliDecompressSync(input));
+    }
+    if (path === "zstd-pack" || path === "zstd-unpack") {
+      const input = new Uint8Array(await request.arrayBuffer());
+      return new Response(path === "zstd-pack" ? zstdCompressSync(input) : zstdDecompressSync(input));
+    }
+    if (path === "signature") {
+      const { kind, options, algorithm, message, signature, spki } = await request.json();
+      const key = createPublicKey({ format: "der", type: "spki", key: Buffer.from(spki, "base64") });
+      const bytes = Buffer.from(message);
+      if (!verify(algorithm, bytes, key, Buffer.from(signature, "base64"))) return new Response("bad signature for " + kind + " " + algorithm + " " + JSON.stringify(options), { status: 400 });
+      const { privateKey, publicKey } = generateKeyPairSync(kind, options);
+      const secret = createPrivateKey(privateKey.export({ format: "pem", type: "pkcs8" }));
+      return Response.json({
+        spki: publicKey.export({ format: "der", type: "spki" }).toString("base64"),
+        signature: sign(algorithm, bytes, secret).toString("base64"),
+      });
     }
     if (path === "meta") {
       const meta = {};

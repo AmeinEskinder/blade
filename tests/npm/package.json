@@ -8,6 +8,7 @@
     "graphql": "17.1.0",
     "hono": "5.0.5",
     "itty-router": "5.0.24",
+    "jose": "6.3.1",
     "jsonwebtoken": "9.0.3",
     "marked": "18.4.4",
     "sql.js": "1.17.0",

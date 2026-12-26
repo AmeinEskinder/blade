@@ -1,0 +1,74 @@
+--- a/bless/pkg/crypto/package.blood
++++ b/bless/pkg/crypto/package.blood
+@@ -5,4 +5,5 @@
+     deps: [
+         Dep { name: "tls", source: .Blood, caps: [.Fs] },
++        Dep { name: "p521", caps: [] },
+         Dep { name: "rsa", caps: [] }
+     ]
+--- a/bless/pkg/crypto/crypto.blood
++++ b/bless/pkg/crypto/crypto.blood
+@@ -199,4 +199,5 @@
+         "X25519" => out.push_bytes(std.crypto.x25519_public(array32(secret)?)),
+         "P-256" => tls.p256_public(p256_secret(secret)?, mut out),
++        "P-521" => return p521.public_key(secret),
+         "P-384" => tls.p384_public(p384_secret(secret)?, mut out),
+         _ => return .None,
+@@ -209,4 +210,5 @@
+         "Ed25519" | "X25519" => key.len() == 32,
+         "P-256" => key.len() == 65 && tls.ec_point_valid(.P256, key),
++        "P-521" => p521.valid(key),
+         "P-384" => key.len() == 97 && tls.ec_point_valid(.P384, key),
+         _ => false,
+@@ -218,4 +220,5 @@
+         "Ed25519" => .Some(std.slice.to_vec(std.crypto.ed25519_sign_bytes(array32(secret)?, message))),
+         "P-256" => plain_signature(tls.ecdsa_p256_sign(p256_secret(secret)?, digest(hash, message)?), 32),
++        "P-521" => p521.sign(secret, digest(hash, message)?),
+         "P-384" => plain_signature(tls.ecdsa_p384_sign(p384_secret(secret)?, digest(hash, message)?), 48),
+         _ => .None,
+@@ -228,4 +231,5 @@
+     if signature.len() != key.len() - 1 { return .Some(false) }
+     let sum = digest(hash, message)?
++    if curve == "P-521" { return .Some(p521.verify(key, sum, signature)) }
+     .Some(try { tls.ecdsa_verify(if curve == "P-256" { .P256 } else { .P384 }, key, sum, der_signature(signature))?; true } catch { tls.BadSignature => false })
+ }
+@@ -242,4 +246,5 @@
+             .Some(bytes)
+         } catch { tls.BadKeyShare => .None },
++        "P-521" => p521.shared(secret, peer),
+         "P-384" => try {
+             let key = tls.p384_shared(p384_secret(secret)?, peer)?
+--- a/bless/pkg/bless/src/lib/crypto_keys.blood
++++ b/bless/pkg/bless/src/lib/crypto_keys.blood
+@@ -54,5 +54,5 @@
+ priv const SIGN_ALGS: [str; 5] = ["HMAC", "ECDSA", "Ed25519", "RSASSA-PKCS1-v1_5", "RSA-PSS"]
+ priv const DERIVE_ALGS: [str; 4] = ["HKDF", "PBKDF2", "ECDH", "X25519"]
+-priv const CURVES: [str; 2] = ["P-256", "P-384"]
++priv const CURVES: [str; 3] = ["P-256", "P-384", "P-521"]
+ priv const JWK_RSA_FIELDS: [str; 8] = ["n", "e", "d", "p", "q", "dp", "dq", "qi"]
+
+@@ -300,5 +300,5 @@
+
+ priv fn ck_coord_bytes(group: str) -> u64 {
+-    match group { "P-256" => 32, "P-384" => 48, _ => 0 }
++    match group { "P-256" => 32, "P-384" => 48, "P-521" => 66, _ => 0 }
+ }
+
+@@ -606,4 +606,5 @@
+         "P-256" => "2a8648ce3d030107"
+         "P-384" => "2b81040022"
++        "P-521" => "2b81040023"
+         "Ed25519" => "2b6570"
+         "X25519" => "2b656e"
+@@ -899,4 +900,5 @@
+     let open: Vec<u8> = if jkind == "EC" {
+         let y = ck_jwk_field(mut vm, jwk, "y") ?? return .None
++        if x.len() != ck_coord_bytes(group) || y.len() != x.len() { let _ = crypto_refuse(mut vm, "DataError", "Invalid coordinate length"); return .None }
+         let pt: Vec<u8> = Vec.with_capacity<u8>(1 + x.len() + y.len())
+         pt.push(4u8); crypto_append_bytes(mut pt, x); crypto_append_bytes(mut pt, y)
+@@ -1084,4 +1086,5 @@
+     while open.is_empty() {
+         secret = crypto_random_bytes(mut vm, size) ?? return .None
++        if group == "P-521" { secret[0] &= 1 }
+         let got = crypto_host_try_bytes(mut vm, "public", empty, [js_text(mut vm, group), crypto_b64_slot(mut vm, secret)]) ?? return .None
+         if got is .Some(pub_b) { open = move pub_b }

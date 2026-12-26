@@ -93,6 +93,8 @@ priv fn node_source(name: str) -> Option<str> {
     if name == "node:diagnostics_channel" { return .Some(NODE_DIAGNOSTICS_CHANNEL_JS.clone()) }
     if name == "node:events" { return .Some(NODE_EVENTS_JS.clone()) }
     if name == "node:internal/addresses" { return .Some(NODE_INTERNAL_ADDRESSES_JS.clone()) }
+    if name == "node:internal/asymmetric" { return .Some(NODE_INTERNAL_ASYMMETRIC_JS.clone()) }
+    if name == "node:internal/key_encoding" { return .Some(NODE_INTERNAL_KEY_ENCODING_JS.clone()) }
     if name == "node:internal/assert_error" { return .Some(NODE_INTERNAL_ASSERT_ERROR_JS.clone()) }
     if name == "node:internal/buffer" { return .Some(NODE_INTERNAL_BUFFER_JS.clone()) }
     if name == "node:internal/codes" { return .Some(NODE_INTERNAL_CODES_JS.clone()) }

@@ -1,0 +1,49 @@
+/// RFC 8878 streaming with Blood's raw/RLE, Huffman and FSE block
+/// codecs. Never pass a zero budget to push_bounded (it means unlimited).
+namespace codecs
+
+pub const MAX_WINDOW: u64 = 8_388_608
+priv const SLICE: u64 = 65_536
+
+pub struct ZstdReader {
+    priv stream: std.compress.zstd.Decoder
+    priv tail: Vec<u8> = []
+    priv at: u64 = 0
+}
+
+pub fn ZstdReader.new() -> ZstdReader {
+    // Limit history independently of total output. The consumer controls
+    // output via backpressure and, for one-shot calls, maxOutputLength.
+    let opts = std.compress.zstd.DecodeOptions.strict_window(std.u64.MAX, MAX_WINDOW)
+    ZstdReader { stream: std.compress.zstd.Decoder.with_options(opts) }
+}
+
+/// True means drain with empty input before supplying another piece.
+/// Most calls borrow the whole input, retaining only an unconsumed suffix.
+pub fn ZstdReader.push(mut r: ZstdReader, input: [u8], mut out: Vec<u8>, limit: u64) -> bool fails { std.compress.zstd.Error } {
+    if input.len() > SLICE || out.len() >= limit { fail std.compress.zstd.Error.OutputTooLarge }
+    let budget = std.num.min(limit - out.len(), SLICE)
+    if r.at < r.tail.len() {
+        if !input.is_empty() { fail std.compress.zstd.Error.Corrupt }
+        let (used, made) = r.stream.push_bounded(r.tail[r.at..r.tail.len()], budget, mut out)?
+        r.at += used
+        if r.at == r.tail.len() { r.tail.clear(); r.at = 0 }
+        return made == budget
+    }
+    let (used, made) = r.stream.push_bounded(input, budget, mut out)?
+    if used < input.len() { r.tail = input[used..input.len()].to_vec() }
+    made == budget
+}
+
+pub fn ZstdReader.finish(mut r: ZstdReader, mut out: Vec<u8>, limit: u64) -> bool fails { std.compress.zstd.Error } {
+    if r.push([], mut out, limit)? { return true }
+    // No staged block remains. Check the last frame boundary and checksum.
+    let _ = r.stream.finish_reuse(mut out)?
+    false
+}
+
+/// A 32 KiB window also sets the maximum block size. The encoder emits
+/// full blocks as they arrive, including when a write ends on a boundary.
+pub fn zstd_writer() -> std.compress.zstd.Encoder {
+    std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { window_log: 15, checksum: true })
+}

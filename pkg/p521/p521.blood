@@ -1,0 +1,264 @@
+/// SEC 2 secp521r1. Fixed-width Montgomery residues, little-endian limbs.
+/// The field and scalar order are both 521 bits. The extra 55 bits mean
+/// even the sum of two residues always fits in nine limbs.
+namespace p521
+
+priv struct Mod { m: [u64; 9], inv: u64, one: [u64; 9], rr: [u64; 9] }
+priv struct Point { x: [u64; 9], y: [u64; 9], z: [u64; 9] }
+
+// R = 2^576, inv = -1/m mod 2^64. B and the generator are in Montgomery form.
+priv const P: Mod = Mod {
+    m: [0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x00000000000001ff],
+    inv: 1,
+    one: [0x0080000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+    rr: [0x0000000000000000, 0x0000400000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+}
+priv const N: Mod = Mod {
+    m: [0xbb6fb71e91386409, 0x3bb5c9b8899c47ae, 0x7fcc0148f709a5d0, 0x51868783bf2f966b, 0xfffffffffffffffa, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x00000000000001ff],
+    inv: 2103001588584519111,
+    one: [0xfb80000000000000, 0x28a2482470b763cd, 0x17e2251b23bb31dc, 0xca4019ff5b847b2d, 0x02d73cbc3e206834, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+    rr: [0x137cd04dcf15dd04, 0xf707badce5547ea3, 0x12a78d38794573ff, 0xd3721ef557f75e06, 0xdd6e23d82e49c7db, 0xcff3d142b7756e3e, 0x5bcc6d61a8e567bc, 0x2d8e03d1492d0d45, 0x000000000000003d],
+}
+priv const B: [u64; 9] = [0x8014654fae586387, 0x78f7a28fea35a81f, 0x839ab9efc41e961a, 0xbd8b29605e9dd8df, 0xf0ab0c9ca8f63f49, 0xf9dc5a44c8c77884, 0x77516d392dccd98a, 0x0fc94d10d05b42a0, 0x000000000000004d]
+priv const G: Point = Point {
+    x: [0xb331a16381adc101, 0x4dfcbf3f18e172de, 0x6f19a459e0c2b521, 0x947f0ee093d17fd4, 0xdd50a5af3bf7f3ac, 0x90fc1457b035a69e, 0x214e32409c829fda, 0xe6cf1f65b311cada, 0x0000000000000074],
+    y: [0x28460e4a5a9e268e, 0x20445f4a3b4fe8b3, 0xb09a9e3843513961, 0x2062a85c809fd683, 0x164bf7394caf7a13, 0x340bd7de8b939f33, 0xeccc7aa224abcda2, 0x022e452fda163e8d, 0x00000000000001e0],
+    z: P.one,
+}
+
+priv fn pick(bit: u64, a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let mask = std.crypto.ct_mask_u64(bit)
+    let out: [u64; 9] = [0; 9]
+    for i in 0..9 { out[i] = std.crypto.ct_pick_u64(mask, a[i], b[i]) }
+    out
+}
+
+priv fn difference(a: [u64; 9], b: [u64; 9]) -> ([u64; 9], u64) {
+    let borrow = false
+    let out: [u64; 9] = [0; 9]
+    for i in 0..9 {
+        let (word, next) = std.u64.borrowing_sub(a[i], b[i], borrow)
+        out[i] = word
+        borrow = next
+    }
+    let (bit, _) = std.u64.carrying_add(0u64, 0u64, borrow)
+    (out, bit)
+}
+
+priv fn trim(m: Mod, a: [u64; 9]) -> [u64; 9] {
+    let (d, borrow) = difference(a, m.m)
+    pick(borrow, a, d)
+}
+
+priv fn sum(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let carry = false
+    let out: [u64; 9] = [0; 9]
+    for i in 0..9 {
+        let (word, next) = std.u64.carrying_add(a[i], b[i], carry)
+        out[i] = word
+        carry = next
+    }
+    out
+}
+
+priv fn add(a: [u64; 9], b: [u64; 9]) -> [u64; 9] { trim(P, sum(a, b)) }
+priv fn triple(a: [u64; 9]) -> [u64; 9] { add(add(a, a), a) }
+priv fn sub(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let (d, borrow) = difference(a, b)
+    pick(borrow, sum(d, P.m), d)
+}
+
+@inline(always)
+priv fn mac(a: u64, b: u64, x: u64, carry: u64) -> std.u64.Wide {
+    let prod = a.mul_wide(b)
+    let (part, c1) = std.u64.carrying_add(prod.lo, x, false)
+    let (lo, c2) = std.u64.carrying_add(part, carry, false)
+    let (hi1, _) = std.u64.carrying_add(prod.hi, 0u64, c1)
+    let (hi, _) = std.u64.carrying_add(hi1, 0u64, c2)
+    std.u64.Wide { lo, hi }
+}
+
+/// CIOS Montgomery product. Each reduction cancels one low limb. Both
+/// high products fit since the top limb of either factor is at most 511.
+priv fn product(m: Mod, a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let t: [u64; 9] = [0; 9]
+    for i in 0..9 {
+        let c = 0u64
+        for j in 0..9 {
+            let w = mac(a[i], b[j], t[j], c)
+            t[j] = w.lo
+            c = w.hi
+        }
+        let q = t[0].wrapping_mul(m.inv)
+        let h = mac(q, m.m[0], t[0], 0).hi
+        for j in 1..9 {
+            let w = mac(q, m.m[j], t[j], h)
+            t[j - 1] = w.lo
+            h = w.hi
+        }
+        t[8] = c + h
+    }
+    trim(m, t)
+}
+
+priv fn mul(a: [u64; 9], b: [u64; 9]) -> [u64; 9] { product(P, a, b) }
+priv fn enter(m: Mod, a: [u64; 9]) -> [u64; 9] { product(m, a, m.rr) }
+priv fn leave(m: Mod, a: [u64; 9]) -> [u64; 9] { product(m, a, [1,0,0,0,0,0,0,0,0]) }
+
+priv fn bit_at(n: [u64; 9], i: u64) -> u64 { (n[i >> 6] >> (i & 63)) & 1 }
+
+priv fn inverse(m: Mod, a: [u64; 9]) -> [u64; 9] {
+    let e = m.m
+    e[0] -= 2
+    let r = m.one
+    for i in 0..521 {
+        r = product(m, r, r)
+        if bit_at(e, 520 - i) != 0 { r = product(m, r, a) }
+    }
+    r
+}
+
+/// Complete projective addition for a = -3 (Renes, Costello and Batina,
+/// algorithm 4). The same formula handles doubling and infinity.
+priv fn plus(p: Point, q: Point) -> Point {
+    let xx = mul(p.x, q.x)
+    let yy = mul(p.y, q.y)
+    let zz = mul(p.z, q.z)
+    let xy = sub(sub(mul(add(p.x, p.y), add(q.x, q.y)), xx), yy)
+    let yz = sub(sub(mul(add(p.y, p.z), add(q.y, q.z)), yy), zz)
+    let xz = sub(sub(mul(add(p.x, p.z), add(q.x, q.z)), xx), zz)
+    let s = triple(sub(xz, mul(B, zz)))
+    let u = add(yy, s)
+    let v = sub(yy, s)
+    let w = triple(sub(sub(mul(B, xz), triple(zz)), xx))
+    let t = triple(sub(xx, zz))
+    Point { x: sub(mul(xy, u), mul(yz, w)), y: add(mul(u, v), mul(t, w)), z: add(mul(yz, v), mul(xy, t)) }
+}
+
+priv fn times(k: [u64; 9], p: Point) -> Point {
+    let r = Point { x: [0; 9], y: P.one, z: [0; 9] }
+    for i in 0..521 {
+        let d = plus(r, r)
+        let a = plus(d, p)
+        let bit = bit_at(k, 520 - i)
+        r = Point { x: pick(bit, a.x, d.x), y: pick(bit, a.y, d.y), z: pick(bit, a.z, d.z) }
+    }
+    r
+}
+
+priv fn read_num(src: [u8]) -> [u64; 9] requires src.len() <= 66 {
+    let n: [u64; 9] = [0; 9]
+    for i in 0..src.len() {
+        n[i >> 3] = n[i >> 3] | (src[src.len() - 1 - i].to_u64() << (8 * (i & 7)))
+    }
+    n
+}
+
+priv fn append_num(mut dst: Vec<u8>, n: [u64; 9]) {
+    for i in 0..66 {
+        let j = 65 - i
+        dst.push(((n[j >> 3] >> (8 * (j & 7))) & 255).to_u8())
+    }
+}
+
+priv fn scalar(src: [u8]) -> Option<[u64; 9]> {
+    if src.len() != 66 { return .None }
+    let n = read_num(src)
+    let (_, less) = difference(n, N.m)
+    let bits = 0u64
+    for i in 0..9 { bits = bits | n[i] }
+    if (less & (1 ^ std.crypto.ct_is_zero_u64(bits))) == 1 { .Some(n) } else { .None }
+}
+
+priv fn point(src: [u8]) -> Option<Point> {
+    if src.len() != 133 || src[0] != 4 { return .None }
+    let a = read_num(src[1..67])
+    let b = read_num(src[67..133])
+    if a != trim(P, a) || b != trim(P, b) { return .None }
+    let x = enter(P, a)
+    let y = enter(P, b)
+    if mul(y, y) != add(sub(mul(mul(x, x), x), triple(x)), B) { return .None }
+    .Some(Point { x, y, z: P.one })
+}
+
+pub fn valid(key: [u8]) -> bool { point(key) is .Some(_) }
+
+pub fn public_key(secret: [u8]) -> Option<Vec<u8>> {
+    let p = times(scalar(secret)?, G)
+    let z = inverse(P, p.z)
+    let out: Vec<u8> = [4]
+    append_num(mut out, leave(P, mul(p.x, z)))
+    append_num(mut out, leave(P, mul(p.y, z)))
+    .Some(out)
+}
+
+priv fn affine_x(p: Point) -> [u64; 9] { leave(P, mul(p.x, inverse(P, p.z))) }
+
+pub fn shared(secret: [u8], peer: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    append_num(mut out, affine_x(times(scalar(secret)?, point(peer)?)))
+    .Some(out)
+}
+
+/// RFC 6979 section 3.2, HMAC-SHA-512. Two successive V values give
+/// the leftmost 521 bits. The supported message digests all fit below n.
+pub fn sign(secret: [u8], digest: [u8]) -> Option<Vec<u8>> {
+    if digest.len() > 64 { return .None }
+    let d = enter(N, scalar(secret)?)
+    let e = enter(N, read_num(digest))
+    let k: [u8; 64] = [0; 64]
+    let v: [u8; 64] = [1; 64]
+    defer { std.mem.volatile_zero_slice(mut k); std.mem.volatile_zero_slice(mut v); std.mem.volatile_zero_slice(mut d) }
+    let seed: Vec<u8> = []
+    for marker in [0u8, 1u8] {
+        seed = std.slice.to_vec(v)
+        seed.push(marker)
+        seed.push_bytes(secret)
+        append_num(mut seed, read_num(digest))
+        k = std.crypto.hmac_sha512(k, seed)
+        std.mem.volatile_zero_slice(mut seed)
+        v = std.crypto.hmac_sha512(k, v)
+    }
+    loop {
+        v = std.crypto.hmac_sha512(k, v)
+        let raw: [u8; 66] = [0; 66]
+        raw[0] = v[0] >> 7
+        for i in 1..64 { raw[i] = (v[i - 1] << 1) | (v[i] >> 7) }
+        let last = v[63]
+        v = std.crypto.hmac_sha512(k, v)
+        raw[64] = (last << 1) | (v[0] >> 7)
+        raw[65] = (v[0] << 1) | (v[1] >> 7)
+        let candidate = scalar(raw)
+        std.mem.volatile_zero_slice(mut raw)
+        if candidate is .Some(value) {
+            let nonce = value
+            let r = trim(N, affine_x(times(nonce, G)))
+            let t = trim(N, sum(e, product(N, d, enter(N, r))))
+            let s = leave(N, product(N, inverse(N, enter(N, nonce)), t))
+            std.mem.volatile_zero_slice(mut nonce)
+            if r != [0u64; 9] && s != [0u64; 9] {
+                let out: Vec<u8> = []
+                append_num(mut out, r)
+                append_num(mut out, s)
+                return .Some(out)
+            }
+        }
+        seed = std.slice.to_vec(v)
+        seed.push(0)
+        k = std.crypto.hmac_sha512(k, seed)
+        std.mem.volatile_zero_slice(mut seed)
+        v = std.crypto.hmac_sha512(k, v)
+    }
+}
+
+pub fn verify(key: [u8], digest: [u8], sig: [u8]) -> bool {
+    if sig.len() != 132 || digest.len() > 64 { return false }
+    let .Some(q) = point(key) else { return false }
+    let .Some(r) = scalar(sig[0..66]) else { return false }
+    let .Some(s) = scalar(sig[66..132]) else { return false }
+    let w = inverse(N, enter(N, s))
+    let u = product(N, w, read_num(digest))
+    let v = product(N, w, r)
+    let p = plus(times(u, G), times(v, q))
+    p.z != [0u64; 9] && trim(N, affine_x(p)) == r
+}
