@@ -227,6 +227,10 @@ more per object in memory.
   In the assets directory, `_redirects` can redirect or rewrite a path with status `200`, and `_headers` can set,
   append or remove headers. Both take `*` and `:name` captures. `.assetsignore` keeps matching files out of both
   static responses and the deployed assets. Restart or deploy again to pick up changes to the rules.
+- **`HTMLRewriter`** transforms UTF-8 response bodies as they arrive. Element, text, comment, doctype, end-tag and
+  document-end handlers can be async. Select by tag, id, class, attribute, child or descendant, with `:not()`,
+  `:first-child`, `:first-of-type`, `:nth-child()`, `:nth-of-type()` and selector lists. A transform preserves the
+  content type and drops the old content length. [Parser limits](docs/architecture.md#htmlrewriter) bound unfinished markup.
 - **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
   `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`. Service fetches follow up to 20 redirects,
   with `manual` to return the redirect or `error` to throw (requires `fetch_redirect_error`). `ctx.props` from the binding or from

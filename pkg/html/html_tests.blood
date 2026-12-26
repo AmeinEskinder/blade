@@ -1,0 +1,66 @@
+namespace html
+
+test "selector prefixes and sibling counts survive nested children" {
+    let rules = Selectors {}
+    rules.add("section > ul li:nth-child(2n+1):not(.skip), #also", 0)?
+    rules.add("li:nth-of-type(-n + 2)", 1)?
+    let s = Stack {}
+    for tag in ["<section>", "<ul>", "<i>", "</i>", "<li>", "</li>"] { let _ = s.tag(rules, tag)? }
+    assert s.tag(rules, "<li>")?.contains(",[0,1],")
+    let _ = s.tag(rules, "</li>")?
+    assert s.tag(rules, "<li class=skip>")?.contains(",[],")
+    let _ = s.tag(rules, "</ul>")?
+    assert s.tag(rules, "<li>")?.contains(",[1],")
+}
+
+test "all splits of quoted markup, raw text, a comment and multibyte text" {
+    let input = "<p a='>'>π🌍<!--a>b--><script>1<2</script></p>"
+    let bytes = std.bytes.of_str(input)
+    for cut in 0..bytes.len() + 1 {
+        let p = Parser { id: 1, rules: Selectors {} }
+        let pieces = [p.push(bytes[0..cut], false)?, p.push(bytes[cut..bytes.len()], false)?, p.push([], true)?]
+        let rebuilt = ""
+        let opens: u64 = 0
+        let ends: u64 = 0
+        for piece in pieces {
+            let answer = std.json.Value.parse(piece)?
+            let events = answer.at_view(1) ?? fail error("events")
+            for i in 0..events.len() {
+                let item = events.at_view(i) ?? fail error("token")
+                let kind = item.at_view(0) ?? fail error("kind")
+                let raw = item.at_view(1) ?? fail error("data")
+                rebuilt = "${rebuilt}${raw.as_str() ?? ""}"
+                if kind.as_str() == .Some("open") { opens += 1 }
+                if kind.as_str() == .Some("text") && raw.as_str() == .Some("") { ends += 1 }
+            }
+        }
+        assert rebuilt == input && opens == 2 && ends == 2
+    }
+}
+
+test "oversized unfinished tokens, deep nesting and selector tables are refused" {
+    let p = Parser { id: 1, rules: Selectors {} }
+    let _ = p.push(b"<div attr=\"", false)?
+    let data = Vec.filled(16_384, 65u8)
+    for _ in 0..3 { let _ = p.push(data, false)? }
+    assert (try p.push(data, false)) is .Err(_)
+    let stack = Stack {}
+    for _ in 0..256 { let _ = stack.tag(p.rules, "<p-x>")? }
+    assert (try stack.tag(p.rules, "<p-x>")) is .Err(_)
+    for i in 0..64 { p.rules.add("*", i)? }
+    assert (try p.rules.add("*", 64)) is .Err(_)
+}
+
+test "one VM cannot exhaust another parser table and a stale handle stays closed" {
+    let a = Table.new(0)
+    let b = Table.new(100)
+    let rules = std.json.Value.parse("[\"p\",null]")?
+    for i in 1..17 { assert call(mut a, "open", rules, []) == "${i}" }
+    assert call(mut a, "open", rules, []).contains("limit")
+    assert call(mut b, "open", rules, []) == "101"
+    let first = std.json.Value.from_u64(1)
+    assert call(mut a, "close", first, []) == "null"
+    assert call(mut a, "open", rules, []) == "17"
+    assert call(mut a, "push", first, b"<p>").contains("Closed")
+    assert call(mut b, "push", std.json.Value.from_u64(101), b"<p>").contains(",[0],")
+}
