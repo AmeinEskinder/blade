@@ -6,8 +6,67 @@ const _UPLOAD_MS = 7 * 86400000;
 const _MIN_PART = 5242880;
 
 const _newEtag = (): string => crypto.getRandomValues(new Uint8Array(16)).toHex();
-const _objectOf = ({ key, version, size, etag, uploaded, http, custom }: SqlRow): R2ObjectData =>
-  ({ key, version, size, etag, uploaded: new Date(uploaded as string | number), http: _decode(http as string), custom: _decode(custom as string) });
+interface R2Integrity {
+  check: R2Checksum | null;
+  ssecKeyMd5?: string;
+}
+const _integrity = (row: SqlRow): R2Integrity => row.integrity == null ? { check: null } : JSON.parse(String(row.integrity));
+const _objectOf = (row: SqlRow): R2ObjectData => ({
+  key: String(row.key), version: String(row.version), size: Number(row.size), etag: String(row.etag), uploaded: new Date(Number(row.uploaded)),
+  http: _httpMetadata(_decode(String(row.http))), custom: _customMetadata(_decode(String(row.custom))), ..._integrity(row),
+});
+
+const _md5 = (bytes: Uint8Array): string => {
+  const digest = __bless_crypto(bytes, "digest", "MD5");
+  if (typeof digest !== "string") throw new Error("Cannot compute MD5");
+  return Uint8Array.fromBase64(digest).toHex();
+};
+const _fingerprint = (secret: string | null): string | undefined =>
+  secret === null ? undefined : _md5(Uint8Array.fromBase64(secret));
+const _checkSecret = (row: SqlRow, secret: string | null, op: string): void => {
+  if (_integrity(row).ssecKeyMd5 !== _fingerprint(secret)) throw new Error(op + ": The provided SSE-C key does not match the object.");
+};
+
+// Each piece carries a fresh 96-bit nonce and a 128-bit tag. Authenticate the object name,
+// blob and plaintext offset too, so another piece cannot take this one's place.
+const _r2Cipher = (op: "seal" | "open", key: string, secret: string | null): ChunkTransform | undefined => {
+  if (secret === null) return undefined;
+  return (bytes, id, at) => {
+    const iv = op === "seal" ? crypto.getRandomValues(new Uint8Array(12)) : bytes.subarray(0, 12);
+    const aad = _utf8(JSON.stringify([key, id, at]));
+    const out = __bless_crypto(op === "seal" ? bytes : bytes.subarray(12), op, secret, iv.toBase64(), aad.toBase64(), 128);
+    if (typeof out !== "string") throw new Error("R2 chunk authentication failed");
+    const result = Uint8Array.fromBase64(out);
+    return op === "seal" ? _join([iv, result]) : result;
+  };
+};
+
+// The host keeps only the hash state. Give the slot back on a broken stream too.
+class _R2Digest {
+  declare _prefix: string;
+  declare _slot: number;
+  constructor(algorithm: R2Algorithm) {
+    this._prefix = algorithm === "md5" ? "md5" : "shaDigest";
+    const slot: unknown = __bless_crypto(_NOTHING, this._prefix + "New", algorithm);
+    if (typeof slot !== "number") throw new Error("Too many concurrent uploads");
+    this._slot = slot;
+  }
+  update(bytes: Uint8Array): void {
+    if (!__bless_crypto(bytes, this._prefix + "Update", this._slot)) throw new Error("Digest state was lost");
+  }
+  finish(): string {
+    const encoded = __bless_crypto(_NOTHING, this._prefix + "Final", this._slot);
+    this._slot = 0;
+    if (typeof encoded !== "string") throw new Error("Digest state was lost");
+    return Uint8Array.fromBase64(encoded).toHex();
+  }
+  drop(): void { if (this._slot) __bless_crypto(_NOTHING, this._prefix + "Drop", this._slot); }
+}
+const _verifyChecksum = (check: R2Checksum, actual: string, op: string): void => {
+  if (check.hex === actual) return;
+  const [name] = _R2_CHECKS[check.algorithm];
+  throw new Error(`${op}: The ${name} checksum you specified did not match what we received.\nYou provided a ${name} checksum with value: ${check.hex}\nActual ${name} was: ${actual} (10037)`);
+};
 
 /// A condition as `_r2Condition` answers it: etags and dates an object must match.
 interface R2Condition {
@@ -49,57 +108,67 @@ _SYSTEM.$R2 = class $R2 extends _BlobStore {
     this._sql("CREATE TABLE IF NOT EXISTS objects(key TEXT PRIMARY KEY, version TEXT NOT NULL, blobs TEXT NOT NULL, size INTEGER NOT NULL, etag TEXT NOT NULL, uploaded INTEGER NOT NULL, http TEXT NOT NULL, custom TEXT NOT NULL) WITHOUT ROWID");
     this._sql("CREATE TABLE IF NOT EXISTS uploads(id TEXT PRIMARY KEY, key TEXT NOT NULL, http TEXT NOT NULL, custom TEXT NOT NULL, begun INTEGER NOT NULL)");
     this._sql("CREATE TABLE IF NOT EXISTS parts(upload TEXT NOT NULL, number INTEGER NOT NULL, blob INTEGER NOT NULL, size INTEGER NOT NULL, etag TEXT NOT NULL, PRIMARY KEY (upload, number))");
+    // Buckets made before SHA and SSE-C have neither field.
+    for (const table of ["objects", "uploads"]) {
+      if (!this._sql("PRAGMA table_info(" + table + ")").some((column) => column.name === "integrity")) {
+        this._sql("ALTER TABLE " + table + " ADD COLUMN integrity TEXT");
+      }
+    }
   }
 
   _find(key: string): SqlRow | null { return this._sql("SELECT * FROM objects WHERE key = ?", key)[0] ?? null; }
 
-  async head(key: string): Promise<R2ObjectData | null> {
+  async head(key: string, secret: string | null): Promise<R2ObjectData | null> {
     const row = this._find(key);
-    return row === null ? null : _objectOf(row);
+    if (!row) return null;
+    _checkSecret(row, secret, "head");
+    return _objectOf(row);
   }
 
-  async read(key: string, condition: unknown, range: unknown): Promise<{ result: R2ObjectData; body?: ReadableStream } | null> {
+  async read(key: string, condition: unknown, range: R2Range | null, secret: string | null): Promise<{ result: R2ObjectData; body?: ReadableStream } | null> {
     const row = this._find(key);
     if (row === null) return null;
+    _checkSecret(row, secret, "get");
     const object = _objectOf(row);
     if (!_meets(condition, row)) return { result: object };
-    object.range = _resolveRange(range as R2Range | null, row.size as number);
-    return { result: object, body: this._read(JSON.parse(row.blobs as string), (object.range as { offset: number }).offset, (object.range as { length: number }).length) };
+    object.range = _resolveRange(range, Number(row.size));
+    return { result: object, body: this._read(JSON.parse(String(row.blobs)), object.range.offset, object.range.length, _r2Cipher("open", key, secret)) };
   }
 
-  // Writes a body while hashing its bytes incrementally in the host's bounded MD5 table.
-  async _writeWithMd5(body: BlobBody): Promise<{ blob: BlobRef; etag: string }> {
-    const slot = __bless_crypto(_NOTHING, "md5New") as unknown as number | null;
-    if (slot === null) throw new Error("Too many concurrent uploads");
-    let finished = false;
+  async _writePart(key: string, body: BlobBody, check: R2Checksum | null, secret: string | null): Promise<{ blob: BlobRef; etag: string }> {
+    const md5 = new _R2Digest("md5");
+    let sha: _R2Digest | undefined;
     try {
+      if (check && check.algorithm !== "md5") sha = new _R2Digest(check.algorithm);
       const blob = await this._write(body, Infinity, (chunk) => {
-        if (!__bless_crypto(chunk, "md5Update", slot)) throw new Error("Digest state was lost");
-      });
-      const encoded = __bless_crypto(_NOTHING, "md5Final", slot) as unknown as string | null;
-      finished = true;
-      if (typeof encoded !== "string") throw new Error("Digest state was lost");
-      return { blob, etag: Uint8Array.fromBase64(encoded).toHex() };
+        md5.update(chunk);
+        sha?.update(chunk);
+      }, _r2Cipher("seal", key, secret));
+      const etag = md5.finish();
+      if (check) _verifyChecksum(check, sha?.finish() ?? etag, "put");
+      return { blob, etag };
     } finally {
-      if (!finished) __bless_crypto(_NOTHING, "md5Drop", slot);
+      md5.drop();
+      sha?.drop();
     }
   }
 
-  async write(key: string, http: string, custom: string, condition: unknown, body: BlobBody): Promise<{ result: R2ObjectData } | null> {
+  async write(key: string, http: R2HttpMetadata, custom: Record<string, string>, condition: unknown, check: R2Checksum | null, secret: string | null, body: BlobBody): Promise<{ result: R2ObjectData } | null> {
     if (!_meets(condition, this._find(key))) return null;
-    const { blob, etag } = await this._writeWithMd5(body);
+    const { blob, etag } = await this._writePart(key, body, check, secret);
     // Another upload may have finished in the meantime.
     if (!_meets(condition, this._find(key))) return null;
-    return { result: await this._put(key, [blob], _encode(http), _encode(custom), etag) };
+    const integrity = { check, ssecKeyMd5: _fingerprint(secret) };
+    return { result: await this._put(key, [blob], _encode(http), _encode(custom), etag, integrity) };
   }
 
-  async _put(key: string, blobs: BlobRef[], http: string, custom: string, etag: string): Promise<R2ObjectData> {
+  async _put(key: string, blobs: BlobRef[], http: string, custom: string, etag: string, integrity: R2Integrity): Promise<R2ObjectData> {
     this._drop(key);
     const row = {
       key, version: crypto.randomUUID(), blobs: JSON.stringify(blobs), size: blobs.reduce((sum, { size }) => sum + size, 0),
-      etag, uploaded: Date.now(), http, custom,
+      etag, uploaded: Date.now(), http, custom, integrity: JSON.stringify(integrity),
     };
-    this._sql("INSERT INTO objects VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ...Object.values(row));
+    this._sql("INSERT INTO objects VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ...Object.values(row));
     for (const blob of blobs) this._use(blob);
     await this._schedule();
     return _objectOf(row);
@@ -144,9 +213,10 @@ _SYSTEM.$R2 = class $R2 extends _BlobStore {
     }
   }
 
-  async begin(key: string, http: string, custom: string): Promise<string> {
+  async begin(key: string, http: R2HttpMetadata, custom: Record<string, string>, check: R2Checksum | null, secret: string | null): Promise<string> {
     const id = _newEtag();
-    this._sql("INSERT INTO uploads VALUES (?, ?, ?, ?, ?)", id, key, _encode(http), _encode(custom), Date.now());
+    const integrity = { check, ssecKeyMd5: _fingerprint(secret) };
+    this._sql("INSERT INTO uploads VALUES (?, ?, ?, ?, ?, ?)", id, key, _encode(http), _encode(custom), Date.now(), JSON.stringify(integrity));
     await this._schedule();
     return id;
   }
@@ -156,9 +226,9 @@ _SYSTEM.$R2 = class $R2 extends _BlobStore {
     return row;
   }
 
-  async part(key: string, id: unknown, number: unknown, body: BlobBody): Promise<{ result: { partNumber: unknown; etag: string } }> {
-    this._upload(key, id);
-    const { blob, etag } = await this._writeWithMd5(body);
+  async part(key: string, id: unknown, number: unknown, secret: string | null, body: BlobBody): Promise<{ result: { partNumber: unknown; etag: string } }> {
+    _checkSecret(this._upload(key, id), secret, "uploadPart");
+    const { blob, etag } = await this._writePart(key, body, null, secret);
     this._upload(key, id);
     this._dropParts("upload = ? AND number = ?", id, number);
     this._sql("INSERT INTO parts VALUES (?, ?, ?, ?, ?)", id, number, blob.id, blob.size, etag);
@@ -168,8 +238,14 @@ _SYSTEM.$R2 = class $R2 extends _BlobStore {
   }
   _dropParts(which: string, ...params: unknown[]): void { for (const blob of this._sql("DELETE FROM parts WHERE " + which + " RETURNING blob AS id", ...params)) this._release(blob as unknown as BlobRef); }
 
-  async complete(key: string, id: unknown, uploaded: { partNumber: number; etag: string }[]): Promise<R2ObjectData> {
-    const { http, custom } = this._upload(key, id);
+  async complete(key: string, id: unknown, uploaded: { partNumber: number; etag: string }[], supplied: R2Checksum | null, secret: string | null): Promise<R2ObjectData> {
+    const upload = this._upload(key, id);
+    _checkSecret(upload, secret, "complete");
+    const integrity = _integrity(upload);
+    if (supplied && integrity.check && (supplied.algorithm !== integrity.check.algorithm || supplied.hex !== integrity.check.hex)) {
+      throw new TypeError("The checksum differs from the one specified when the upload began.");
+    }
+    const check = integrity.check ?? supplied;
     const numbers = uploaded.map((part) => part.partNumber);
     const blobs = uploaded.map(({ partNumber, etag }, i): { number: number; id: unknown; size: number; etag: string } => {
       const [part] = this._sql("SELECT blob AS id, size FROM parts WHERE upload = ? AND number = ? AND etag = ?", id, partNumber, etag) as unknown as {
@@ -180,10 +256,31 @@ _SYSTEM.$R2 = class $R2 extends _BlobStore {
     }).sort((a, b) => a.number - b.number);
     if (blobs.length === 0) throw new Error("A multipart upload needs a part");
     if (blobs.slice(0, -1).some(({ size }) => size < _MIN_PART)) throw new Error("Every part but the last must have at least 5 MiB");
+    // A whole-object checksum is in part order, regardless of the order the parts arrived.
+    if (check) {
+      const digest = new _R2Digest(check.algorithm);
+      try {
+        const size = blobs.reduce((total, part) => total + part.size, 0);
+        let chunks = 0;
+        for await (const bytes of this._read(blobs, 0, size, _r2Cipher("open", key, secret))) {
+          digest.update(bytes);
+          if (++chunks % 32 === 0) await scheduler.wait(0);
+        }
+        _verifyChecksum(check, digest.finish(), "complete");
+      } finally {
+        digest.drop();
+      }
+      this._upload(key, id);
+      for (const part of blobs) {
+        if (!this._sql("SELECT 1 FROM parts WHERE upload = ? AND number = ? AND blob = ?", id, part.number, part.id).length) {
+          throw new Error("Part " + part.number + " was replaced during completion");
+        }
+      }
+    }
     const combined = _join(blobs.map(({ etag }) => _hexToBytes(etag)));
-    const etag = `${Uint8Array.fromBase64(__bless_crypto(combined, "digest", "MD5") as string).toHex()}-${blobs.length}`;
+    const etag = `${_md5(combined)}-${blobs.length}`;
     this._dropUpload(id);
-    return await this._put(key, blobs.map(({ id, size }) => ({ id, size })), http as string, custom as string, etag);
+    return await this._put(key, blobs.map(({ id, size }) => ({ id, size })), String(upload.http), String(upload.custom), etag, { ...integrity, check });
   }
   _dropUpload(id: unknown): void {
     this._dropParts("upload = ?", id);

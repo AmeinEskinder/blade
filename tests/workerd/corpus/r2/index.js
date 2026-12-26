@@ -45,6 +45,54 @@ const objectShape = (object) => object === null ? null : {
 
 let B;
 const routes = {
+  async "/checksums"() {
+    const out = {};
+    for (const algorithm of ["md5", "sha1", "sha256", "sha384", "sha512"]) {
+      const name = algorithm === "md5" ? "MD5" : "SHA-" + algorithm.slice(3);
+      const digest = await crypto.subtle.digest(name, new TextEncoder().encode("abc"));
+      const key = "checksums/" + algorithm;
+      const shape = (object) => [hex(object.checksums[algorithm]), object.checksums.toJSON()];
+      const view = new Uint8Array(digest.byteLength + 2).subarray(1, -1);
+      view.set(new Uint8Array(digest));
+      out[algorithm] = [
+        shape(await B.put(key, "abc", { [algorithm]: hex(digest).toUpperCase() })),
+        shape(await B.put(key, "abc", { [algorithm]: view })),
+        shape(await B.head(key)), shape(await B.get(key)),
+        await attempt(() => B.put(key, "abc", { [algorithm]: new Uint8Array(digest.byteLength) })),
+        await attempt(() => B.put(key, "abc", { [algorithm]: "00" })),
+        await attempt(() => B.put(key, "abc", { [algorithm]: "z".repeat(digest.byteLength * 2) })),
+      ];
+    }
+    out.two = await attempt(() => B.put("two", "abc", { md5: new Uint8Array(16), sha1: new Uint8Array(20) }));
+    return report(out);
+  },
+
+  async "/ssec"() {
+    const key = new Uint8Array(32).fill(42);
+    const options = { ssecKey: key.buffer };
+    await B.put("encrypted", "abc", options);
+    const upload = await B.createMultipartUpload("multi-secret", options);
+    const part = await B.resumeMultipartUpload(upload.key, upload.uploadId).uploadPart(1, "abc", options);
+    await upload.complete([part]);
+    return report({
+      read: await (await B.get("encrypted", { ssecKey: hex(key) })).text(),
+      multipart: await (await B.get("multi-secret", options)).text(),
+      short: await attempt(() => B.put("short", "abc", { ssecKey: new Uint8Array(31) })),
+      invalid: await attempt(() => B.get("encrypted", { ssecKey: "z".repeat(64) })),
+    });
+  },
+
+  async "/ssec-access"() {
+    const ssecKey = new Uint8Array(32).fill(42);
+    const stored = await B.put("protected", "secret", { ssecKey });
+    return report({
+      fingerprint: stored.ssecKeyMd5,
+      missing: await attempt(async () => (await B.get("protected")).text()),
+      wrong: await attempt(async () => (await B.get("protected", { ssecKey: new Uint8Array(32) })).text()),
+      head: await attempt(async () => (await B.head("protected")).size),
+    });
+  },
+
  // The content etag: identical bytes answer one etag and two versions.
   async "/etag"() {
     const first = await B.put("etag/first", "abc");

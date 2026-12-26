@@ -198,7 +198,7 @@ stays closed. Older versions of BLADE cannot use such a bucket any more.
 - **Hibernation:** after 10 idle seconds an object's whole VM, memory included, is saved in its SQLite file and dropped.
   The next event resumes it without running the constructor. A crash can lose memory, but never pair old memory with
   newer storage. New code ignores old snapshots.
-- **KV, D1, R2, queues and cron** are Durable Objects of a second program that the app can't touch.
+- **Caches, KV, D1, R2, queues and cron** are Durable Objects of a second program that the app can't touch.
 
 [docs/architecture.md](docs/architecture.md) has the rest, down to the protocol between the processes.
 
@@ -235,16 +235,19 @@ more per object in memory.
   incoming, in pairs, and outgoing under the same allowlist as `fetch`; timers; `fetch` and `cloudflare:sockets`, each
   with an allowlist, gzip and Brotli in the answers to `fetch`, and `data:` URLs; all of `crypto.subtle` but P-521, with `DigestStream`; `URL` and `URLPattern`;
   `TextDecoder` for UTF-8, UTF-16 and the encodings of one byte per character; `FormData` and `Blob`; `structuredClone`;
-  `MessageChannel`; `reportError`; the whole `console`; `caches`, in the memory of one VM.
+  `MessageChannel`; `reportError`; the whole `console`.
+- **Caches:** `caches.default` and `caches.open(name)`, shared by the cells and Workers of the app. Streamed bodies,
+  expiry, `Vary`, ranges and conditional requests. Also `HEAD`, `ignoreSearch` and `ignoreVary`.
 - **RPC** to objects and Workers, with everything a structured clone can carry, and also `ReadableStream`, `Request`,
   `Response`, stubs of objects and services, functions and instances of `RpcTarget`. Arguments and answers alike.
   `using session = await stub.open()` gives a handle back when it goes out of scope.
 - **Durable Objects:** also those of another Worker (`script_name`).
   `sql.exec`, `kv` and async storage, `transaction` and `transactionSync`; alarms; hibernating WebSockets with tags,
   attachments and automatic answers.
-- **KV:** metadata, expiry, listing by prefix. **R2:** ranges, conditions, multipart uploads, MD5. **D1:** `batch`, `exec`,
-  causal sessions with commit bookmarks, and `dump()` for databases up to 8 MiB including internal storage. A dump
-  contains the user database without BLADE's bookkeeping tables.
+- **KV:** metadata, expiry, listing by prefix. **R2:** ranges, conditions, multipart uploads, MD5,
+  SHA-1, SHA-256, SHA-384, SHA-512 and `ssecKey` (AES-256-GCM). **D1:** `batch`, `exec`, causal sessions with commit
+  bookmarks, and `dump()` for databases up to 8 MiB including internal storage. A dump contains the user database
+  without BLADE's bookkeeping tables.
 - **SQL** supports `RIGHT`, `FULL` and `NATURAL JOIN`, and priority traversal with `ORDER BY` in a recursive CTE.
 - **Queues:** batches, delays, retries, dead letter queues. At least once. A bound service may consume a queue too.
 - **Cron triggers:** on the app and its services. A run that was due while BLADE was down happens once, at the next start.
@@ -267,7 +270,6 @@ more per object in memory.
 - AI bindings and most compatibility flags.
 - `crypto.subtle`: P-521, and RSA with less than 2048 bits or another public exponent than 65537.
 - `TextDecoder` for Chinese, Japanese and Korean encodings other than Unicode.
-- R2's SHA checksums and `ssecKey`. `ignoreSearch` and `ignoreVary` of `caches`.
 
 ## Build
 

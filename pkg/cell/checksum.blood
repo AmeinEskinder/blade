@@ -1,0 +1,48 @@
+/// Incremental R2 checksums. Like the MD5 table, these slots belong to one VM and die with it.
+namespace cell
+
+priv enum Sha {
+    Sha1(std.crypto.Sha1)
+    Sha256(std.crypto.Sha256)
+    Sha384(std.crypto.Sha384)
+    Sha512(std.crypto.Sha512)
+}
+priv struct ShaSlot { id: u64, hash: Sha }
+priv struct ShaTable { next: u64, slots: Vec<ShaSlot> }
+
+priv fn call_sha(mut t: ShaTable, op: str, args: [std.json.Value], bytes: [u8]) -> str {
+    if op == "shaDigestNew" {
+        if t.slots.len() >= 128 { return "null" }
+        let hash: Sha = match arg_text(args, 0) ?? "" {
+            "sha1" => .Sha1(std.crypto.Sha1.new()),
+            "sha256" => .Sha256(std.crypto.Sha256.new()),
+            "sha384" => .Sha384(std.crypto.Sha384.new()),
+            "sha512" => .Sha512(std.crypto.Sha512.new()),
+            _ => return "null",
+        }
+        t.next += 1
+        t.slots.push(ShaSlot { id: t.next, hash })
+        return "${t.next}"
+    }
+    let id = arg_number(args, 0) ?? return "null"
+    let i = for pos in 0..t.slots.len() { if t.slots[pos].id == id { break pos } } else { return "null" }
+    let .Ok(slot) = try t.slots.swap_remove(i) else { return "null" }
+    if op == "shaDigestUpdate" {
+        let hash: Sha = match move slot.hash {
+            .Sha1(h) => { h.update(bytes); .Sha1(h) },
+            .Sha256(h) => { h.update(bytes); .Sha256(h) },
+            .Sha384(h) => { h.update(bytes); .Sha384(h) },
+            .Sha512(h) => { h.update(bytes); .Sha512(h) },
+        }
+        t.slots.push(ShaSlot { id, hash })
+        return "true"
+    }
+    if op != "shaDigestFinal" { return "null" }
+    let digest = match move slot.hash {
+        .Sha1(h) => std.slice.to_vec(h.finish()),
+        .Sha256(h) => std.slice.to_vec(h.finish()),
+        .Sha384(h) => std.slice.to_vec(h.finish()),
+        .Sha512(h) => std.slice.to_vec(h.finish()),
+    }
+    "\"${std.enc.base64_str(digest, .Standard)}\""
+}

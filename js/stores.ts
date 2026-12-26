@@ -1,4 +1,4 @@
-// KV and R2 calls that carry bytes, to the objects in js/system/. The bytes are the body of a
+// Cache, KV and R2 calls that carry bytes, to the objects in js/system/. The bytes are the body of a
 // request or response, so they stream; everything beside them is encoded in a header.
 
 const _CALL: string = "x-blade-call";
