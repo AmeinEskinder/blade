@@ -1,0 +1,294 @@
+/// One streaming RFC 9113 endpoint per ALPN h2 connection. Blood's H2Conn owns the
+/// two windows, frame reassembly and HPACK context. The switch sees one port, with
+/// the odd stream number as both the request id and the upload sid. Response sids
+/// belong to the switch and are independent of both.
+namespace front
+
+priv const MAX_H2_STREAMS: u32 = 64
+priv const MAX_CONTROL_PER_SECOND: u64 = 2048
+priv const MAX_H2_QUEUE: u64 = 16_777_216
+
+@derive(Copy)
+priv enum Reply {
+    Waiting,
+    Sending { sid: u64, charged: u64 },
+    Done,
+}
+
+@derive(Copy)
+priv struct Exchange {
+    id: u32
+    head_only: bool
+    ended: bool
+    discarded: bool = false
+    held: u64 = 0
+    queued: u64 = 0
+    reply: Reply = .Waiting
+    active_ms: u64
+}
+
+pub struct Multiplex {
+    conn: http.H2Conn
+    streams: Vec<Exchange> = []
+    closed: bool = false
+    period_ms: u64
+    controls: u64 = 0
+    idle_ms: u64
+}
+
+pub fn Multiplex.new(mut out: std.bytes.Bytes, now: u64) -> Multiplex {
+    let limits = http.H2Config {
+        mode: .Streaming, max_streams: MAX_H2_STREAMS, huffman: true,
+        max_header_list: wire.MAX_HEAD / 2 - 1024, max_header_fields: 100,
+        max_continuations: 8, max_resets: 32, max_idle_frames: 128,
+        initial_stream_window: wire.STREAM_CREDIT.to_u32(), connection_window: wire.STREAM_CREDIT.to_u32(),
+        max_send_body: wire.MAX_PAYLOAD, max_send_buffered: MAX_H2_QUEUE,
+    }
+    Multiplex { conn: http.H2Conn.open(.Server, limits, mut out), period_ms: now, idle_ms: now }
+}
+
+pub fn Multiplex.deadline(h: Multiplex, sent_ms: u64, pending: bool) -> u64 {
+    if h.closed { return sent_ms + CLOSE_MS }
+    let at = h.idle_ms + if h.conn.frames_received() == 0 { HEAD_MS } else { IDLE_MS_HTTP }
+    if pending { at = std.num.min(at, sent_ms + STALL_MS) }
+    at
+}
+
+priv fn Multiplex.find(h: Multiplex, id: u64) -> Option<u64> {
+    for i in 0..h.streams.len() { if h.streams[i].id.to_u64() == id { return .Some(i) } }
+    .None
+}
+
+priv fn Multiplex.reader(h: Multiplex, number: u64) -> Option<u64> {
+    for i in 0..h.streams.len() {
+        if h.streams[i].reply is .Sending { sid, .. } && sid == number { return .Some(i) }
+    }
+    .None
+}
+
+priv fn emit(mut frames: std.VecDeque<wire.Frame>, head: str, move payload: Vec<u8>) {
+    let value = std.json.Value.parse(head) ?? return
+    frames.push_back(wire.Frame { head: value, payload })
+}
+
+/// Drop the two halves independently. The request might still be running in a cell.
+priv fn Multiplex.forget(mut h: Multiplex, id: u32, mut frames: std.VecDeque<wire.Frame>) {
+    let i = h.find(id.to_u64()) ?? return
+    let s = h.streams.swap_remove(i) ?? return
+    if !s.ended && !s.discarded { emit(mut frames, "{\"t\":\"end\",\"sid\":${id},\"error\":\"Request reset\"}", []) }
+    match s.reply {
+        .Sending { sid, .. } => emit(mut frames, "{\"t\":\"cancel\",\"sid\":${sid}}", []),
+        .Waiting => emit(mut frames, "{\"t\":\"reset\",\"id\":${id}}", []),
+        .Done => (),
+    }
+}
+
+/// A WINDOW_UPDATE can flush the rest of a queued response without producing a stream event.
+priv fn Multiplex.retire(mut h: Multiplex, now: u64) {
+    let i: u64 = 0
+    while i < h.streams.len() {
+        let s = h.streams[i]
+        let queued = h.conn.queued_out(s.id)
+        if queued < s.queued { h.streams[i].active_ms = now }
+        h.streams[i].queued = queued
+        if s.ended && s.reply is .Done && queued == 0 {
+            let _ = h.streams.swap_remove(i) ?? return
+        } else { i += 1 }
+    }
+    if h.conn.draining() && h.streams.is_empty() { h.closed = true }
+}
+
+/// A stream waiting for a body or window cannot hold the other requests hostage.
+pub fn Multiplex.expire(mut h: Multiplex, now: u64, mut out: std.bytes.Bytes, mut frames: std.VecDeque<wire.Frame>) {
+    let i: u64 = 0
+    while i < h.streams.len() {
+        let s = h.streams[i]
+        if (s.ended && s.reply is .Waiting) || now < s.active_ms + STALL_MS { i += 1; continue }
+        h.conn.cancel(s.id, mut out)
+        h.forget(s.id, mut frames)
+    }
+}
+
+/// H2Conn returns connection capacity when the bytes are accepted. Each stream has at
+/// most one wire grant outstanding, and gets WINDOW_UPDATE only as its reader consumes it.
+priv fn Multiplex.upload(mut h: Multiplex, id: u32, move bytes: Vec<u8>, end: bool, mut out: std.bytes.Bytes, mut frames: std.VecDeque<wire.Frame>, now: u64) {
+    let i = h.find(id.to_u64()) ?? return
+    h.streams[i].active_ms = now
+    h.streams[i].ended = end
+    if h.streams[i].discarded {
+        if (try h.conn.release_stream_capacity(id, bytes.len(), mut out)).is_err() {
+            h.conn.reset(id, .FlowControl, mut out)
+            h.forget(id, mut frames)
+        }
+        return
+    }
+    if !bytes.is_empty() {
+        h.streams[i].held += bytes.len()
+        emit(mut frames, "{\"t\":\"data\",\"sid\":${id}}", move bytes)
+    }
+    if end { emit(mut frames, "{\"t\":\"end\",\"sid\":${id}}", []) }
+}
+
+priv fn Multiplex.request(mut h: Multiplex, id: u32, fields: Vec<http.H2Field>, end: bool, mut out: std.bytes.Bytes, mut frames: std.VecDeque<wire.Frame>, now: u64) {
+    let method = ""
+    let host = ""
+    let target = ""
+    let headers: Vec<str> = []
+    let cookies: Vec<str> = []
+    for field in fields {
+        let name = std.text.from_utf8_lossy(field.name)
+        let value = std.text.from_utf8_lossy(field.value)
+        if name == ":method" { method = value }
+        else if name == ":path" { target = value }
+        else if name == ":authority" || name == "host" { host = value }
+        else if name == "cookie" { cookies.push(value) }
+        else if !name.starts_with(":") { headers.push("[${std.json.encode<str>(name)},${std.json.encode<str>(value)}]") }
+    }
+    headers.push("[\"host\",${std.json.encode<str>(host)}]")
+    if !cookies.is_empty() { headers.push("[\"cookie\",${std.json.encode<str>(std.text.join(cookies, "; "))}]") }
+    let url = "https://${host}${target}"
+    let body = if end { "" } else { ",\"body\":${id}" }
+    let head = "{\"t\":\"req\",\"id\":${id},\"to\":\"worker\",\"kind\":\"http\",\"url\":${std.json.encode<str>(url)},\"method\":${std.json.encode<str>(method)},\"headers\":[${std.text.join(headers, ",")}]${body}}"
+    if head.len() > wire.MAX_HEAD || h.streams.len() >= MAX_H2_STREAMS.to_u64() {
+        h.conn.reset(id, .EnhanceYourCalm, mut out)
+        return
+    }
+    h.streams.push(Exchange { id, head_only: method == "HEAD", ended: end, active_ms: now })
+    emit(mut frames, head, [])
+}
+
+pub fn Multiplex.ingest(mut h: Multiplex, src: [u8], mut out: std.bytes.Bytes, mut frames: std.VecDeque<wire.Frame>, now: u64) {
+    if now >= h.period_ms + 1000 { h.period_ms = now; h.controls = 0 }
+    let at: u64 = 0
+    while at < src.len() && !h.closed {
+        let before = h.conn.frames_received()
+        let event = try h.conn.receive_stream(src, mut at, mut out)
+        h.controls += h.conn.frames_received() - before
+        if event is .Ok(.Some(.Data { bytes, .. })) && bytes.len() >= 1024 { h.controls -= 1 }
+        if h.controls > MAX_CONTROL_PER_SECOND || out.len() > MAX_H2_QUEUE {
+            h.conn.drain(mut out)
+            h.closed = true
+            return
+        }
+        if h.conn.frames_received() > before { h.idle_ms = now }
+        match move event {
+            .Err(e) => {
+                if e.stream == 0 { h.closed = true; return }
+                h.forget(e.stream, mut frames)
+            },
+            .Ok(.None) => break,
+            .Ok(.Some(e)) => match move e {
+                .Headers { stream, headers, end_stream } => h.request(stream, headers, end_stream, mut out, mut frames, now),
+                .Data { stream, bytes, end_stream } => {
+                    h.upload(stream, move bytes, end_stream, mut out, mut frames, now)
+                },
+                .Trailers { stream, .. } => { h.upload(stream, [], true, mut out, mut frames, now) },
+                .Reset { stream, .. } => h.forget(stream, mut frames),
+                .GoAway { .. } => h.conn.drain(mut out),
+                .Informational { .. } => (),
+            },
+        }
+    }
+    h.retire(now)
+}
+
+/// Only when both flow-control windows have allowed DATA through and the TLS socket
+/// has drained can the cell spend this credit again.
+pub fn Multiplex.drained(mut h: Multiplex, mut frames: std.VecDeque<wire.Frame>, now: u64) {
+    for i in 0..h.streams.len() {
+        if h.streams[i].reply is .Sending { sid, charged } && charged > 0 && h.conn.queued_out(h.streams[i].id) == 0 {
+            emit(mut frames, "{\"t\":\"credit\",\"sid\":${sid},\"bytes\":${charged}}", [])
+            h.streams[i].reply = .Sending { sid, charged: 0 }
+            h.streams[i].active_ms = now
+        }
+    }
+}
+
+priv fn response_fields(f: wire.Frame, status: u64, date: [u8]) -> Vec<http.H2Field> {
+    let fields: Vec<http.H2Field> = [http.H2Field.new(":status", "${status}"), http.H2Field.new("date", date[6..35])]
+    let .Some(list) = f.head.get_view("headers") else { return fields }
+    for i in 0..list.len() {
+        let pair = match list.at_view(i) { .Some(p) => p.to_owned(), .None => continue }
+        let name = match pair.at_view(0) { .Some(n) => std.text.ascii_lower_str(n.as_str() ?? ""), .None => continue }
+        let value = match pair.at_view(1) { .Some(v) => v.as_str() ?? "", .None => continue }
+        if name.is_empty() || is_framing(name) || name == "proxy-connection" || name == "te" { continue }
+        if http.token_end(name, 0, name.len()) != name.len() || http.field_value_end(value, 0, value.len()) != value.len() { continue }
+        fields.push(http.H2Field.new(name, value.trim()))
+    }
+    fields
+}
+
+priv fn Multiplex.answer(mut h: Multiplex, i: u64, f: wire.Frame, mut out: std.bytes.Bytes, mut frames: std.VecDeque<wire.Frame>, date: [u8]) fails { http.H2Error } {
+    let id = h.streams[i].id
+    let status = f.number("status") ?? 500
+    let error = ""
+    if f.head.get_view("error") is .Some(e) {
+        let stopped = match e.get_view("name") { .Some(n) => n.as_str() == .Some("Stopped"), .None => false }
+        status = if stopped { 503 } else { 500 }
+        error = if stopped { "${STOPPED}\n" } else { "Internal error\n" }
+    }
+    if f.text("ws") is .Some(name) {
+        emit(mut frames, "{\"t\":\"ws-close\",\"ws\":${std.json.encode<str>(name)},\"code\":1006,\"reason\":\"\"}", [])
+        status = 426
+    }
+    let body: [u8] = if error.is_empty() { f.payload.view_of() } else { error }
+    if status < 200 || status > 599 { status = 500 }
+    let empty = h.streams[i].head_only || status == 204 || status == 304
+    let fields = response_fields(f, status, date)
+    let stream = f.number("body")
+    if status != 204 && status != 304 {
+        let length: Option<u64> = if stream.is_some() || h.streams[i].head_only { f.number("length") } else { .Some(body.len()) }
+        if length is .Some(n) { fields.push(http.H2Field.new("content-length", "${n}")) }
+    }
+    if stream is .Some(sid) {
+        if empty { emit(mut frames, "{\"t\":\"cancel\",\"sid\":${sid}}", []) }
+        else { h.streams[i].reply = .Sending { sid, charged: 0 } }
+    }
+    let done = empty || (stream.is_none() && body.is_empty())
+    h.conn.send_headers(id, move fields, done, mut out)?
+    if stream.is_none() && !done { h.conn.send_data(id, body, true, mut out)? }
+    if empty || stream.is_none() { h.streams[i].reply = .Done }
+}
+
+pub fn Multiplex.receive(mut h: Multiplex, f: wire.Frame, mut out: std.bytes.Bytes, mut frames: std.VecDeque<wire.Frame>, now: http.Now) {
+    if h.closed { return }
+    let t = f.text("t") ?? ""
+    let sid = f.number("sid") ?? 0
+    let slot = if t == "res" { h.find(f.number("id") ?? 0) }
+        else if t == "credit" || t == "cancel" { h.find(sid) } else { h.reader(sid) }
+    let .Some(i) = slot else {
+        if t == "res" && f.text("ws") is .Some(name) {
+            emit(mut frames, "{\"t\":\"ws-close\",\"ws\":${std.json.encode<str>(name)},\"code\":1006,\"reason\":\"\"}", [])
+        }
+        if t == "res" && f.number("body") is .Some(n) { emit(mut frames, "{\"t\":\"cancel\",\"sid\":${n}}", []) }
+        return
+    }
+    h.idle_ms = now.ms
+    h.streams[i].active_ms = now.ms
+    let s = h.streams[i]
+    let result = try {
+        if t == "res" { h.answer(i, f, mut out, mut frames, now.date)? }
+        else if t == "credit" || t == "cancel" {
+            let bytes = if t == "cancel" { s.held } else { f.number("bytes") ?? 0 }
+            if bytes > s.held { fail http.H2Error { stream: s.id, code: .FlowControl } }
+            h.streams[i].held -= bytes
+            h.streams[i].discarded = t == "cancel"
+            h.conn.release_stream_capacity(s.id, bytes, mut out)?
+        } else if s.reply is .Sending { charged, .. } {
+            if t == "data" {
+                h.conn.send_data(s.id, f.payload, false, mut out)?
+                h.streams[i].reply = .Sending { sid, charged: charged + f.payload.len() }
+            } else if t == "end" {
+                if f.head.get_view("error").is_some() { fail http.H2Error { stream: s.id, code: .Internal } }
+                h.conn.send_data(s.id, [], true, mut out)?
+                h.streams[i].reply = .Done
+            }
+        }
+    }
+    if result is .Err(e) {
+        h.conn.reset(s.id, e.code, mut out)
+        h.forget(s.id, mut frames)
+    }
+    h.retire(now.ms)
+    if out.len() > MAX_H2_QUEUE { h.closed = true }
+}

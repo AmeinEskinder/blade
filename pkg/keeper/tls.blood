@@ -1,0 +1,120 @@
+/// The private key never leaves keeper. The only signing operation is RFC 8446 section 4.4.3,
+/// over a fixed-size transcript hash with the server context supplied here.
+namespace keeper
+
+priv const SIGNER_TOKEN: u64 = 2
+priv const MAX_SIGN_OUTPUT: u64 = 2 * handover.MAX_PEM
+
+pub linear struct Signer {
+    fd: std.os.Fd
+    input: std.bytes.Bytes
+    output: std.bytes.Bytes
+    generation: u64
+    keys: Vec<tls.ServerKey>
+}
+
+pub fn Options.key_path(o: Options) -> str needs { std.sys.Fs } fails { StartError } {
+    let path = std.sys.Fs.resolve(o.tls_key ?? "") ?? fail StartError { message: "Cannot resolve --tls-key" }
+    for dir in o.jail_roots {
+        if path_in(dir, path).is_some() { fail StartError { message: "Keep --tls-key outside app, service and data directories" } }
+    }
+    let st = std.sys.Fs.stat(path) ?? fail StartError { message: "Cannot read --tls-key" }
+    if st.nlink > 1 { fail StartError { message: "--tls-key must have no other hard links" } }
+    path
+}
+
+priv fn pem(path: str, secret: bool) -> std.bytes.Bytes needs { std.sys.Fs } fails { StartError } {
+    let flag = if secret { "--tls-key" } else { "--tls-cert" }
+    let bad = StartError { message: "Cannot read ${flag} (expected a regular PEM file up to 64 KiB)" }
+    let fd = match move (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) { .Ok(fd) => fd, .Err(_) => fail bad }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let st = std.sys.Fs.stat_fd(fd) ?? fail bad
+    if st.kind != .File || st.len == 0 || st.len > handover.MAX_PEM { fail bad }
+    if secret {
+        // The kernel must name this descriptor by the same canonical path checked
+        // against the jail roots. O_NOFOLLOW alone protects only the last component.
+        let opened = std.sys.Fs.read_link("/proc/self/fd/${fd.borrow().raw_fd()}") ?? fail bad
+        if opened != path { fail bad }
+        let current = std.sys.Fs.stat(opened) ?? fail bad
+        if current.dev != st.dev || current.inode != st.inode { fail bad }
+        if st.nlink > 1 || current.nlink > 1 { fail StartError { message: "--tls-key must have no other hard links" } }
+    }
+    let bytes = std.bytes.Bytes.with_capacity(st.len)
+    errdefer bytes.zeroize()
+    if (std.sys.Fs.read_at(fd, 0, st.len, mut bytes) ?? 0) != st.len { fail bad }
+    bytes
+}
+
+/// Validate both files before changing either end. Retain one prior key for handshakes
+/// already in progress. Established sessions do not use this link again.
+pub fn Signer.reload(mut s: Signer, o: Options) needs { std.sys.Fs } fails { StartError } {
+    if s.output.len() > handover.MAX_PEM { fail StartError { message: "TLS signer busy" } }
+    let cert = std.sys.Fs.resolve(o.tls_cert ?? "") ?? fail StartError { message: "Cannot resolve --tls-cert" }
+    let chain = pem(cert, false)?
+    let secret = pem(o.key_path()?, true)?
+    defer secret.zeroize()
+    let identity = match move (try tls.ServerIdentity.from_pem(chain.view_of(), secret.view_of(), [])) {
+        .Ok(id) => id,
+        .Err(reason) => fail StartError { message: "Invalid --tls-cert or --tls-key PEM: ${reason}" },
+    }
+    let tls.ServerIdentity { key, .. } = move identity
+    if s.keys.len() == 2 {
+        if move (try s.keys.swap_remove(0)) is .Ok(old) { old.wipe() }
+    }
+    s.keys.push_linear(move key)
+    s.generation += 1
+    handover.signed(mut s.output, 0, chain.view_of())
+}
+
+pub fn Signer.close(move s: Signer) needs { std.sys.Net } {
+    let Signer { fd, keys, .. } = move s
+    for key in move keys { key.wipe() }
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Keeper.start_signer(mut k: Keeper, mut poller: std.sys.Poller) needs { KeeperServices } fails { StartError, std.sys.IoError } {
+    let (fd, other) = std.sys.Unix.pair()?
+    defer std.sys.Net.close_quiet(move other)
+    k.signer.push_linear(Signer { fd: move fd, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(),
+        keys: Vec.new_linear<tls.ServerKey>(), generation: 0 })
+    k.signer[0].reload(k.options)?
+    std.sys.Net.set_nonblocking(k.signer[0].fd, true)?
+    std.sys.Net.set_nonblocking(other, true)?
+    std.sys.Poll.register_fd(mut poller, k.signer[0].fd.borrow(), std.sys.Token { raw: SIGNER_TOKEN }, std.sys.Interest.of(.Readable).with(.Writable))?
+    if (try handover.give(k.link, handover.SIGNER, other)) is .Err(e) { fail front_is_gone(e) }
+}
+
+priv fn Signer.sign(s: Signer, packet: [u8]) -> Vec<u8> needs { std.sys.Random } requires packet.len() == handover.SIGN_REQUEST {
+    let generation = std.bytes.load_u64_be(packet, 8)
+    if generation == 0 || generation > s.generation || s.generation - generation >= s.keys.len() { return [] }
+    let scheme = tls.SigScheme.from_code(std.bytes.load_u16_be(packet, 16)) ?? return []
+    let n = packet[18].to_u64()
+    if n != 32 && n != 48 { return [] }
+    let random = std.sys.Random.bytes(32) ?? return []
+    defer std.crypto.Wipe.wipe_in_place(mut random)
+    let seed: [u8; 32] = [0; 32]
+    defer std.crypto.Wipe.wipe_in_place(mut seed)
+    if random.len() != 32 { return [] }
+    for i in 0..32 { seed[i] = random[i] }
+    let i = s.keys.len() - 1 - (s.generation - generation)
+    s.keys[i].sign_server(scheme, packet[19..19 + n], seed) ?? []
+}
+
+/// A bounded batch lets keeper attend to signals and restarts even during a burst of handshakes.
+pub fn Signer.poll(mut s: Signer, readable: bool, mut poller: std.sys.Poller) needs { KeeperServices } fails { std.sys.IoError } {
+    if readable && s.output.len() < MAX_SIGN_OUTPUT {
+        let n = std.sys.Net.recv_upto(s.fd, mut s.input, 4 * handover.SIGN_REQUEST)?
+        if n == 0 { return }
+        while s.input.len() >= handover.SIGN_REQUEST {
+            let packet = s.input.view_of()[0..handover.SIGN_REQUEST]
+            let port = std.bytes.load_u64_be(packet, 0)
+            let signature = s.sign(packet)
+            if port != 0 { handover.signed(mut s.output, port, signature) }
+            s.input.consume(handover.SIGN_REQUEST)
+        }
+    }
+    if !s.output.is_empty() { s.output.consume(std.sys.Net.send_from(s.fd, s.output, 0) ?? 0) }
+    let interest = if s.output.len() < MAX_SIGN_OUTPUT { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() }
+    if !s.output.is_empty() { interest = interest.with(.Writable) }
+    std.sys.Poll.modify_fd(mut poller, s.fd.borrow(), std.sys.Token { raw: SIGNER_TOKEN }, interest)?
+}

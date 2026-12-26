@@ -1,7 +1,7 @@
 /// The process that `blade serve` is itself. It opens the sockets to listen on and starts every other
 /// process in a jail, with a link to `front`. It alone has the rights of the user, so it reads nothing
-/// that comes from a client or a program: only single bytes from `front`, whose worst can be to have
-/// processes restarted.
+/// that comes from a client or a program: single-byte commands from `front` and, with TLS, fixed-size
+/// signing requests over a separate socket.
 namespace keeper
 
 priv const MIN_BACKOFF_MS: u64 = 500
@@ -32,7 +32,7 @@ priv linear struct Running { port: u64, child: std.sys.IoChild, started_ms: u64 
 @derive(Copy)
 priv struct Restart { port: u64, at_ms: u64 }
 
-priv linear struct Keeper {
+pub linear struct Keeper {
     options: Options
     binary: Binary
     /// Pinned until all shards run it or all are back on the last good app.
@@ -40,6 +40,7 @@ priv linear struct Keeper {
     changed: Vec<bool>
     /// To `front`.
     link: std.os.Fd
+    signer: Vec<Signer>
     front: std.sys.IoChild
     running: Vec<Running>
     restarts: Vec<Restart>
@@ -48,7 +49,7 @@ priv linear struct Keeper {
 }
 
 bundle KeeperServices = {
-    handover.Descriptors, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Unix
+    handover.Descriptors, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Unix
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
@@ -146,7 +147,15 @@ priv fn Keeper.run(mut k: Keeper, mut poller: std.sys.Poller, signals: view std.
         if events.is_empty() { continue }
         let saw_front = false
         for event in events {
-            if event.token.raw == SIGNAL_TOKEN { return .Signal }
+            if event.token.raw == SIGNAL_TOKEN {
+                if k.signer.is_empty() || !(std.sys.Signals.try_recv(signals)? is .Some(.Hup)) { return .Signal }
+                match (try k.signer[0].reload(k.options)) {
+                    .Ok(_) => std.sys.Stdio.eprintln("[blade] TLS certificate reloaded"),
+                    .Err(e) => std.sys.Stdio.eprintln("[blade] TLS reload failed, keeping previous certificate: ${e.message}"),
+                }
+                k.signer[0].poll(false, mut poller)?
+            }
+            if event.token.raw == SIGNER_TOKEN { k.signer[0].poll(event.readable, mut poller)? }
             if event.token.raw == FRONT_TOKEN { saw_front = true }
         }
         if !saw_front { continue }
@@ -209,7 +218,10 @@ pub fn serve(move o: Options) -> u8 needs { KeeperServices } fails { StartError,
     // Of another user's terminal they can read what is typed, which is that user's choice.
     let _ = try handover.unread_terminal()
     let binary = Binary.find()?
-    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    let watched: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
+    if o.tls_cert.is_some() { watched.push(.Hup) }
+    let using_tls = o.tls_cert.is_some()
+    let signals = std.sys.Signals.open(watched)?
     let opened_poller = try std.sys.Poll.open()
     let poller = match move opened_poller {
         .Ok(p) => p,
@@ -227,28 +239,30 @@ pub fn serve(move o: Options) -> u8 needs { KeeperServices } fails { StartError,
         },
     }
     let k = Keeper {
-        candidate: .None, changed: [false for _ in 0..o.cells], options: o, binary, link: move link, front: move front, running: Vec.new_linear<Running>(), restarts: [],
+        signer: Vec.new_linear<Signer>(), candidate: .None, changed: [false for _ in 0..o.cells], options: o, binary, link: move link, front: move front, running: Vec.new_linear<Running>(), restarts: [],
         backoff_ms: [MIN_BACKOFF_MS for _ in 0..=wire.fleet_port(o.cells)],
     }
     let stopped = StopReason.FrontEnded
     let failure: Option<StartError> = try {
+        let scheme = if k.options.tls_cert.is_some() { k.start_signer(mut poller)?; "https" } else { "http" }
         let port = give_listener(k.link, handover.CLIENTS, std.sys.SocketAddr.v4(k.options.address, k.options.port))?
         if k.options.bucket is .Some(b) { let _ = give_listener(k.link, handover.NODES, b.advertise)? }
-        stopped = k.run(mut poller, signals, "http://${k.options.address.text()}:${port}")?
+        stopped = k.run(mut poller, signals, "${scheme}://${k.options.address.text()}:${port}")?
         Option<StartError>.None
     } catch {
         StartError { message } => .Some(StartError { message }),
         std.sys.IoError { path, .. } => .Some(StartError { message: "I/O error: ${path}" }),
     }
     let _ = try std.sys.Poll.close(mut poller)
-    let Keeper { link, front, running, .. } = move k
+    let Keeper { link, front, running, signer, .. } = move k
     // Closing the link first lets `front` close its children's links so they can finish cleanly.
     std.sys.Net.close_quiet(move link)
+    for s in move signer { Signer.close(move s) }
     let ended: Option<std.sys.Exit> = if failure is .None { front.wait_within(MAX_ENDING_MS * 1_000_000) ?? Option<std.sys.Exit>.None } else { .None }
     std.sys.IoChild.abort(move front)
     if stopped is .Signal || failure is .None {
         // Consume the signal that triggered shutdown so wait_or_abort only cuts short on a second one.
-        let _ = try std.sys.Signals.try_recv(signals)
+        if !using_tls { let _ = try std.sys.Signals.try_recv(signals) }
         wait_or_abort(move running, signals)
     } else {
         std.Vec.drain_with<Running>(move running) { move r =>

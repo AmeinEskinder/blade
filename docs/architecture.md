@@ -14,12 +14,12 @@ flowchart LR
   S1 --> D
 ```
 
-Five kinds of process, all the same binary. They talk only through **links**: Unix sockets that carry the frames below.
+Five kinds of process, all the same binary. They talk only through **links**: Unix sockets for control, signing and the frames below.
 
 | Process | Runs | Can reach |
 |---|---|---|
-| `blade serve` | Starts the others and ends them. Reads nothing from clients or programs | Everything the user can |
-| `front` | No program code. Serves HTTP and WebSockets, routes frames, watches the others | Its sockets. With a bucket, the network too, for the other nodes |
+| `blade serve` | Starts and ends the others. Holds the TLS signing key | Everything the user can |
+| `front` | No program code. Serves HTTP, HTTPS and WebSockets, routes frames, watches the others | Its sockets. With a bucket, the network too, for the other nodes |
 | `cell` | Every VM of its shard | Its link, the app and its assets (read-only), its partitions' directories |
 | `egress` | Outbound `fetch` and sockets, only when a host is allowed | Its link and the network |
 | `fleet` | Everything about the bucket, only when there is one | Its link, the data directory and the network |
@@ -35,8 +35,8 @@ an older one would count all processes of the user. No file may grow far beyond 
 nothing stops a cell that was taken over from writing many files. `tests/escape.py` tries to get out.
 
 A process gets its link as an open descriptor when it starts, and can neither find nor open another one. The first
-process (`pkg/keeper`) opens the sockets that `front` listens on, makes the links, and sends `front` its ends of them. All
-that `front` can say in return is a byte at a time, to start or replace processes, say that it serves or how a deployment ended.
+process (`pkg/keeper`) opens the sockets that `front` listens on, makes the links, and sends `front` its ends of them. On
+that link `front` replies a byte at a time, to start or replace processes, say that it serves or how a deployment ended.
 The bucket's credentials go from the first process to `fleet`, past `front`.
 
 When `front` ends everything ends. The cells see their links close and hibernate their objects, `fleet` uploads what
@@ -51,6 +51,35 @@ directories should be is refused: it may have come with the app. The jails write
 
 Trust runs one way. `blade serve` does not trust `front`, `front` treats every frame as hostile input, `cell` treats every host call as hostile input, and
 nothing in JavaScript is a security boundary.
+
+## Inbound connections
+
+Without TLS the poller reads and writes HTTP/1.1 directly. With `--tls-cert` and `--tls-key`, keeper opens both
+files, checks the leaf-first certificate chain and matching private key, and passes a signing socket over the
+descriptor link before the listener. The key must be outside the app, service projects, esbuild workspaces
+and data directory and have no other hard links. The front jail gets neither a file nor the key bytes. The socket carries the public chain to `front`
+and a fixed-size request back for each handshake. Keeper signs only a 32- or 48-byte transcript hash with the
+TLS 1.3 server CertificateVerify context it supplies itself. The reply names the connection. ClientHello,
+ephemeral secrets, record encryption and ALPN all stay in `front`. The handshake has ten seconds to finish.
+
+On `SIGHUP` keeper checks a replacement pair before switching generations. A failed reload leaves the last
+valid pair in use. Keeper keeps one prior key for handshakes underway. Each established connection already
+has its traffic keys, so a reload leaves it alone. Neither application frames nor the data and deployment
+paths carry signing material.
+
+ALPN prefers `h2`, then `http/1.1`. Clients without ALPN get HTTP/1.1, including WebSocket upgrades.
+`pkg/front/h2.blood` runs Blood's streaming HTTP/2 and HPACK state machines on the same poller. One connection
+is one switch port. Each stream number identifies its request and upload, and the response uses the stream id
+the switch assigns. A reset abandons just that request and cancels its streams. Each upload starts with 256 KiB
+of stream credit. The connection window reopens as frames pass to the switch, and the stream window reopens as
+the cell reads. In the other direction, credit returns when both peer windows have allowed the data through
+and the encrypted bytes have left the socket.
+
+A connection allows 64 simultaneous streams, 16 KiB frames, 100 fields, 31 KiB per header block, eight
+continuations, a 4 KiB HPACK decoder table and 32 resets or refusals. Response literals use Huffman coding
+when shorter and never enter a shared dynamic table. A burst of more than 128 consecutive idle frames or
+more than 2,048 control and small frames in a second closes the connection. Pending DATA and socket output
+each have a 16 MiB ceiling. Stalled streams time out after 30 seconds.
 
 ## Objects and shards
 

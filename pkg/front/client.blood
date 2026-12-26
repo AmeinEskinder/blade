@@ -39,6 +39,8 @@ priv enum State {
 }
 
 pub struct Client {
+    https: bool = false
+    h2: Vec<Multiplex> = []
     input: std.bytes.Bytes
     /// How far `input` was searched for the end of a head.
     scanned: u64
@@ -76,6 +78,7 @@ pub fn Client.new(now_ms: u64) -> Client {
 
 /// Whether to read more from the socket.
 pub fn Client.wants_input(c: Client) -> bool {
+    if !c.h2.is_empty() { return c.output.len() < MAX_SOCKET_OUTPUT }
     if c.input.len() >= MAX_INPUT { return false }
     // A body nobody reads yet stays in the kernel, and its sender waits.
     c.upload is .Done || c.has_credit()
@@ -94,8 +97,13 @@ pub fn Client.expects_more(c: Client) -> bool { !(c.state is .Head) && !(c.state
 /// Whether there is nothing more to say.
 pub fn Client.is_finished(c: Client) -> bool { c.state is .Closing && c.output.is_empty() }
 
+pub fn Client.expire_streams(mut c: Client, now: u64) {
+    c.h2[0].expire(now, mut c.output, mut c.frames)
+}
+
 /// When to give up on the client, if it owes something.
 pub fn Client.deadline(c: Client) -> Option<u64> {
+    if !c.h2.is_empty() { return .Some(c.h2[0].deadline(c.active_ms, !c.output.is_empty())) }
     if !c.output.is_empty() { return .Some(c.active_ms + STALL_MS) }
     match c.state {
         .Head => .Some(c.active_ms + if c.input.is_empty() { IDLE_MS_HTTP } else { HEAD_MS }),
@@ -115,6 +123,7 @@ priv fn Client.say(mut c: Client, head: str, move payload: Vec<u8>) {
 pub fn Client.sent(mut c: Client, count: u64, now_ms: u64) {
     c.output.consume(count)
     c.active_ms = now_ms
+    if !c.h2.is_empty() && c.output.is_empty() { c.h2[0].drained(mut c.frames, now_ms) }
     if c.state is .Streaming { sid, .. } && c.uncredited > 0 && c.output.is_empty() {
         c.say("{\"t\":\"credit\",\"sid\":${sid},\"bytes\":${c.uncredited}}", [])
         c.uncredited = 0
@@ -123,6 +132,13 @@ pub fn Client.sent(mut c: Client, count: u64, now_ms: u64) {
 
 /// Works through `input` as far as it goes.
 pub fn Client.advance(mut c: Client, now: http.Now) {
+    if !c.h2.is_empty() {
+        if c.output.is_empty() { c.active_ms = now.ms }
+        c.h2[0].ingest(c.input.view_of(), mut c.output, mut c.frames, now.ms)
+        c.input.clear()
+        if c.h2[0].closed { c.state = .Closing }
+        return
+    }
     while true {
         let before = c.input.len()
         match c.state {
@@ -204,7 +220,9 @@ priv fn Client.start_request(mut c: Client, head: http.RequestHead, end: u64, da
         headers.push("[${std.json.encode<str>(name)},${std.json.encode<str>(value)}]")
     }
     let target = http.target(rx, head)
-    let url = if target.starts_with("/") { "http://${host}${target}" } else { target.clone() }
+    let url = if c.https && target.starts_with("/") { "https://${host}${target}" }
+        else if c.https && target.starts_with("http://") { "https://${target[7..target.len()]}" }
+        else if target.starts_with("/") { "http://${host}${target}" } else { target.clone() }
     c.head_only = head.method is .Head
     c.http10 = head.minor == 0
     c.keep_alive = head.keep_alive
@@ -274,6 +292,12 @@ priv fn Client.break_off(mut c: Client, date: [u8]) {
 
 /// Takes a frame meant for this client.
 pub fn Client.receive(mut c: Client, f: wire.Frame, now: http.Now) {
+    if !c.h2.is_empty() {
+        if c.output.is_empty() { c.active_ms = now.ms }
+        c.h2[0].receive(f, mut c.output, mut c.frames, now)
+        if c.h2[0].closed { c.state = .Closing }
+        return
+    }
     let t = f.text("t") ?? ""
     if t == "res" {
         c.answer(f, now.date)
