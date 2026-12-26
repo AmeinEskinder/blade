@@ -1,0 +1,162 @@
+namespace front
+
+test "RFC 7541 Appendix C static and dynamic references, Huffman literals and eviction" {
+    let hp = http.Hpack.new()
+    let fields = hp.decode(std.enc.hex_decode_vec("828684418cf1e3c2e5f23a6ba0ab90f4ff")?)?
+    assert http.h2_text(fields, ":method")? == "GET"
+    assert http.h2_text(fields, ":authority")? == "www.example.com"
+    let next = hp.decode(std.enc.hex_decode_vec("828684be5886a8eb10649cbf")?)?
+    assert http.h2_text(next, ":authority")? == "www.example.com"
+    assert http.h2_text(next, "cache-control")? == "no-cache"
+    assert (try hp.decode([0x20, 0xbe])).is_err()
+    assert (try hp.decode([0x01, 0x81, 0xff])).is_err()
+    assert (try hp.decode([0x01, 0x84, 0xff, 0xff, 0xff, 0xff])).is_err()
+    assert (try hp.decode_limits([0x82, 0x82], 1, 100)).is_err()
+}
+
+priv fn request_fields() -> Vec<http.H2Field> {
+    [http.H2Field.new(":method", "POST"), http.H2Field.new(":scheme", "https"),
+        http.H2Field.new(":authority", "www.example.com"), http.H2Field.new(":path", "/")]
+}
+
+priv fn h2_now() -> http.Now { http.Now { ms: 1, date: http.date_header(std.time.Timestamp { ns: 0 }) } }
+
+priv fn h2_client() -> Client {
+    let c = Client.new(0)
+    c.https = true
+    c.h2.push(Multiplex.new(mut c.output, 0))
+    c
+}
+
+test "HTTP/2 joins fragmented input, encodes Huffman, routes by stream and cancels just one" {
+    let c = h2_client()
+    let input = std.bytes.Bytes.new()
+    let peer = http.H2Conn.open(.Client, http.H2Config { mode: .Streaming, huffman: true }, mut input)
+    let id = peer.open_stream(request_fields(), false, mut input)?
+    let other = peer.open_stream(request_fields(), true, mut input)?
+    assert std.enc.hex_str(input.view_of()).contains("8cf1e3c2e5f23a6ba0ab90f4ff")
+    peer.send_data(id, "hello", false, mut input)?
+    peer.cancel(id, mut input)
+    for b in input.view_of() { c.input.push_byte(b); c.advance(h2_now()) }
+    let .Some(first) = c.frames.pop_front() else { assert false; return }
+    assert first.number("id") == .Some(1) && first.text("url") == .Some("https://www.example.com/")
+    assert first.number("body") == .Some(1)
+    assert c.frames.pop_front() is .Some(second) && second.number("id") == .Some(other.to_u64())
+    assert c.frames.pop_front() is .Some(piece) && std.bytes.eq(piece.payload, "hello")
+    assert c.frames.pop_front() is .Some(end) && end.text("t") == .Some("end")
+    assert c.frames.pop_front() is .Some(reset) && reset.text("t") == .Some("reset")
+    assert c.h2[0].conn.active() == 1
+}
+
+test "HTTP/2 upload WINDOW_UPDATE waits for consumption and a blocked reply waits for both windows" {
+    let c = h2_client()
+    let peer = http.H2Conn.open(.Client, http.H2Config { mode: .Streaming, initial_stream_window: 4 }, mut c.input)
+    let id = peer.open_stream(request_fields(), false, mut c.input)?
+    peer.send_data(id, "hello", false, mut c.input)?
+    c.advance(h2_now())
+    assert c.frames.len() == 2
+    c.frames.clear()
+    c.output.clear()
+    c.receive(wire.Frame { head: std.json.Value.parse("{\"t\":\"credit\",\"sid\":1,\"bytes\":5}")?, payload: [] }, h2_now())
+    assert std.enc.hex_str(c.output.view_of()) == "00000408000000000100000005"
+    c.receive(wire.Frame { head: std.json.Value.parse("{\"t\":\"res\",\"id\":1,\"status\":200,\"body\":42}")?, payload: [] }, h2_now())
+    c.receive(wire.Frame { head: std.json.Value.parse("{\"t\":\"data\",\"sid\":42}")?, payload: [65 for _ in 0..65_536] }, h2_now())
+    c.sent(c.output.len(), 2)
+    assert c.frames.is_empty()
+    let _ = c.input.push_hex_decoded("0000040800000000010000fffc")?
+    c.advance(h2_now())
+    c.sent(c.output.len(), 3)
+    assert c.frames.is_empty()
+    let _ = c.input.push_hex_decoded("00000408000000000000000001")?
+    c.advance(h2_now())
+    assert c.frames.is_empty()
+    c.sent(c.output.len(), 4)
+    assert c.frames.pop_front() is .Some(credit) && credit.number("sid") == .Some(42) && credit.number("bytes") == .Some(65_536)
+}
+
+priv fn with_settings() -> Client fails { std.Malformed } {
+    let c = h2_client()
+    c.input.push_str(http.H2_PREFACE)
+    let _ = c.input.push_hex_decoded("000000040000000000")?
+    c.advance(h2_now())
+    c.output.clear()
+    c
+}
+
+test "HTTP/2 rejects oversized frames, interrupted headers and bad control lengths" {
+    for hex in ["004001000000000001", "0000000100000000010000080600000000000000000000000000",
+        "000000060000000000", "00000408000000000000000000", "000000090400000001"] {
+        let c = with_settings()?
+        let _ = c.input.push_hex_decoded(hex)?
+        c.advance(h2_now())
+        assert c.state is .Closing && c.frames.is_empty()
+        assert c.output.len() >= 17 && c.output.byte(3) == 7
+    }
+}
+
+test "HTTP/2 bounds continuation, ping and rapid reset floods" {
+    let c = with_settings()?
+    let _ = c.input.push_hex_decoded("000000010000000001")?
+    for _ in 0..10 { let _ = c.input.push_hex_decoded("000000090000000001")? }
+    c.advance(h2_now())
+    assert c.state is .Closing && c.frames.is_empty()
+    let ping = with_settings()?
+    for _ in 0..129 { let _ = ping.input.push_hex_decoded("0000080600000000000000000000000000")? }
+    ping.advance(h2_now())
+    assert ping.state is .Closing
+    let reset = h2_client()
+    let peer = http.H2Conn.open(.Client, http.H2Config { mode: .Streaming }, mut reset.input)
+    for _ in 0..33 {
+        let id = peer.open_stream(request_fields(), true, mut reset.input)?
+        peer.cancel(id, mut reset.input)
+    }
+    reset.advance(h2_now())
+    assert reset.state is .Closing
+}
+
+test "HTTP/2 dispatches only after END_HEADERS and times out streams independently" {
+    let c = with_settings()?
+    let _ = c.input.push_hex_decoded("0000020101000000018287")?
+    c.advance(h2_now())
+    assert c.frames.is_empty()
+    let _ = c.input.push_hex_decoded("00000409040000000184010178")?
+    c.advance(h2_now())
+    assert c.frames.pop_front() is .Some(f) && f.text("url") == .Some("https://x/")
+    let _ = c.input.push_hex_decoded("000006010400000003828784010178")?
+    c.advance(h2_now())
+    assert c.frames.pop_front() is .Some(f) && f.number("id") == .Some(3)
+    c.expire_streams(1 + STALL_MS)
+    assert c.frames.pop_front() is .Some(f) && f.text("t") == .Some("end") && f.number("sid") == .Some(3)
+    assert c.frames.pop_front() is .Some(f) && f.text("t") == .Some("reset") && f.number("id") == .Some(3)
+    assert c.frames.is_empty() && c.h2[0].conn.active() == 1
+}
+
+test "HTTP/2 gives a late handler a full stall interval for a blocked response" {
+    let c = h2_client()
+    let peer = http.H2Conn.open(.Client, http.H2Config { mode: .Streaming, initial_stream_window: 1 }, mut c.input)
+    let id = peer.open_stream(request_fields(), true, mut c.input)?
+    c.advance(h2_now())
+    c.frames.clear()
+    let now = h2_now()
+    now.ms += STALL_MS + 1
+    c.expire_streams(now.ms)
+    assert c.frames.is_empty() && c.h2[0].conn.active() == 1
+    c.receive(wire.Frame { head: std.json.Value.parse("{\"t\":\"res\",\"id\":1,\"status\":200,\"body\":42}")?, payload: [] }, now)
+    c.expire_streams(now.ms + 1)
+    assert c.frames.is_empty() && c.h2[0].conn.active() == 1
+    c.receive(wire.Frame { head: std.json.Value.parse("{\"t\":\"data\",\"sid\":42}")?, payload: [65, 66] }, now)
+    assert c.h2[0].conn.queued_out(id) == 1
+    c.expire_streams(now.ms + STALL_MS - 1)
+    assert c.frames.is_empty()
+    c.expire_streams(now.ms + STALL_MS)
+    assert c.frames.pop_front() is .Some(f) && f.text("t") == .Some("cancel") && f.number("sid") == .Some(42)
+    assert c.h2[0].conn.active() == 0
+}
+
+test "HTTP/2 enforces the concurrent stream limit before dispatch" {
+    let c = h2_client()
+    let peer = http.H2Conn.open(.Client, http.H2Config { mode: .Streaming }, mut c.input)
+    for _ in 0..65 { let _ = peer.open_stream(request_fields(), true, mut c.input)? }
+    c.advance(h2_now())
+    assert c.frames.len() == 64 && !c.h2[0].closed
+}

@@ -21,10 +21,11 @@ priv const NODE_LISTENER: u64 = FIRST_CLIENT - 2
 priv const KEEPER: u64 = FIRST_CLIENT - 3
 
 /// A client's connection with its socket.
-priv linear struct Peer {
+pub linear struct Peer {
     port: u64
     fd: std.os.Fd
     client: Client
+    secure: Vec<Secure>
     /// What the poller watches it for, if anything.
     reads: bool
     writes: bool
@@ -41,6 +42,9 @@ pub linear struct Front {
     keeper: std.os.Fd
     /// The socket that clients connect to, once it is here.
     listener: Vec<std.os.Fd>
+    signer: Vec<Socket>
+    servers: Vec<tls.TlsServer>
+    generation: u64
     switch: Switch
     poller: std.sys.Poller
     date: http.DateCache
@@ -83,6 +87,9 @@ priv fn Front.hear_keeper(mut f: Front) -> bool needs { FrontServices } fails { 
         if what == handover.CLIENTS { f.listener.push_linear(move fd) } else if what == handover.NODES {
             f.fleet.listener.push_linear(move fd)
             std.sys.Poll.register_fd(mut f.poller, f.fleet.listener[0].borrow(), std.sys.Token { raw: NODE_LISTENER }, watch(true, false))?
+        } else if what == handover.SIGNER {
+            f.signer.push_linear(Socket.new(move fd))
+            std.sys.Poll.register_fd(mut f.poller, f.signer[0].fd.borrow(), std.sys.Token { raw: SIGNER }, watch(true, false))?
         } else { f.join_process(what.to_u64(), move fd)? }
     }
 }
@@ -208,27 +215,39 @@ priv fn Front.accept_clients(mut f: Front) needs { FrontServices } {
             std.sys.Net.close_quiet(move fd)
             continue
         }
-        f.places.insert(port, f.peers.len())
-        f.peers.push_linear(Peer { port, fd: move fd, client: Client.new(f.now.ms), reads: true, writes: false, ended: false })
+        f.add_client(move fd, port)
     }
 }
 
+priv fn Front.add_client(mut f: Front, move fd: std.os.Fd, port: u64) needs { std.sys.Random, std.sys.Net } {
+    let peer = Peer { port, fd: move fd, secure: Vec.new_linear<Secure>(), client: Client.new(f.now.ms), reads: true, writes: false, ended: false }
+    if !f.servers.is_empty() {
+        let bytes = std.sys.Random.bytes(32) ?? return Peer.close(move peer)
+        defer std.crypto.Wipe.wipe_in_place(mut bytes)
+        if bytes.len() != 32 { return Peer.close(move peer) }
+        peer.secure.push_linear(Secure.new(f.servers[0], f.generation, f.now.ms, bytes))
+    }
+    f.places.insert(port, f.peers.len())
+    f.peers.push_linear(move peer)
+}
+
 /// Closes a client's connection. Whatever it was part of ends.
-priv fn Front.drop_client(mut f: Front, port: u64) needs { std.sys.Net } {
+pub fn Front.drop_client(mut f: Front, port: u64) needs { std.sys.Net } {
     let i = f.places.remove(port) ?? return
     let peer = match move (try f.peers.swap_remove(i)) { .Ok(peer) => peer, .Err(_) => return }
-    let Peer { fd, .. } = move peer
-    std.sys.Net.close_quiet(move fd)
+    Peer.close(move peer)
     if i < f.peers.len() { f.places.insert(f.peers[i].port, i) }
     f.switch.drop_port(port, f.now.ms)
 }
 
 priv fn Peer.read(mut p: Peer) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    if !p.secure.is_empty() { return std.sys.Net.recv_upto(p.fd, mut p.secure[0].rx, TLS_BATCH)? }
     std.sys.Net.recv_upto(p.fd, mut p.client.input, CLIENT_READ_BYTES)?
 }
 
 priv fn Front.read_client(mut f: Front, port: u64) needs { std.sys.Net } {
     let i = f.places.lookup(port) ?? return
+    if !f.peers[i].secure.is_empty() && f.peers[i].secure[0].peer_closed { return }
     if f.peers[i].client.wants_input() {
         let got = try f.peers[i].read()
         match got {
@@ -242,7 +261,8 @@ priv fn Front.read_client(mut f: Front, port: u64) needs { std.sys.Net } {
             },
         }
     }
-    f.peers[i].client.advance(f.now)
+    if f.peers[i].secure.is_empty() { f.peers[i].client.advance(f.now) }
+    else if !f.decrypt(i) { return f.drop_client(port) }
     f.route_from_client(i)
 }
 
@@ -250,7 +270,6 @@ priv fn Front.read_client(mut f: Front, port: u64) needs { std.sys.Net } {
 priv fn Front.route_from_client(mut f: Front, i: u64) {
     let port = f.peers[i].port
     while f.peers[i].client.frames.pop_front() is .Some(frame) {
-        // A connection only says what client.blood writes, which is always in order.
         let _ = try f.switch.accept(port, move frame, f.now.ms)
     }
 }
@@ -285,22 +304,34 @@ priv fn Front.flush(mut f: Front) needs { std.sys.Net, std.sys.Poll } fails { st
         std.sys.Poll.modify_fd(mut f.poller, p.socket.fd.borrow(), std.sys.Token { raw: p.port }, watch(true, !p.socket.output.is_empty()))?
     }
     busy = f.flush_nodes()? || busy
-    for i in 0..f.peers.len() {
-        while !f.peers[i].client.output.is_empty() {
-            let n = std.sys.Net.send_from(f.peers[i].fd, f.peers[i].client.output, 0) ?? 0
-            if n == 0 { break }
-            f.peers[i].client.sent(n, f.now.ms)
+    if !f.signer.is_empty() {
+        f.signer[0].flush()
+        std.sys.Poll.modify_fd(mut f.poller, f.signer[0].fd.borrow(), std.sys.Token { raw: SIGNER }, watch(true, !f.signer[0].output.is_empty()))?
+    }
+    let i: u64 = 0
+    while i < f.peers.len() {
+        let encrypted = !f.peers[i].secure.is_empty()
+        if encrypted {
+            if !f.peers[i].flush_tls(f.now.ms) { f.drop_client(f.peers[i].port); continue }
+        } else {
+            while !f.peers[i].client.output.is_empty() {
+                let n = std.sys.Net.send_from(f.peers[i].fd, f.peers[i].client.output, 0) ?? 0
+                if n == 0 { break }
+                f.peers[i].client.sent(n, f.now.ms)
+            }
         }
         f.route_from_client(i)
-        if f.peers[i].client.is_finished() && !f.peers[i].ended {
+        let pending = encrypted && !f.peers[i].secure[0].tx.is_empty()
+        if !pending && f.peers[i].client.is_finished() && !f.peers[i].ended {
             f.peers[i].ended = true
-            // A failure means the client is gone, which the next read reports.
             let _ = try std.sys.Net.shutdown_write(f.peers[i].fd)
         }
         let client = f.peers[i].client
-        let reads = client.wants_input() && !(busy && client.is_socket())
-        let writes = !client.output.is_empty()
+        let paused = encrypted && (f.peers[i].secure[0].waiting || f.peers[i].secure[0].peer_closed)
+        let reads = !paused && client.wants_input() && !(busy && (client.is_socket() || !client.h2.is_empty()))
+        let writes = pending || !client.output.is_empty()
         f.watch_peer(i, reads, writes)?
+        i += 1
     }
 }
 
@@ -342,6 +373,11 @@ priv fn Front.tick(mut f: Front) needs { FrontServices } fails { StartError, std
     f.switch.expire(f.now.ms)
     let late: Vec<u64> = []
     for i in 0..f.peers.len() {
+        if !f.peers[i].secure.is_empty() && !f.peers[i].secure[0].handshake.is_empty() && f.now.ms >= f.peers[i].secure[0].until_ms {
+            late.push(f.peers[i].port)
+            continue
+        }
+        if !f.peers[i].client.h2.is_empty() { f.peers[i].client.expire_streams(f.now.ms) }
         if f.peers[i].client.deadline() is .Some(at) && f.now.ms >= at { late.push(f.peers[i].port) }
     }
     for port in late { f.drop_client(port) }
@@ -358,6 +394,7 @@ priv fn Front.run(mut f: Front) needs { FrontServices } fails { StartError, std.
             let port = event.token.raw
             if port == LISTENER { f.accept_clients() }
             else if port == KEEPER { if !f.hear_keeper()? { return } }
+            else if port == SIGNER { if event.readable { f.hear_signer()? } }
             else if port == NODE_LISTENER { f.accept_nodes() }
             else if port <= wire.fleet_port(f.cells) { if event.readable { f.read_process(port)? } }
             else if port < KEEPER { f.hear_node(port) }
@@ -383,7 +420,7 @@ priv fn Front.wants(f: Front, port: u64) -> bool {
 }
 
 priv fn Front.all_ready(f: Front) -> bool {
-    if f.listener.is_empty() { return false }
+    if f.listener.is_empty() || (!f.signer.is_empty() && f.servers.is_empty()) { return false }
     for port in 0..=wire.fleet_port(f.cells) {
         if !f.wants(port) { continue }
         let ready = match f.place_of_process(port) { .Some(i) => f.processes[i].ready, .None => false }
@@ -400,6 +437,7 @@ pub fn run(keeper: i32, cells: u64, fetch_ok: bool, connect_ok: bool, replicated
     let f = Front {
         cells, keeper: std.os.from_raw(keeper), listener: Vec.new_linear<std.os.Fd>(), switch: Switch.new(cells, fetch_ok, connect_ok, replicated), fleet: Fleet.new(),
         poller: move std.sys.Poll.open()?, date, processes: Vec.new_linear<Process>(), peers: Vec.new_linear<Peer>(),
+        signer: Vec.new_linear<Socket>(), servers: Vec.new_linear<tls.TlsServer>(), generation: 0,
         places: Map.new<u64, u64>(), next_client: FIRST_CLIENT, now, pinged_ms: 0, serving: false, rollout: .Idle,
     }
     let failure: Option<StartError> = try {
@@ -409,15 +447,16 @@ pub fn run(keeper: i32, cells: u64, fetch_ok: bool, connect_ok: bool, replicated
         StartError { message } => .Some(StartError { message }),
         std.sys.IoError { path, .. } => .Some(StartError { message: "I/O error ${path}" }),
     }
-    let Front { keeper, listener, processes, peers, poller, fleet, .. } = move f
+    let Front { keeper, listener, processes, peers, poller, fleet, signer, servers, .. } = move f
+    for s in move signer { Socket.close(move s) }
+    for server in move servers { server.close() }
     Fleet.close(move fleet)
     std.Vec.drain_with<Process>(move processes) { move p =>
         let Process { socket, .. } = move p
         Socket.close(move socket)
     }
     std.Vec.drain_with<Peer>(move peers) { move peer =>
-        let Peer { fd, .. } = move peer
-        std.sys.Net.close_quiet(move fd)
+        Peer.close(move peer)
     }
     std.Vec.drain_with<std.os.Fd>(move listener) { move fd => std.sys.Net.close_quiet(move fd) }
     std.sys.Net.close_quiet(move keeper)

@@ -44,6 +44,8 @@ With `--bucket` you can leave out the directory. Give the bucket its app first w
 |---|---|---|
 | `--port N` | 8787 | |
 | `--host ADDR` | 127.0.0.1 | The IPv4 address to serve on |
+| `--tls-cert FILE` | none | PEM certificate chain, server leaf first (CA certificates cannot be leaves). Requires `--tls-key` |
+| `--tls-key FILE` | none | Matching unencrypted PEM private key. Requires `--tls-cert` |
 | `--data DIR` | `APP/.blade` | Without a local app, `.blade` in the current directory |
 | `--cells N` | 4 | Processes that run the app, 1 to 16. May change between runs |
 | `--max-object-bytes N` | 10 GiB | What one object may keep. Then its writes fail with `SQLITE_FULL` |
@@ -55,6 +57,18 @@ With `--bucket` you can leave out the directory. Give the bucket its app first w
 | `--endpoint URL` | | Of the S3 server. Needed with `--bucket` |
 | `--region NAME` | `AWS_REGION`, or `auto` | |
 | `--advertise ADDR:PORT` | 127.0.0.1:8788 | Where the other nodes reach this one |
+
+Without the TLS options, the listener serves plain HTTP/1.1. To serve HTTPS on the same port instead, run
+
+```sh
+blade serve examples/counter --tls-cert /etc/blade/fullchain.pem --tls-key /etc/blade/key.pem
+```
+
+Keep the key outside the app and service projects (including their esbuild workspaces) and the data directory.
+Use a file with no other hard links. Each PEM file may be up to 64 KiB.
+After replacing both files, send `SIGHUP` to `blade serve`. New connections use the new certificate.
+An invalid pair leaves the old one in use. Existing connections stay open in either case.
+Blood's native TLS implementation is unaudited and its authors advise against production use.
 
 An app is a directory with JavaScript or TypeScript modules and a `wrangler.json` or `wrangler.jsonc`. A binding without
 an id goes by its name. Keys that only concern deploying to Cloudflare have no effect, and any other that BLADE doesn't
@@ -147,7 +161,7 @@ stays closed. Older versions of BLADE cannot use such a bucket any more.
 
 ## How it works
 
-- **`blade serve`** only starts and ends the others. Each gets a `bwrap` jail of its own: no capabilities, no files but
+- **`blade serve`** starts and ends the others and holds the TLS signing key when configured. Each gets a `bwrap` jail of its own: no capabilities, no files but
   those named here, no network unless it needs one, and a short list of system calls, any other of which ends it.
   With Ctrl-C or `SIGTERM` the objects in memory are saved first, for up to 12 seconds. When it is killed, all end at once.
 - **Front process:** serves HTTP and WebSockets, routes, and has any other process replaced that is silent for 4.5 seconds.
@@ -174,6 +188,8 @@ more per object in memory.
 
 ## Works
 
+- **Inbound TLS 1.3** with HTTP/2 multiplexing and HTTP/1.1 over ALPN. WebSockets use HTTP/1.1 Upgrade over
+  `wss://`. The Worker sees an `https://` request URL for both protocols.
 - **Packages from npm**, with esbuild. TypeScript without it too.
 - **WebAssembly:** `.wasm` files that the app or a package imports, also as `x.wasm?module`; all of WebAssembly 2.0,
   and relaxed SIMD; memory, tables and globals survive hibernation. `@resvg/resvg-wasm`, `yoga-wasm-web`, `sql.js` and
@@ -223,7 +239,6 @@ more per object in memory.
   bytes throws, as on Cloudflare.
 - SQL: `RIGHT`, `FULL` and `NATURAL JOIN`, and `ORDER BY` inside a `WITH RECURSIVE`.
 - Outbound `fetch`: IPv6. A redirect cannot repeat a body after more than 8 MiB have gone out.
-- Inbound: TLS and HTTP/2. Put a proxy in front.
 - `_headers`, `_redirects` and `.assetsignore` among the static assets.
 - Config for anything else: AI, `define`, environments, limits, most compatibility flags.
 - `crypto.subtle`: P-521, and RSA with less than 2048 bits or another public exponent than 65537.

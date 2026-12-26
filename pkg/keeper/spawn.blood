@@ -35,6 +35,10 @@ pub struct Options {
     connect_allowed: Vec<str>
     /// Certificates to trust instead of the system's.
     ca_file: Option<str>
+    tls_cert: Option<str> = .None
+    tls_key: Option<str> = .None
+    /// Original code and data roots, even if bundling or replication changes the binds.
+    jail_roots: Vec<str> = []
     bucket: Option<BucketOptions>
 }
 

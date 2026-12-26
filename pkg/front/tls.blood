@@ -1,0 +1,173 @@
+/// Nonblocking TLS over the same poller as plaintext. Only public certificates and
+/// CertificateVerify signatures come from keeper. No descriptor here refers to a file.
+namespace front
+
+priv const SIGNER: u64 = KEEPER - 1
+priv const TLS_BATCH: u64 = 65_536
+
+pub linear struct Secure {
+    generation: u64
+    until_ms: u64
+    waiting: bool
+    peer_closed: bool = false
+    handshake: Vec<tls.ServerHandshake>
+    session: Vec<tls.Session>
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    /// Keep these bytes charged against wire credit until the ciphertext leaves.
+    sealed: u64
+}
+
+pub fn Secure.new(server: view tls.TlsServer, generation: u64, now: u64, bytes: [u8]) -> Secure requires bytes.len() == 32 {
+    let seed: [u8; 32] = [0; 32]
+    defer std.crypto.Wipe.wipe_in_place(mut seed)
+    for i in 0..32 { seed[i] = bytes[i] }
+    let handshake = Vec.new_linear<tls.ServerHandshake>()
+    handshake.push_linear(server.handshake(seed))
+    Secure {
+        generation, until_ms: now + HEAD_MS, waiting: false, handshake, session: Vec.new_linear<tls.Session>(),
+        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sealed: 0,
+    }
+}
+
+pub fn Peer.close(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, secure, .. } = move p
+    for s in move secure {
+        let Secure { handshake, session, .. } = move s
+        for hs in move handshake { let _ = hs.abort() }
+        for active in move session { active.abort() }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Also process application records that arrived in the same read as Finished.
+priv fn Secure.open(mut s: Secure, port: u64, mut c: Client, mut requests: std.bytes.Bytes, now: http.Now) -> bool {
+    if move (try s.handshake.pop()) is .Ok(hs) {
+        match move (try hs.step(mut s.rx, mut s.tx)) {
+            .Err(_) => return false,
+            .Ok(.NeedMore { hs: next }) => {
+                if next.sign_request() is .Some((scheme, digest)) {
+                    if requests.len() >= MAX_CLIENTS * handover.SIGN_REQUEST { let _ = next.abort(); return false }
+                    requests.push_u64_be(port)
+                    requests.push_u64_be(s.generation)
+                    requests.push_u16_be(scheme.code())
+                    requests.push_byte(digest.len().to_u8())
+                    requests.push_bytes(digest)
+                    requests.resize(requests.len() + 48 - digest.len(), 0)
+                    s.waiting = true
+                }
+                s.handshake.push_linear(move next)
+                return true
+            },
+            .Ok(.Established { session, peer }) => {
+                s.session.push_linear(move session)
+                c.https = true
+                c.active_ms = now.ms
+                if peer.alpn == .Some("h2") { c.h2.push(Multiplex.new(mut c.output, now.ms)) }
+            },
+        }
+    }
+    if s.session.is_empty() { return false }
+    while !s.rx.is_empty() {
+        match (try s.session[0].open(mut s.rx, mut c.input, mut s.tx)) {
+            .Err(_) => return false,
+            .Ok(.PeerClosed) => {
+                // Discard records after close_notify, but dispatch the plaintext before it.
+                s.peer_closed = true
+                s.rx.clear()
+                break
+            },
+            .Ok(.NeedMore) => break,
+            .Ok(.Data) | .Ok(.Handled) => (),
+        }
+    }
+    c.advance(now)
+    true
+}
+
+priv fn Secure.signed(mut s: Secure, signature: [u8]) -> bool {
+    if !s.waiting { return false }
+    s.waiting = false
+    let hs = match move (try s.handshake.pop()) { .Ok(hs) => hs, .Err(_) => return false }
+    match move (try hs.signed(signature, mut s.tx)) {
+        .Err(_) => false,
+        .Ok(next) => { s.handshake.push_linear(move next); true },
+    }
+}
+
+/// A short write never seals a second copy of the same plaintext.
+priv fn Secure.flush(mut s: Secure, fd: std.os.Fd, mut c: Client, now: u64) -> bool needs { std.sys.Net } {
+    while true {
+        if !s.tx.is_empty() {
+            let n = match (try std.sys.Net.send_from(fd, s.tx, 0)) {
+                .Ok(n) => n,
+                .Err(e) => return e.kind is .WouldBlock,
+            }
+            if n == 0 { return false }
+            s.tx.consume(n)
+            if !s.tx.is_empty() { return true }
+            if s.sealed > 0 {
+                c.sent(s.sealed, now)
+                s.sealed = 0
+            }
+        }
+        if s.session.is_empty() { return !s.peer_closed }
+        if c.output.is_empty() {
+            if s.peer_closed {
+                if !c.h2.is_empty() {
+                    if c.h2[0].streams.is_empty() { c.state = .Closing }
+                } else if c.state is .Head || c.is_socket() || (!(c.upload is .Done) && c.wants_input()) {
+                    c.state = .Closing
+                }
+            }
+            if !c.is_finished() { return true }
+            if move (try s.session.pop()) is .Ok(session) { session.close_notify(mut s.tx) }
+        } else {
+            s.sealed = std.num.min(c.output.len(), TLS_BATCH)
+            s.tx.reserve(tls.sealed_len(s.sealed))
+            if s.session[0].seal(c.output.view_of()[0..s.sealed], mut s.tx).is_err() { return false }
+        }
+    }
+    true
+}
+
+pub fn Socket.read_signatures(mut s: Socket) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.recv_upto(s.fd, mut s.input, handover.MAX_PEM)?
+}
+
+pub fn Front.hear_signer(mut f: Front) needs { FrontServices } fails { StartError, std.sys.IoError } {
+    let n = f.signer[0].read_signatures()?
+    if n == 0 { fail StartError { message: "TLS signer disconnected" } }
+    while f.signer[0].input.len() >= 12 {
+        let bytes = f.signer[0].input.view_of()
+        let port = std.bytes.load_u64_be(bytes, 0)
+        let len = std.bytes.load_u32_be(bytes, 8).to_u64()
+        if len > handover.MAX_PEM { fail StartError { message: "Invalid TLS signer message" } }
+        if bytes.len() < 12 + len { return }
+        let payload = bytes[12..12 + len]
+        if port == 0 {
+            let server = match move (try tls.TlsServer.keyless(payload, ["h2", "http/1.1"])) {
+                .Ok(server) => server,
+                .Err(_) => fail StartError { message: "Invalid certificate from keeper" },
+            }
+            if move (try f.servers.pop()) is .Ok(old) { old.close() }
+            f.servers.push_linear(move server)
+            f.generation += 1
+        } else if f.places.lookup(port) is .Some(i) {
+            if !f.peers[i].secure[0].signed(payload) || !f.decrypt(i) { f.drop_client(port) }
+        }
+        f.signer[0].input.consume(12 + len)
+    }
+}
+
+pub fn Peer.flush_tls(mut p: Peer, now: u64) -> bool needs { std.sys.Net } {
+    p.secure[0].flush(p.fd, mut p.client, now)
+}
+
+pub fn Peer.decrypt(mut p: Peer, mut requests: std.bytes.Bytes, now: http.Now) -> bool {
+    p.secure[0].open(p.port, mut p.client, mut requests, now)
+}
+
+pub fn Front.decrypt(mut f: Front, i: u64) -> bool {
+    f.peers[i].decrypt(mut f.signer[0].output, f.now)
+}

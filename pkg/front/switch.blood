@@ -216,6 +216,17 @@ pub fn Switch.close_socket(mut s: Switch, port: u64, ws: str, code: u64, reason:
     s.say(port, "{\"t\":\"ws-close\",\"ws\":${std.json.encode<str>(ws)},\"code\":${code},\"reason\":${std.json.encode<str>(reason)}}", now_ms)
 }
 
+/// A reset can precede the answer. Forget just this caller, so a late answer's body
+/// is cancelled by the same path as an answer to a disconnected client.
+priv fn Switch.abandon(mut s: Switch, port: u64, id: u64) {
+    for number in s.requests.keys() {
+        if s.requests.lookup(number) is .Some(r) && r.from == port && r.from_id == id {
+            let _ = s.requests.remove(number)
+            return
+        }
+    }
+}
+
 /// Takes one frame `port` sent. What it causes is in `out` afterwards.
 pub fn Switch.accept(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) fails { Violation } {
     let t = f.text("t") ?? ""
@@ -237,6 +248,7 @@ pub fn Switch.accept(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) 
     }
     else if t == "ws-msg" || t == "ws-close" { s.socket(port, move f, t == "ws-close", now_ms)? }
     else if t == "ws-open" && s.is_node(port) { s.open_remote_socket(port, move f, now_ms)? }
+    else if t == "reset" && port >= FIRST_CLIENT { s.abandon(port, f.number("id") ?? 0) }
     else if t == "moved" && s.is_node(port) { s.moved(port, f) }
     else { fail Violation {} }
 }

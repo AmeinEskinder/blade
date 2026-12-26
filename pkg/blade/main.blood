@@ -14,6 +14,7 @@ priv const MAX_STORAGE_LIMIT_BYTES: u64 = 1_099_511_627_776
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: blade serve [APP_DIR] [--port N] [--host ADDR] [--data DIR] [--cells N] [--max-object-bytes N] [--max-data-bytes N]")
+    std.sys.Stdio.eprintln("                   [--tls-cert FILE --tls-key FILE]")
     std.sys.Stdio.eprintln("                   [--service DIR]... [--allow-fetch HOST]... [--allow-connect HOST:PORT]...")
     std.sys.Stdio.eprintln("                   [--bucket s3://NAME --endpoint URL [--region NAME] [--advertise ADDR:PORT] [--confirm bucket|peers]]")
     std.sys.Stdio.eprintln("       blade deploy APP_DIR [--service DIR]... --bucket s3://NAME[/PREFIX] --endpoint URL [--region NAME]")
@@ -56,6 +57,8 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
         if deploy && args[i] != "--service" && args[i] != "--bucket" && args[i] != "--endpoint" && args[i] != "--region" { return .None }
         if args[i] == "--port" { o.port = (number(value, 0, 65535) ?? return .None).to_u16() }
         else if args[i] == "--host" { o.address = std.sys.Ipv4Addr.parse(value) ?? return .None }
+        else if args[i] == "--tls-cert" { o.tls_cert = .Some(value.clone()) }
+        else if args[i] == "--tls-key" { o.tls_key = .Some(value.clone()) }
         else if args[i] == "--data" { o.data = value.clone() }
         else if args[i] == "--cells" { o.cells = number(value, 1, wire.PARTITIONS) ?? return .None }
         else if args[i] == "--max-object-bytes" { o.max_object_bytes = number(value, MIN_STORAGE_LIMIT_BYTES, MAX_STORAGE_LIMIT_BYTES) ?? return .None }
@@ -117,9 +120,25 @@ priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, handover.ThreadTime, fron
     }
     if args.is_empty() || (args[0] != "serve" && args[0] != "deploy") { return usage() }
     let .Some(o) = parse_options(args) else { return usage() }
+    if o.tls_key.is_some() != o.tls_cert.is_some() {
+        fail keeper.StartError { message: "--tls-cert and --tls-key must be given together" }
+    }
     // One that the user names may be a link. This one may have come with the app.
     if o.data == default_data(o.app.code.dir) { keeper.own_dir(o.data)? } else { std.sys.Fs.make_dir_all(o.data)? }
     let data = std.sys.Fs.resolve(o.data)?
+    if o.tls_key is .Some(_) {
+        o.jail_roots.push(data.clone())
+        let dirs: Vec<str> = [o.app.code.dir.clone()]
+        for service in o.services { dirs.push(service.code.dir.clone()) }
+        for dir in dirs {
+            if dir.is_empty() { continue }
+            let root = std.sys.Fs.resolve(dir)?
+            // esbuild may read a whole workspace containing the app.
+            let project = match find_bundler(root)? { .Some(b) => b.project, .None => root }
+            o.jail_roots.push(project)
+        }
+        let _ = o.key_path()?
+    }
     keeper.check_tools()?
     if args[0] == "deploy" { return deploy(o, data)? }
     let app = o.app.clone()

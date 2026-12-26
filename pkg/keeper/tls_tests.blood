@@ -1,0 +1,17 @@
+namespace keeper
+
+test "a symlink swapped in above the resolved TLS key cannot redirect the read into a jail" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/blade-key-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all("${dir}/private")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("${dir}/app")?
+        std.sys.Fs.write("${dir}/private/key", [1u8])?
+        std.sys.Fs.write("${dir}/app/key", [2u8])?
+        let path = std.sys.Fs.resolve("${dir}/private/key")?
+        assert pem(path, true)?.byte(0) == 1
+        std.sys.Fs.rename("${dir}/private", "${dir}/old")?
+        std.sys.Fs.symlink("${dir}/app", "${dir}/private")?
+        assert (try pem(path, true)).is_err()
+    }
+}

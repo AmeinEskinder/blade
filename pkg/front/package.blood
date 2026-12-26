@@ -2,10 +2,11 @@
 Package {
     name: "front"
     deps: [
+        Dep { name: "tls", caps: [.Fs] }
         Dep { name: "wire", caps: [] }
         Dep { name: "handover", allow_ffi: true, caps: [] }
         Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
-    // `.Fs` and `.Process` only because `http` asks for them.
+    // Only package dependencies declare `.Fs` and `.Process`. FrontServices supplies neither.
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }

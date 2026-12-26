@@ -4,6 +4,17 @@ namespace handover
 /// What `front` is given: these, and by its port in the switch the link to each other process.
 pub const CLIENTS: u8 = 255
 pub const NODES: u8 = 254
+pub const SIGNER: u8 = 253
+
+/// Only fixed-size requests reach the signer: port, generation, scheme, digest length, padded digest.
+pub const SIGN_REQUEST: u64 = 8 + 8 + 2 + 1 + 48
+pub const MAX_PEM: u64 = 65_536
+/// On the way back, port zero carries a certificate chain. Other ports get a signature.
+pub fn signed(mut out: std.bytes.Bytes, port: u64, bytes: [u8]) {
+    out.push_u64_be(port)
+    out.push_u32_be(bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
 
 /// What `front` says in return: this once it serves, and the port of a process that has to be replaced.
 pub const SERVING: u8 = 255

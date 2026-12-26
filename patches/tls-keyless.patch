@@ -1,0 +1,197 @@
+Pause a native TLS 1.3 server handshake at CertificateVerify so keeper can
+sign the transcript without giving front the private key. The regular
+in-process signer and the external signer share the same flight builder.
+
+--- a/tls/handshake/server.blood
++++ b/tls/handshake/server.blood
+@@ -49,6 +49,69 @@
+     TlsServer { cfg: std.sync.Shared.new<SharedServerConfig>(move shared) }
+ }
+
++/// Single public identity. CertificateVerify is completed by an external signer.
++pub fn TlsServer.keyless(pem: [u8], move alpn: Vec<str>) -> TlsServer fails { ServerConfigError } {
++    let chain = cfg_chain_pem(pem)?
++    let kind: ServerKeyKind = match cfg_chain_key(chain)? {
++        .P256 { .. } => .P256, .P384 { .. } => .P384, .Ed25519 { .. } => .Ed25519, .Rsa { .. } => .Rsa,
++    }
++    for proto in alpn { if proto.len == 0 || proto.len > 255 { fail ServerConfigError.BadName } }
++    let id = SharedServerIdentity { chain, names: [], key: SharedServerKey { kind, secret: std.bytes.Bytes.new() } }
++    let cfg = SharedServerConfig { identities: [id], fallback: .Some(0), alpn, suites: [], groups: [] }
++    TlsServer { cfg: std.sync.Shared.new<SharedServerConfig>(move cfg) }
++}
++
++/// The signer supplies the context, never the caller.
++pub fn ServerKey.sign_server(k: ServerKey, scheme: SigScheme, digest: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
++    if digest.len != 32 && digest.len != 48 { fail BadSignature {} }
++    let buf: [u8; 162] = [0; 162]
++    let n = certificate_verify_input_into(.Server, digest, mut buf)
++    k.sign_scheme(scheme, buf[0..n], seed)?
++}
++
++priv struct SigningFlight {
++    scheme: SigScheme, digest: Vec<u8>, protected: std.bytes.Bytes, mark: u64,
++    schedule: KeySchedule, transcript: Sha2, read: HalfConn, write_hs: HalfConn,
++    client_hs_secret: [u8; 48], server_hs_secret: [u8; 48],
++    suite: CipherSuite, group: Group, ccs_len: u64, alpn: Option<str>, early_data: bool,
++}
++
++pub fn ServerHandshake.sign_request(hs: ServerHandshake) -> Option<(SigScheme, Vec<u8>)> {
++    if hs.state is .WaitClientHello { hello } && !hello.pending.is_empty() {
++        return .Some((hello.pending[0].scheme, hello.pending[0].digest.clone()))
++    }
++    .None
++}
++
++pub fn ServerHandshake.signed(move hs: ServerHandshake, signature: [u8], mut tx: std.bytes.Bytes) -> ServerHandshake fails { BadSignature } {
++    let ServerHandshake { state } = hs
++    let hello = match move state {
++        .WaitClientHello { hello } => hello,
++        .WaitClientFinished { flight } => {
++            srv_wipe_flight(mut flight)
++            srv_disarm_flight(move flight)
++            fail BadSignature {}
++        },
++    }
++    if signature.len == 0 || signature.len > 512 || hello.pending.is_empty() {
++        srv_end_hello(move hello)
++        fail BadSignature {}
++    }
++    let pending = match move (try hello.pending.pop()) {
++        .Ok(p) => p,
++        .Err(_) => { srv_end_hello(move hello); fail BadSignature {} },
++    }
++    srv_end_hello(move hello)
++    pending.protected.push_byte(HS_CERTIFICATE_VERIFY)
++    let body = hs_open_len(mut pending.protected, 3)
++    push_be16(mut pending.protected, pending.scheme.code())
++    push_be16(mut pending.protected, signature.len.to_u16())
++    pending.protected.push_bytes(signature)
++    hs_close_len(mut pending.protected, body, 3)
++    let flight = srv_finish_flight(move pending, mut tx)
++    ServerHandshake { state: .WaitClientFinished { flight } }
++}
++
+ priv fn srv_handshake(move cfg: std.sync.Shared<SharedServerConfig>, seed: [u8; 32]) -> ServerHandshake {
+     ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello: ServerHello { cfg, seed, inbox: std.bytes.Bytes.new(), retry: Option.None, early_data: false, early_left: 0, idle: 0 } } }
+ }
+@@ -68,7 +131,21 @@
+ priv fn srv_end_hello(move h: ServerHello) {
+     zeroize_bytes(mut h.seed)
+     zeroize_buffer(mut h.inbox)
+-    let ServerHello { cfg, .. } = h
++    let ServerHello { cfg, pending, .. } = h
++    for p in move pending {
++        let SigningFlight { protected, client_hs_secret, server_hs_secret, transcript, read, write_hs, schedule, .. } = p
++        protected.zeroize()
++        zeroize_bytes(mut client_hs_secret)
++        zeroize_bytes(mut server_hs_secret)
++        transcript.zeroize()
++        tls.internal.disarm_sha2(move transcript)
++        read.retire()
++        tls.internal.disarm_half_conn(move read)
++        write_hs.retire()
++        tls.internal.disarm_half_conn(move write_hs)
++        hs_wipe_schedule(mut schedule)
++        hs_disarm_schedule(move schedule)
++    }
+     srv_release_config(move cfg)
+ }
+
+@@ -152,7 +229,7 @@
+ /// Builds and sends ServerHello..Finished, then returns the split-key state that awaits the
+ /// client's Finished. All traffic secrets are derived over exactly the transcript RFC 8446 §7.1
+ /// specifies; application secrets are fixed before the client's Finished joins the transcript.
+-priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerClientHello, mut tx: std.bytes.Bytes) -> ServerFlight fails { RuleBroken } {
++priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerClientHello, mut tx: std.bytes.Bytes) -> SigningFlight fails { RuleBroken } {
+     let suite = ch.suite
+     let group = ch.group
+     let offered = ch.share ?? fail RuleBroken { rule: .BadKeyShare }
+@@ -216,9 +293,11 @@
+     transcript.finish_into(mut digest[0..dlen])
+     let slen: u64 = certificate_verify_input_into(VerifySide.Server, digest[0..dlen], mut signed_buf)
+     let sign_seed: [u8; 32] = hello.seed
++    let external = false
+     let sign_ok: bool = std.sync.Shared.with<SharedServerConfig, bool>(hello.cfg, |cfg: SharedServerConfig| -> bool {
+         try {
+-            srv_push_certificate_verify_signed(cfg, ch_id, ch_scheme, signed_buf[0..slen], sign_seed, mut protected)?
++            external = cfg.identities[ch_id].key.secret.is_empty()
++            if !external { srv_push_certificate_verify_signed(cfg, ch_id, ch_scheme, signed_buf[0..slen], sign_seed, mut protected)? }
+             true
+         } catch {
+             BadSignature { .. } => false
+@@ -240,6 +319,17 @@
+         hs_disarm_schedule(move schedule)
+         fail RuleBroken { rule: Rule.InternalError }
+     }
++    let ccs_len: u64 = if hello.retry is .None && session_len > 0 { RECORD_HEADER_LEN + 1 } else { 0 }
++    SigningFlight {
++        scheme: ch_scheme, digest: if external { digest[0..dlen].to_vec() } else { [] },
++        protected, mark, schedule, transcript, read, write_hs, client_hs_secret, server_hs_secret,
++        suite, group, ccs_len, alpn: ch.alpn, early_data: ch.early_data,
++    }
++}
++
++priv fn srv_finish_flight(move p: SigningFlight, mut tx: std.bytes.Bytes) -> ServerFlight {
++    let SigningFlight { protected, mark, schedule, transcript, read, write_hs, client_hs_secret, server_hs_secret,
++        suite, group, ccs_len, alpn, early_data, .. } = p
+     transcript.update(protected.view_of()[mark..protected.len()])
+     let finished: [u8; 52] = [0; 52]
+     let len = hs_finished(transcript, server_hs_secret, mut finished)
+@@ -247,7 +337,6 @@
+     transcript.update(finished[0..len])
+     zeroize_bytes(mut finished)
+     zeroize_bytes(mut server_hs_secret)
+-    let ccs_len: u64 = if hello.retry is .None && session_len > 0 { RECORD_HEADER_LEN + 1 } else { 0 }
+     if protected.len() > 0 {
+         let recs: u64 = 1 + (protected.len() - 1) / RECORD_MAX_PLAIN
+         tx.reserve(ccs_len + protected.len() + recs * RECORD_OVERHEAD)
+@@ -266,7 +355,7 @@
+     hs_disarm_schedule(move schedule)
+     let flight = ServerFlight {
+         suite, group, transcript, read, client_hs_secret, read_secret, write_secret,
+-        inbox: std.bytes.Bytes.new(), idle: 0, alpn: ch.alpn, early_data: ch.early_data, early_left: if ch.early_data { RECORD_MAX_PLAIN } else { 0 },
++        inbox: std.bytes.Bytes.new(), idle: 0, alpn, early_data, early_left: if early_data { RECORD_MAX_PLAIN } else { 0 },
+     }
+     zeroize_bytes(mut read_secret)
+     zeroize_bytes(mut write_secret)
+@@ -287,7 +376,7 @@
+ priv enum SrvHelloTook {
+     Partial
+     More { len: u64 }
+-    Keyed { len: u64, flight: ServerFlight }
++    Keyed { len: u64, flight: SigningFlight }
+     Stop { error: Error }
+ }
+
+@@ -390,6 +479,7 @@
+ }
+
+ priv fn srv_await_hello(move hello: ServerHello, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> ServerProgress fails { Error } {
++    if !hello.pending.is_empty() { return .NeedMore { hs: ServerHandshake { state: .WaitClientHello { hello } } } }
+     // Advance a local cursor and compact `rx` at most once on exit instead of shifting per record.
+     let at: u64 = 0u64
+     defer { if at > 0u64 { rx.consume(at) } }
+@@ -404,8 +494,12 @@
+                 // Flush before passing `rx` directly to `srv_await_finished`.
+                 rx.consume(at + len)
+                 at = 0u64
++                if !flight.digest.is_empty() {
++                    h.pending.push_linear(move flight)
++                    break ServerProgress.NeedMore { hs: ServerHandshake { state: .WaitClientHello { hello: h } } }
++                }
+                 srv_end_hello(move h)
+-                break srv_await_finished(move flight, mut rx, mut tx)?
++                break srv_await_finished(srv_finish_flight(move flight, mut tx), mut rx, mut tx)?
+             }
+             SrvHelloTook.Stop { error } => {
+                 hs_answer_plain(error, mut tx)
+--- a/tls/types.blood
++++ b/tls/types.blood
+@@ -893,6 +893,7 @@
+ }
+
+ priv struct ServerHello {
++    priv pending: Vec<SigningFlight> = Vec.new_linear<SigningFlight>()
+     priv cfg: std.sync.Shared<SharedServerConfig>
+     priv seed: [u8; 32]
+     priv inbox: std.bytes.Bytes
