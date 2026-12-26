@@ -14,23 +14,12 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
 
 `tests/sql/run.py` compares random queries of this kind with SQLite.
 
---- a/bsqlite/README.md
-+++ b/bsqlite/README.md
-@@ -45,7 +45,7 @@
- 
- Format follows SQLite 3: 100-byte header (page size 1→65536, format 1–2, `usable >= 480`, schema format 1–4, UTF-8), B-trees with overflow chains, and `sqlite_schema` parsing (`STRICT`, `WITHOUT ROWID`, `INTEGER PRIMARY KEY`, `COLLATE`, `DEFAULT`, generated columns, indexes, views). `-wal` verification streams with a bounded `page -> frame` map; hot rollback journals overlay read-only. Writes require UTF-8, schema format 4 or empty, `usable >= 480`, no auto-vacuum; reserved trailers are preserved; unsupported schema objects (expression indexes, non-FTS5 virtual tables) are refused on write.
- 
--**Supported:** SELECT/VALUES/non-recursive WITH, joins, set ops, subqueries (plus plain per-row correlated SELECT projection subqueries), `BINARY`/`NOCASE`/`RTRIM`, `GLOB`/`NOT GLOB`, grouping/ordering/limits, aggregates with `FILTER` (including `string_agg` without `ORDER BY`), 11 built-in window functions, SQLite scalar/JSON1/date-time functions, built-in unqualified `json_each`/`json_tree` table-valued functions (text/JSON5, including lateral joins; predicates on hidden `json`/`root` columns act as post-filters), `RETURNING`, conflict policies, upserts, foreign keys, `ALTER TABLE`, triggers, views, `VACUUM` / `VACUUM MAIN`. **Unsupported:** `WITH RECURSIVE`, `RIGHT`/`FULL`/`NATURAL` joins, `REGEXP`, `MATCH` outside non-negated FTS5 queries (including `NOT MATCH` and schema expressions), custom collations, virtual tables (except FTS5 — default content-bearing, contentless `content=''` with `contentless_delete=0|1`, and external-content `content='...'` / `content_rowid='...'`, using `[porter] [unicode61 [remove_diacritics 0|1|2]]` with `columnsize=1` and `detail=full`; other options such as `prefix=` fail — and the built-in `json_each`/`json_tree` TVFs), UTF-16, `VACUUM INTO` / `VACUUM <other>`, `ATTACH`/`DETACH`, `ANALYZE`, `EXPLAIN` (including `EXPLAIN QUERY PLAN`), `ORDER BY` inside aggregates, `json_group_array`, `json_group_object`, `json_pretty`, `jsonb_*`, super-journal, general correlated subqueries (beyond plain per-row SELECT projections); TEMP objects and trigger-body restrictions apply.
-+**Supported:** SELECT/VALUES/WITH (including recursive ORDER BY, LIMIT and OFFSET), joins (including RIGHT, FULL and NATURAL), set ops, subqueries (plus plain per-row correlated SELECT projection subqueries), `BINARY`/`NOCASE`/`RTRIM`, `GLOB`/`NOT GLOB`, grouping/ordering/limits, aggregates with `FILTER`, plus `ORDER BY` inside `group_concat`/`string_agg`/`json_group_array`/`json_group_object`, 11 built-in window functions, SQLite scalar/JSON1/date-time functions, built-in unqualified `json_each`/`json_tree` table-valued functions (text/JSON5, including lateral joins; predicates on hidden `json`/`root` columns act as post-filters), `RETURNING`, conflict policies, upserts, foreign keys, `ALTER TABLE`, triggers, views, `VACUUM` / `VACUUM MAIN`. **Unsupported:** `REGEXP`, `MATCH` outside non-negated FTS5 queries (including `NOT MATCH` and schema expressions), custom collations, virtual tables (except FTS5 — default content-bearing, contentless `content=''` with `contentless_delete=0|1`, and external-content `content='...'` / `content_rowid='...'`, using `[porter] [unicode61 [remove_diacritics 0|1|2]]` with `columnsize=1` and `detail=full`; other options such as `prefix=` fail — and the built-in `json_each`/`json_tree` TVFs), UTF-16, `VACUUM INTO` / `VACUUM <other>`, `ATTACH`/`DETACH`, `ANALYZE`, `EXPLAIN` (including `EXPLAIN QUERY PLAN`), `ORDER BY` inside other aggregates and window calls, `json_pretty`, `jsonb_*`, super-journal, general correlated subqueries (beyond plain per-row SELECT projections); TEMP objects and trigger-body restrictions apply.
- 
- **Durability:** `PRAGMA foreign_keys` defaults OFF per connection and must be toggled outside transactions (changing it inside one is a no-op); deferred checks run at `COMMIT`, transaction-opening `RELEASE`, or autocommit completion (including `RETURNING` reset/finish), and toggling `defer_foreign_keys` off mid-transaction can forget violations. WAL commits flush every commit by default (and under explicit `FULL`/`EXTRA`). `synchronous=NORMAL` defers the WAL commit flush to checkpoint (**can lose recent commits on power failure**) and in `DELETE` mode omits the pre-arm journal sync and the post-unlink directory sync. `OFF` behaves like `NORMAL` in WAL mode (skips the per-commit drain; checkpoints still drain the log) and performs no syncs in `DELETE` mode. `fullfsync` defaults `OFF` (`fdatasync` on Linux; `F_BARRIERFSYNC` or `fsync` on macOS); when `ON` and a per-commit WAL drain runs (i.e. default/`FULL`/`EXTRA`, not `NORMAL` or `OFF`), it upgrades that drain to `fsync` on Linux or `F_FULLFSYNC` on macOS.
- 
 --- a/bsqlite/database.blood
 +++ b/bsqlite/database.blood
 @@ -227,6 +227,27 @@
      constraint_kind_of_ext(db.session.pager.err_ext)
  }
-
+ 
 +/// Qualified name for a conflict on an INTEGER PRIMARY KEY.
 +pub fn Database.last_primary_key(db: Database) -> Option<str> {
 +    let .Some(id) = db.session.pager.err_rowid_table else { return .None }
@@ -78,7 +67,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
 @@ -557,6 +557,16 @@
      abi_bind_parameter_index(stmt, name, mut index)
  }
-
+ 
 +/// Standalone SQLite image of the caller's snapshot, including pages in
 +/// the WAL. Bound the allocation before asking the pager for any pages.
 +pub fn Database.export_image(mut db: Database, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
@@ -100,10 +89,10 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
      if p.err_ext != 0 { p.err_ext = 0 }
 +    p.err_rowid_table = .None
  }
-
+ 
  @inline
 @@ -81,7 +82,7 @@
-
+ 
  priv fn abi_code(e: Error) -> i32 {
      match e {
 -        .Sql => ABI_SQL,
@@ -497,7 +486,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
 --- a/bsqlite/query/compound.blood
 +++ b/bsqlite/query/compound.blood
 @@ -153,6 +153,7 @@
-
+ 
  priv struct CompoundOrderKey {
      order_idx: u64,
 +    expression: bool = false,
@@ -507,7 +496,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
 @@ -191,6 +192,24 @@
      }
  }
-
+ 
 +/// Compound terms may repeat a result expression. Compare tokens so whitespace
 +/// and identifier case do not matter, while string and blob literals stay exact.
 +priv fn same_order_expression(a: str, b: str) -> bool fails { Error } {
@@ -736,12 +725,12 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
 +    /// Indexed by source and materialized row, so duplicate rows stay distinct.
 +    priv matched_right: Vec<Vec<bool>> = [],
  }
-
+ 
  priv fn tuple_view(tuple: Tuple, t: TableRef, empty: [u64]) -> RowView {
 @@ -1075,6 +1077,25 @@
      accept
  }
-
+ 
 +/// SQLite exposes a recursive arm's current record through a pseudo-table.
 +/// NULL-extending a cursor leaves that record in place, except when a
 +/// null-rejecting WHERE comparison has reduced the outer join to an inner one.
@@ -782,22 +771,23 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
      accept
 --- a/bsqlite/query/join/scan.blood
 +++ b/bsqlite/query/join/scan.blood
-@@ -532,7 +532,12 @@
+@@ -532,7 +532,13 @@
              }
          }
      }
 -    if !acc.stopped && !matched && q.sources[sp.source].join is .Left {
 +    if !acc.stopped && !matched && q.sources[sp.source].join is .Left | .Full {
-+        let rel = env.tables[ids[sp.source]]
-+        if keep_recursive_row(q, t, sp, rel) {
-+            let _ = join_try_row(mut p, mut q, t, schema, env, ids, scans, steps, k, rel, 0, bytes, .None, mut tuple, mut probes, mut acc, mut out)?
++        // A kept plan runs without the tables, and never inside a recursion.
++        let id: u64 = if sp.source < ids.len { ids[sp.source] } else { env.tables.len() }
++        if id < env.tables.len() && keep_recursive_row(q, t, sp, env.tables[id]) {
++            let _ = join_try_row(mut p, mut q, t, schema, env, ids, scans, steps, k, env.tables[id], 0, bytes, .None, mut tuple, mut probes, mut acc, mut out)?
 +            return
 +        }
          // Unplaced slots are already Val.Null after initialization and backtrack.
          if eval_filters(q, t, sp.post_filters.view_of(), tuple, mut acc.tmp)? {
              if k + 1 == steps.len {
-@@ -936,7 +941,7 @@
-
+@@ -936,7 +942,7 @@
+ 
  priv fn plan_fixed(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64], starts: [u64], widths: [u64], scans: [SourceScan], mut ests: Vec<SourceEstimate>, wconj: [Conjunct], all_safe: bool, tail_where: TailWhere, base_plan: Plan, mut retained: u64, mut tuple: Tuple, mut tmp: std.bytes.Bytes) -> (Vec<StepPlan>, Plan, bool) needs { std.sys.Fs } fails { Error } {
      let n: u64 = ids.len
 -    if ests[0].access is .Empty || (env.tables[ids[0]].outer is .None && env.tables[ids[0]].rows.len() == 0) {
@@ -805,7 +795,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
          return ([], base_plan, true)
      }
      let placed: Vec<bool> = Vec.filled(n, false)
-@@ -945,14 +950,15 @@
+@@ -945,14 +951,15 @@
      let outer_est: u64 = limit_cap_est(q, ests[0].est_rows)
      for i in 0..n {
          let id: u64 = ids[i]
@@ -823,7 +813,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
              JoinStep.Tvf(q.sources[i].tvf_kind, q.sources[i].tvf_args.clone(), .All)
          } else {
              let tidx: Option<u64> = env.tables[id].outer
-@@ -980,7 +986,7 @@
+@@ -980,7 +987,7 @@
                  }
              }
              let single_exprs: Vec<ExprId> = []
@@ -832,7 +822,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
                  // Single-table ON predicates filter only matches for this source,
                  // safe for both INNER and LEFT JOIN. Single-table WHERE predicates
                  // are pushed only for INNER JOIN so LEFT JOIN NULL padding stays intact.
-@@ -1004,7 +1010,7 @@
+@@ -1004,7 +1011,7 @@
                  } else {
                      .None
                  }
@@ -841,7 +831,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
                      try_build_index_step_many(q, schema, ti, hint, step_keys.view_of(), step_on_flags.view_of(), on_mode, outer_est, ests[i].est_rows)?
                  } else { .None }
                  if idx_step is .Some((built, stripped)) {
-@@ -1037,6 +1043,11 @@
+@@ -1037,6 +1044,11 @@
                  JoinStep.Walk(.All)
              }
          }
@@ -1234,7 +1224,38 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
              defer_nested_sub(mut env, mut q, i, target, pre_snap, false)?
              continue
          }
-@@ -983,6 +1023,17 @@
+@@ -968,40 +1008,80 @@
+     fail Error.NotFound
+ }
+ 
+-priv fn using_column(cols: [ColSpec], name: str, start: u64, end: u64) -> u32 fails { Error } {
++/// `first` takes the leftmost of several, as SQLite does in a query without RIGHT and FULL JOIN.
++priv fn using_column(cols: [ColSpec], name: str, start: u64, end: u64, first: bool) -> u32 fails { Error } {
+     let result: Option<u32> = .None
+     for i in start..end {
+         if cols[i].visibility is .Visible | .Hidden && name_eq(cols[i].name, name) {
+             if result is .Some { fail Error.Ambiguous }
+             result = .Some(i.to_u32())
++            if first { break }
+         }
+     }
+     let .Some(ci) = result else { fail Error.NotFound }
+     ci
+ }
+ 
++/// `coalesce` over the columns of `before`, itself one or such a call, and `last`. It has the affinity and the
++/// collation of the first.
++priv fn merge_keys(mut q: Query, before: ExprId, last: ExprId) -> ExprId {
++    let args: Vec<ExprId> = []
++    if q.exprs[before.raw].kind is .Call(c) {
++        for j in 0..c.count.to_u64() { args.push(q.args[c.first.to_u64() + j]) }
++    } else { args.push(before) }
++    args.push(last)
++    let call = Call { func: .Coalesce, first: q.args.len().to_u32(), count: args.len().to_u32(), join_key: true }
++    q.args.append_move(move args)
++    push_node(mut q, ExprKind.Call(call))
++}
++
  /// USING becomes an equality with the left operand first, so SQLite's
  /// collation precedence is preserved. The right column stays addressable by name.
  priv fn lower_using(mut q: Query, tracking: bool, i: u64, start: u64, mut cols: Vec<ColSpec>) fails { Error } {
@@ -1249,40 +1270,49 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
 +            }
 +        }
 +    }
++    let outer = last_right(q) is .Some
      for k in 0..q.sources[i].using_cols.len() {
          let name: str = q.sources[i].using_cols[k]
          let dup: bool = for j in 0..k { if name_eq(q.sources[i].using_cols[j], name) { break true } } else { false }
-@@ -994,11 +1045,25 @@
+         if dup { continue }
+-        let left: u32 = using_column(cols.view_of(), name, 0, start)?
+-        let right: u32 = using_column(cols.view_of(), name, start, cols.len())?
++        let left: u32 = using_column(cols.view_of(), name, 0, start, !outer)?
++        let right: u32 = using_column(cols.view_of(), name, start, cols.len(), false)?
+         if tracking {
+             remember_join(mut q, left)
              remember_join(mut q, right)
          }
          cols[right].visibility = if cols[right].visibility is .Hidden | .MergedHidden { .MergedHidden } else { .Merged }
 -        let lhs: ExprId = push_node(mut q, ExprKind.Col(left))
-+        let lhs: ExprId = cols[left].join_value ?? push_node(mut q, ExprKind.Col(left))
++        let own: ExprId = push_node(mut q, ExprKind.Col(left))
++        let lhs: ExprId = cols[left].join_key ?? own
          let rhs: ExprId = push_node(mut q, ExprKind.Col(right))
          let eq: ExprId = push_node(mut q, ExprKind.Bin(ExprBin { op: CMP_EQ, lhs, rhs }))
          let on: ExprId = if q.sources[i].on is .Some(prev) { push_node(mut q, ExprKind.And(prev, eq)) } else { eq }
          q.sources[i].on = .Some(on)
-+        if q.sources[i].join is .Right {
-+            cols[left].join_value = .Some(rhs)
-+        } else if q.sources[i].join is .Full {
-+            // Keep the chain flat. All arguments are physical columns, including
-+            // when the next USING clause consumes the result of this FULL JOIN.
-+            let args: Vec<ExprId> = []
-+            if q.exprs[lhs.raw].kind is .Call(c) {
-+                for j in 0..c.count.to_u64() { args.push(q.args[c.first.to_u64() + j]) }
-+            } else { args.push(lhs) }
-+            args.push(rhs)
-+            let call = Call { func: .Coalesce, first: q.args.len().to_u32(), count: args.len().to_u32(), join_key: true }
-+            q.args.append_move(move args)
-+            cols[left].join_value = .Some(push_node(mut q, ExprKind.Call(call)))
-+        }
++        // The name alone means the last RIGHT table, and what FULL tables add to it.
++        if q.sources[i].join is .Right { cols[left].join_value = .Some(rhs) }
++        else if q.sources[i].join is .Full { cols[left].join_value = .Some(merge_keys(mut q, cols[left].join_value ?? own, rhs)) }
++        // A later USING compares with the first of all tables so far that is not NULL.
++        if outer { cols[left].join_key = .Some(merge_keys(mut q, lhs, rhs)) }
      }
  }
-
-@@ -1034,10 +1099,8 @@
+ 
++/// The last source of a RIGHT or FULL JOIN.
++priv fn last_right(q: Query) -> Option<u64> {
++    let found: Option<u64> = .None
++    for i in 0..q.sources.len() { if q.sources[i].join is .Right | .Full { found = .Some(i) } }
++    found
++}
++
+ priv fn tvf_hidden_needs(q: Query, bindings: [CteBinding]) -> (bool, bool) {
+     let need_j = false
+     let need_r = false
+@@ -1034,10 +1114,8 @@
      (need_j, need_r)
  }
-
+ 
 -/// Evaluates the leading (`sources[0]`) TVF source after `bind_query` has bound all
 -/// names, validated arguments, and indexed sets. Later (`i >= 1`) TVF sources open
 -/// lazily on first visit in `join_next` (caching non-lateral results in `Acc.tvf_cache`)
@@ -1292,7 +1322,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
  /// Returns `false` when Pass 1 or Pass 2 statement-constant guards prove the query emits no
  /// joined rows (leaving shared source tables untouched; the caller substitutes empty scratch tables).
  priv fn eval_eager_tvfs(mut q: Query, t: TableRef, mut env: Scope, ids: [u64]) -> bool fails { Error } {
-@@ -1046,12 +1109,15 @@
+@@ -1046,12 +1124,15 @@
      if !has_any_tvf { return true }
      let empty_tuple = Tuple { values: [], bytes: std.bytes.Bytes.new(), key: std.bytes.Bytes.new(), sql: q.sql }
      let tmp = std.bytes.Bytes.new()
@@ -1309,7 +1339,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
          if q.sources[i].join is .Inner {
              if q.sources[i].on is .Some(oe) && !eval_tvf_const_guards(q, t, oe, empty_tuple, mut tmp)? {
                  return false
-@@ -1065,7 +1131,7 @@
+@@ -1065,7 +1146,7 @@
      let pass2_skip = false
      let no_pins: PinnedGuardState = new_pinned_guards(q, 0)
      let ri: u64 = q.sources.len()
@@ -1318,7 +1348,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
          ri -= 1
          if q.sources[ri].join is .Inner {
              if q.sources[ri].on is .Some(oe) && !eval_tvf_row_guards(mut q, t, 0, true, oe, empty_tuple, mut pass2_skip, mut no_pins, mut tmp)? {
-@@ -1076,20 +1142,23 @@
+@@ -1076,20 +1157,23 @@
      if q.filter is .Some(fe) && !eval_tvf_row_guards(mut q, t, 0, true, fe, empty_tuple, mut pass2_skip, mut no_pins, mut tmp)? {
          return false
      }
@@ -1355,7 +1385,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
 +    }
      true
  }
-
+ 
 --- a/bsqlite/query/subquery/bind.blood
 +++ b/bsqlite/query/subquery/bind.blood
 @@ -279,6 +279,54 @@
@@ -2038,6 +2068,16 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
                          if track_sticky_real && st.real { sticky_real = true }
                          if aux_ret > 0 {
                              aux = AggAux { hash_key }
+--- a/bsqlite/query.blood
++++ b/bsqlite/query.blood
+@@ -3,6 +3,7 @@
+ /// A nested SELECT hands typed rows to its parent, never TSV. NULL, empty text,
+ /// embedded NULs, integer precision and BLOBs all survive this boundary.
+ priv struct Relation {
++    recursive_input: bool = false,
+     pull: Option<ScanSpec> = .None,
+     rowids: Vec<i64> = [],
+     storage: Vec<ColSpec> = [],
 --- a/bsqlite/query_tests.blood
 +++ b/bsqlite/query_tests.blood
 @@ -330,11 +330,7 @@
@@ -2126,16 +2166,17 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
          assert tp_rows(mut db, "SELECT (SELECT max(val) FROM kid WHERE parent = mum.id AND mum.only_m = 5) FROM mum ORDER BY id") == "200;NULL;NULL"
          assert tp_rows(mut db, "SELECT (SELECT max(val) FROM kid WHERE parent = mum.id AND only_m = 5) FROM mum ORDER BY id") == "ERR:Unsupported"
          assert tp_rows(mut db, "SELECT (SELECT value FROM json_each(j) WHERE type = d.kind) FROM (SELECT '[42]' AS j, 'integer' AS kind) d") == "42"
---- a/bsqlite/query.blood
-+++ b/bsqlite/query.blood
-@@ -3,6 +3,7 @@
- /// A nested SELECT hands typed rows to its parent, never TSV. NULL, empty text,
- /// embedded NULs, integer precision and BLOBs all survive this boundary.
- priv struct Relation {
-+    recursive_input: bool = false,
-     pull: Option<ScanSpec> = .None,
-     rowids: Vec<i64> = [],
-     storage: Vec<ColSpec> = [],
+--- a/bsqlite/README.md
++++ b/bsqlite/README.md
+@@ -45,7 +45,7 @@
+ 
+ Format follows SQLite 3: 100-byte header (page size 1→65536, format 1–2, `usable >= 480`, schema format 1–4, UTF-8), B-trees with overflow chains, and `sqlite_schema` parsing (`STRICT`, `WITHOUT ROWID`, `INTEGER PRIMARY KEY`, `COLLATE`, `DEFAULT`, generated columns, indexes, views). `-wal` verification streams with a bounded `page -> frame` map; hot rollback journals overlay read-only. Writes require UTF-8, schema format 4 or empty, `usable >= 480`, no auto-vacuum; reserved trailers are preserved; unsupported schema objects (expression indexes, non-FTS5 virtual tables) are refused on write.
+ 
+-**Supported:** SELECT/VALUES/non-recursive WITH, joins, set ops, subqueries (plus plain per-row correlated SELECT projection subqueries), `BINARY`/`NOCASE`/`RTRIM`, `GLOB`/`NOT GLOB`, grouping/ordering/limits, aggregates with `FILTER` (including `string_agg` without `ORDER BY`), 11 built-in window functions, SQLite scalar/JSON1/date-time functions, built-in unqualified `json_each`/`json_tree` table-valued functions (text/JSON5, including lateral joins; predicates on hidden `json`/`root` columns act as post-filters), `RETURNING`, conflict policies, upserts, foreign keys, `ALTER TABLE`, triggers, views, `VACUUM` / `VACUUM MAIN`. **Unsupported:** `WITH RECURSIVE`, `RIGHT`/`FULL`/`NATURAL` joins, `REGEXP`, `MATCH` outside non-negated FTS5 queries (including `NOT MATCH` and schema expressions), custom collations, virtual tables (except FTS5 — default content-bearing, contentless `content=''` with `contentless_delete=0|1`, and external-content `content='...'` / `content_rowid='...'`, using `[porter] [unicode61 [remove_diacritics 0|1|2]]` with `columnsize=1` and `detail=full`; other options such as `prefix=` fail — and the built-in `json_each`/`json_tree` TVFs), UTF-16, `VACUUM INTO` / `VACUUM <other>`, `ATTACH`/`DETACH`, `ANALYZE`, `EXPLAIN` (including `EXPLAIN QUERY PLAN`), `ORDER BY` inside aggregates, `json_group_array`, `json_group_object`, `json_pretty`, `jsonb_*`, super-journal, general correlated subqueries (beyond plain per-row SELECT projections); TEMP objects and trigger-body restrictions apply.
++**Supported:** SELECT/VALUES/WITH (including recursive ORDER BY, LIMIT and OFFSET), joins (including RIGHT, FULL and NATURAL), set ops, subqueries (plus plain per-row correlated SELECT projection subqueries), `BINARY`/`NOCASE`/`RTRIM`, `GLOB`/`NOT GLOB`, grouping/ordering/limits, aggregates with `FILTER`, plus `ORDER BY` inside `group_concat`/`string_agg`/`json_group_array`/`json_group_object`, 11 built-in window functions, SQLite scalar/JSON1/date-time functions, built-in unqualified `json_each`/`json_tree` table-valued functions (text/JSON5, including lateral joins; predicates on hidden `json`/`root` columns act as post-filters), `RETURNING`, conflict policies, upserts, foreign keys, `ALTER TABLE`, triggers, views, `VACUUM` / `VACUUM MAIN`. **Unsupported:** `REGEXP`, `MATCH` outside non-negated FTS5 queries (including `NOT MATCH` and schema expressions), custom collations, virtual tables (except FTS5 — default content-bearing, contentless `content=''` with `contentless_delete=0|1`, and external-content `content='...'` / `content_rowid='...'`, using `[porter] [unicode61 [remove_diacritics 0|1|2]]` with `columnsize=1` and `detail=full`; other options such as `prefix=` fail — and the built-in `json_each`/`json_tree` TVFs), UTF-16, `VACUUM INTO` / `VACUUM <other>`, `ATTACH`/`DETACH`, `ANALYZE`, `EXPLAIN` (including `EXPLAIN QUERY PLAN`), `ORDER BY` inside other aggregates and window calls, `json_pretty`, `jsonb_*`, super-journal, general correlated subqueries (beyond plain per-row SELECT projections); TEMP objects and trigger-body restrictions apply.
+ 
+ **Durability:** `PRAGMA foreign_keys` defaults OFF per connection and must be toggled outside transactions (changing it inside one is a no-op); deferred checks run at `COMMIT`, transaction-opening `RELEASE`, or autocommit completion (including `RETURNING` reset/finish), and toggling `defer_foreign_keys` off mid-transaction can forget violations. WAL commits flush every commit by default (and under explicit `FULL`/`EXTRA`). `synchronous=NORMAL` defers the WAL commit flush to checkpoint (**can lose recent commits on power failure**) and in `DELETE` mode omits the pre-arm journal sync and the post-unlink directory sync. `OFF` behaves like `NORMAL` in WAL mode (skips the per-commit drain; checkpoints still drain the log) and performs no syncs in `DELETE` mode. `fullfsync` defaults `OFF` (`fdatasync` on Linux; `F_BARRIERFSYNC` or `fsync` on macOS); when `ON` and a per-commit WAL drain runs (i.e. default/`FULL`/`EXTRA`, not `NORMAL` or `OFF`), it upgrades that drain to `fsync` on Linux or `F_FULLFSYNC` on macOS.
+ 
 --- a/bsqlite/schema/introspect.blood
 +++ b/bsqlite/schema/introspect.blood
 @@ -71,7 +71,7 @@
@@ -2158,12 +2199,14 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
          Error.Ambiguous => return [],
 --- a/bsqlite/schema.blood
 +++ b/bsqlite/schema.blood
-@@ -49,6 +49,8 @@
+@@ -49,6 +49,10 @@
      pub has_coll: bool = true,
      pub source: u32 = 0,
      priv visibility: Visibility = .Visible,
 +    /// Unqualified USING column in a joined row. Qualified names still read the physical slot.
 +    priv join_value: Option<ExprId> = .None,
++    /// What a later USING compares with, in a query with a RIGHT or FULL JOIN.
++    priv join_key: Option<ExprId> = .None,
      pub pk: bool,
      pub integer_pk: bool,
      pub not_null: bool = false,
@@ -2192,17 +2235,18 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
      }
      if found is .Some { return found }
      if magic {
-@@ -288,9 +295,15 @@
+@@ -288,9 +295,16 @@
              let c: ColSpec = t.cols[i]
              if !in_scope(q, c.source, qualifier, false) || (c.visibility is .Rowid | .Hidden | .MergedHidden) { continue }
              if c.visibility is .Merged | .MergedHidden && qualifier is .None { continue }
 -            let e: ExprId = push_node(mut q, ExprKind.Col(i.to_u32()))
 -            // bind_query fills every bare column's label from the table column below.
 -            expanded.push(ProjCol { expr: e, alias: .None, label: "", is_star: false })
-+            if qualifier is .None && c.join_value is .Some(e) {
-+                // SQLite expands a merged RIGHT/FULL key as an unqualified
-+                // reference. Another visible column can make it ambiguous.
++            if qualifier is .None && c.join_key is .Some && c.source.to_u64() < (last_right(q) ?? 0) {
++                // SQLite expands a merged key before the last RIGHT or FULL JOIN as an
++                // unqualified reference. Another visible column can make it ambiguous.
 +                let _ = resolve_column_str(q, t, c.name, .None, false)?
++                let e: ExprId = c.join_value ?? push_node(mut q, ExprKind.Col(i.to_u32()))
 +                expanded.push(ProjCol { expr: e, alias: .None, label: c.name.clone(), is_star: false, merged_star: true })
 +            } else {
 +                let e: ExprId = push_node(mut q, ExprKind.Col(i.to_u32()))
@@ -2211,7 +2255,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
          }
          if before == expanded.len() { fail Error.NotFound }
          if expanded.len() > 32_767 { fail Error.Unsupported }
-@@ -593,6 +606,20 @@
+@@ -593,6 +607,20 @@
      }
  }
  
@@ -2232,7 +2276,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
  /// Validates a bound TVF argument (rejecting self/later columns, windows, and
  /// aggregates) and returns true when it references an earlier local source.
  priv fn bind_check_tvf_arg(q: Query, e: ExprId, max_col: u64, depth: u32) -> bool fails { Error } {
-@@ -670,6 +697,11 @@
+@@ -670,6 +698,11 @@
      EpCollInclAgg,
      Reaches(ExprId),
      UnqualAlias(u64),
@@ -2244,7 +2288,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
  }
  
  priv fn expr_matches_mode(q: Query, e: ExprId, depth: u32, mode: ExprScanMode) -> bool {
-@@ -706,8 +738,17 @@
+@@ -706,8 +739,17 @@
          }
          return false
      }
@@ -2263,7 +2307,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
      let next = depth + 1
      match q.exprs[e.raw].kind {
          .Agg(i) => {
-@@ -936,7 +977,18 @@
+@@ -936,7 +978,18 @@
              }
          }
          .Call(x) => {
@@ -2283,7 +2327,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
              if x.func is .Cast(aff) {
                  f.aff = aff
                  f.declared = q.facts[q.args[x.first].raw].declared
-@@ -993,6 +1045,21 @@
+@@ -993,6 +1046,21 @@
      x.declared ?? (y.declared ?? Collation.Binary)
  }
  
@@ -2305,7 +2349,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
  priv fn fold_comparison(q: Query, t: TableRef, bn: ExprBin) -> Option<ExprKind> {
      if bn.op < CMP_EQ || bn.op > CMP_GE { return .None }
      let lk: ExprKind = q.exprs[bn.lhs.raw].kind
-@@ -1007,7 +1074,8 @@
+@@ -1007,7 +1075,8 @@
      }
      let lit_node: ExprNode = q.exprs[lit_id.raw]
      let .Lit(lit) = lit_node.kind else { return .None }
@@ -2315,7 +2359,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
      // Keep subquery targets unfolded so provenance checks retain the target link and hint.
      if (lit_node.hint & EXPR_HINT_SCALAR_SUB) != 0 || find_sub_by_target(q, lit_id) is .Some { return .None }
      let ci: u32 = match col { .Col(c) => c, .Rowid => ROWID_COL, _ => return .None }
-@@ -1037,6 +1105,7 @@
+@@ -1037,6 +1106,7 @@
          }
      }
      bind_names(mut q, t)?
@@ -2323,7 +2367,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
      fts_reject_unlowered(q)?
      bind_defaults(mut q, t)?
      for i in 0..q.exprs.len() {
-@@ -1150,6 +1219,7 @@
+@@ -1150,6 +1220,7 @@
          let e: ExprId = q.cols[i].expr
          let kind: ExprKind = q.exprs[e.raw].kind
          if !q.stream || !(kind is .Col) { record_need(mut q, e, q.has_agg) }
@@ -2368,7 +2412,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
 @@ -601,7 +602,7 @@
      0
  }
-
+ 
 -priv fn parse_join_kind(mut p: Parser) -> Option<(JoinKind, bool)> fails { Error } {
 +priv fn parse_join_kind(mut p: Parser) -> Option<(JoinKind, bool, bool)> fails { Error } {
      let first_at: u64 = p.peek().off
@@ -2386,7 +2430,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
 +    } else if (bits & JT_LEFT) != 0 { .Left } else { .Inner }
 +    .Some((kind, (bits & JT_CROSS) != 0, (bits & JT_NATURAL) != 0))
  }
-
+ 
  priv fn parse_sources(mut p: Parser, mut q: Query) fails { Error } {
      let join: JoinKind = .First
      let cross: bool = false
@@ -2413,7 +2457,7 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
 +        natural = next_natural
      }
  }
-
+ 
 @@ -702,7 +707,7 @@
      Query {
          exprs: [], args: [], facts: [], lits: [], cols: [], sources: [], ctes: [], arms: [], subqueries: [], sets: [], value_rows: [],
@@ -2462,15 +2506,15 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
  pub struct AggArg {
 @@ -186,10 +195,10 @@
  }
-
+ 
  @derive(Copy)
 -priv struct Call { priv func: Scalar, priv first: u32, priv count: u32 }
 +priv struct Call { priv func: Scalar, priv first: u32, priv count: u32, priv join_key: bool = false }
-
+ 
  @derive(Copy, Eq, Show)
 -priv enum JoinKind { First, Inner, Left }
 +priv enum JoinKind { First, Inner, Left, Right, Full }
-
+ 
  @derive(Copy, Eq, Show)
  priv enum NullPlacement { Native, First, Last }
 @@ -214,6 +223,7 @@
@@ -2488,14 +2532,14 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
 +    priv merged_star: bool = false,
      priv label: str = "",
  }
-
+ 
 @@ -283,6 +294,7 @@
      priv is_ord: bool,
      priv ord: i64,
      priv ord_at: u32,
 +    priv compound_expr: Option<StrSpan> = .None,
  }
-
+ 
  /// A `GROUP BY` term that was written as a bare integer, parallel to `group_by`.
 @@ -376,6 +388,9 @@
      pub row_order: Option<bool> = .None,
@@ -2726,6 +2770,29 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
          assert tp_exec_err(mut db, "DELETE FROM fg_t WHERE EXISTS(SELECT 1 AS x, 0 AS \"true\" WHERE (SELECT fg_t.a FROM fg_u AS fg_t WHERE true));") == "ERR:Unsupported"
 --- a/bsqlite/tcl_parity_tests.blood
 +++ b/bsqlite/tcl_parity_tests.blood
+@@ -111,12 +111,12 @@
+                 "SELECT f1 FROM test1 HAVING count(*) > 0 ORDER BY min(f1)",
+                 "SELECT 1 HAVING count(*) > 0",
+                 "SELECT 1 FROM (SELECT 1) HAVING count(*) > 0",
+-                "SELECT f1 FROM test1 UNION SELECT f2 FROM test1 ORDER BY min(f1)",
+                 "SELECT 1 ORDER BY min(min(1))",
+             ] {
+                 assert tp_rows(mut db, bad) == "ERR:Unsupported"
+                 assert tp_prep_err(mut db, bad) == "ERR:Unsupported"
+             }
++            assert tp_rows(mut db, "SELECT f1 FROM test1 UNION SELECT f2 FROM test1 ORDER BY min(f1)") == "ERR:NotFound"
+             assert tp_exec_err(mut db, "INSERT INTO test1(f1) SELECT f1 FROM test1 ORDER BY min(f1)") == "ERR:Unsupported"
+             assert tp_rows(mut db, "SELECT f1 FROM test1 ORDER BY f1") == "11;33"
+ 
+@@ -223,7 +223,7 @@
+             assert tp_rows(mut db, "SELECT b FROM t1 UNION SELECT c FROM t1 ORDER BY other.t1.b") == "ERR:NotFound"
+             assert tp_rows(mut db, "SELECT b+1 FROM t1 UNION SELECT c FROM t1 ORDER BY t1.b") == "ERR:NotFound"
+             assert tp_rows(mut db, "SELECT b+1 FROM t1 UNION SELECT 10 ORDER BY \"b+1\"") == "ERR:NotFound"
+-            assert tp_rows(mut db, "SELECT b FROM t1 UNION SELECT c FROM t1 ORDER BY main.t1.b + 0") == "ERR:Unsupported"
++            assert tp_rows(mut db, "SELECT b FROM t1 UNION SELECT c FROM t1 ORDER BY main.t1.b + 0") == "ERR:NotFound"
+ 
+             // Stars, rowid/IPK equivalence, UNION ALL / INTERSECT / EXCEPT, VALUES, and COLLATE.
+             assert tp_rows(mut db, "SELECT * FROM t1 UNION SELECT * FROM t2 ORDER BY t1.b") == "2,1,20;3,2,30;1,3,10"
 @@ -512,8 +512,8 @@
          // Also works inside CREATE VIEW (StoredRead).
          let _ = db.exec("CREATE VIEW vj AS SELECT t1.a, t2.c FROM t1 OUTER LEFT JOIN t2 ON t1.b=t2.b")?
@@ -2851,6 +2918,20 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
          .NotFound => 16,
          .Usage => 17,
          .Ambiguous => 18,
+--- a/bsqlite/write/mutation.blood
++++ b/bsqlite/write/mutation.blood
+@@ -1076,7 +1076,10 @@
+ priv fn mu_conflict(mut p: Pager, ext: i32, primary: TreeSpec, key: Key, old: Option<Key>, mode: Conflict, mut victims: Vec<SavedKey>, mut d: Decode) -> Decision fails { Error } {
+     if old is .Some(own) && mu_same(primary, key, own, mut d)? { return .Apply }
+     if mode == .Ignore { p.err_ext = ext; return .Skip }
+-    if mode != .Replace { fail_constraint(mut p, ext)? }
++    if mode != .Replace {
++        if ext == EXT_CONSTRAINT_PRIMARYKEY && primary.kind is .Rowids(id) { p.err_rowid_table = .Some(id) }
++        fail_constraint(mut p, ext)?
++    }
+     for v in victims {
+         let saved: Key = match v { .Rowid(n) => .Rowid(n), .Record(b, n) => .Record(b.view_of(), n) }
+         if mu_same(primary, key, saved, mut d)? { return .Apply }
 --- a/bsqlite/write/mutation_tests.blood
 +++ b/bsqlite/write/mutation_tests.blood
 @@ -2616,9 +2616,9 @@
@@ -2866,20 +2947,6 @@ query, is refused instead of computed in the wrong one. And a whole number in a 
          let _ = db.exec("UPDATE empty_t AS e SET x = 1 WHERE EXISTS (SELECT 1 FROM other o WHERE o.k = e.id)")?
  
          // Prepared UPDATE paths: FastUpdate, FastUpdateScan, FastUpdateChecked, deferred subquery with params, and unaliased UPDATE.
---- a/bsqlite/write/mutation.blood
-+++ b/bsqlite/write/mutation.blood
-@@ -1076,7 +1076,10 @@
- priv fn mu_conflict(mut p: Pager, ext: i32, primary: TreeSpec, key: Key, old: Option<Key>, mode: Conflict, mut victims: Vec<SavedKey>, mut d: Decode) -> Decision fails { Error } {
-     if old is .Some(own) && mu_same(primary, key, own, mut d)? { return .Apply }
-     if mode == .Ignore { p.err_ext = ext; return .Skip }
--    if mode != .Replace { fail_constraint(mut p, ext)? }
-+    if mode != .Replace {
-+        if ext == EXT_CONSTRAINT_PRIMARYKEY && primary.kind is .Rowids(id) { p.err_rowid_table = .Some(id) }
-+        fail_constraint(mut p, ext)?
-+    }
-     for v in victims {
-         let saved: Key = match v { .Rowid(n) => .Rowid(n), .Record(b, n) => .Record(b.view_of(), n) }
-         if mu_same(primary, key, saved, mut d)? { return .Apply }
 --- a/bsqlite/write/trigger/parse.blood
 +++ b/bsqlite/write/trigger/parse.blood
 @@ -303,8 +303,11 @@

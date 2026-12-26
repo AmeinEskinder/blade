@@ -52,7 +52,8 @@ def tables(r):
         for column in columns:
             if column != "id" and r.random() < .4:
                 out.append(f"CREATE INDEX {table}_{column} ON {table}({column}{r.choice(['', '', ' DESC', ' COLLATE NOCASE'])})")
-    out += ["CREATE TABLE letters(k TEXT COLLATE NOCASE, n INT)", "INSERT INTO letters VALUES('A',1),('B',2)"]
+    out += ["CREATE TABLE letters(k TEXT COLLATE NOCASE, n INT)", "INSERT INTO letters VALUES('A',1),('B',2)",
+            "CREATE TABLE digits(k INT, d)", "INSERT INTO digits VALUES(1,'d')", "CREATE TABLE words(k TEXT, w)", "INSERT INTO words VALUES('1','one'),('1.0','two')"]
     return out
 
 
@@ -183,6 +184,8 @@ def outer_joins(r):
                f"{b} JOIN c ON p.id = c.pid AND u.id IS NOT NULL{where} ORDER BY 1, 2, 3")
     yield ("WITH b(k,y) AS (VALUES('a',1),('c',2)), c(k,z) AS (VALUES('a',3),('c',4)) "
            "SELECT * FROM letters NATURAL FULL JOIN b NATURAL FULL JOIN c ORDER BY n, y, z")
+    # The third table is compared with the first of the two before it, as text.
+    for side in ["RIGHT", "FULL"]: yield f"SELECT * FROM words a {side} JOIN digits USING(k) JOIN words b USING(k) ORDER BY a.w, b.w"
     yield "SELECT * FROM u NATURAL FULL JOIN edge ORDER BY u.id, edge.rowid"
     yield ("WITH a(KeyA, x) AS (VALUES(1, 'a'),(NULL, 'b')), b(y, keyA) AS (VALUES('c', 2),('d', NULL)) "
            "SELECT *, keya, a.KeyA, b.keyA FROM a NATURAL FULL JOIN b ORDER BY x, y")

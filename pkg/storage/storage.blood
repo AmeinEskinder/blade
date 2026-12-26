@@ -660,13 +660,11 @@ priv fn Store.sequence(mut s: Store, advance: bool) -> i64 needs { std.sys.Fs } 
     let current = match try s.scalar("SELECT sequence FROM _blade_meta") {
         .Ok(v) => v.as_i64() ?? fail bsqlite.Error.Corrupt,
         .Err(.NotFound) => {
-            // Upgrade only D1 files. Earlier builds kept the sequence as a number in KV.
-            let old = s.scalar("SELECT v FROM _blade_kv WHERE k = 'sequence'")?.as_str() ?? "0"
-            let value = std.num.parse_i64(old) ?? fail bsqlite.Error.Corrupt
-            if !advance { return value }
+            // A file of an earlier version.
+            if !advance { return 0 }
             s.begin()?
             let _ = s.db.exec("ALTER TABLE _blade_meta ADD COLUMN sequence NOT NULL DEFAULT 0")?
-            value
+            0
         },
         .Err(e) => fail e,
     }
