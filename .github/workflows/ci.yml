@@ -127,6 +127,9 @@ jobs:
       # Ubuntu forbids the namespaces that bubblewrap makes jails of.
       - run: sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
       - run: npm --prefix tests/workerd ci --ignore-scripts
+      # `esbuild`, and the script of Bless that starts workerd.
+      - run: npm --prefix tests/npm ci --ignore-scripts
+      - run: ./scripts/deps.sh
       - run: ./tests/wpt/run.sh
       - run: node tests/workerd/run.mjs
       - run: node tests/node/check.mjs
