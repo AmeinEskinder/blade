@@ -16,7 +16,10 @@ interface FrameHead {
 }
 
 let _lastId = 0;
-const _send = (head: FrameHead, payload?: Uint8Array | string | null): void => { __blade_send(payload ?? null, JSON.stringify(head)); };
+const _send = (head: FrameHead, payload?: Uint8Array | string | null): void => {
+  if (typeof head.to === "string" && head.to.startsWith("dynamic:")) head.parent = 0;
+  __blade_send(payload ?? null, JSON.stringify(head));
+};
 
 // What belongs to the event that a program works on. It is the first pair of the async context, so
 // it follows the work across turns, also through an AsyncLocalStorage.
@@ -93,23 +96,24 @@ const _sendBody = (head: FrameHead, body: BodyData | undefined, signal?: AbortSi
     _stopBody(out, signal?.reason);
   };
   signal?.addEventListener("abort", abort);
-  const sending = _holdFiles(_pump(sid, reader, head.to === "net" ? "upload" : (head.to as Partial<ObjectAddress> | undefined)?.cls === "$Cache" ? "cache" : "bytes"));
+  const sending = _holdFiles(_pump(sid, reader, head.to === "net" ? "upload" : (head.to as Partial<ObjectAddress> | undefined)?.cls === "$Cache" ? "cache" : "bytes", !(bytes instanceof Uint8Array)));
   if (signal) sending.finally(() => signal.removeEventListener("abort", abort));
 };
 const _wireBytes = (value: unknown): Uint8Array => {
   if (!ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer)) throw new TypeError("This ReadableStream did not return bytes.");
   return _view(value);
 };
-const _pump = async (sid: number, reader: ReadableStreamDefaultReader, mode: "bytes" | "values" | "upload" | "cache"): Promise<void> => {
+const _pump = async (sid: number, reader: ReadableStreamDefaultReader, mode: "bytes" | "values" | "upload" | "cache", shared = mode !== "values"): Promise<void> => {
   const out: OutgoingBody = { credit: _CREDIT, cancelled: false, wake: null, reader };
   _outgoing.set(sid, out);
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await _readNow(reader, shared);
       if (out.cancelled) return;
       if (done) return _send({ t: "end", sid });
       // Cache.put accepts string chunks and copies views before their producer can reuse them.
-      const bytes = mode === "values" ? _valuePiece(value)
+      let copied = false;
+      let bytes = mode === "values" ? _valuePiece(value)
         : mode === "cache" ? _chunkBytes(value)
         : typeof value === "string" ? _utf8(value)
         : _wireBytes(value);
@@ -117,6 +121,8 @@ const _pump = async (sid: number, reader: ReadableStreamDefaultReader, mode: "by
         const n = Math.min(_PIECE, bytes.length - at);
         // Sending less than that would make the credit come back in ever smaller amounts.
         while (out.credit < n) {
+          // The producer runs in the meantime, and may write the next chunk to the same buffer.
+          if (shared && !copied) { bytes = bytes.slice(at); at = 0; copied = true; }
           await new Promise((resolve) => { out.wake = resolve; });
           if (out.cancelled) return;
         }

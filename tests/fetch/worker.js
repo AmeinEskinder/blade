@@ -174,6 +174,17 @@ export default {
     const { pathname } = new URL(request.url);
     if (pathname === "/up") return new Response("up");
     if (pathname === "/proxy-br") return fetch(env.SERVER + "/br");
+    if (pathname === "/refilled") {
+      // The producer writes every chunk to the same buffer, larger than what may be on its way at once.
+      const chunk = new Uint8Array(600_000);
+      let made = 0;
+      return new Response(new ReadableStream({
+        pull(controller) {
+          if (made === 4) return controller.close();
+          controller.enqueue(chunk.fill(65 + made++));
+        },
+      }));
+    }
     if (pathname === "/alone") return new Response(await failure(env.SERVER));
     if (pathname === "/proxy") return fetch(env.SERVER + "/gzip", request);
     if (pathname === "/again") { const r = await fetch(env.SERVER + "/gzip"); return new Response(r.body, r); }

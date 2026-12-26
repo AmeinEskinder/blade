@@ -89,8 +89,6 @@ export default {
       ]),
     });
     const result = {};
-    try { void env.LOADER; result.loader = "unexpected access"; }
-    catch (error) { result.loader = compare(error.message, "Worker Loader bindings are not supported by BLADE."); }
     for (const scope of ["eu", "fedramp", "fedramp-high", "us"]) {
       const scoped = env.PARENT.jurisdiction(scope);
       const named = scoped.idFromName("parent");

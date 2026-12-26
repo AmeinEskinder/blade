@@ -1,0 +1,3 @@
+exports.initial = 3;
+const peer = require("./peer.common");
+module.exports = { peer, text: require("./query.sql"), filename: __filename, dirname: __dirname };

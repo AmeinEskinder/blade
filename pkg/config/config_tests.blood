@@ -31,7 +31,7 @@ test "dates have to exist" {
 
 test "what blade does not do is refused by name" {
     assert reading("[]") == "wrangler.json: the config must be an object"
-    assert reading("{\"define\": {}}") == "wrangler.json: \"define\" is not supported"
+    assert reading("{\"site\": {}}") == "wrangler.json: \"site\" is not supported"
     assert reading("{\"main\": 7}") == "wrangler.json: \"main\" must be a string"
     assert reading("{\"queues\": {\"other\": []}}") == "wrangler.json: \"queues.other\" is not supported"
     assert reading("{\"queues\": {\"consumers\": [{\"queue\": \"q\", \"max_concurrency\": 1}]}}") == "wrangler.json: \"queues.consumers[0].max_concurrency\" is not supported"
@@ -47,9 +47,7 @@ test "what blade does not do is refused by name" {
 }
 
 test "a loader is a named binding even when other routes do not need it" {
-    assert reading("{\"worker_loaders\":[{\"binding\":\"B\"}]}") == binding("worker_loader", "null")
-    assert reading("{\"worker_loaders\":[{}]}") == "wrangler.json: every entry of worker_loaders needs a binding"
-    assert reading("{\"worker_loaders\":[{\"binding\":\"B\",\"other\":1}]}") == "wrangler.json: \"worker_loaders[0].other\" is not supported"
+    assert reading("{\"worker_loaders\":[{\"binding\":\"B\",\"other\":1}]}") == "wrangler.json: \"worker_loaders.other\" is not supported"
 }
 
 test "assets need a relative directory and known options" {
@@ -114,7 +112,7 @@ test "without an id, a name says what is bound" {
 }
 
 test "the flags say which node modules there are, and process.env holds the vars as text" {
-    assert reading("{\"compatibility_flags\": [\"nodejs_als\"]}") == EMPTY
+    assert reading("{\"compatibility_flags\": [\"nodejs_als\"]}").contains("\"als\":true")
     assert reading("{\"compatibility_date\": \"2026-01-01\", \"compatibility_flags\": [\"nodejs_compat\"], \"vars\": {\"A\": 1, \"B\": \"x\", \"C\": {}}}").ends_with(",\"node\":{\"date\":\"2026-01-01\",\"env\":{\"A\":\"1\",\"B\":\"x\"}}}")
 }
 
@@ -175,7 +173,7 @@ test "select keeps inherited options, replaces scoped fields and drops other env
     }"#
     let .Ok(root) = try std.json.Value.parse(source) else { assert false; return }
     let .Ok(prod) = try select(root, "prod") else { assert false; return }
-    assert prod.encode() == r#"{"main":"index.ts","compatibility_date":"2025-01-02","compatibility_flags":["nodejs_als"],"rules":[],"vars":{"WORD":"here"},"no_bundle":false}"#
+    assert prod.encode() == r#"{"main":"index.ts","compatibility_date":"2025-01-02","compatibility_flags":["nodejs_als"],"rules":[],"triggers":{},"limits":{"cpu_ms":99},"vars":{"WORD":"here"},"no_bundle":false}"#
     let .Ok(base) = try select(root, "") else { assert false; return }
     assert base.encode().contains("default") && !base.encode().contains("other")
     assert (try select(root, "staging")) is .Err(AppError { message }) && message.contains("staging")
@@ -239,4 +237,45 @@ test "AI takes a binding and optionally a Worker as its fetcher, never credentia
     }
     assert reading("{\"ai\":{\"binding\":\"B\",\"service\":true}}").contains("ai.service")
     assert reading("{\"ai\":{\"binding\":\"B\",\"token\":\"secret\"}}") == "wrangler.json: \"ai.token\" is not supported"
+}
+
+test "module rules close one type at a time and match whole paths" {
+    let opts = std.json.Value.parse(r#"{"rules":[
+        {"type":"Text","globs":["*.txt"],"fallthrough":true},
+        {"type":"Text","globs":["sql/**/*.sql","**/*.html"],"fallthrough":false},
+        {"type":"Text","globs":["**/*.bin"]},
+        {"type":"Data","globs":["**/*.bin"]},
+        {"type":"CommonJS","globs":["lib/?.js"]},
+        {"type":"ESModule","globs":["*.cjs"]},
+        {"type":"CompiledWasm","globs":["wasm/*.mod"],"fallthrough":true}
+    ]}"#) ?? .Null
+    let rules = module_rules(opts) ?? []
+    assert module_kind(rules, "x.txt") == .Text
+    assert module_kind(rules, "sub/x.txt") == .ESModule
+    assert module_kind(rules, "sql/create.sql") == .Text
+    assert module_kind(rules, "sql/one/two/create.sql") == .Text
+    assert module_kind(rules, "index.html") == .Text
+    assert module_kind(rules, "a/b.bin") == .Data
+    assert module_kind(rules, "lib/z.js") == .CommonJS
+    assert module_kind(rules, "lib/zz.js") == .ESModule
+    assert module_kind(rules, "other.cjs") == .ESModule
+    assert module_kind(rules, "wasm/a.mod") == .CompiledWasm
+    assert module_kind(rules, "a.wasm") == .CompiledWasm
+}
+
+test "invalid module rules and loader bindings stop the start" {
+    for rule in [r#"{"type":"Other","globs":["*"]}"#, r#"{"type":"Data","globs":[]}"#,
+                 r#"{"type":"Text","globs":[3]}"#, r#"{"type":"CommonJS","globs":["*.cjs"],"fallthrough":1}"#] {
+        assert reading("{\"rules\":[${rule}]}").contains("rules[0]")
+    }
+    assert reading(r#"{"worker_loaders":[{"binding":"B"}]}"#) == binding("loader", "\"B\"")
+    assert reading(r#"{"worker_loaders":[{}]}"#).contains("worker_loaders")
+    assert reading(r#"{"worker_loaders":[{"binding":"L"},{"binding":"L"}]}"#).contains("worker_loaders")
+}
+
+test "the date or an explicit flag selects the registry" {
+    assert !modern_registry(std.json.Value.parse(r#"{"compatibility_date":"2026-11-16"}"#) ?? .Null)
+    assert modern_registry(std.json.Value.parse(r#"{"compatibility_date":"2026-11-17"}"#) ?? .Null)
+    assert modern_registry(std.json.Value.parse(r#"{"compatibility_flags":["new_module_registry"]}"#) ?? .Null)
+    assert !modern_registry(std.json.Value.parse(r#"{"compatibility_date":"2026-12-14","compatibility_flags":["legacy_module_registry"]}"#) ?? .Null)
 }

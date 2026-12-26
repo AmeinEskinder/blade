@@ -276,6 +276,9 @@ priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64)
     let target = to.as_str() ?? ""
     // A binding socket always carries a request stream and terminates at a VM.
     if f.text("kind") == .Some("connect") && (target == "net" || f.number("body") is .None) { return .Err(NO_CONNECT) }
+    // Loader addresses are local to the originating cell. Keep the usual
+    // request and stream numbering, credit and cancellation on this route.
+    if from < s.cells && (target == "loader" || target.starts_with("dynamic:")) { return .Ok(from) }
     if target == "worker" || target.starts_with("service:") {
         for _ in 0..s.cells {
             s.turn = (s.turn + 1) % s.cells

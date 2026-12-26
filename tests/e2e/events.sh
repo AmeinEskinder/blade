@@ -35,6 +35,7 @@ for _ in $(seq 100); do curl -s -o /dev/null localhost:8790/length && break; sle
 fresh tests/fetch --allow-fetch localhost
 check_app fetch ""
 check "a decoded br body can be passed on" "$(curl -s --compressed "localhost:$port/proxy-br")" "information compression international development transformation dictionary example"
+check "a producer may use one buffer for all its chunks" "$(get refilled | fold -w1 | uniq -c | tr -s ' \n' ' ')" " 600000 A 600000 B 600000 C 600000 D "
 for path in proxy again manual; do
     check "a client can read what was compressed: $path" "$(curl -s --compressed "localhost:$port/$path" || echo "curl: $?")" "$([[ $path = manual ]] && echo by hand || echo compressed text)"
 done

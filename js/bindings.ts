@@ -54,11 +54,8 @@ const _makeServiceStub = (to: string, entrypoint: string, props?: unknown) => {
 };
 
 const _BINDINGS: Record<string, (value: never) => unknown> = {
+  loader: _workerLoader,
   var: (value: unknown): unknown => value,
-  loader: () => {
-    const unsupported = () => { throw new Error("Dynamic Worker loading is not supported."); };
-    return { get: unsupported, load: unsupported };
-  },
   object({ class_name, script_name }: { class_name: string; script_name: string }): unknown {
     // The program, and with it the class, loads after its environment.
     return new DurableObjectNamespace(class_name, script_name ? undefined : () => _rpcNames(_exportedClass(class_name)));

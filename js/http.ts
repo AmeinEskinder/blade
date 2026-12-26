@@ -550,7 +550,7 @@ const _fetchHops = async (to: ObjectAddress | string, service: FetchService | un
     if (unused instanceof ReadableStream) unused.cancel().catch(() => {});
     if (redirect === "error") throw new TypeError(_REDIRECT_ERROR);
     let next: URL;
-    try { next = new URL(location ?? "", url); } catch { throw new TypeError(_BAD_LOCATION); }
+    try { (next = new URL(location ?? "", url)).hash = ""; } catch { throw new TypeError(_BAD_LOCATION); }
     if (next.protocol !== "http:" && next.protocol !== "https:") throw new TypeError(_BAD_LOCATION);
     if (visited.length === 20) throw new TypeError("Too many redirects." + [...visited, url].join(", "));
     if (body instanceof ReadableStream && state.status !== 303) throw new TypeError(_STREAM_REDIRECT);
@@ -652,6 +652,8 @@ const fetch = async (...[input, init]: [string | Request | URL, RequestInit?]): 
   const request = _fetchRequest(input, init);
   if (request.url.startsWith("data:")) { _chargeSubrequest(); return _fetchData(request.url, request.method); }
   if (!/^https?:/.test(request.url)) throw new TypeError("fetch needs an http or https URL");
+  if (_outbound === null) throw _outboundDenied();
+  if (_outbound) return _outbound.fetch(request);
   return _fetch("net", request);
 };
 

@@ -29,7 +29,7 @@ priv struct Trace {
 
 /// Only an incoming Worker request opens a trace. In particular neither an object nor a tail delivery does.
 pub fn Cell.trace_frame(mut c: Cell, at: u64, f: wire.Frame) -> u64 needs { std.sys.Clock } {
-    if at >= c.workers() || c.app.programs[at].tail_consumers.is_empty() { return 0 }
+    if at >= c.app.programs.len() || c.app.programs[at].tail_consumers.is_empty() { return 0 }
     let id = f.number("id") ?? 0
     let t = f.text("t") ?? ""
     if t == "req" {

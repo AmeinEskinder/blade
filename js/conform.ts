@@ -63,6 +63,8 @@ const checkWebSocket: new (...args: ConstructorParameters<typeof CF.WebSocket>) 
 const checkScheduler: typeof CF.scheduler = scheduler;
 const checkSetInterval: typeof CF.setInterval = setInterval;
 const checkSetTimeout: typeof CF.setTimeout = setTimeout;
+declare const loaderCode: LoaderCode;
+const checkLoaderCode: Pick<CF.WorkerLoaderWorkerCode, "compatibilityDate" | "compatibilityFlags" | "mainModule"> = loaderCode;
 const checkStructuredClone: typeof CF.structuredClone = structuredClone;
 declare const htmlTokens: [Doctype, Comment, DocumentEnd];
 const checkHTMLTokens: [CF.Doctype, CF.Comment, CF.DocumentEnd] = htmlTokens;
@@ -89,7 +91,7 @@ export const conformance: unknown[] = [
   checkHeaders, checkRequest, checkResponse, checkSetInterval, checkSetTimeout, checkStructuredClone, checkTrace,
   checkHTMLTokens, checkStubConnect, checkServiceConnect, checkWebSocket, checkWorkflowDelete, checkWorkflowInstance,
   checkWorkflowCreate, checkWorkflowBatch, checkWorkflowGet, checkWorkflowSleep, checkAi, checkNamespace,
-  checkCursor, checkFacetGet,
+  checkCursor, checkFacetGet, checkLoaderCode,
 ];
 
 // What does not conform yet, sorted: names with what is missing.
@@ -137,6 +139,7 @@ export const conformance: unknown[] = [
 // URLSearchParams: missing size/append/delete/get and the rest; init is not an iterable of iterables.
 // WebSocket: event handlers use BLADE events and loosely typed listeners.
 // WebSocketPair: indexed ends with BLADE's server class.
+// WorkerLoader: entrypoints support fetch and RPC. No getDurableObjectClass, tails, or per-stub resource limits.
 // Workflow: createBatch accepts the array form. Instances lack subscriptions, rollback and restart options.
 // WorkflowEntrypoint: no nominal RPC brand. Step results are unknown rather than generic.
 // queueMicrotask: takes TimerFn; Cloudflare takes Function.

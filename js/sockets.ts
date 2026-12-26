@@ -460,7 +460,10 @@ const _dial = (address: string | SocketAddressInput, options?: SocketOptionsInpu
 };
 
 // Keep the public function separate so extra arguments cannot select a binding.
-const _connect = (address: string | SocketAddressInput, options?: SocketOptionsInput): Socket => _dial(address, options);
+const _connect = (address: string | SocketAddressInput, options?: SocketOptionsInput): Socket => {
+  if (_outbound !== undefined) throw _outboundDenied();
+  return _dial(address, options);
+};
 const _bindingConnect = (to: string | ObjectAddress, service?: ServiceOptions) =>
   (...[address, options]: Parameters<typeof _connect>): Socket => _dial(address, options, { to, service });
 

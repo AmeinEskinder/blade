@@ -412,18 +412,22 @@ def deployments():
     service.mkdir()
     (app / "src").mkdir()
     (app / "wrangler.jsonc").write_text(json.dumps({
-        "main": "src/main.js", "ai": {"binding": "AI"}, "vars": {"SECRET": "SECRET_DEFAULT"},
+        "main": "src/main.js", "rules": [{"type": "Text", "globs": ["**/*.sql"]}, {"type": "Data", "globs": ["**/*.bin"]}],
+        "vars": {"SECRET": "SECRET_DEFAULT"},
         "env": {
             "dev": {"vars": {"SECRET": "SECRET_OTHER"}},
             "prod": {
+                "ai": {"binding": "AI"},
                 "services": [{"binding": "AUTH", "service": "auth"}],
                 "workflows": [{"binding": "JOBS", "name": "jobs", "class_name": "Later", "script_name": "auth"}],
-        "durable_objects": {"bindings": [{"name": "THINGS", "class_name": "Thing"}]},
+                "durable_objects": {"bindings": [{"name": "THINGS", "class_name": "Thing"}]},
                 "assets": {"directory": "./public"}, "vars": {"LABEL": "prod"},
                 "define": {"BUILD": '"deployed"'}, "limits": {"cpu_ms": 50, "subrequests": 5},
             },
         },
     }))
+    (app / "src/data.bin").write_bytes(bytes([0, 255, 42, 128]))
+    (app / "src/query.sql").write_text("SELECT 42")
     (app / "public/deep").mkdir(parents=True)
     (app / "public/deep/index.html").write_text("a page")
     (app / "public/.assetsignore").write_text("*.tmp\n!keep.tmp\nartifacts/\n")
@@ -438,6 +442,8 @@ def deployments():
     (app / "src/main.js").write_text("""
 import { DurableObject } from "cloudflare:workers";
 import { version } from "./version.js";
+import query from "./query.sql";
+import data from "./data.bin";
 // <Error> is part of the program, not an S3 error.
 export class Thing extends DurableObject {
     constructor(ctx, env) {
@@ -474,6 +480,7 @@ export default {
             if (name === "send") await job.sendEvent({ type: "next", payload: version });
             return Response.json(await env.AUTH.inspect(job));
         }
+        if (method === "modules") return new Response(query + ":" + String(new Uint8Array(data)));
         const object = env.THINGS.getByName(name);
         if (method === "ws") return object.fetch(request);
         if (method === "read") return Response.json(await object.read());
@@ -576,6 +583,7 @@ export default class extends WorkerEntrypoint {
     while time.monotonic() < end and local.get("up") == "up": time.sleep(0.1)
     check("the first deploy replaces the local app", local.get("up"), "1")
     check("the bucket runs the selected environment and defines", local.get("environment"), "prod:deployed")
+    check("deploy preserves text and binary module bytes", local.get("modules"), "SELECT 42:0,255,42,128")
     check("and brings its files", [local.get("version.txt"), local.get("deep/")], ["file 1", "a page"])
     with urllib.request.urlopen(f"http://127.0.0.1:{local.port}/alias", timeout=10) as answer:
         check("deployed rewrite and headers", (answer.read(), answer.headers.get("X-Deploy")), (b"a page", "yes"))

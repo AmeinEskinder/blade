@@ -28,6 +28,12 @@ interface AppConfig {
   bindings: ConfigBinding[];
   date?: string;
   flags?: string[];
+  capabilities?: { name: string; stub: Binding }[];
+  resources?: { name: string; binding: ConfigBinding }[];
+  outbound?: Binding | null;
+  modern?: boolean;
+  legacyNode?: boolean;
+  als?: boolean;
   node?: { noBundle?: boolean; date: string; env: Record<string, string> };
 }
 
@@ -50,12 +56,10 @@ const _nodeBuffer = ({ Buffer }: NodeBufferModule): void => {
   };
 };
 
-interface NodeProcessModule {
-  default: { env: Record<string, string>; getBuiltinModule: ModuleRequire };
-  getBuiltinModule: ModuleRequire;
+interface NodeProcessModule extends Record<string, unknown> {
+  default: { env: Record<string, string> };
 }
 
-type ModuleFactory = ((module: { exports: unknown }, exports: unknown, require: (name: string) => unknown, fs?: FsHost) => void) | number;
 // The modules of Node that BLADE does not have. Packages import some that they need for a few of their functions, or on
 // Node alone, so one loads: what it is asked for is there, and throws when it is used.
 const _NODE_MISSING = new Set((
@@ -63,9 +67,9 @@ const _NODE_MISSING = new Set((
   "readline readline/promises repl sys tty util/types v8 vm worker_threads"
 ).split(" "));
 const _missing = (name: string) => function (): never { throw new Error(name + " is not supported by BLADE"); };
-const _missingModule = (name: string): unknown => {
+const _missingModule = (name: string): Namespace => {
   const made: Record<string, unknown> = {};
-  const module: unknown = new Proxy(_missing(name), {
+  const module: Namespace = new Proxy(made, {
     get(target, key, receiver) {
       if (key === "default") return module;
       if (typeof key === "symbol" || key === "then" || key === "__esModule" || key in target) return Reflect.get(target, key, receiver);
@@ -77,73 +81,12 @@ const _missingModule = (name: string): unknown => {
 
 // `require` of a module of Node answers its default export, as Node does. Where that is a function, as for `events`, it
 // gets the other exports too, so that an `import` finds the same in it as in a namespace.
-const _nodeExports = (exports: Record<string, unknown>): unknown => {
+const _nodeExports = (exports: Namespace): void => {
   const main = exports.default;
-  if (typeof main !== "function") return exports;
+  if (typeof main !== "function") return;
   for (const name of Object.keys(exports)) {
     if (!Object.hasOwn(main, name)) Object.defineProperty(main, name, { value: exports[name], writable: true, configurable: true });
   }
-  return main;
-};
-
-type ModuleRequire = (name: string) => unknown;
-const _require = (modules: Record<string, ModuleFactory>, node: AppConfig["node"]): ModuleRequire => {
-  if (Object.hasOwn(modules, "node:internal/fs")) _fsHost = _makeFsHost(modules, node?.noBundle === true);
-  const loaded: Record<string, { exports: unknown }> = {
-    "cloudflare:workflows": { exports: { NonRetryableError } },
-    "cloudflare:workers": { exports: _WORKERS_MODULE },
-    "cloudflare:sockets": { exports: _SOCKETS_MODULE },
-    "node:async_hooks": { exports: _ASYNC_HOOKS_MODULE },
-  };
-  const require = (given: string): unknown => {
-    // `process/` is `process`, see `node_short` in pkg/cell.
-    let name = given.replace(/\/$/, "");
-    if (name === "cloudflare:node") name = "node:internal/cloudflare";
-    const known = (name: string): boolean => Object.hasOwn(loaded, name) || Object.hasOwn(modules, name);
-    // A bare name reaches its `node:` module: `require("buffer")` loads "node:buffer".
-    if (!known(name) && known("node:" + name)) name = "node:" + name;
-    if (!Object.hasOwn(loaded, name)) {
-      if (!Object.hasOwn(modules, name)) {
-        const bare = name.replace(/^node:/, "");
-        if (!node || !_NODE_MISSING.has(bare)) throw new Error("Module not found: " + name);
-        return (loaded[name] = { exports: _missingModule("node:" + bare) }).exports;
-      }
-      const module = (loaded[name] = { exports: {} });
-      const entry = modules[name];
-      if (typeof entry === "number") {
-        module.exports = { __esModule: true, default: _moduleAt(entry) };
-      } else {
-        entry(module, module.exports, require, name === "node:internal/fs" ? _fsHost : undefined);
-        if (name === "node:buffer") _nodeBuffer(module.exports as NodeBufferModule);
-        // The `process.env` workerd populates for compatibility dates from 2025-04-01 on. Assign into
-        // the object, never a new one: the named `env` import is the same reference.
-        if (name === "node:process" && node !== undefined) {
-          const proc = module.exports as NodeProcessModule;
-          if (node.date >= "2025-04-01") Object.assign(proc.default.env, node.env);
-          // Bless knows its own builtins. The fs and HTTP modules live here.
-          const builtin = proc.getBuiltinModule;
-          proc.default.getBuiltinModule = proc.getBuiltinModule = (id) => {
-            if (typeof id !== "string" || !/^(node:)?(fs(\/promises)?|https?)$/.test(id)) return builtin(id);
-            const key = id.startsWith("node:") ? id : "node:" + id;
-            return known(key) ? (require(key) as { default: unknown }).default : undefined;
-          };
-        }
-        if (name.startsWith("node:")) module.exports = _nodeExports(module.exports as Record<string, unknown>) as {};
-      }
-    }
-    return loaded[name].exports;
-  };
-  return require;
-};
-
-/// `import(name)`, with `require` that of the module it is in.
-const _namespaces = new WeakMap<object, object>();
-const _load = async (require: ModuleRequire, name: unknown): Promise<unknown> => {
-  const exports = require(`${name}`) as object;
-  if ((exports as { __esModule?: boolean }).__esModule) return exports;
-  let namespace = _namespaces.get(exports);
-  if (namespace === undefined) _namespaces.set(exports, namespace = { default: exports, ...exports });
-  return namespace;
 };
 
 // Names whose values come from `load` when the program asks for the first of them. An object that uses none
@@ -174,7 +117,7 @@ const _defineNodeGlobals = (require: ModuleRequire, node: NonNullable<AppConfig[
   _defineLazily(timers, () => require("node:timers") as Record<string, unknown>);
 };
 
-const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig, to: string, classes: string[], subrequests: number, rules: AssetRules | null, workflows: WorkflowDefinition[], tracing: boolean, aiRest: boolean): typeof _exports => {
+const _start = (modules: ModuleTable, main: string, config: AppConfig, to: string, classes: string[], subrequests: number, rules: AssetRules | null, workflows: WorkflowDefinition[], tracing: boolean, aiRest: boolean): typeof _exports | Promise<typeof _exports> => {
   if (tracing) __ps_lib("base/trace", undefined, _observe);
   _localWorker = to;
   _subrequestLimit = subrequests;
@@ -192,30 +135,46 @@ const _start = (modules: Record<string, ModuleFactory>, main: string, config: Ap
     streamFlag("pipe_to_backward_propagation", "2026-11-17"),
     writer || !_compatDate, // Undated apps have always allowed each tee branch to cancel independently.
   );
-  for (const { type, name, value } of config.bindings) {
-    if (type === "worker_loader") {
-      Object.defineProperty(_env, name, {
-        enumerable: true,
-        get() { throw new Error("Worker Loader bindings are not supported by BLADE."); },
-      });
-    } else _env[name] = _BINDINGS[type](value as never);
+  const bind = (name: string, value: unknown) => Object.defineProperty(_env, name, { value, writable: true, enumerable: true, configurable: true });
+  for (const binding of config.bindings) {
+    const { type, name, value } = binding;
+    const instance = _BINDINGS[type](value as never);
+    if (instance && typeof instance === "object" && ["kv", "d1", "r2", "queue", "object"].includes(type)) {
+      _configured.set(instance, binding);
+    }
+    bind(name, instance);
+  }
+  for (const { name, binding } of config.resources ?? []) {
+    if (binding.type === "object" && binding.value && typeof binding.value === "object" &&
+        "class_name" in binding.value && typeof binding.value.class_name === "string") {
+      bind(name, new DurableObjectNamespace(binding.value.class_name));
+    } else bind(name, _BINDINGS[binding.type](binding.value as never));
+  }
+  for (const { name, stub } of config.capabilities ?? []) bind(name, _rpcRead(stub));
+  if (config.outbound !== undefined) {
+    const target = config.outbound && _rpcRead(config.outbound);
+    _outbound = target && typeof target === "object" && "fetch" in target && typeof target.fetch === "function" ? target : null;
   }
   if (config.assets && rules) {
     _assets = _configureAssets(config.assets, rules);
     if (_assets.binding) Object.defineProperty(_env, _assets.binding, { value: _assetBinding(_assets), enumerable: true, writable: true, configurable: true });
   }
-  const require = _require(modules, config.node);
+  const registry = _moduleRegistry(modules, main, config);
   _defineIntl();
-  if (config.node !== undefined) _defineNodeGlobals(require, config.node);
-  _app = main ? require(main) as Record<string, unknown> : {};
-  _fsHost?.current().release();
-  // Including classes bound only by another Worker.
-  for (const flow of workflows) {
-    _workflowClass(flow);
-    _workflows.set(flow.actor, flow);
-  }
-  for (const name of classes) if (!_workflows.has(name)) _exportedClass(name);
-  return _exports;
+  if (config.node && (_ownApp() || !config.legacyNode)) _defineNodeGlobals(registry.node, config.node);
+  const root = main ? registry.main() : null;
+  _app = root?.namespace ?? {};
+  const ready = (): typeof _exports => {
+    _fsHost?.current().release();
+    // Including classes bound only by another Worker.
+    for (const flow of workflows) {
+      _workflowClass(flow);
+      _workflows.set(flow.actor, flow);
+    }
+    for (const name of classes) if (!_workflows.has(name)) _exportedClass(name);
+    return _exports;
+  };
+  return root?.pending ? root.pending.then(ready) : ready();
 };
 
 // Bless drains microtasks after deliver returns its promise, then serializes its

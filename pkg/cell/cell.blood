@@ -32,6 +32,8 @@ pub struct Vm {
     limits: config.Limits
     /// No other VM in this process has it. It is part of every number the VM sends on the link.
     serial: u64
+    /// Only this parent may address a loaded Worker. Zero for a configured VM.
+    parent: u64 = 0
     cls: str
     /// The object's hex id, or the shard for the worker.
     obj: str
@@ -90,6 +92,7 @@ pub struct Cell {
     /// Open producer traces and the cell's serial-zero requests still running on tail Workers.
     tracing: u64 = 0
     tailing: Set<u64>
+    dynamic_slots: u64
     /// Every Worker's program and the built-in objects' program, once a VM has needed them.
     worker_programs: Vec<Option<Started>>
     system_program: Option<Started>
@@ -121,14 +124,14 @@ priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_0
 pub fn mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
 pub fn Vm.name(vm: Vm) -> str { "${vm.cls}/${vm.obj}" }
-pub fn Cell.workers(c: Cell) -> u64 { c.app.programs.len() }
+pub fn Cell.workers(c: Cell) -> u64 { c.app.programs.len() + c.dynamic_slots }
 
 /// A VM's own number as it appears on the link.
 priv fn link_number(serial: u64, own: u64) -> u64 { serial << 32 | (own & 0xffff_ffff) }
 priv fn serial_of(number: u64) -> u64 { number >> 32 }
 priv fn own_number(number: u64) -> u64 { number & 0xffff_ffff }
 
-priv fn Cell.add_vm(mut c: Cell, cls: str, obj: str, move rt: ps.Runtime) -> Vm needs { std.sys.Clock } {
+pub fn Cell.add_vm(mut c: Cell, cls: str, obj: str, move rt: ps.Runtime) -> Vm needs { std.sys.Clock } {
     // Wrapping takes two million loads, by when the first ones are long gone or few.
     while true {
         c.next_serial = if c.next_serial + 1 < SERIALS { c.next_serial + 1 } else { 1 }
@@ -141,7 +144,7 @@ priv fn Cell.add_vm(mut c: Cell, cls: str, obj: str, move rt: ps.Runtime) -> Vm 
     }
 }
 
-priv fn Cell.by_serial(c: Cell, serial: u64) -> Option<u64> {
+pub fn Cell.by_serial(c: Cell, serial: u64) -> Option<u64> {
     for at in 0..c.vms.len() {
         if c.vms[at].serial == serial { return .Some(at) }
     }
@@ -159,7 +162,7 @@ pub fn send_frame(link: std.os.Fd, head: str, payload: [u8]) needs { std.sys.Net
 
 pub fn Cell.send(c: Cell, head: str, payload: [u8]) needs { std.sys.Net } { send_frame(c.link, head, payload) }
 
-priv fn Cell.refuse(c: Cell, id: u64, why: str) needs { std.sys.Net } {
+pub fn Cell.refuse(c: Cell, id: u64, why: str) needs { std.sys.Net } {
     c.send("{\"t\":\"res\",\"id\":${id},\"error\":{\"name\":\"Error\",\"message\":${std.json.encode<str>(why)}}}", [])
 }
 
@@ -168,7 +171,7 @@ priv fn Cell.refuse(c: Cell, id: u64, why: str) needs { std.sys.Net } {
 // ---------------------------------------------------------------------------
 
 /// Points the host functions at the VM about to run. Returns what time it is for its turn.
-priv fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Clock } {
+pub fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Clock } {
     let now = std.sys.Clock.wall()
     let workers = c.workers()
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
@@ -350,7 +353,7 @@ priv fn head_number(head: std.json.Value, key: str) -> Option<u64> {
     match head.get_view(key) { .Some(v) => v.as_u64(), .None => .None }
 }
 
-priv fn Cell.may_send_req(c: Cell, at: u64, head: std.json.Value) -> bool {
+pub fn Cell.may_send_req(c: Cell, at: u64, head: std.json.Value) -> bool {
     let cls = c.vms[at].cls
     if head_text(head, "kind") == "ai" {
         let .Some(owner) = owner_of_class(c.app, cls) else { return false }
@@ -366,17 +369,23 @@ priv fn Cell.may_send_req(c: Cell, at: u64, head: std.json.Value) -> bool {
     // Workflow actors run untrusted app code with the script's grants, just like its objects.
     // Only the binding's RPC protocol may address them.
     if to.is_object() && head_text(to, "cls").starts_with(config.WORKFLOW_PREFIX) && head_text(head, "kind") != "rpc" { return false }
+    if to.as_str() == .Some("loader") {
+        let owner = owner_of_class(c.app, cls) ?? return false
+        return head_text(head, "kind") == "load" && c.app.programs[owner].loaders.contains(head_text(head, "binding"))
+    }
     let target = if to.is_object() { "class:${head_text(to, "cls")}" } else { to.as_str() ?? "" }
+    if target.starts_with("dynamic:") { return !to.is_object() }
     // A binding connection has the same authority as a fetch on that stub, including a
     // grant received over RPC. Its address is metadata for the handler, never a route.
     if head_text(head, "kind") == "connect" { return c.may_reach(at, target) }
-    target == "net" || target == "cap" || c.may_reach(at, target)
+    target == "net" && c.vms[at].parent == 0 || target == "cap" || c.may_reach(at, target)
 }
 
 /// Whether `target`, a Worker or `class:` with the name of one, is in its config or came with a stub.
 priv fn Cell.may_reach(c: Cell, at: u64, target: str) -> bool {
-    let .Some(owner) = owner_of_class(c.app, c.vms[at].cls) else { return false }
     if c.vms[at].granted.contains(target) { return true }
+    // A loaded Worker has no config: it reaches what it was given, not even a cache.
+    let owner = owner_of_class(c.app, c.vms[at].cls) ?? return false
     if target.starts_with("class:") {
         let cls = target[6..target.len()]
         return cls == config.CACHE_CLASS || c.app.programs[owner].allowed_classes.contains(cls)
@@ -414,6 +423,11 @@ pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) 
         if !c.may_send_req(at, head) { return }
         let own = own_number(head_number(head, "id") ?? 0)
         c.vms[at].calls.insert(own)
+        let to = head_text(head, "to")
+        if (to == "loader" || to.starts_with("dynamic:")) && head_text(head, "kind") != "cap-rpc" {
+            c.send_with_body(at, wire.renumber(head, "parent", serial), link_number(serial, own), payload)
+            return
+        }
         // A forged or expired handle gets the usual refusal from the switch. Zero is never a handle.
         if head_text(head, "kind") == "cap-rpc" && !c.vms[at].imports.contains(head_number(head, "cap") ?? 0) {
             c.send_with_body(at, wire.renumber(head, "cap", 0), link_number(serial, own), payload)
@@ -512,7 +526,7 @@ priv fn Cell.receive(mut c: Cell, at: u64, f: wire.Frame) {
     for target in grants(f.head) { c.vms[at].granted.insert(target.clone()) }
 }
 
-priv fn Cell.discard(c: Cell, f: wire.Frame) needs { std.sys.Net } {
+pub fn Cell.discard(c: Cell, f: wire.Frame) needs { std.sys.Net } {
     if f.number("body") is .Some(sid) { c.send("{\"t\":\"cancel\",\"sid\":${sid}}", []) }
     for sid in wire.attachments(f.head, "streams") { c.send("{\"t\":\"cancel\",\"sid\":${sid}}", []) }
     for cap in wire.attachments(f.head, "caps") { c.send("{\"t\":\"cap-release\",\"cap\":${cap}}", []) }
@@ -587,6 +601,10 @@ priv fn Cell.handle_request(mut c: Cell, f: wire.Frame) needs { handover.ThreadT
         }
         return
     }
+    if f.text("to") == .Some("loader") {
+        c.load_worker(f)
+        return
+    }
     let opened: Result<u64, str> = match f.head.get_view("to") {
         .Some(to) => if to.is_object() {
             c.open_object(head_text(to, "cls"), head_text(to, "obj"), head_text(to, "name"))
@@ -594,9 +612,13 @@ priv fn Cell.handle_request(mut c: Cell, f: wire.Frame) needs { handover.ThreadT
             let target = to.as_str() ?? ""
             if target == "worker" { c.open_worker(WORKER) }
             else if target.starts_with("service:") { c.open_service(target[8..target.len()]) }
+            else if target.starts_with("dynamic:") { c.dynamic_target(target, f.number("parent") ?? 0) }
             else { .Err(wire.NO_OBJECT) }
         },
         .None => .Err(wire.NO_OBJECT),
+    }
+    if f.text("kind") == .Some("probe") && (f.text("to") ?? "").starts_with("dynamic:") {
+        return c.send("{\"t\":\"res\",\"id\":${id},\"live\":${opened.is_ok()}}", [])
     }
     let workers = c.workers()
     match opened {
@@ -671,7 +693,7 @@ priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { handover.Thr
     let wasm_err: Option<str> = .None
     if owner is .Some(i) {
         for w in c.app.programs[i].wasms {
-            if ps.rt_add_wasm_bytes(mut rt, w.bytes) is .Err(why) {
+            if ps.rt_add_named_wasm(mut rt, w.bytes, w.name) is .Err(why) {
                 wasm_err = .Some("${w.name}: ${why}")
                 break
             }
@@ -688,7 +710,12 @@ priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { handover.Thr
     }
     // The same time for everyone, whenever that is. Cloudflare's is zero too.
     let began = begin_turn(std.time.Timestamp { ns: 0 }, cpu_ms)
-    let out = provide { TurnClock(began) } { ps.rt_session_start(mut rt, src) }
+    let out = provide { TurnClock(began) } {
+        match owner {
+            .Some(i) => ps.rt_session_start_mapped(mut rt, src, c.app.programs[i].spans),
+            .None => ps.rt_session_start(mut rt, src),
+        }
+    }
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
         h.global = false
         h.drop_codecs(h.vm_serial)
@@ -730,6 +757,7 @@ priv fn Cell.program_of(c: Cell, cls: str) -> view Option<Started> from { c } {
 
 /// Gives the VM what it runs. It can do nothing without, and no other VM can until it is back.
 priv fn Cell.lend_program(mut c: Cell, at: u64) {
+    if c.vms[at].parent != 0 { return }
     let cls = c.vms[at].cls.clone()
     let code = if is_system(cls) {
         std.mem.replace(mut c.system_code, .None)
@@ -741,6 +769,7 @@ priv fn Cell.lend_program(mut c: Cell, at: u64) {
 }
 
 priv fn Cell.take_program_back(mut c: Cell, at: u64) {
+    if c.vms[at].parent != 0 { return }
     let cls = c.vms[at].cls.clone()
     let code = ps.rt_take_program(mut c.vms[at].rt)
     if is_system(cls) {
@@ -752,7 +781,7 @@ priv fn Cell.take_program_back(mut c: Cell, at: u64) {
 }
 
 /// Tells the VM which object it is, or that it is the worker. For an object, that runs the constructor.
-priv fn Cell.start_vm(mut c: Cell, at: u64, name: Option<str>) needs { handover.ThreadTime, CellServices } {
+pub fn Cell.start_vm(mut c: Cell, at: u64, name: Option<str>) needs { handover.ThreadTime, CellServices } {
     let vm = c.vms[at]
     let head = "{\"t\":\"boot\",\"cls\":${std.json.encode<str>(vm.cls)},\"obj\":${std.json.encode<str>(vm.obj)},\"name\":${std.json.encode<Option<str>>(name)}}"
     c.deliver(at, head, "")
@@ -760,7 +789,7 @@ priv fn Cell.start_vm(mut c: Cell, at: u64, name: Option<str>) needs { handover.
 
 /// Where Worker `index` is, once it runs. `Err` says why it cannot.
 priv fn Cell.open_worker(mut c: Cell, index: u64) -> Result<u64, str> needs { handover.ThreadTime, CellServices } {
-    if index >= c.workers() { return .Err(wire.NO_OBJECT) }
+    if index >= c.app.programs.len() { return .Err(wire.NO_OBJECT) }
     if c.vms[index].dead is .Some(_) {
         let wcls = worker_cls(index)
         let old_serial = c.vms[index].serial
@@ -1225,8 +1254,9 @@ priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>
                 let worker_programs: Vec<Option<Started>> = [.None for _ in 0..num_workers]
                 let worker_codes: Vec<Option<ps.Program>> = []
                 for _ in 0..num_workers { worker_codes.push(.None) }
+                let dynamic_slots: u64 = if app.programs.any(|p: WorkerProgram| -> bool { !p.loaders.is_empty() }) { MAX_DYNAMIC_VMS } else { 0 }
                 let c = Cell {
-                    host, app, data: data.clone(), shard, replicated, replicas: Map.new<str, Replica>(), link, inbox, pages, vms: [], next_serial: 0, tailing: Set.new<u64>(),
+                    host, app, data: data.clone(), shard, replicated, replicas: Map.new<str, Replica>(), link, inbox, pages, vms: [], next_serial: 0, tailing: Set.new<u64>(), dynamic_slots,
                     worker_programs, system_program: .None, worker_codes, system_code: .None, owed: Map.new<u64, u64>(),
                     receiving: Map.new<u64, u64>(), timers: std.BTreeSet.new<Timer>(),
                     alarms: Map.new<str, i64>(), alarm_order: std.BTreeSet.new<Alarm>(),
@@ -1239,6 +1269,11 @@ priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>
                     c.vms.push(move worker)
                     c.start_vm(i, .None)
                     if c.vms[i].dead is .Some(why) { fail config.AppError { message: why.clone() } }
+                }
+                for _ in 0..dynamic_slots {
+                    let slot = c.add_vm("@dynamic", "", move ps.rt_new())
+                    slot.dead = .Some("Empty loader slot")
+                    c.vms.push(move slot)
                 }
                 c.send("{\"t\":\"ready\"}", [])
                 c.start_cron()
