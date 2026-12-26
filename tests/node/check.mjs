@@ -162,6 +162,7 @@ async function main() {
   // In these workerd is wrong, and Node is the one to follow.
   for (const key of ["compose", "Duplex.from"]) workerdMeta.stream[key] = nodeMeta.stream[key];
   workerdMeta.events.asyncId = nodeMeta.events.asyncId;
+  workerdMeta.crypto.fillView = nodeMeta.crypto.fillView;
   for (const group of Object.keys(workerdMeta).sort()) {
     if (only && group !== only) continue;
     const w = JSON.stringify(workerdMeta[group]);

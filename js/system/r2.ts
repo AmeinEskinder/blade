@@ -1,6 +1,7 @@
 // The object behind an R2 bucket. A stored object is a list of blobs: one, or the parts of a
 // multipart upload, which completing it therefore does not copy.
 
+const _NOTHING = new Uint8Array(0);
 const _UPLOAD_MS = 7 * 86400000;
 const _MIN_PART = 5242880;
 
@@ -180,7 +181,7 @@ _SYSTEM.$R2 = class $R2 extends _BlobStore {
     if (blobs.length === 0) throw new Error("A multipart upload needs a part");
     if (blobs.slice(0, -1).some(({ size }) => size < _MIN_PART)) throw new Error("Every part but the last must have at least 5 MiB");
     const combined = _join(blobs.map(({ etag }) => _hexToBytes(etag)));
-    const etag = `${(_crypto("digest", combined, "MD5") as Uint8Array).toHex()}-${blobs.length}`;
+    const etag = `${Uint8Array.fromBase64(__bless_crypto(combined, "digest", "MD5") as string).toHex()}-${blobs.length}`;
     this._dropUpload(id);
     return await this._put(key, blobs.map(({ id, size }) => ({ id, size })), http as string, custom as string, etag);
   }

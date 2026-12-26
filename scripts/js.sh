@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # In dependency order: a class must come after the one it extends.
-runtime=(web clone base streams form keys subtle wire websocket sockets http cache storage object workers bindings stores kv r2 d1 queue scheduled context intl main)
+runtime=(web clone base streams form wire websocket sockets http cache storage object workers bindings stores kv r2 d1 queue scheduled context intl main)
 system=(system/classes system/queue system/schedule system/cron system/blobs system/kv system/r2 system/d1 system/start)
 # The node: modules, as app.blood's node_source names them: one constant per module, so that a
 # program holds only the modules it imports. Files under internal/ are shared pieces that no app
@@ -14,8 +14,6 @@ node=(buffer events util path posix path_win32 assert strict url querystring str
     stream stream_promises stream_consumers stream_web util_types zlib net tls)
 nodeinternal=(addresses errors codes system host path assert_error equal callable inspect types events next_tick buffer querystring url
     stream_state stream_finished stream_readable stream_writable stream_duplex stream_web stream_pipeline stream_operators)
-# What js/intl.ts loads.
-intl=(collator date decimal duration list locale names number offsets plural relative segmenter tags)
 nodeconst() {
     case $1 in
         strict) printf STRICT ;; posix) printf POSIX ;; promises) printf PROMISES ;;
@@ -53,7 +51,6 @@ constant() {
     echo '/// The node: modules, one per constant; a program holds only the ones it imports.'
     for name in "${node[@]}"; do constant "NODE_$(nodeconst "$name")_JS" "node/$name"; done
     for name in "${nodeinternal[@]}"; do constant "NODE_INTERNAL_$(nodeconst "$name")_JS" "node/internal/$name"; done
-    for name in "${intl[@]}"; do constant "INTL_${name^^}_JS" "intl/$name"; done
 } >"$new"
 # An unchanged file keeps its time stamp and its place in the compiler's cache.
 cmp -s "$new" "$out" || cp "$new" "$out"

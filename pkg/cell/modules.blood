@@ -83,29 +83,8 @@ priv fn resolve_module(from_file: str, spec: str, node: config.Node) -> str fail
 /// app imports it.
 priv const NODE_CORE: [str; 3] = ["node:buffer", "node:process", "node:timers"]
 
-/// What js/intl.ts loads. Every program holds them, and what they import, for any may ask for `Intl`; none is run before that.
-priv const INTL: [str; 9] = ["collator", "date", "duration", "list", "names", "number", "relative", "segmenter", "tags"]
-
-priv fn intl_source(name: str) -> Option<str> {
-    if name == "collator" { return .Some(INTL_COLLATOR_JS.clone()) }
-    if name == "date" { return .Some(INTL_DATE_JS.clone()) }
-    if name == "decimal" { return .Some(INTL_DECIMAL_JS.clone()) }
-    if name == "duration" { return .Some(INTL_DURATION_JS.clone()) }
-    if name == "list" { return .Some(INTL_LIST_JS.clone()) }
-    if name == "locale" { return .Some(INTL_LOCALE_JS.clone()) }
-    if name == "names" { return .Some(INTL_NAMES_JS.clone()) }
-    if name == "number" { return .Some(INTL_NUMBER_JS.clone()) }
-    if name == "offsets" { return .Some(INTL_OFFSETS_JS.clone()) }
-    if name == "plural" { return .Some(INTL_PLURAL_JS.clone()) }
-    if name == "relative" { return .Some(INTL_RELATIVE_JS.clone()) }
-    if name == "segmenter" { return .Some(INTL_SEGMENTER_JS.clone()) }
-    if name == "tags" { return .Some(INTL_TAGS_JS.clone()) }
-    .None
-}
-
 /// The embedded source of the `node:` module `name`.
 priv fn node_source(name: str) -> Option<str> {
-    if name.starts_with("node:internal/intl/") { return intl_source(name[19..name.len()]) }
     if name == "node:assert" { return .Some(NODE_ASSERT_JS.clone()) }
     if name == "node:assert/strict" { return .Some(NODE_STRICT_JS.clone()) }
     if name == "node:buffer" { return .Some(NODE_BUFFER_JS.clone()) }
@@ -185,7 +164,6 @@ priv fn link_modules(dir: str, main: str, node: config.Node) -> (str, Vec<WasmAs
     let out = "{"
     let wasms: Vec<WasmAsset> = []
     let queue: Vec<str> = []
-    for part in INTL { queue.push("node:internal/intl/${part}") }
     if node == .All {
         for core in NODE_CORE { queue.push(core.clone()) }
     }

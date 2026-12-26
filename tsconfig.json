@@ -7,6 +7,7 @@
     "paths": {
       "node:assert": ["./vendor/bless/js/node/assert.ts"],
       "node:assert/strict": ["./vendor/bless/js/node/strict.ts"],
+      "node:async_hooks": ["./vendor/bless/js/node/async_hooks.ts"],
       "node:buffer": ["./vendor/bless/js/node/buffer.ts"],
       "node:constants": ["./vendor/bless/js/node/constants.ts"],
       "node:crypto": ["./vendor/bless/js/node/crypto.ts"],
@@ -36,7 +37,6 @@
       "node:internal/stream_web": ["./vendor/bless/js/node/internal/stream_web.ts"],
       "node:internal/stream_pipeline": ["./vendor/bless/js/node/internal/stream_pipeline.ts"],
       "node:internal/stream_operators": ["./vendor/bless/js/node/internal/stream_operators.ts"],
-      "node:internal/intl/*": ["./vendor/bless/js/intl/*.ts"],
       "node:net": ["./js/node/net.ts"],
       "node:os": ["./vendor/bless/js/node/os.ts"],
       "node:path": ["./vendor/bless/js/node/path.ts"],

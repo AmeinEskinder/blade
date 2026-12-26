@@ -69,6 +69,7 @@ const _nodeExports = (exports: Record<string, unknown>): unknown => {
   return main;
 };
 
+type ModuleRequire = (name: string) => unknown;
 const _require = (modules: Record<string, ModuleFactory>, node: AppConfig["node"]): ModuleRequire => {
   const loaded: Record<string, { exports: unknown }> = {
     "cloudflare:workers": { exports: _WORKERS_MODULE },
@@ -149,7 +150,7 @@ const _start = (modules: Record<string, ModuleFactory>, main: string, config: Ap
   _compatibilityFlags.rpc_dispose_cancels_call = _rpcDisposeCancels();
   for (const { type, name, value } of config.bindings) _env[name] = _BINDINGS[type](value as never);
   const require = _require(modules, config.node);
-  _defineIntl(require);
+  _defineIntl();
   if (config.node !== undefined) _defineNodeGlobals(require, config.node);
   _app = require(main) as Record<string, unknown>;
   for (const { type, value } of config.bindings) if (type === "object") _exportedClass((value as { class_name: string }).class_name);
