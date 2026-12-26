@@ -40,6 +40,9 @@ const _buildExports = (): Record<string, unknown> => {
       }
     }
   }
+  for (const flow of _workflows.values()) {
+    if (flow.exported) out[flow.className] = _workflowBinding(flow.actor);
+  }
   _cachedExports = out;
   return out;
 };
@@ -64,10 +67,16 @@ class WorkerEntrypoint {
   constructor(ctx: WorkerContext, env: Env) { this.ctx = ctx; this.env = env; }
 }
 
+class WorkflowEntrypoint {
+  declare ctx: WorkerContext;
+  declare env: Env;
+  constructor(ctx: WorkerContext, env: Env) { this.ctx = ctx; this.env = env; }
+}
+
 // Instances cross an RPC boundary by reference.
 class RpcTarget {}
 
-const _WORKERS_MODULE = { DurableObject, WorkerEntrypoint, RpcTarget, env: _env, waitUntil: _waitUntil };
+const _WORKERS_MODULE = { DurableObject, WorkerEntrypoint, WorkflowEntrypoint, RpcTarget, env: _env, waitUntil: _waitUntil };
 
 const _ENTRYPOINT_HANDLERS = ["constructor", "fetch", "scheduled", "queue", "tail", "trace", "email", "test"];
 

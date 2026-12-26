@@ -12,19 +12,24 @@ pub const CRON_CLASS: str = "$$Cron"
 /// Another Worker the program needs, and the class it must export for an object binding.
 pub struct BoundWorker { name: str, class_name: str }
 
+/// A workflow runs in its script's program. Its objects have a private class, one per binding target.
+pub const WORKFLOW_PREFIX: str = "$$Workflow_"
+pub struct Workflow { script: str, name: str, class_name: str, actor: str }
+
 /// `json` goes to this Worker alone. The built-in objects take events from all the Workers.
 pub struct Config {
     json: str
     classes: Vec<str>
     services: Vec<BoundWorker>
+    workflows: Vec<Workflow>
     consumers: Vec<std.json.Value>
     crons: Vec<std.json.Value>
 }
 
 /// What BLADE reads at the top level.
-priv const TOP_LEVEL: [str; 14] = [
+priv const TOP_LEVEL: [str; 15] = [
     "main", "assets", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
-    "services", "compatibility_date", "compatibility_flags", "migrations", "rules",
+    "services", "workflows", "compatibility_date", "compatibility_flags", "migrations", "rules",
 ]
 /// Only about how Wrangler builds, deploys or serves a program: without them it does the same.
 priv const HARMLESS: [str; 25] = [
@@ -391,6 +396,31 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
         val.values.push(.Str { value: external })
         bindings.push(binding_json("object", name, val.finish()))
     }
+    let workflows: Vec<Workflow> = []
+    let flows = list_of(config, "", "workflows")?
+    for i in 0..flows.len() {
+        let flow = flows[i]
+        check_fields(flow, "workflows[${i}]", ["name", "binding", "class_name", "script_name"])?
+        let name = text_of(flow, "name")
+        let binding = text_of(flow, "binding")
+        let class_name = text_of(flow, "class_name")
+        if name.is_empty() || !is_identifier(binding) || !is_identifier(class_name) {
+            fail refused("workflows[${i}] needs a name, binding and class_name")
+        }
+        let script = match flow.get_view("script_name") {
+            .None => own_name.clone(),
+            .Some(v) => {
+                let script = v.as_str() ?? ""
+                if script.is_empty() { fail refused("workflows[${i}].script_name must be a non-empty string") }
+                script.clone()
+            },
+        }
+        // Both names are user strings. Keep them out of paths, and keep the class stable across deploys.
+        let key = std.json.encode<Vec<str>>([script.clone(), name.clone()])
+        let actor = "${WORKFLOW_PREFIX}${std.enc.hex_32(std.crypto.sha256(key))}"
+        bindings.push(binding_json("workflow", binding, .Str { value: actor.clone() }))
+        workflows.push(Workflow { script, name, class_name, actor })
+    }
     for service in services() {
         let found = list_of(config, service.section, service.list)?
         for i in 0..found.len() {
@@ -458,7 +488,7 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
     let date_json = if date_val.is_empty() { "" } else { ",\"date\":${std.json.encode<str>(date_val)}" }
     let assets_json = match config.get_view("assets") { .Some(a) => ",\"assets\":${a.encode()}", .None => "" }
     let json = "{\"bindings\":[${std.text.join(bindings, ",")}]${assets_json}${flags_json}${date_json}${node_json(config)}}"
-    Config { json, classes, services: bound, consumers, crons }
+    Config { json, classes, services: bound, workflows, consumers, crons }
 }
 
 priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }

@@ -345,6 +345,9 @@ priv fn Cell.may_send_req(c: Cell, at: u64, head: std.json.Value) -> bool {
     }
     if head_text(head, "kind") == "event" { return false }
     let .Some(to) = head.get_view("to") else { return false }
+    // Workflow actors run untrusted app code with the script's grants, just like its objects.
+    // Only the binding's RPC protocol may address them.
+    if to.is_object() && head_text(to, "cls").starts_with(config.WORKFLOW_PREFIX) && head_text(head, "kind") != "rpc" { return false }
     let target = if to.is_object() { "class:${head_text(to, "cls")}" } else { to.as_str() ?? "" }
     target == "net" || target == "cap" || c.may_reach(at, target)
 }

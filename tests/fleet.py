@@ -71,6 +71,8 @@ def quorum():
     check("one more object", a.get("add/remote/x"), "1")
     key, = set(bucket()["owners"]) - before
     check("three voters for the remote recovery", eventually(ready))
+    # Other apps in the same bucket can have their own workflow alarms.
+    wake = key.split("/cells/")[0] + "/wake/"
     bucket(reject_ltx=True)
     try:
         check("a change and an alarm on the voters", [a.get("add/remote/y", timeout=3),
@@ -79,11 +81,11 @@ def quorum():
         b.crash()
         d = Node(4, peers=True)
         check("the surviving disk still has votes", any(Path(c.data, "replicas/peer-wal").rglob("*.ltx")))
-        check("no hint in the bucket yet", not any("/wake/" in k for k in bucket()["keys"]))
+        check("no hint in the bucket yet", not any(k.startswith(wake) for k in bucket()["keys"]))
     finally:
         bucket(reject_ltx=False, expire=[Path(n.data, "replicas/node").read_text() for n in (a, b)])
     check("a new owner recovers through the last voter", d.get("list/remote"), "x,y")
-    check("the hint came back with the change", any("/wake/" in k for k in bucket()["keys"]))
+    check("the hint came back with the change", any(k.startswith(wake) for k in bucket()["keys"]))
     d.stop()
     c.stop()
 
@@ -411,6 +413,7 @@ def deployments():
     (app / "src").mkdir()
     (app / "wrangler.jsonc").write_text(json.dumps({
         "main": "src/main.js", "services": [{"binding": "AUTH", "service": "auth"}],
+        "workflows": [{"binding": "JOBS", "name": "jobs", "class_name": "Later", "script_name": "auth"}],
         "durable_objects": {"bindings": [{"name": "THINGS", "class_name": "Thing"}]},
         "assets": {"directory": "./public"},
     }))
@@ -449,6 +452,12 @@ export default {
     async fetch(request, env) {
         const [, method, name, value] = new URL(request.url).pathname.split("/");
         if (method === "up") return new Response(version);
+        if (method === "flow") {
+            if (name === "create") return new Response((await env.JOBS.create({ id: "deploy" })).id);
+            const job = await env.JOBS.get("deploy");
+            if (name === "send") await job.sendEvent({ type: "next", payload: version });
+            return Response.json(await env.AUTH.inspect(job));
+        }
         const object = env.THINGS.getByName(name);
         if (method === "ws") return object.fetch(request);
         if (method === "read") return Response.json(await object.read());
@@ -464,8 +473,25 @@ export default {
     def deploy(version, extra="", check_secrets=False):
         (app / "src/version.js").write_text(f'export const version = "{version}"; ' + extra)
         (app / "public/version.txt").write_text(f"file {version}")
-        (service / "worker.js").write_text('import { WorkerEntrypoint } from "cloudflare:workers";\n'
-            'export default class extends WorkerEntrypoint { version() { return "' + str(version) + '"; } }')
+        (service / "worker.js").write_text('const version = "' + str(version) + '";\n' + """
+import { WorkerEntrypoint, WorkflowEntrypoint } from "cloudflare:workers";
+export class Later extends WorkflowEntrypoint {
+    async run(event, step) {
+        const first = await step.do("version", async () => version);
+        const next = await step.waitForEvent("deploy", { type: "next" });
+        return [first, next.payload, version];
+    }
+}
+export default class extends WorkerEntrypoint {
+    version() { return version; }
+    async inspect(instance) {
+        if (this.env.JOBS || this.ctx.exports.Later) throw new Error("unbound workflow");
+        if (Reflect.set(instance, "id", "other")) throw new Error("mutable workflow instance id");
+        const state = await instance.status();
+        return state.output ?? state.status;
+    }
+}
+""")
         done = subprocess.run([blade, "deploy", app, "--service", service, *flags], env=env, capture_output=True, text=True, check=True, timeout=30)
         with urllib.request.urlopen(base + "/test/deploy/app.json") as answer:
             pointer = json.load(answer)
@@ -515,6 +541,8 @@ export default {
     nodes = [Node(i, app=None, prefix="deploy") for i in [6, 7]]
     check("both nodes boot from the bucket", [n.get("up") for n in nodes], ["1", "1"])
     check("with the files", [n.get("version.txt") for n in nodes], ["file 1", "file 1"])
+    check("a workflow bound across scripts", nodes[0].get("flow/create"), "deploy")
+    check("a delegated instance on the other node", eventually(lambda: nodes[1].get("flow/status") == '"waiting"'))
     check("a v1 write", nodes[0].get("write/cold/old"), "111")
     time.sleep(12)
     check("v1 hibernated", "hibernated Thing/" in Path(work, "log").read_text())
@@ -555,6 +583,10 @@ export default {
     check("all writes occur once", sorted(json.loads(nodes[0].get("read/hot"))[2]), sorted(writes))
     check("v2 has the old rows but no v1 memory", json.loads(nodes[1].get("read/cold")), ["2", 0, ["old"]])
     check("every Worker, object and service runs v2", [n.get("write/new/x") for n in nodes for _ in range(4)], ["222"] * 8)
+
+    nodes[1].get("flow/send")
+    check("a hibernated workflow replays v1 results with the deployed v2 code",
+          eventually(lambda: nodes[0].get("flow/status") == '["1","2","2"]'))
 
     before = [set(n.role("cell")) for n in nodes]
     wrong = "0" * 64

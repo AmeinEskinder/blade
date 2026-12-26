@@ -116,3 +116,14 @@ test "the program learns its flags, each once" {
     let out = reading("{\"compatibility_flags\": [\"fetch_redirect_error\", \"nodejs_als\", \"fetch_redirect_error\"]}")
     assert out.contains(",\"flags\":[\"fetch_redirect_error\"]")
 }
+
+test "a workflow grants a class specific to its script and workflow name" {
+    let flow = "{\"name\":\"send\",\"binding\":\"B\",\"class_name\":\"Job\""
+    let local = reading("{\"name\":\"app\",\"workflows\":[${flow}}]}")
+    assert local.starts_with("{\"bindings\":[{\"type\":\"workflow\",\"name\":\"B\",\"value\":\"$$Workflow_")
+    assert local == reading("{\"workflows\":[${flow},\"script_name\":\"app\"}]}")
+    assert local != reading("{\"workflows\":[${flow},\"script_name\":\"other\"}]}")
+    assert local != reading("{\"name\":\"app\",\"workflows\":[{\"name\":\"copy\",\"binding\":\"B\",\"class_name\":\"Job\"}]}")
+    assert reading("{\"workflows\":[{}]}").contains("needs a name, binding and class_name")
+    assert reading("{\"workflows\":[${flow},\"script_name\":null}]}").contains("script_name must be a non-empty string")
+}

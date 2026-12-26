@@ -190,6 +190,29 @@ A value or object that KV and R2 keep is a **blob**: its bytes in rows, written 
 blob only once it is whole, in the turn that finishes it, so a crash or a broken upload never shows half a value. Blobs
 that nothing names, old ones and unfinished ones, are deleted ten minutes later.
 
+## Workflows
+
+The linker gives each pair of script and workflow names a private actor class. The class name is
+`$Workflow_` and the SHA-256 of the JSON pair, so it fits the same path and bucket rules as an object.
+A workflow binding grants that class alone. An RPC carrying the binding or an instance delegates the class
+through the same checked grants as an object stub. The owning Worker runs the actor with its own code,
+bindings and outbound permissions. Only its locally bound workflow classes appear on `ctx.exports`.
+The private class never enters the module's exports. Deployment uses the same config and linker as local startup.
+
+Each instance id names one actor. Its SQLite file holds the input and status in key-value storage, a row per
+step in `steps`, and a FIFO of `events` indexed by type. Creation and resumption set an immediate alarm.
+An alarm starts the entrypoint at the top. Each step looks up its kind, name and occurrence, and replays
+a completed result or a final failure. A callback records its attempt before starting. The usual turn and
+outbox rules apply, so a call that escaped before a crash can have taken effect even if its answer is missing.
+
+A sleep, backoff or event wait records its deadline once. A blocked step leaves its promise pending and
+releases the alarm handler when no callback is running. The earliest deadline becomes the next alarm.
+The VM can now hibernate. A matching event sent before the deadline wins even when the alarm runs late.
+Consuming it and saving the result share a transaction. An event also wakes a waiting instance, while a
+paused one only queues it. A new run after termination, deletion or explicit restart cannot receive results
+from an old in-flight callback. An explicit restart clears the journal and queue. Process restarts and
+changes of owner keep both, using the existing alarm index and replicated changes.
+
 ## Outbound fetch and sockets
 
 A cell has no network, so `fetch`, `new WebSocket` and `cloudflare:sockets`, with `node:net` and `node:tls` on top of it, go to `egress`, a

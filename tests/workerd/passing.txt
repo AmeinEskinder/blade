@@ -98,6 +98,7 @@ d1-shape
 deflate-roundtrip
 do-location-hint
 do-offpeak-hint-allowed
+do-workflow/exports-surface
 do/alarm-handler
 do/alarms
 do/block-concurrency
@@ -316,6 +317,14 @@ url-canparse
 url-idna
 url-relative
 websocket-send-copy
+workflow-exports
+workflow-exports-do
+workflow-status/binding
+workflow-status/lifecycle-a
+workflow-status/lifecycle-b
+workflow-status/send-terminal
+workflow-status/shape-live
+workflow-status/shape-terminal
 writable-abort-throw-order
 writable-order
 ws-do-released-close

@@ -71,6 +71,7 @@ const _nodeExports = (exports: Record<string, unknown>): unknown => {
 type ModuleRequire = (name: string) => unknown;
 const _require = (modules: Record<string, ModuleFactory>, node: AppConfig["node"]): ModuleRequire => {
   const loaded: Record<string, { exports: unknown }> = {
+    "cloudflare:workflows": { exports: { NonRetryableError } },
     "cloudflare:workers": { exports: _WORKERS_MODULE },
     "cloudflare:sockets": { exports: _SOCKETS_MODULE },
     "node:async_hooks": { exports: _ASYNC_HOOKS_MODULE },
@@ -142,7 +143,7 @@ const _defineNodeGlobals = (require: ModuleRequire, node: NonNullable<AppConfig[
   _defineLazily(timers, () => require("node:timers") as Record<string, unknown>);
 };
 
-const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig, to: string, classes: string[]): typeof _exports => {
+const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig, to: string, classes: string[], workflows: WorkflowDefinition[]): typeof _exports => {
   _localWorker = to;
   for (const flag of config.flags ?? []) _flags.add(flag);
   _compatDate = config.date ?? "";
@@ -158,7 +159,11 @@ const _start = (modules: Record<string, ModuleFactory>, main: string, config: Ap
   if (config.node !== undefined) _defineNodeGlobals(require, config.node);
   _app = main ? require(main) as Record<string, unknown> : {};
   // Including classes bound only by another Worker.
-  for (const name of classes) _exportedClass(name);
+  for (const flow of workflows) {
+    _workflowClass(flow);
+    _workflows.set(flow.actor, flow);
+  }
+  for (const name of classes) if (!_workflows.has(name)) _exportedClass(name);
   return _exports;
 };
 
@@ -327,7 +332,8 @@ const _boot = async ({ cls, obj, name }: FrameHead): Promise<void> => {
   if ((cls as string).startsWith("@")) return;
   try {
     const ctx = new DurableObjectState(new DurableObjectId(obj as string, name as string | undefined ?? undefined));
-    _object = new (_app as Record<string, ObjectClass>)[cls as string](ctx, _env);
+    const flow = typeof cls === "string" && _workflows.get(cls);
+    _object = flow ? new WorkflowActor(ctx, flow) : new (_app as Record<string, ObjectClass>)[cls as string](ctx, _env);
     while (_gate !== null) await _gate;
   } catch (e) {
     _broken(e);
