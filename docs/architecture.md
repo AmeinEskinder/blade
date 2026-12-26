@@ -114,8 +114,14 @@ no links and nothing larger than 16 MiB, once every process of the jail has ende
 ## WebAssembly
 
 Bless's `pkg/wasm` checks the `.wasm` files an app imports when a cell starts, and a bad one keeps `blade` from starting, like a
-syntax error. It turns them into code for an interpreter. Compiled modules never change: they are beside the program,
-and lent with it. A module in the heap of a VM is a number, and the program's build covers the bytes.
+syntax error. It turns them into code for an interpreter, so the jail can go on forbidding executable memory. Compiled modules
+never change: they are beside the program, and lent with it. A module in the heap of a VM is a number, and the program's build
+covers the bytes.
+
+The interpreter works on registers: the slots of a function's frame, the locals first. Every place of the stack has one slot, so
+all ways to a label agree. A `local.get` only names the local until something overwrites it, and arguments are already the first
+slots of the callee's frame. Accesses to one record share one bounds check where nothing can be seen between them. A block pays
+for all its instructions when it is entered, and every jump back enters one.
 
 An instance, a memory, a table and a global are objects of the heap. The bytes of a memory are those of its
 `ArrayBuffer`, so nothing is copied between the two: a running instance takes them out of the heap, and puts them back

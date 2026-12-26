@@ -23,6 +23,8 @@ echo "# npm"
 if [[ -d tests/npm/node_modules ]]; then
     fresh tests/npm
     check_app npm ""
+    fresh tests/npm/wasm --cells 1
+    for name in resvg yoga sql photon; do check_app "npm wasm" "$name"; done
 else
     echo "skipped: npm --prefix tests/npm ci --ignore-scripts"
     [[ -z ${CI:-} ]] || failed=1

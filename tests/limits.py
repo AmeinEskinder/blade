@@ -526,10 +526,9 @@ export class Obj extends DurableObject {
 }
 export default { fetch: (r, env) => env.OBJ.getByName("a").fetch(r) };
 """)
-    # A small disk of its own needs a namespace, and no rights outside of it.
+    # Some systems allow bwrap to make the namespace but refuse unshare -Ur.
     p = subprocess.Popen([
-        "bwrap", "--die-with-parent", "--unshare-user", "--unshare-pid",
-        "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
+        "/usr/bin/bwrap", "--dev-bind", "/", "/", "--die-with-parent",
         "--size", str(8 << 20), "--tmpfs", disk, "--",
         BLADE, "serve", app, "--port", str(PORT), "--cells", "1", "--data", f"{disk}/data",
     ], stderr=subprocess.DEVNULL)
