@@ -52,16 +52,20 @@ interface OutgoingBody {
   reader: ReadableStreamDefaultReader;
 }
 const _outgoing = new Map<number, OutgoingBody>();
-const _sendBody = (head: FrameHead, body: Uint8Array | string | ReadableStream | null | undefined): void => {
+const _sendBody = (head: FrameHead, body: Uint8Array | string | ReadableStream | null | undefined, chunkBytes = _wireBytes): void => {
   if (body === null || body === undefined) return _send(head);
   const bytes = typeof body === "string" ? new TextEncoder().encode(body) : body;
   if (bytes instanceof Uint8Array && bytes.length <= _INLINE) return _send({ ...head, body: true }, bytes);
   const sid = ++_lastId;
   if (head.to === "net" && bytes instanceof Uint8Array) head.bodyLength = bytes.length;
   _send({ ...head, body: sid });
-  _pump(sid, (bytes instanceof Uint8Array ? ReadableStream.from([bytes]) : bytes).getReader());
+  _pump(sid, (bytes instanceof Uint8Array ? ReadableStream.from([bytes]) : bytes).getReader(), chunkBytes);
 };
-const _pump = async (sid: number, reader: ReadableStreamDefaultReader, values = false): Promise<void> => {
+const _wireBytes = (value: unknown): Uint8Array => {
+  if (!ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer)) throw new TypeError("This ReadableStream did not return bytes.");
+  return _view(value);
+};
+const _pump = async (sid: number, reader: ReadableStreamDefaultReader, chunkBytes: (value: unknown) => Uint8Array): Promise<void> => {
   const out: OutgoingBody = { credit: _CREDIT, cancelled: false, wake: null, reader };
   _outgoing.set(sid, out);
   try {
@@ -69,8 +73,7 @@ const _pump = async (sid: number, reader: ReadableStreamDefaultReader, values = 
       const { done, value } = await reader.read();
       if (out.cancelled) return;
       if (done) return _send({ t: "end", sid });
-      const bytes = values ? _valuePiece(value) : ArrayBuffer.isView(value) || value instanceof ArrayBuffer ? _view(value) : null;
-      if (!bytes) throw new TypeError("This ReadableStream did not return bytes.");
+      const bytes = chunkBytes(value);
       for (let at = 0; at < bytes.length;) {
         const n = Math.min(_PIECE, bytes.length - at);
         // Sending less than that would make the credit come back in ever smaller amounts.
@@ -186,8 +189,7 @@ const _collect = async (body: Uint8Array | ArrayBuffer | ArrayBufferView | Reada
   const pieces: Uint8Array[] = [];
   let length = 0;
   for await (const piece of body) {
-    if (!(piece instanceof ArrayBuffer) && !ArrayBuffer.isView(piece)) throw new TypeError("This ReadableStream did not return bytes.");
-    const view = _view(piece).slice();
+    const view = _wireBytes(piece).slice();
     pieces.push(view);
     length += view.length;
     if (length > limit) throw new RangeError("The body is too large");

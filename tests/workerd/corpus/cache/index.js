@@ -29,6 +29,67 @@ const attempt = async (fn) => {
 const CT = { "content-type": "text/plain" };
 
 const routes = {
+  async "/http"() {
+    const cache = caches.default;
+    const url = "https://cache.test/http";
+    const date = "Wed, 21 Oct 2015 07:28:00 GMT";
+    await cache.put(url, new Response("abc", {
+      headers: { "cache-control": "max-age=90", etag: '"v1"', "last-modified": date },
+    }));
+    const out = [];
+    for (const headers of [
+      { "if-none-match": '"v1"' }, { "if-none-match": '"other"' },
+      { "if-modified-since": date }, { range: "bytes=1-2" }, { range: "bytes=10-" },
+    ]) {
+      const hit = await cache.match(new Request(url, { headers }));
+      out.push([hit.status, await hit.text(), hit.headers.get("content-range"), hit.headers.get("content-length")]);
+    }
+    const head = new Request(url, { method: "HEAD" });
+    out.push(await cache.delete(head), await cache.delete(head, { ignoreMethod: true }));
+    return report(out);
+  },
+
+  async "/freshness"() {
+    const out = [];
+    for (const headers of [
+      { "cache-control": "no-store, max-age=60" }, { "cache-control": "private, max-age=60" },
+      { "cache-control": "max-age=60", "set-cookie": "user=private" },
+      { "cache-control": "max-age=0, s-maxage=60" }, { "cache-control": "max-age=60, s-maxage=0" },
+      { expires: "Wed, 21 Oct 2015 07:28:00 GMT" },
+    ]) {
+      const url = "https://cache.test/fresh/" + out.length;
+      await caches.default.put(url, new Response("stored", { headers }));
+      out.push(await (await caches.default.match(url))?.text());
+    }
+    return report(out);
+  },
+
+  async "/variants"() {
+    const url = "https://cache.test/variant?q=1";
+    const cache = caches.default;
+    const key = new Request(url, { headers: { "x-language": "en" } });
+    await cache.put(key, new Response("hello", { headers: { vary: "X-Language", "cache-control": "max-age=60" } }));
+    const text = async (input, options) => (await cache.match(input, options))?.text();
+    return report({
+      same: await text(key), other: await text(url),
+      ignoreVary: await attempt(() => text(url, { ignoreVary: true })),
+      ignoreSearch: await attempt(() => text(new Request("https://cache.test/variant", key), { ignoreSearch: true })),
+      remove: await attempt(() => cache.delete(url, { ignoreVary: true })),
+    });
+  },
+
+  async "/body-and-url"() {
+    const url = "https://cache.test/clone";
+    const response = new Response("abc", { headers: { "cache-control": "max-age=60" } });
+    await caches.default.put(url, response.clone());
+    return report({
+      original: await response.text(),
+      cached: await (await caches.default.match(url)).text(),
+      disturbed: await attempt(() => caches.default.put(url, response)),
+      invalid: await attempt(() => caches.default.put("relative", new Response("abc"))),
+    });
+  },
+
   async "/cache-put-string-chunks"() {
  // `cache.put` consumes the body host-side, so a string chunk
  // is taken as its UTF-8 bytes and the entry stores "alphabeta". BLADE's
@@ -48,14 +109,15 @@ const routes = {
  // holds the later bytes.
     const reuseKey = new Request("https://cache.test/reuse");
     const buffer = new Uint8Array(8);
+    const words = ["alp", "bra", "cha", "del", "ech"];
     let step = 0;
     const reuse = new Response(new ReadableStream({
       pull(controller) {
-        if (step === 2) {
+        if (step === words.length) {
           controller.close();
           return;
         }
-        buffer.set(encoder.encode(step === 0 ? "alp" : "bra"));
+        buffer.set(encoder.encode(words[step]));
         controller.enqueue(buffer.subarray(0, 3));
         step += 1;
       },
@@ -88,8 +150,7 @@ const routes = {
     });
   },
 
- // match options: ignoreMethod is honored; ignoreSearch and ignoreVary are
- // refused rather than silently answering a different question.
+ // The pinned workerd refuses ignoreSearch and ignoreVary, and misses on HEAD.
   async "/match-options"() {
     const cache = caches.default;
     const key = new Request("https://cache.test/match");

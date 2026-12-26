@@ -1,11 +1,47 @@
-// R2, kept by js/system/r2.js.
+// R2, kept by js/system/r2.ts.
 
 const _MAX_R2_METADATA = 8192;
 const _HTTP_METADATA = {
   contentType: "content-type", contentLanguage: "content-language", contentDisposition: "content-disposition",
   contentEncoding: "content-encoding", cacheControl: "cache-control", cacheExpiry: "expires",
 };
-const _R2_CHECKS = ["md5", "sha1", "sha256", "sha384", "sha512", "ssecKey"];
+const _R2_CHECKS = {
+  md5: ["MD5", 16], sha1: ["SHA-1", 20], sha256: ["SHA-256", 32], sha384: ["SHA-384", 48], sha512: ["SHA-512", 64],
+} as const;
+const _R2_ALGORITHMS = ["md5", "sha1", "sha256", "sha384", "sha512"] as const;
+type R2Algorithm = keyof typeof _R2_CHECKS;
+interface R2Checksum { algorithm: R2Algorithm; hex: string }
+type R2StringChecksums = Partial<Record<R2Algorithm, string>>;
+
+const _r2Checksum = (options: R2Options): R2Checksum | null => {
+  let check: R2Checksum | null = null;
+  for (const algorithm of _R2_ALGORITHMS) {
+    const value = options[algorithm];
+    if (value === undefined) continue;
+    if (check) throw new TypeError("You cannot specify multiple hashing algorithms.");
+    const [name, size] = _R2_CHECKS[algorithm];
+    if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+      if (value.byteLength !== size) throw new TypeError(`${name} is ${size} bytes, not ${value.byteLength}`);
+      check = { algorithm, hex: _view(value).toHex() };
+    } else {
+      const hex = String(value);
+      if (hex.length !== size * 2) throw new TypeError(`${name} is ${size * 2} hex characters, not ${hex.length}`);
+      if (!/^[0-9a-f]+$/i.test(hex)) throw new TypeError(`Provided ${name} wasn't a valid hex string`);
+      check = { algorithm, hex: hex.toLowerCase() };
+    }
+  }
+  return check;
+};
+
+// The key crosses the call in base64. Only its fingerprint belongs to the stored object.
+const _r2Ssec = (value: unknown): string | null => {
+  if (value === undefined) return null;
+  if (typeof value === "string" && !/^[0-9a-f]*$/i.test(value)) throw new Error("SSE-C Key has invalid format");
+  const bytes = typeof value === "string" && value.length === 64 ? _hexToBytes(value)
+    : value instanceof ArrayBuffer || ArrayBuffer.isView(value) ? _view(value) : null;
+  if (bytes?.length !== 32) throw new Error("SSE-C Key must be 32 bytes in length");
+  return bytes.toBase64();
+};
 
 const _checkR2Key = (key: unknown, op: string): string => {
   if (typeof key !== "string" || key === "") throw new TypeError("A key must be a string that is not empty");
@@ -16,29 +52,36 @@ const _checkR2Key = (key: unknown, op: string): string => {
   return key;
 };
 
-const _hexToBytes = (hex: string): Uint8Array => {
+const _hexToBytes = (hex: string): Uint8Array<ArrayBuffer> => {
   const out = new Uint8Array(hex.length / 2);
   for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   return out;
 };
 
-/// The options an R2 call takes: HTTP and custom metadata, and unsupported checksums refused.
+/// Options common to a put and a multipart upload.
 interface R2Options {
   httpMetadata?: unknown;
   customMetadata?: unknown;
   onlyIf?: unknown;
   [check: string]: unknown;
 }
-const _httpMetadata = (from: unknown = {}): Record<string, unknown> => {
-  const found = Object.entries(_HTTP_METADATA).map(([field, header]) => {
-    const value = from instanceof Headers ? from.get(header) ?? undefined : (from as Record<string, unknown>)[field];
-    return [field, field === "cacheExpiry" && value !== undefined ? new Date(value as string) : value];
-  });
-  return Object.fromEntries(found.filter(([, value]) => value !== undefined));
+type R2HttpMetadata = Partial<Record<Exclude<keyof typeof _HTTP_METADATA, "cacheExpiry">, string>> & { cacheExpiry?: Date };
+const _httpMetadata = (from: unknown): R2HttpMetadata => {
+  const found: R2HttpMetadata = {};
+  if (!from || typeof from !== "object") return found;
+  for (const [field, header] of Object.entries(_HTTP_METADATA)) {
+    const value = from instanceof Headers ? from.get(header) ?? undefined : Reflect.get(from, field);
+    if (value !== undefined) {
+      if (field === "cacheExpiry") found.cacheExpiry = new Date(value);
+      else Object.assign(found, { [field]: String(value) });
+    }
+  }
+  return found;
 };
-const _r2Options = (options: R2Options, op: string): { http: Record<string, unknown>; custom: Record<string, string> } => {
-  for (const check of _R2_CHECKS) if (options[check] !== undefined) throw new TypeError("R2 option " + check + " is not supported");
-  const custom = Object.fromEntries(Object.entries(options.customMetadata as Record<string, unknown> ?? {}).map(([k, v]) => [k, String(v)]));
+const _customMetadata = (from: unknown): Record<string, string> =>
+  Object.fromEntries(Object.entries(from ?? {}).map(([k, v]) => [k, String(v)]));
+const _r2Options = (options: R2Options, op: string): { http: R2HttpMetadata; custom: Record<string, string> } => {
+  const custom = _customMetadata(options.customMetadata);
   const enc = new TextEncoder();
   let metaBytes = 0;
   for (const [k, v] of Object.entries(custom)) metaBytes += enc.encode(k).length + enc.encode(v).length;
@@ -101,40 +144,64 @@ const _r2ListLimit = (value: unknown): number => {
   return int;
 };
 
+class R2Checksums {
+  declare md5?: ArrayBuffer;
+  declare sha1?: ArrayBuffer;
+  declare sha256?: ArrayBuffer;
+  declare sha384?: ArrayBuffer;
+  declare sha512?: ArrayBuffer;
+  constructor(etag: string, check: R2Checksum | null) {
+    if (/^[0-9a-f]{32}$/.test(etag)) this.md5 = _hexToBytes(etag).buffer;
+    if (check) this[check.algorithm] = _hexToBytes(check.hex).buffer;
+  }
+  toJSON(): R2StringChecksums {
+    const sums: R2StringChecksums = {};
+    for (const algorithm of _R2_ALGORITHMS) {
+      const bytes = this[algorithm];
+      if (bytes) sums[algorithm] = new Uint8Array(bytes).toHex();
+    }
+    return sums;
+  }
+}
+
 /// What the store answers an R2 read with: the object's fields and its range, if any.
 interface R2ObjectData {
-  key: unknown;
-  version: unknown;
-  size: unknown;
-  etag: unknown;
-  uploaded: unknown;
-  http: unknown;
-  custom: unknown;
-  range?: unknown;
+  key: string;
+  version: string;
+  size: number;
+  etag: string;
+  uploaded: Date;
+  http: R2HttpMetadata;
+  custom: Record<string, string>;
+  range?: { offset: number; length: number };
+  check: R2Checksum | null;
+  ssecKeyMd5?: string;
 }
 class R2Object {
-  declare key: unknown;
-  declare version: unknown;
-  declare size: unknown;
-  declare etag: unknown;
-  declare uploaded: unknown;
-  declare httpMetadata: unknown;
-  declare customMetadata: unknown;
+  declare key: string;
+  declare version: string;
+  declare size: number;
+  declare etag: string;
+  declare uploaded: Date;
+  declare httpMetadata: R2HttpMetadata;
+  declare customMetadata: Record<string, string>;
   declare httpEtag: string;
-  declare checksums: Record<string, unknown>;
+  declare checksums: R2Checksums;
+  declare ssecKeyMd5?: string;
   declare storageClass: string;
-  declare range: unknown;
-  constructor({ key, version, size, etag, uploaded, http, custom, range }: R2ObjectData) {
+  declare range?: { offset: number; length: number };
+  constructor({ key, version, size, etag, uploaded, http, custom, range, check, ssecKeyMd5 }: R2ObjectData) {
     Object.assign(this, { key, version, size, etag, uploaded, httpMetadata: http, customMetadata: custom });
-    this.httpEtag = "\"" + (etag as string) + "\"";
-    this.checksums = typeof etag === "string" && /^[0-9a-f]{32}$/.test(etag) ? { md5: _hexToBytes(etag).buffer } : {};
+    this.httpEtag = "\"" + etag + "\"";
+    this.checksums = new R2Checksums(etag, check);
+    if (ssecKeyMd5 !== undefined) this.ssecKeyMd5 = ssecKeyMd5;
     this.storageClass = "Standard";
     if (range !== undefined) this.range = range;
   }
-  writeHttpMetadata(headers: Headers): void {
+  writeHttpMetadata(headers: Pick<Headers, "set">): void {
     for (const [field, header] of Object.entries(_HTTP_METADATA)) {
-      const value = (this.httpMetadata as Record<string, unknown>)[field];
-      if (value !== undefined) headers.set(header, value instanceof Date ? value.toUTCString() : value as string);
+      const value = Reflect.get(this.httpMetadata, field);
+      if (value !== undefined) headers.set(header, value instanceof Date ? value.toUTCString() : String(value));
     }
   }
 }
@@ -147,44 +214,51 @@ class R2ObjectBody extends R2Object {
   bytes(): Promise<Uint8Array> { return this._response.bytes(); }
   text(): Promise<string> { return this._response.text(); }
   json(): Promise<unknown> { return this._response.json(); }
+  blob(): Promise<Blob> { return this._response.blob(); }
 }
 
+interface R2UploadedPart { partNumber: number; etag: string }
 interface R2MultipartUpload {
-  key: unknown;
-  uploadId: unknown;
-  uploadPart: (number: unknown, value: unknown) => Promise<unknown>;
-  complete: (parts: unknown) => Promise<R2Object>;
+  key: string;
+  uploadId: string;
+  uploadPart: (number: unknown, value: unknown, options?: { ssecKey?: unknown }) => Promise<R2UploadedPart>;
+  complete: (parts: unknown, options?: R2Options) => Promise<R2Object>;
   abort: () => Promise<void>;
 }
-_BINDINGS.r2 = ({ bucket_name }: { bucket_name: string }): unknown => {
+const _r2Bucket = ({ bucket_name }: { bucket_name: string }) => {
   const stub = _systemStub("$R2", bucket_name, ["head", "remove", "list", "begin", "complete", "abort"]);
   const orNull = (object: unknown): R2Object | null => object === null ? null : new R2Object(object as R2ObjectData);
-  const upload = (key: unknown, uploadId: unknown): R2MultipartUpload => ({
+  const upload = (key: string, uploadId: string, ssec: string | null): R2MultipartUpload => ({
     key,
     uploadId,
-    async uploadPart(number: unknown, value: unknown): Promise<unknown> {
-      if (!Number.isInteger(number) || (number as number) < 1 || (number as number) > 10000) throw new RangeError("Part numbers go from 1 to 10000");
-      return (await _callStore(stub, "part", [key, uploadId, number], _storable(value, Infinity))).result;
+    async uploadPart(number: unknown, value: unknown, options: { ssecKey?: unknown } = {}): Promise<R2UploadedPart> {
+      if (typeof number !== "number" || !Number.isInteger(number) || number < 1 || number > 10000) throw new RangeError("Part numbers go from 1 to 10000");
+      const secret = _r2Ssec(options.ssecKey) ?? ssec;
+      const { result } = await _callStore(stub, "part", [key, uploadId, number, secret], _storable(value, Infinity));
+      if (!result || typeof result !== "object" || !("etag" in result) || typeof result.etag !== "string") throw new Error("Missing part etag");
+      ssec = secret;
+      return { partNumber: number, etag: result.etag };
     },
-    complete: async (parts: unknown): Promise<R2Object> => new R2Object(await stub.complete(key, uploadId, parts) as R2ObjectData),
+    complete: async (parts: unknown, options: R2Options = {}): Promise<R2Object> =>
+      new R2Object(await stub.complete(key, uploadId, parts, _r2Checksum(options), _r2Ssec(options.ssecKey) ?? ssec) as R2ObjectData),
     abort: async (): Promise<void> => { await stub.abort(key, uploadId); },
   });
   return {
-    head: async (key: unknown): Promise<R2Object | null> => orNull(await stub.head(_checkR2Key(key, "head"))),
+    head: async (key: unknown, options?: R2Options): Promise<R2Object | null> => orNull(await stub.head(_checkR2Key(key, "head"), _r2Ssec(options?.ssecKey))),
     async get(key: unknown, rawOptions?: unknown): Promise<R2Object | R2ObjectBody | null> {
       const options = _checkDict(rawOptions, "get", "R2Bucket", 2, "GetOptions");
-      const { result, response } = await _callStore(stub, "read", [_checkR2Key(key, "get"), _r2Condition(options.onlyIf), _r2Range(options.range)]);
+      const { result, response } = await _callStore(stub, "read", [_checkR2Key(key, "get"), _r2Condition(options.onlyIf), _r2Range(options.range), _r2Ssec(options.ssecKey)]);
       // Without a range the condition was not met, and there is only the object to report.
       return (result as { range?: unknown } | null)?.range === undefined ? orNull(result) : new R2ObjectBody(result as R2ObjectData, response);
     },
     async put(key: unknown, value: unknown, rawOptions?: unknown): Promise<R2Object | null> {
       const options = _checkDict(rawOptions, "put", "R2Bucket", 3, "PutOptions");
       const { http, custom } = _r2Options(options, "put");
-      const { result } = await _callStore(stub, "write", [_checkR2Key(key, "put"), http, custom, _r2Condition(options.onlyIf)], _storable(value ?? "", Infinity));
+      const { result } = await _callStore(stub, "write", [_checkR2Key(key, "put"), http, custom, _r2Condition(options.onlyIf), _r2Checksum(options), _r2Ssec(options.ssecKey)], _storable(value ?? "", Infinity));
       return orNull(result);
     },
     delete: async (keys: unknown): Promise<void> => { await stub.remove([keys].flat().map((key) => _checkR2Key(key, "delete"))); },
-    async list(rawOptions?: unknown): Promise<{ objects: R2Object[]; truncated: boolean; cursor: string | undefined; delimitedPrefixes: string[] }> {
+    async list(rawOptions?: unknown): Promise<{ objects: R2Object[]; delimitedPrefixes: string[] } & ({ truncated: false; cursor: undefined } | { truncated: true; cursor: string })> {
       const options = _checkDict(rawOptions, "list", "R2Bucket", 1, "ListOptions");
       const prefix = _checkOptString(options.prefix, "prefix") ?? "";
       const delimiter = _checkOptString(options.delimiter, "delimiter") ?? null;
@@ -197,19 +271,20 @@ _BINDINGS.r2 = ({ bucket_name }: { bucket_name: string }): unknown => {
       const result = await stub.list(prefix, delimiter, limit, cursor, startAfter) as {
         objects: R2ObjectData[]; truncated: boolean; cursor?: string | null; delimitedPrefixes: string[];
       };
-      return {
-        objects: result.objects.map((object) => new R2Object(object)),
-        truncated: result.truncated,
-        cursor: result.truncated ? result.cursor ?? undefined : undefined,
-        delimitedPrefixes: result.delimitedPrefixes,
-      };
+      const objects = result.objects.map((object) => new R2Object(object));
+      const { delimitedPrefixes } = result;
+      if (result.truncated && result.cursor) return { objects, truncated: true, cursor: result.cursor, delimitedPrefixes };
+      return { objects, truncated: false, cursor: undefined, delimitedPrefixes };
     },
     async createMultipartUpload(key: unknown, rawOptions?: unknown): Promise<R2MultipartUpload> {
       const options = _checkDict(rawOptions, "createMultipartUpload", "R2Bucket", 2, "MultipartOptions");
       const { http, custom } = _r2Options(options, "createMultipartUpload");
       const checked = _checkR2Key(key, "createMultipartUpload");
-      return upload(checked, await stub.begin(checked, http, custom));
+      const secret = _r2Ssec(options.ssecKey);
+      return upload(checked, String(await stub.begin(checked, http, custom, _r2Checksum(options), secret)), secret);
     },
-    resumeMultipartUpload: (key: unknown, uploadId: unknown): R2MultipartUpload => upload(_checkR2Key(key, "resumeMultipartUpload"), uploadId),
+    resumeMultipartUpload: (key: unknown, uploadId: unknown, options?: R2Options): R2MultipartUpload =>
+      upload(_checkR2Key(key, "resumeMultipartUpload"), String(uploadId), _r2Ssec(options?.ssecKey)),
   };
 };
+_BINDINGS.r2 = _r2Bucket;

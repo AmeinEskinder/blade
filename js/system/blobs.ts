@@ -1,4 +1,4 @@
-// Values of any size, for KV and R2: a blob is a row in `blobs` and its pieces in `chunks`.
+// Values of any size, for Cache, KV and R2: a blob is a row in `blobs` and its pieces in `chunks`.
 //
 // A blob is written before anything refers to it, over many turns, and one that was replaced may
 // still be being read. So blobs nothing refers to carry the time since when, in `unused`, and go
@@ -13,6 +13,9 @@ interface BlobRef {
 }
 /// A body the store writes: bytes, a stream, or nothing.
 type BlobBody = Uint8Array | ReadableStream | null | undefined;
+
+// Only stored bytes change. Offsets and sizes always count plaintext.
+type ChunkTransform = (bytes: Uint8Array, id: unknown, offset: number) => Uint8Array;
 
 class _BlobStore extends DurableObject {
   constructor(ctx: DurableObjectCtx, env: Env) {
@@ -32,7 +35,7 @@ class _BlobStore extends DurableObject {
   }
 
   // Stores a body and returns `{ id, size }`. The blob is unused until `_use`.
-  async _write(body: BlobBody, limit: number = Infinity, onChunk?: (bytes: Uint8Array) => void): Promise<{ id: unknown; size: number }> {
+  async _write(body: BlobBody, limit: number = Infinity, onChunk?: (bytes: Uint8Array) => void, seal?: ChunkTransform): Promise<BlobRef> {
     const [{ id }] = this._sql("INSERT INTO blobs(unused) VALUES (?) RETURNING id", Date.now());
     await this._schedule();
     // Small pieces are kept together, or a slow sender would make a row for every few bytes.
@@ -40,7 +43,9 @@ class _BlobStore extends DurableObject {
     let heldSize = 0;
     let size = 0;
     const store = async (): Promise<void> => {
-      this._sql("INSERT INTO chunks VALUES (?, ?, ?)", id, size - heldSize, await _collect(held, Infinity));
+      const at = size - heldSize;
+      const bytes = await _collect(held, Infinity);
+      this._sql("INSERT INTO chunks VALUES (?, ?, ?)", id, at, seal ? seal(bytes, id, at) : bytes);
       this._sql("UPDATE blobs SET unused = ? WHERE id = ?", Date.now(), id);
       held = [];
       heldSize = 0;
@@ -61,7 +66,7 @@ class _BlobStore extends DurableObject {
   _release({ id }: { id: unknown }): void { this._sql("UPDATE blobs SET unused = ? WHERE id = ?", Date.now(), id); }
 
   // `length` bytes from `offset` of the blobs after each other.
-  _read(blobs: BlobRef[], offset: number, length: number): ReadableStream {
+  _read(blobs: BlobRef[], offset: number, length: number, open?: ChunkTransform): ReadableStream<Uint8Array> {
     let next = 0;
     return new ReadableStream({
       type: "bytes",
@@ -70,8 +75,10 @@ class _BlobStore extends DurableObject {
         while (offset >= blobs[next].size) offset -= blobs[next++].size;
         const [chunk] = this._sql("SELECT at, bytes FROM chunks WHERE blob = ? AND at <= ? ORDER BY at DESC LIMIT 1", blobs[next].id, offset);
         if (!chunk) throw new Error("The value was replaced too long ago to read on");
-        const from = offset - (chunk.at as number);
-        const piece = new Uint8Array(chunk.bytes as ArrayBuffer).subarray(from, from + length);
+        const at = Number(chunk.at);
+        const bytes = new Uint8Array(chunk.bytes as ArrayBuffer);
+        const plain = open ? open(bytes, blobs[next].id, at) : bytes;
+        const piece = plain.subarray(offset - at, offset - at + length);
         offset += piece.length;
         length -= piece.length;
         controller.enqueue(piece);

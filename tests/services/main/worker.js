@@ -36,6 +36,12 @@ export default class extends WorkerEntrypoint {
       }
     };
 
+    await check("a cache shared with the service", async () => {
+      await caches.default.put("https://shared.test/service", new Response("from main"));
+      const answer = await this.env.AUTH.fetch("http://auth/cache");
+      if (await answer.text() !== "from main") throw new Error("the service missed");
+    });
+
     await check("isolated environments", async () => {
       const res = await this.env.AUTH.fetch("http://auth/who");
       const data = await res.json();

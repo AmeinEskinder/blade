@@ -20,6 +20,31 @@ check "the VM stayed awake" "$(grep -c 'hibernated Receiver/' "$work/log")" "$be
 sleep 12
 check "using released the last session and the VM hibernated" "$(grep -c 'hibernated Receiver/' "$work/log")" "$((before + 1))"
 
+echo "# caches and R2 across cells"
+fresh tests/apps/storage --cells 4
+check "populate the shared caches" "$(get cache-write)" ok
+for _ in 1 2 3 4; do get cache-read; echo; done >"$work/hits"
+check "a hit in each of four VMs" "$(jq -s '[.[] | select(.result == "ok") | .cell] | unique | length' "$work/hits")" 4
+check_app "cache" cache-delete
+stop
+python3 - "$work/data" <<'PY' || failed=1
+import base64, pathlib, sqlite3, sys
+key = b"customer-key-0123456789abcdefxyz"
+files = list(pathlib.Path(sys.argv[1]).glob("part-*/$R2/*.sqlite*"))
+assert files
+for path in files:
+    data = path.read_bytes()
+    for secret in (key, key.hex().encode(), base64.b64encode(key), b"the encrypted cross-cell value"):
+        assert secret not in data, path
+print("R2 keeps neither the customer key nor the plaintext")
+with sqlite3.connect(next(path for path in files if path.suffix == ".sqlite")) as db:
+    blob, at, chunk = db.execute("SELECT blob, at, bytes FROM chunks WHERE blob = (SELECT json_extract(blobs, '$[0].id') FROM objects WHERE key = 'cross-cell')").fetchone()
+    changed = chunk[:-1] + bytes([chunk[-1] ^ 1])
+    db.execute("UPDATE chunks SET bytes = ? WHERE blob = ? AND at = ?", (changed, blob, at))
+PY
+start tests/apps/storage --cells 4
+check_app "after restart" cache-restart
+
 echo "# services"
 fresh tests/services/main --service tests/services/auth --cells 1
 check_app services ""

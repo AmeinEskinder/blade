@@ -185,7 +185,7 @@ priv fn load_app(dir: str, service_dirs: [str], mut inputs: Sources) -> App need
     }
     let (allowed_classes, allowed_workers) = resolve_bindings(mut specs)?
     let programs: Vec<WorkerProgram> = []
-    let classes: Vec<str> = []
+    let classes: Vec<str> = [config.CACHE_CLASS.clone()]
     let queues: Vec<str> = []
     let consumers: Vec<str> = []
     let crons: Vec<str> = []

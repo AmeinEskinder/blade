@@ -5,7 +5,9 @@ namespace config
 /// Why an app cannot start.
 pub struct AppError { message: str }
 
-/// The classes of the built-in objects behind an app's queues and cron triggers.
+/// The classes of the built-in objects behind caches, R2, queues and cron triggers.
+pub const CACHE_CLASS: str = "$$Cache"
+pub const R2_CLASS: str = "$$R2"
 pub const QUEUE_CLASS: str = "$$Queue"
 pub const CRON_CLASS: str = "$$Cron"
 
@@ -73,7 +75,7 @@ priv fn services() -> Vec<Service> {
             others: ["preview_database_id", "migrations_dir", "migrations_table", "jurisdiction", "remote"],
         },
         Service {
-            type_name: "r2", class_name: "$$R2", section: "", list: "r2_buckets", target: "bucket_name", fallback: "",
+            type_name: "r2", class_name: R2_CLASS.clone(), section: "", list: "r2_buckets", target: "bucket_name", fallback: "",
             others: ["preview_bucket_name", "jurisdiction", "local_dev", "remote"],
         },
         Service { type_name: "queue", class_name: QUEUE_CLASS.clone(), section: "queues", list: "producers", target: "queue", fallback: "", others: ["delivery_delay", "remote"] },

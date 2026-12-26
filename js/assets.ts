@@ -121,15 +121,6 @@ const _serveAsset = (config: AssetConfig, request: Request, url: URL, fallback: 
   return _assetResponse(request, match, status);
 };
 
-// A single inclusive range, an unsatisfiable one, or a header to ignore.
-const _assetRange = (value: string, size: number): [number, number] | "unsatisfiable" | null => {
-  const range = /^bytes=(\d*)-(\d*)$/i.exec(value.trim());
-  if (!range || !(range[1] || range[2])) return null;
-  const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
-  const end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
-  return start > end ? "unsatisfiable" : [start, end];
-};
-
 const _assetResponse = (request: Request, { file, path }: AssetMatch, status: number): Response => {
   const etag = '"' + file.tag + '"';
   const headers = new Headers({
@@ -142,7 +133,7 @@ const _assetResponse = (request: Request, { file, path }: AssetMatch, status: nu
   let offset = 0, end = file.size;
   const condition = request.headers.get("if-range");
   if (status === 200 && (condition === null || condition === etag)) {
-    const range = _assetRange(request.headers.get("range") ?? "", file.size);
+    const range = _byteRange(request.headers.get("range") ?? "", file.size);
     if (range === "unsatisfiable") {
       headers.set("content-range", "bytes */" + file.size);
       headers.set("content-length", "0");

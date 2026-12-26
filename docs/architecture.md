@@ -178,7 +178,7 @@ build and app that wrote it.
 
 ## Built-in objects
 
-KV namespaces, D1 databases, R2 buckets, queues and cron triggers are Durable Objects too, with classes like `$KV` that
+Caches, KV namespaces, D1 databases, R2 buckets, queues and cron triggers are Durable Objects too, with classes like `$KV` that
 an app cannot name. They run in the same cells under the same limits, but from a program of their own
 (`js/system/`), which holds no code of the app. The value in `env` is a client that calls them.
 
@@ -186,9 +186,21 @@ One `$Cron` keeps the next run for all Workers. With each trigger it keeps which
 can have the same trigger and one can retry while the other is done. A queue has at most one consumer among all
 Workers. Its `$Queue` calls that Worker, whoever sent the messages.
 
-A value or object that KV and R2 keep is a **blob**: its bytes in rows, written as they arrive. The name points to a
+All Workers may call `$Cache`. Each name has one object, shared by the app and its services, and `caches.default`
+has one of its own. SQLite indexes a response by URL with and without its query. Only the request headers named
+in `Vary` go into the entry. A read checks expiry even if the alarm that drops old entries has yet to run.
+Conditional requests and ranges are answered there, so only the bytes the caller needs cross the link.
+
+A cached response body, a KV value or an R2 object part is a **blob**: its bytes in rows, written as they arrive. The name points to a
 blob only once it is whole, in the turn that finishes it, so a crash or a broken upload never shows half a value. Blobs
 that nothing names, old ones and unfinished ones, are deleted ten minutes later.
+
+R2 hashes the plaintext as it arrives, in slots of the VM that owns the bucket. A multipart upload with a checksum
+reads the parts in order at completion. A mismatch leaves the old object in place. With `ssecKey`, each chunk is
+sealed with AES-256-GCM before SQLite sees it. Its nonce and tag go with it. The object name, blob id and byte
+offset are authenticated too. Offsets count plaintext, so a range read need only open the chunks it touches.
+The bucket keeps the MD5 fingerprint of the key. Its VM is never snapshotted. The caller supplies the key for reads, including `head`, and
+again when resuming an upload.
 
 ## Outbound fetch and sockets
 

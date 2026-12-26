@@ -165,7 +165,54 @@ const r2 = {
     return equal([small, (await failure(() => upload.uploadPart(3, "c"))), await R2.head("small")],
       ["Error: Every part but the last must have at least 5 MiB", "Error: The multipart upload does not exist", null]);
   },
-  async "checksums are refused, not ignored"({ R2 }) { return equal((await failure(() => R2.put("sum", "v", { sha256: "00" }))).startsWith("TypeError"), true); },
+  async "each SHA checksum, as bytes and hex, survives a refused replacement"({ R2 }) {
+    const bytes = new TextEncoder().encode("abc");
+    for (const bits of [1, 256, 384, 512]) {
+      const field = "sha" + bits;
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-" + bits, bytes));
+      for (const value of [digest, digest.buffer, digest.toHex()]) {
+        const put = await R2.put(field, bytes, { [field]: value });
+        if (put.checksums.toJSON()[field] !== digest.toHex()) return "bad put " + field;
+      }
+      const error = await failure(() => R2.put(field, "different", { [field]: digest }));
+      if (!error.includes("(10037)")) return error;
+      const got = await R2.get(field);
+      const head = await R2.head(field);
+      if (await got.text() !== "abc" || new Uint8Array(got.checksums[field]).toHex() !== digest.toHex()
+          || head.checksums.toJSON()[field] !== digest.toHex()) return "bad read " + field;
+    }
+    return equal((await failure(() => R2.put("sum", "v", { sha256: "00" }))).startsWith("TypeError"), true);
+  },
+  async "SSE-C protects the object and its ranges"({ R2 }) {
+    const bytes = new Uint8Array(200000).fill(97);
+    const sha256 = await crypto.subtle.digest("SHA-256", bytes);
+    const put = await R2.put("secret", bytes, { ssecKey: secret, sha256 });
+    const got = await R2.get("secret", { ssecKey: secret.toHex(), range: { offset: 65530, length: 20 } });
+    const head = await R2.head("secret", { ssecKey: secret.buffer });
+    const md5 = new Uint8Array(await crypto.subtle.digest("MD5", secret)).toHex();
+    for (const options of [{}, { ssecKey: new Uint8Array(32) }]) {
+      for (const op of ["get", "head"]) {
+        const error = await failure(() => R2[op]("secret", options));
+        if (!error.includes("SSE-C")) return op + ": " + error;
+      }
+    }
+    return equal([put.ssecKeyMd5, head.ssecKeyMd5, await got.text(), got.checksums.toJSON().sha256],
+      [md5, md5, "a".repeat(20), new Uint8Array(sha256).toHex()]);
+  },
+  async "a resumed encrypted upload checks its parts and whole checksum"({ R2 }) {
+    const bytes = new TextEncoder().encode("the encrypted multipart value");
+    const sha512 = await crypto.subtle.digest("SHA-512", bytes);
+    const { uploadId } = await R2.createMultipartUpload("sealed", { ssecKey: secret, sha512 });
+    const upload = R2.resumeMultipartUpload("sealed", uploadId);
+    const wrong = await failure(() => upload.uploadPart(1, bytes, { ssecKey: new Uint8Array(32) }));
+    const first = await upload.uploadPart(1, "wrong", { ssecKey: secret });
+    const mismatch = await failure(() => upload.complete([first]));
+    const resumed = R2.resumeMultipartUpload("sealed", uploadId, { ssecKey: secret.toHex() });
+    const put = await resumed.complete([await resumed.uploadPart(1, bytes)]);
+    const got = await R2.get("sealed", { ssecKey: secret });
+    return equal([wrong.includes("SSE-C"), mismatch.includes("10037"), put.checksums.toJSON(), await got.text()],
+      [true, true, { sha512: new Uint8Array(sha512).toHex() }, "the encrypted multipart value"]);
+  },
 };
 
 const d1 = {
@@ -206,13 +253,78 @@ const run = async (checks, env, results, prefix) => {
   }
 };
 
+const secret = new TextEncoder().encode("customer-key-0123456789abcdefxyz");
+const cacheUrl = "https://shared.test/index?q=1";
+let cell;
+const cacheRequest = (lang, url = cacheUrl) => new Request(url, { headers: { "x-lang": lang } });
+const cacheTest = async (path, R2) => {
+  const cache = caches.default;
+  const named = await caches.open("custom");
+  const other = await caches.open("default");
+  const headers = { vary: "X-Lang", "cache-control": "max-age=120" };
+  const shared = { ignoreSearch: true, ignoreVary: true };
+  if (path === "/cache-write") {
+    await cache.put(cacheRequest("en"), new Response("hello", { headers }));
+    await cache.put(cacheRequest("de"), new Response("hallo", { headers }));
+    await named.put(cacheUrl, new Response("named"));
+    await other.put(cacheUrl, new Response("other"));
+    await cache.put(cacheUrl + "0", new Response(pattern(12000000), { headers: { "cache-control": "max-age=120" } }));
+    await R2.put("cross-cell", "the encrypted cross-cell value", { ssecKey: secret });
+    return new Response("ok");
+  }
+  if (path === "/cache-read") {
+    cell ??= crypto.randomUUID();
+    const text = async (store, req, options) => (await store.match(req, options))?.text();
+    const head = await named.match(new Request(cacheUrl, { method: "HEAD" }));
+    const result = equal([
+      await text(cache, cacheRequest("en")), await text(cache, cacheRequest("de")), await text(cache, cacheRequest("fr")),
+      await text(cache, cacheRequest("de", cacheUrl + "2"), { ignoreSearch: true }), await text(cache, cacheUrl, { ignoreVary: true }),
+      await text(named, cacheUrl), await text(other, cacheUrl), head.body, head.headers.get("content-length"),
+      await (await R2.get("cross-cell", { ssecKey: secret })).text(),
+    ], ["hello", "hallo", null, "hallo", "hello", "named", "other", null, "5", "the encrypted cross-cell value"]);
+    return Response.json({ cell, result });
+  }
+  if (path === "/cache-restart") {
+    const error = await failure(async () => (await R2.get("cross-cell", { ssecKey: secret })).text());
+    return Response.json({
+      "a cache hit": equal(await (await named.match(cacheUrl)).text(), "named"),
+      "a modified tag fails": equal(error.includes("authentication failed"), true),
+    });
+  }
+  const timed = cacheUrl + "3";
+  await cache.put(timed, new Response("short", { headers: { "cache-control": "max-age=1" } }));
+  const before = await (await cache.match(timed)).text();
+  const cookie = cacheUrl + "4";
+  await cache.put(cookie, new Response("public", { headers: { "cache-control": "max-age=90, private=Set-Cookie", "set-cookie": "private=1" } }));
+  const withoutCookie = await cache.match(cookie);
+  const piece = await cache.match(new Request(cacheUrl + "0", { headers: { range: "bytes=9000000-10000123" } }));
+  const full = await measure((await cache.match(cacheUrl + "0")).body);
+  await scheduler.wait(1100);
+  const expired = await cache.match(timed);
+  const deleted = await cache.delete(cacheRequest("fr"));
+  const one = await cache.delete(cacheRequest("en", cacheUrl + "2"), { ignoreSearch: true });
+  const missing = await cache.match(cacheRequest("en"));
+  const rest = await cache.delete(cacheUrl + "2", shared);
+  return Response.json({
+    expiry: equal([before, expired], ["short", null]),
+    stream: equal(full, [12000000, 0]),
+    range: equal([piece.status, await measure(piece.body, 9000000)], [206, [1000124, 0]]),
+    cookie: equal([await withoutCookie.text(), withoutCookie.headers.get("set-cookie")], ["public", null]),
+    deletion: equal([deleted, one, missing, rest, await cache.match(cacheUrl, shared)], [false, true, null, true, null]),
+  });
+};
+
 export default {
   async fetch(request, env) {
+    const path = new URL(request.url).pathname;
+    if (path === "/up") return new Response("up");
+    if (path.startsWith("/cache-")) return cacheTest(path, env.R2);
     if (request.method === "PUT") return Response.json(await env.R2.put("upload", request.body));
-    if (new URL(request.url).pathname === "/upload") return new Response((await env.R2.get("upload"))?.body);
-    if (new URL(request.url).pathname === "/after-restart") {
+    if (path === "/upload") return new Response((await env.R2.get("upload"))?.body);
+    if (path === "/after-restart") {
       return Response.json({
         "KV stays": equal(await measure(await env.KV.get("big", "stream")), [20000000, 0]),
+        "SSE-C stays": equal(await (await env.R2.get("sealed", { ssecKey: secret })).text(), "the encrypted multipart value"),
         "R2 stays": equal(await measure((await env.R2.get("big")).body), [30000000, 0]),
         "D1 stays": equal(await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first("n"), 2),
       });

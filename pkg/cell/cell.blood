@@ -353,7 +353,10 @@ priv fn Cell.may_send_req(c: Cell, at: u64, head: std.json.Value) -> bool {
 priv fn Cell.may_reach(c: Cell, at: u64, target: str) -> bool {
     let .Some(owner) = owner_of_class(c.app, c.vms[at].cls) else { return false }
     if c.vms[at].granted.contains(target) { return true }
-    if target.starts_with("class:") { return c.app.programs[owner].allowed_classes.contains(target[6..target.len()]) }
+    if target.starts_with("class:") {
+        let cls = target[6..target.len()]
+        return cls == config.CACHE_CLASS || c.app.programs[owner].allowed_classes.contains(cls)
+    }
     if target == "worker" { return c.app.programs[owner].allowed_workers.contains(0) }
     if target.starts_with("service:") {
         let name = target[8..target.len()]
@@ -868,6 +871,8 @@ priv fn take_grants(saved: [u8], mut granted: Set<str>) -> Option<u64> {
 
 /// Saves the VM's memory in its object's file.
 priv fn Cell.save_vm(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
+    // A bucket keeps all its state in SQL. Never snapshot a VM that handled customer keys.
+    if c.vms[at].cls == config.R2_CLASS { return false }
     let workers = c.workers()
     c.lend_program(at)
     // Garbage would be saved too, and more of it every time.

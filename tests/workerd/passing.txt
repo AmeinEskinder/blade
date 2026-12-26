@@ -57,8 +57,10 @@ body-string-headers
 body-used
 body-used-fetch-aborted
 body-used-reader
+cache-body-and-url
 cache-delete
-cache-match-options
+cache-freshness
+cache-http
 cache-match-twice
 cache-open
 cache-put-consumes
@@ -231,6 +233,7 @@ queueMicrotask, scheduler.wait
 queues-ack
 queues-retry-all
 queues-shape
+r2-checksums
 r2-conditional
 r2-etag
 r2-keys
@@ -239,6 +242,7 @@ r2-metadata
 r2-multipart
 r2-options
 r2-ranges
+r2-ssec
 randomUUID
 raw-bytes-response
 raw-json-response

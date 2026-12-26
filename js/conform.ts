@@ -15,6 +15,11 @@ declare const context: WorkerContext;
 const checkContext: Pick<CF.ExecutionContext, "props" | "exports" | "waitUntil" | "passThroughOnException"> = context;
 declare const objectStub: ReturnType<typeof _makeStub>;
 const checkObjectStub: Pick<CF.DurableObjectStub, "id" | "name"> = objectStub;
+declare const r2Object: R2Object;
+const checkR2Checksums: CF.R2Checksums = r2Object.checksums;
+const checkR2Object: CF.R2Object = r2Object;
+declare const bucket: ReturnType<typeof _r2Bucket>;
+const checkR2Bucket: Omit<CF.R2Bucket, "get" | "put"> = bucket;
 const checkScheduler: typeof CF.scheduler = scheduler;
 const checkSetInterval: typeof CF.setInterval = setInterval;
 const checkSetTimeout: typeof CF.setTimeout = setTimeout;
@@ -22,7 +27,8 @@ const checkStructuredClone: typeof CF.structuredClone = structuredClone;
 
 // Reports the checks as one suite: every line above is used here.
 export const conformance: unknown[] = [
-  checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkDurableObjectId, checkState, checkContext, checkObjectStub, checkScheduler,
+  checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkDurableObjectId, checkState, checkContext, checkObjectStub,
+  checkR2Bucket, checkR2Checksums, checkR2Object, checkScheduler,
   checkSetInterval, checkSetTimeout, checkStructuredClone,
 ];
 
@@ -60,8 +66,8 @@ export const conformance: unknown[] = [
 // MessageEvent: data/origin/ports are unknown or loosely typed.
 // performance: only timeOrigin/now; Cloudflare also has toJSON and the rest.
 // Queue: no metrics; send/sendBatch take unknown bodies and loose options.
-// R2Bucket: head/get/list/put/multipart shapes differ; custom metadata and ranges are loosely typed.
-// R2Object: checksums lack toJSON; httpMetadata/customMetadata are loose records.
+// R2Bucket: get and put lack the overloads for unconditional requests.
+// R2ObjectBody: body and json have the types of BLADE’s Response.
 // ReadableStream: chunks are unknown; readable lacks [Symbol.asyncIterator] at the type level.
 // Request: no cf/credentials/integrity/mode; signal is always an AbortSignal.
 // Response: no extra init fields; webSocket is BLADE's own.

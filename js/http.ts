@@ -201,6 +201,15 @@ const _validateMethod = (raw: unknown): string => {
   return upper;
 };
 
+// A single inclusive range, an unsatisfiable one, or a header to ignore.
+const _byteRange = (value: string, size: number): [number, number] | "unsatisfiable" | null => {
+  const range = /^bytes=(\d*)-(\d*)$/i.exec(value.trim());
+  if (!range || !(range[1] || range[2])) return null;
+  const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
+  const end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+  return start > end ? "unsatisfiable" : [start, end];
+};
+
 const _absoluteUrl = (raw: string): string => {
   try { return new URL(raw).href; } catch { throw new TypeError("Invalid URL: " + raw); }
 };
@@ -430,7 +439,8 @@ const _fetch = async (to: ObjectAddress | string, request: Request, service?: Se
   signal?.throwIfAborted();
   const sent = _call((id) => {
     const head: FrameHead = { t: "req", id, to, kind: "http", url, method, redirect, headers: [...s.headers], ...service };
-    _sendBody(head, body);
+    // Cache.put accepts string chunks and copies views before their producer can reuse them.
+    _sendBody(head, body, typeof to !== "string" && to.cls === "$Cache" ? _chunkBytes : _wireBytes);
   });
   try {
     const { head, payload } = await (signal === null ? sent : _unlessAborted(signal, sent));
