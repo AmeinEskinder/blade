@@ -23,6 +23,20 @@ pub extern service Descriptors {
     fn blade_limit_threads(max: u64) -> i32 fails { std.os.Errno } = "blade_limit_threads";
 }
 
+/// Implemented in handover.c.
+pub shareable extern service Processor {
+    fn blade_thread_ns() -> u64 = "blade_thread_ns";
+}
+
+/// The time that the calling thread has spent on a processor.
+pub shareable service ThreadTime {
+    fn spent_ns() -> u64
+}
+
+pub layer ThreadTime.Live: ThreadTime needs { Processor } {
+    fn spent_ns() -> u64 { Processor.blade_thread_ns() }
+}
+
 /// Lets processes that start from now on have `fd`, under the number that it answers.
 pub fn inherit(fd: std.os.Fd) -> i32 needs { Descriptors } fails { std.os.Errno } {
     let raw = fd.borrow().raw_fd()

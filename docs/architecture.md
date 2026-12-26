@@ -75,7 +75,7 @@ says which Worker it belongs to.
 ## Turns
 
 A cell is single-threaded and runs one **turn** at a time: it delivers one message to one VM and lets every microtask
-settle. A turn has a second of time and the VM has 64 MB of memory. An `await` on anything outside the VM ends the
+settle. A turn has a second of processor time, and 2.5 by the clock, and the VM has 64 MB of memory. An `await` on anything outside the VM ends the
 turn, and other events run meanwhile, in the same object too.
 
 Nothing interrupts a call from the VM into Blood, so the long ones limit themselves: an SQL statement ends 0.9 seconds

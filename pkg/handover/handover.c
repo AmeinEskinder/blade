@@ -10,6 +10,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/utsname.h>
+#include <time.h>
 #include <unistd.h>
 
 union control { char bytes[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; };
@@ -75,4 +76,11 @@ int blade_limit_threads(uint64_t max) {
     rl.rlim_cur = cap;
     rl.rlim_max = cap;
     return setrlimit(RLIMIT_NPROC, &rl);
+}
+
+/* The time that the calling thread has spent on a processor. */
+uint64_t blade_thread_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
 }

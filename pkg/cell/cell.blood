@@ -174,11 +174,12 @@ priv fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Cl
 }
 
 /// Runs what the VM does for one message, then commits it and sends what it posted.
-priv fn Cell.turn(mut c: Cell, at: u64, export: str, args: str) needs { CellServices } {
+priv fn Cell.turn(mut c: Cell, at: u64, export: str, args: str) needs { handover.ThreadTime, CellServices } {
     if c.vms[at].dead is .Some(_) { return }
     let now = c.activate(at)
     c.lend_program(at)
-    let out = provide { TurnClock(now) } { ps.rt_session_call(mut c.vms[at].rt, export, args) }
+    let began = begin_turn(now)
+    let out = provide { TurnClock(began) } { ps.rt_session_call(mut c.vms[at].rt, export, args) }
     c.take_program_back(at)
     let workers = c.workers()
     if at >= workers {
@@ -404,18 +405,18 @@ priv fn is_binary(f: wire.Frame) -> bool {
 }
 
 /// Hands a message to the VM as one turn.
-priv fn Cell.deliver(mut c: Cell, at: u64, head: str, payload: str) needs { CellServices } {
+priv fn Cell.deliver(mut c: Cell, at: u64, head: str, payload: str) needs { handover.ThreadTime, CellServices } {
     c.turn(at, "deliver", "[${head},${std.json.encode<str>(payload)}]")
 }
 
-priv fn Cell.deliver_frame(mut c: Cell, at: u64, f: wire.Frame) needs { CellServices } {
+priv fn Cell.deliver_frame(mut c: Cell, at: u64, f: wire.Frame) needs { handover.ThreadTime, CellServices } {
     let payload = if is_binary(f) { std.enc.base64_str(f.payload, .Standard) } else { std.text.from_utf8_lossy(f.payload) }
     c.deliver(at, f.head.encode(), payload)
 }
 
 /// Handles one frame from `front`, which knows what this process holds: a frame about anything
 /// else is late, and dropped.
-priv fn Cell.handle(mut c: Cell, f: wire.Frame) needs { CellServices } {
+priv fn Cell.handle(mut c: Cell, f: wire.Frame) needs { handover.ThreadTime, CellServices } {
     let t = f.text("t") ?? ""
     if t == "req" {
         c.handle_request(f)
@@ -450,7 +451,7 @@ priv fn Cell.handle(mut c: Cell, f: wire.Frame) needs { CellServices } {
     }
 }
 
-priv fn Cell.handle_request(mut c: Cell, f: wire.Frame) needs { CellServices } {
+priv fn Cell.handle_request(mut c: Cell, f: wire.Frame) needs { handover.ThreadTime, CellServices } {
     let id = f.number("id") ?? 0
     let opened: Result<u64, str> = match f.head.get_view("to") {
         .Some(to) => if to.is_object() {
@@ -484,7 +485,7 @@ priv fn Cell.handle_request(mut c: Cell, f: wire.Frame) needs { CellServices } {
 }
 
 /// A WebSocket's name starts with that of the VM that owns it, which may have to be loaded.
-priv fn Cell.handle_socket(mut c: Cell, f: wire.Frame, t: str) needs { CellServices } {
+priv fn Cell.handle_socket(mut c: Cell, f: wire.Frame, t: str) needs { handover.ThreadTime, CellServices } {
     let ws = f.text("ws") ?? ""
     if ws.starts_with("net/") {
         for i in 0..c.vms.len() {
@@ -518,7 +519,7 @@ priv fn Cell.handle_socket(mut c: Cell, f: wire.Frame, t: str) needs { CellServi
 // ---------------------------------------------------------------------------
 
 /// Runs the top level of a Worker program, or of the built-in objects' program, if none has yet.
-priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { CellServices } {
+priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { handover.ThreadTime, CellServices } {
     match owner {
         .None => if c.system_program is .Some(_) { return },
         .Some(i) => if c.worker_programs[i] is .Some(_) { return },
@@ -550,7 +551,8 @@ priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { CellServices
         return
     }
     // The same time for everyone, whenever that is. Cloudflare's is zero too.
-    let out = provide { TurnClock(std.time.Timestamp { ns: 0 }) } { ps.rt_session_start(mut rt, src) }
+    let began = begin_turn(std.time.Timestamp { ns: 0 })
+    let out = provide { TurnClock(began) } { ps.rt_session_start(mut rt, src) }
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
         h.global = false
         h.drop_codecs(h.vm_serial)
@@ -576,7 +578,7 @@ priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { CellServices
 }
 
 /// A copy of the program that VMs of `cls` run.
-priv fn Cell.copy_program(mut c: Cell, cls: str) -> Result<ps.Runtime, str> needs { CellServices } {
+priv fn Cell.copy_program(mut c: Cell, cls: str) -> Result<ps.Runtime, str> needs { handover.ThreadTime, CellServices } {
     let owner: Option<u64> = if is_system(cls) { .None } else { .Some(owner_of_class(c.app, cls) ?? 0) }
     c.start_program(owner)
     match c.program_of(cls) {
@@ -614,14 +616,14 @@ priv fn Cell.take_program_back(mut c: Cell, at: u64) {
 }
 
 /// Tells the VM which object it is, or that it is the worker. For an object, that runs the constructor.
-priv fn Cell.start_vm(mut c: Cell, at: u64, name: Option<str>) needs { CellServices } {
+priv fn Cell.start_vm(mut c: Cell, at: u64, name: Option<str>) needs { handover.ThreadTime, CellServices } {
     let vm = c.vms[at]
     let head = "{\"t\":\"boot\",\"cls\":${std.json.encode<str>(vm.cls)},\"obj\":${std.json.encode<str>(vm.obj)},\"name\":${std.json.encode<Option<str>>(name)}}"
     c.deliver(at, head, "")
 }
 
 /// Where Worker `index` is, once it runs. `Err` says why it cannot.
-priv fn Cell.open_worker(mut c: Cell, index: u64) -> Result<u64, str> needs { CellServices } {
+priv fn Cell.open_worker(mut c: Cell, index: u64) -> Result<u64, str> needs { handover.ThreadTime, CellServices } {
     if index >= c.workers() { return .Err(wire.NO_OBJECT) }
     if c.vms[index].dead is .Some(_) {
         let wcls = worker_cls(index)
@@ -634,7 +636,7 @@ priv fn Cell.open_worker(mut c: Cell, index: u64) -> Result<u64, str> needs { Ce
     match c.vms[index].dead { .Some(why) => .Err(why.clone()), .None => .Ok(index) }
 }
 
-priv fn Cell.open_service(mut c: Cell, name: str) -> Result<u64, str> needs { CellServices } {
+priv fn Cell.open_service(mut c: Cell, name: str) -> Result<u64, str> needs { handover.ThreadTime, CellServices } {
     for i in 0..c.app.programs.len() {
         if !c.app.programs[i].name.is_empty() && c.app.programs[i].name == name {
             return c.open_worker(i)
@@ -646,7 +648,7 @@ priv fn Cell.open_service(mut c: Cell, name: str) -> Result<u64, str> needs { Ce
 /// Where the object is, loading it if needed: from its snapshot when this program wrote one,
 /// else by running its constructor. `Err` says why it cannot be used. What the constructor stored
 /// goes to the bucket with the next turn, or `Cell.replicate`.
-priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u64, str> needs { CellServices } {
+priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u64, str> needs { handover.ThreadTime, CellServices } {
     // Both become part of a path.
     if !c.app.classes.contains(cls) || !wire.valid_object_id(id) { return .Err(wire.NO_OBJECT) }
     let workers = c.workers()
@@ -839,7 +841,7 @@ pub fn Cell.expect_alarm(mut c: Cell, key: str, due_ms: Option<i64>) {
 }
 
 /// Delivers `key`'s alarm if its object's file agrees that it is due.
-priv fn Cell.fire_alarm(mut c: Cell, key: str) needs { CellServices } {
+priv fn Cell.fire_alarm(mut c: Cell, key: str) needs { handover.ThreadTime, CellServices } {
     let now = wall_ms()
     // Until something below knows better, so no failure on the way can spin.
     c.expect_alarm(key, .Some(now + 60_000))
@@ -895,7 +897,7 @@ priv fn Cell.refresh_alarm(mut c: Cell, at: u64) needs { std.sys.Fs } {
 // ---------------------------------------------------------------------------
 
 /// Runs one timer and one alarm if they are due: more would keep `front` waiting for its `pong`.
-priv fn Cell.run_due(mut c: Cell, draining: bool) needs { CellServices } {
+priv fn Cell.run_due(mut c: Cell, draining: bool) needs { handover.ThreadTime, CellServices } {
     if c.timers.first_cloned() is .Some(t) && t.due_ms <= mono_ms() && c.by_serial(t.serial) is .Some(at) {
         c.clear_timer(at, t.id)
         c.deliver(at, "{\"t\":\"timer\",\"id\":${t.id}}", "")
@@ -929,7 +931,7 @@ priv fn Cell.drained(c: Cell) -> bool {
 }
 
 /// Runs until the link closes.
-priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { CellServices, std.sys.Poll } fails { std.sys.IoError } {
+priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { handover.ThreadTime, CellServices, std.sys.Poll } fails { std.sys.IoError } {
     std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(c.link), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
     let draining = false
     let events: Vec<std.sys.PollEvent> = []
@@ -953,7 +955,7 @@ priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { CellServices, 
 }
 
 /// Serves the shard, then saves what is idle in memory: the link's end is a clean stop.
-priv fn Cell.serve(mut c: Cell) needs { CellServices, std.sys.Poll } fails { config.AppError } {
+priv fn Cell.serve(mut c: Cell) needs { handover.ThreadTime, CellServices, std.sys.Poll } fails { config.AppError } {
     let ran: Option<()> = try {
         let poller = std.sys.Poll.open()?
         let clean: Option<()> = try c.run(mut poller)
@@ -1015,7 +1017,7 @@ priv fn bytes_below(dir: str) -> u64 needs { std.sys.Fs } {
 
 /// The `blade cell` process: shard `shard` of `cells`, over its link to `front`.
 /// `replicated` ones own only the objects that `front` gives them.
-pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, service_dirs: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, service_dirs: Vec<str>) -> u8 needs { handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
     let link = std.os.from_raw(link_fd)
     let inbox = std.sync.Shared.new_mutex<Inbox>(Inbox { input: std.bytes.Bytes.new(), waiting: std.VecDeque.new<wire.Frame>() })
     let pages = std.sync.Shared.new_mutex<bsqlite.PagedFiles>(bsqlite.PagedFiles.new())
@@ -1030,7 +1032,7 @@ pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated
     if done.is_ok() { 0 } else { 1 }
 }
 
-priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, pages: std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, service_dirs: [str]) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
+priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, pages: std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, service_dirs: [str]) needs { handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
     let inputs = Sources.new(false)
     let app = load_app(dir, service_dirs, mut inputs)?
     let num_workers = app.programs.len()

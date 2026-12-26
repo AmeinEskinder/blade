@@ -1,0 +1,46 @@
+namespace cell
+
+/// Every look at the clock takes a tenth of a second, of which the thread runs for `share` percent.
+priv layer BusyMachine(looks: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Clock {
+    fn now() -> u64 {
+        looks.with_mutex(|mut n: u64| -> u64 {
+            n += 1
+            n * 100_000_000
+        })
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn sleep(d: std.time.Duration) { let _ = d }
+    fn zone_offset(at: std.time.Timestamp) -> i64 { let _ = at; 0 }
+}
+
+priv layer Share(looks: std.sync.Shared<std.sync.Mutex<u64>>, percent: u64): handover.ThreadTime {
+    fn spent_ns() -> u64 { looks.with_mutex(|mut n: u64| -> u64 { n * 1_000_000 * percent }) }
+}
+
+/// After how many tenths of a second a program ends that never ends by itself.
+priv fn endless(percent: u64) -> u64 needs { std.sys.Clock } {
+    let looks = std.sync.Shared.new_mutex<u64>(0)
+    let first: u64 = 0
+    provide { BusyMachine(looks), Share(looks, percent), ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+        let rt = new_runtime()
+        let began = begin_turn(std.time.Timestamp { ns: 0 })
+        first = began.clock_ns / 100_000_000
+        let out = provide { TurnClock(began) } { ps.rt_session_start(mut rt, "for (;;) {}") }
+        assert !out.ok
+    }
+    let ended = looks.with_mutex(|mut n: u64| -> u64 { n })
+    std.sync.Shared.release_mutex(move looks)
+    ended - first
+}
+
+test "a turn may take a second of the processor, however long it waits for it" {
+    provide { std.sys.Clock.Live } {
+        // The VM looks once or twice before it takes its own time.
+        let ended = endless(100)
+        assert ended >= 10 && ended < 14
+        let ended = endless(50)
+        assert ended >= 20 && ended < 25
+        let ended = endless(1)
+        assert ended >= 25 && ended < 28
+    }
+}

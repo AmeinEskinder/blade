@@ -1,7 +1,7 @@
 /// One VM: its limits, and the only functions through which a program reaches the outside.
 namespace cell
 
-/// What one turn may spend inside the VM. The watchdog in `front` covers what the VM cannot
+/// The processor time that one turn may spend inside the VM. The watchdog in `front` covers what the VM cannot
 /// interrupt (one regex match, one SQL statement).
 priv const TURN_TIMEOUT_MS: u64 = 1000
 /// SQLite statement deadline within a turn: stops slightly before `TURN_TIMEOUT_MS` so the query
@@ -277,13 +277,6 @@ priv fn Host.answer(mut h: Host, op: u64, args_json: [u8], lent: Option<Vec<u8>>
         return Answer.Code { code: CB_REPLY }
     }
     Answer.Json { text: move answer }
-}
-
-/// The clock of a turn: the time of day stands still, as on Cloudflare. A program that could time its
-/// own work could learn what the machine's caches hold.
-priv layer TurnClock(time: std.time.Timestamp): std.sys.Clock needs { std.sys.Clock } {
-    fn wall() -> std.time.Timestamp { time }
-    ..
 }
 
 /// The only OS access a VM has. Every operation not listed keeps `ps.NoOs`'s refusal.

@@ -40,7 +40,7 @@ check() { # name got want
 }
 # Checks an app whose answer is `{name: "ok" or what went wrong}`.
 check_app() { # name path
-    local answer; answer=$(get "$2")
+    local answer name result; answer=$(get "$2")
     if ! jq -e 'type == "object" and length > 0' >/dev/null 2>&1 <<<"$answer"; then check "$1" "$answer" "a list of checks"; return; fi
     while IFS=$'\t' read -r name result; do check "$1: $name" "$result" ok; done < <(jq -r 'to_entries[] | [.key, .value] | @tsv' <<<"$answer")
 }
