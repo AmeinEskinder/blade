@@ -123,12 +123,15 @@ const CHECKS = {
   "drizzle: D1": async (env) => {
     for (const table of TABLES) await env.D1.prepare(table).run();
     const db = d1(env.D1, { schema });
+    const other = alias(users, "other");
     await db.batch([
       db.insert(users).values({ name: "eve" }),
       db.insert(users).values({ name: "bob", age: 3 }),
       db.insert(posts).values({ id: 1, userId: 1, title: "note", meta: { a: [7] } }),
     ]);
     return [
+      await db.select({ name: users.name, title: posts.title, author: other.name }).from(posts)
+        .rightJoin(users, eq(posts.userId, users.id)).fullJoin(other, eq(users.id, other.id)).orderBy(users.id, posts.id),
       await db.select().from(users).where(eq(users.name, "eve")),
       await db.query.users.findFirst({ where: gt(users.age, 1), columns: { name: true } }),
       await db.query.posts.findFirst({ columns: { title: true }, with: { user: { columns: { name: true } } } }),
@@ -187,7 +190,9 @@ const WANT = {
       { name: "bob", posts: [{ title: "d", loud: "D", user: { name: "bob", posts: [{ id: 4, meta: [1] }] } }] },
     ],
   },
-  "drizzle: D1": [[{ id: 1, name: "eve", age: null, at: null }], { name: "bob" }, { title: "note", user: { name: "eve" } }],
+  "drizzle: D1": [
+    [{ name: "eve", title: "note", author: "eve" }, { name: "bob", title: null, author: "bob" }],
+    [{ id: 1, name: "eve", age: null, at: null }], { name: "bob" }, { title: "note", user: { name: "eve" } }],
 };
 
 export default {

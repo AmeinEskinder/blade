@@ -8,7 +8,7 @@ without a statement for each check.
 
 --- a/bsqlite/database.blood
 +++ b/bsqlite/database.blood
-@@ -244,6 +244,24 @@
+@@ -254,6 +254,24 @@
      db.session.pager.busy_timeout_ms = clamp_busy_timeout(timeout.ns / 1_000_000)
  }
  
@@ -44,7 +44,7 @@ without a statement for each check.
          probes: move probes,
          outer_walk: idle_walk(),
      }
-@@ -1101,7 +1101,7 @@
+@@ -1131,7 +1131,7 @@
              if q.facts[e.raw].need > total_cols { fail Error.Unsupported }
          }
      }
@@ -63,7 +63,7 @@ without a statement for each check.
      priv sql: SqlState = SqlState {},
      priv fast: bool = false,
      priv skip_filter: bool = false,
-@@ -980,6 +981,9 @@
+@@ -982,6 +983,9 @@
  priv fn join_step(mut tuple: Tuple) fails { Error } {
      tuple.steps += 1
      if tuple.steps > 25_000_000 { fail Error.ResourceLimit }
@@ -75,7 +75,7 @@ without a statement for each check.
  @inline
 --- a/bsqlite/query/recursion.blood
 +++ b/bsqlite/query/recursion.blood
-@@ -79,8 +79,9 @@
+@@ -84,8 +84,9 @@
  }
  
  /// Moves the rows of `from` to the end of `to`; with `once` only those that are not in `seen` yet.
@@ -86,27 +86,40 @@ without a statement for each check.
          let row: OutRow = std.mem.replace(mut from.rows[i], OutRow { vals: [], keys: [], ord: 0, bytes: 0 })
          if once {
              let key: Vec<u8> = row_key(row, to.set_coll.view_of())
-@@ -164,9 +165,10 @@
+@@ -225,7 +226,7 @@
      let start: Relation = relation()
      start.rows = std.mem.replace(mut rows.rows, [])
      rows.retained = 0
 -    take_rows(mut rows, move start, once, mut seen)?
 +    take_rows(mut rows, move start, once, mut seen, p.deadline_ns)?
+     let queue: Vec<u64> = []
+     let ordered = !q.order.is_empty()
+     let single = per_row || ordered || q.limit is .Some || q.has_offset || first + 1 < q.arms.len()
+@@ -233,6 +234,7 @@
      let done: u64 = 0
-     while done < rows.rows.len() && !(q.limit is .Some(limit) && rows.rows.len() >= limit) {
+     let queued: u64 = 0
+     while done < rows.rows.len() && q.limit != .Some(0) {
 +        if p.deadline_ns != 0 && clock_mono_ns() >= p.deadline_ns { fail Error.ResourceLimit }
-         if rows.rows.len() > MAX_RECURSIVE_ROWS { fail Error.ResourceLimit }
          env.retained -= placed
          placed = 0
-@@ -182,7 +184,7 @@
-         done = rows.rows.len()
+         let bytes: u64 = 0
+@@ -243,6 +245,7 @@
+             // breaks priority ties and UNION already discarded duplicates at enqueue.
+             let at = if ordered {
+                 while queued < rows.rows.len() {
++                    if (queued & 0x03ff) == 0 && p.deadline_ns != 0 && clock_mono_ns() >= p.deadline_ns { fail Error.ResourceLimit }
+                     queue_insert(mut queue, rows.rows.view_of(), q, order, queued)
+                     queued += 1
+                 }
+@@ -270,7 +273,7 @@
+         done = end
          for i in first..q.arms.len() {
-             let made: Relation = run_arm(mut p, s, mut env, q.arms[i], depth)?
+             let made: Relation = run_arm(mut p, s, mut env, q.arms[i], depth, mut keys)?
 -            take_rows(mut rows, move made, once, mut seen)?
 +            take_rows(mut rows, move made, once, mut seen, p.deadline_ns)?
          }
      }
-     if q.limit is .Some(limit) { rows.rows.truncate(limit) }
+     rows.rows = move result
 --- a/bsqlite/session/statement/exec.blood
 +++ b/bsqlite/session/statement/exec.blood
 @@ -789,6 +789,7 @@

@@ -87,10 +87,14 @@ compression-trailing-bytes
 compression-truncated-close
 console methods
 ctx.exports, ctx.props
+d1-batch
 d1-bind-types
+d1-causal
+d1-drizzle
 d1-exec-errors
 d1-exec-lines
 d1-exec-unicode
+d1-joins
 d1-meta
 d1-meta-fresh
 d1-session

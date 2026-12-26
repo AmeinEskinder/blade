@@ -54,7 +54,7 @@ interface D1Answer {
   rows: unknown[][];
   _result: () => D1Result;
 }
-type D1Query = (statements: D1PreparedStatement[]) => Promise<D1Answer[]>;
+type D1Query = (statements: D1PreparedStatement[], session?: D1SessionState) => Promise<D1Answer[]>;
 
 class D1PreparedStatement {
   declare _query: D1Query;
@@ -82,20 +82,23 @@ class D1PreparedStatement {
 interface D1SessionState {
   query: D1Query;
   bookmark: string | null;
-  step: number;
 }
+
+const _d1InitialBookmark = (constraint: unknown): string | null => {
+  if (constraint == null) return null;
+  if (typeof constraint !== "string") throw new TypeError("constraintOrBookmark?.trim is not a function");
+  const value = constraint.trim();
+  if (!value || value === "first-primary" || value === "first-unconstrained") return null;
+  if (!/^00000001-[0-9a-f]{16}$/.test(value)) throw _d1Error("D1_ERROR", "Invalid bookmark");
+  return value;
+};
+
 const _d1Sessions = new WeakMap<D1DatabaseSession, D1SessionState>();
 class D1DatabaseSession {
   constructor(baseQuery: D1Query, constraint?: unknown) {
-    const initial = constraint === undefined || constraint === "first-primary" || constraint === "first-unconstrained" ? null : String(constraint);
     const state: D1SessionState = {
-      bookmark: initial,
-      step: 0,
-      query: async (statements) => {
-        const out = await baseQuery(statements);
-        state.bookmark = String(++state.step).padStart(16, "0");
-        return out;
-      },
+      bookmark: _d1InitialBookmark(constraint),
+      query: (statements) => baseQuery(statements, state),
     };
     _d1Sessions.set(this, state);
   }
@@ -117,7 +120,7 @@ class D1DatabaseSession {
 }
 
 _BINDINGS.d1 = ({ database_id }: { database_id: string }): unknown => {
-  const stub = _systemStub("$D1", database_id, ["query", "script"]);
+  const stub = _systemStub("$D1", database_id, ["query", "script", "dump"]);
   const reported = async (call: Promise<unknown>, prefix: string = "D1_ERROR", line?: string): Promise<unknown> => {
     try { return await call; } catch (e) {
       let msg = String((e as { message?: unknown }).message ?? e);
@@ -127,9 +130,13 @@ _BINDINGS.d1 = ({ database_id }: { database_id: string }): unknown => {
       throw _d1Error(prefix, msg);
     }
   };
-  const query = async (statements: D1PreparedStatement[]): Promise<D1Answer[]> => {
+  const query: D1Query = async (statements, session) => {
     if (statements.length === 0) throw _d1Error("D1_ERROR", "No SQL statements detected.");
-    const answers = await reported(stub.query(statements.map(({ _sql, _params }) => [_sql, _params]))) as D1RawAnswer[];
+    const { answers, bookmark } = await reported(stub.query(
+      statements.map(({ _sql, _params }) => [_sql, _params]), session?.bookmark ?? null,
+    )) as { answers: D1RawAnswer[]; bookmark: string };
+    // Two requests can finish out of order. Never move a session backwards.
+    if (session && (session.bookmark === null || bookmark > session.bookmark)) session.bookmark = bookmark;
     return answers.map(({ columns, rows, meta }) => ({
       columns,
       rows: rows.map((row) => (row as unknown[]).map(_d1Cell)),
@@ -141,6 +148,11 @@ _BINDINGS.d1 = ({ database_id }: { database_id: string }): unknown => {
   const database = {
     prepare: (sql: unknown): D1PreparedStatement => new D1PreparedStatement(query, sql, []),
     batch: async (statements: D1PreparedStatement[]): Promise<D1Result[]> => (await query(statements)).map((answer) => answer._result()),
+    async dump(): Promise<ArrayBuffer> {
+      const image = await reported(stub.dump(), "D1_DUMP_ERROR");
+      if (!(image instanceof ArrayBuffer)) throw _d1Error("D1_DUMP_ERROR", "Invalid database image");
+      return image;
+    },
     async exec(sql: unknown): Promise<unknown> {
       const { text, count, firstLine } = _d1ExecLines(String(sql));
       if (count === 0) throw _d1Error("D1_EXEC_ERROR", `Error in line 1: ${firstLine}: No SQL statements detected.`);
@@ -148,6 +160,6 @@ _BINDINGS.d1 = ({ database_id }: { database_id: string }): unknown => {
       return { count, duration: result.duration };
     },
   };
-  // There is one copy of the database, so every session sees the latest of it.
+  // Both initial constraints can read from the one primary.
   return { ...database, withSession: (constraint?: unknown): unknown => new D1DatabaseSession(query, constraint) };
 };

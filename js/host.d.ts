@@ -14,6 +14,10 @@ interface SqlCursorData {
 /// size in bytes when `params` is null.
 declare function __blade_sql(query: string, params: unknown[]): SqlCursorData;
 declare function __blade_sql(query: "", params: null): number;
+/// Read or advance the D1 commit sequence in the current transaction.
+declare function __blade_sql(query: "sequence", advance: boolean): number;
+/// Base64 of a standalone SQLite image without object metadata.
+declare function __blade_sql(query: "dump", params: null): string;
 /// The running object's key-value storage: `get` answers the encoded value
 /// or null, `list` answers `[key, encoded][]`, the rest answer whether they
 /// changed anything.

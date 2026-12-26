@@ -44,6 +44,58 @@ const surfaceOwn = (value) => Object.getOwnPropertyNames(value).map((name) => {
 let DB;
 let FRESH;
 const routes = {
+  async "/causal"() {
+    const first = DB.withSession(" first-primary ");
+    await first.prepare("CREATE TABLE causal(id INTEGER PRIMARY KEY)").run();
+    const before = first.getBookmark();
+    const next = DB.withSession(before);
+    const resumed = next.getBookmark() === before;
+    await next.batch([DB.prepare("INSERT INTO causal VALUES (1)"), next.prepare("INSERT INTO causal VALUES (2)")]);
+    const written = next.getBookmark();
+    const rows = await first.prepare("SELECT id FROM causal ORDER BY id").raw();
+    const after = first.getBookmark();
+    return report({
+      resumed, rows, writeAdvanced: written > before, readCaughtUp: after >= written,
+      defaults: [undefined, null, "", "  ", "first-unconstrained"].map((arg) => DB.withSession(arg).getBookmark()),
+      nonString: await attempt(() => DB.withSession(42).getBookmark()),
+    });
+  },
+
+  async "/joins"() {
+    await DB.exec("CREATE TABLE ja(x, k); CREATE TABLE jb(k, y); INSERT INTO ja VALUES ('u',1),('v',2); INSERT INTO jb VALUES (1,'r'),(3,'s')");
+    const run = (sql) => DB.prepare(sql).raw({ columnNames: true });
+    const results = [];
+    for (const join of ["NATURAL", "NATURAL INNER", "NATURAL LEFT", "NATURAL RIGHT", "NATURAL FULL OUTER"]) {
+      results.push(await run(`SELECT *, a.k, b.k FROM ja a ${join} JOIN jb b ORDER BY k`));
+    }
+    for (const clause of ["ON a.k=b.k", "USING(k)"]) {
+      results.push(await attempt(() => run(`SELECT * FROM ja a NATURAL JOIN jb b ${clause}`)));
+    }
+    results.push(await run("WITH RECURSIVE w(n,d) AS (SELECT 1,0 UNION ALL SELECT n*2, d+1 FROM w WHERE d<3 UNION ALL SELECT n*2+1, d+1 FROM w WHERE d<3 ORDER BY 2 DESC LIMIT 7 OFFSET 1) SELECT * FROM w"));
+    return report(results);
+  },
+
+  async "/drizzle"() {
+    await DB.exec("CREATE TABLE users(id INTEGER PRIMARY KEY,name TEXT); CREATE TABLE posts(id INTEGER PRIMARY KEY,user_id INTEGER,title TEXT)");
+    await DB.exec("INSERT INTO users VALUES (1,'eve'),(2,'bob'); INSERT INTO posts VALUES (1,1,'note')");
+    // SQL from the Drizzle D1 query in tests/npm/worker.js.
+    return report(await DB.prepare('select "users"."name", "posts"."title", "other"."name" from "posts" right join "users" on "posts"."user_id" = "users"."id" full join "users" "other" on "users"."id" = "other"."id" order by "users"."id", "posts"."id"').raw({ columnNames: true }));
+  },
+
+  async "/dump"() {
+    return report(await attempt(async () => {
+      const image = await DB.dump();
+      return { buffer: image instanceof ArrayBuffer, header: hex(image.slice(0, 16)) };
+    }));
+  },
+
+  async "/invalid-bookmark"() {
+    return report({
+      malformed: await attempt(() => DB.withSession("not-a-bookmark").getBookmark()),
+      future: await attempt(() => DB.withSession("00000001-ffffffffffffffff").prepare("SELECT 1 AS n").first("n")),
+    });
+  },
+
  // Result shapes: first, first(column), all, raw, raw({columnNames}), run.
   async "/shape"() {
     await DB.exec(
@@ -340,6 +392,8 @@ const routes = {
       size_after: result.meta.size_after,
     });
     const db = FRESH;
+    const counters = () => db.prepare("SELECT changes(), total_changes()").raw();
+    out.initialCounters = await counters();
     out.read = meta(await db.prepare("SELECT 1 AS one").run());
     out.createTable = meta(await db.prepare(
       "CREATE TABLE f (id INTEGER PRIMARY KEY, v TEXT)").run());
@@ -348,10 +402,12 @@ const routes = {
     out.insert = meta(await db.prepare("INSERT INTO f (v) VALUES ('a')").run());
     out.insertMany = meta(await db.prepare(
       "INSERT INTO f (v) VALUES ('b'), ('c'), ('d')").run());
+    out.afterInsert = await counters();
  // `last_row_id` is the connection's last assignment, so a read after a
  // write reports it too, and an exec() is a write like any other.
     out.readAfterWrite = meta(await db.prepare("SELECT * FROM f").run());
     await db.exec("INSERT INTO f (v) VALUES ('e')");
+    out.afterExec = await counters();
     out.readAfterExec = meta(await db.prepare("SELECT * FROM f").run());
     out.insertAfterExec = meta(await db.prepare(
       "INSERT INTO f (v) VALUES ('f')").run());

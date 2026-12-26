@@ -204,7 +204,9 @@ more per object in memory.
   `sql.exec`, `kv` and async storage, `transaction` and `transactionSync`; alarms; hibernating WebSockets with tags,
   attachments and automatic answers.
 - **KV:** metadata, expiry, listing by prefix. **R2:** ranges, conditions, multipart uploads, MD5. **D1:** `batch`, `exec`,
-  sessions.
+  causal sessions with commit bookmarks, and `dump()` for databases up to 8 MiB including internal storage. A dump
+  contains the user database without BLADE's bookkeeping tables.
+- **SQL** supports `RIGHT`, `FULL` and `NATURAL JOIN`, and priority traversal with `ORDER BY` in a recursive CTE.
 - **Queues:** batches, delays, retries, dead letter queues. At least once. A bound service may consume a queue too.
 - **Cron triggers:** on the app and its services. A run that was due while BLADE was down happens once, at the next start.
 
@@ -221,7 +223,6 @@ more per object in memory.
   words in Thai, Chinese and Japanese, only characters.
 - WebAssembly: threads, exceptions, `promising` and `Suspending`. Of `rules` only `CompiledWasm`. Compiling from
   bytes throws, as on Cloudflare.
-- SQL: `RIGHT`, `FULL` and `NATURAL JOIN`, and `ORDER BY` inside a `WITH RECURSIVE`.
 - Outbound `fetch`: IPv6. A redirect cannot repeat a body after more than 8 MiB have gone out.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - `_headers`, `_redirects` and `.assetsignore` among the static assets.

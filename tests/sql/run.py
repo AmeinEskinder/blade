@@ -52,6 +52,7 @@ def tables(r):
         for column in columns:
             if column != "id" and r.random() < .4:
                 out.append(f"CREATE INDEX {table}_{column} ON {table}({column}{r.choice(['', '', ' DESC', ' COLLATE NOCASE'])})")
+    out += ["CREATE TABLE letters(k TEXT COLLATE NOCASE, n INT)", "INSERT INTO letters VALUES('A',1),('B',2)"]
     return out
 
 
@@ -161,10 +162,56 @@ def recursive(r):
     return f"{name}({start} {union} {arm}) SELECT {use}"
 
 
+def outer_joins(r):
+    """Compare names as well as values. Tie-break by the original rows, including NULL extensions."""
+    for join in ["NATURAL", "NATURAL INNER", "NATURAL LEFT", "NATURAL RIGHT", "NATURAL FULL OUTER"]:
+        yield f"SELECT * FROM u {join} JOIN p ORDER BY u.id, p.id"
+        yield f"SELECT id, k, u.*, p.* FROM u {join} JOIN p ORDER BY u.id, p.id"
+    for side in ["RIGHT", "FULL OUTER"]:
+        for condition in ["ON p.uid = u.id", "USING(k)", "ON p.uid = u.id AND p.k < 3", "ON 0"]:
+            yield f"SELECT * FROM u {side} JOIN p {condition} ORDER BY u.id, p.id"
+        yield f"SELECT u.id, p.id FROM u {side} JOIN p ON p.uid = u.id WHERE u.id IS NULL ORDER BY p.id"
+        yield f"SELECT * FROM (SELECT * FROM u WHERE 0) a {side} JOIN p USING(id) ORDER BY id"
+        yield f"SELECT * FROM c {side} JOIN p ON c.pid = p.id LEFT JOIN u ON u.id = p.uid ORDER BY p.id, c.id"
+        yield f"SELECT * FROM u {side} JOIN p USING(id) NATURAL FULL JOIN c ORDER BY id"
+        yield f"SELECT k, count(*) FROM u {side} JOIN p USING(k) GROUP BY k ORDER BY k"
+        yield f"SELECT u.id, value FROM u {side} JOIN json_each('[1,5,20]') ON u.id = value ORDER BY 1, 2"
+    for _ in range(5):
+        a, b = [r.choice(["RIGHT OUTER", "FULL", "LEFT", "INNER"]) for _ in range(2)]
+        where = r.choice(["", " WHERE p.k < 4 OR p.id IS NULL", " WHERE u.id IS NULL", " WHERE c.id IS NULL"])
+        yield (f"SELECT u.id, p.id, c.id FROM u {a} JOIN p ON u.id = p.uid AND p.k > {r.randint(1, 4)} "
+               f"{b} JOIN c ON p.id = c.pid AND u.id IS NOT NULL{where} ORDER BY 1, 2, 3")
+    yield ("WITH b(k,y) AS (VALUES('a',1),('c',2)), c(k,z) AS (VALUES('a',3),('c',4)) "
+           "SELECT * FROM letters NATURAL FULL JOIN b NATURAL FULL JOIN c ORDER BY n, y, z")
+    yield "SELECT * FROM u NATURAL FULL JOIN edge ORDER BY u.id, edge.rowid"
+    yield ("WITH a(KeyA, x) AS (VALUES(1, 'a'),(NULL, 'b')), b(y, keyA) AS (VALUES('c', 2),('d', NULL)) "
+           "SELECT *, keya, a.KeyA, b.keyA FROM a NATURAL FULL JOIN b ORDER BY x, y")
+
+
+def priorities(r):
+    """Observe extraction order directly. Skipped parents must still generate children."""
+    for order in ["2 DESC, 1", "depth, child DESC", "d + 1 DESC, 1", "1 DESC NULLS LAST, 2", "2, 1"]:
+        union = r.choice(["UNION", "UNION ALL"])
+        limit = r.choice(["", f" LIMIT {r.randrange(15)} OFFSET {r.randrange(5)}"])
+        yield (f"WITH RECURSIVE w(n, d) AS (SELECT 1, 0 {union} SELECT b AS child, d + 1 AS depth FROM w "
+               f"JOIN edge ON a = n WHERE d < 3 ORDER BY {order}{limit}) SELECT n, d FROM w")
+    for order in ["ORDER BY 2 DESC", "ORDER BY 2, 1 DESC", ""]:
+        yield (f"WITH RECURSIVE w(n, d) AS (VALUES(1, 0) UNION ALL SELECT n*2, d+1 FROM w WHERE d<4 "
+               f"UNION ALL SELECT n*2+1, d+1 FROM w WHERE d<4 {order} LIMIT 12 OFFSET 2) SELECT * FROM w")
+    yield ("WITH RECURSIVE w(n,d) AS (VALUES(0,0),(1,0) UNION ALL SELECT letters.n, d+1 FROM w RIGHT JOIN letters "
+           "ON letters.n = w.n+1 ORDER BY 2 DESC LIMIT 8) SELECT * FROM w")
+    yield ("WITH RECURSIVE w(n,d) AS (VALUES(1,0),(2,0) UNION ALL SELECT letters.n, d+1 FROM letters LEFT JOIN w "
+           "ON letters.n = w.n WHERE d=0 ORDER BY 1 LIMIT 8) SELECT * FROM w")
+    yield ("WITH RECURSIVE w(n) AS (SELECT 'b' n UNION ALL SELECT 'C' UNION ALL SELECT NULL UNION ALL SELECT 'a' "
+           "UNION ALL SELECT n||'y' FROM w WHERE length(n)<2 ORDER BY 1 COLLATE NOCASE DESC LIMIT 8 OFFSET 1) SELECT * FROM w")
+    yield "WITH RECURSIVE w(n) AS (VALUES(3),(1),(2) UNION ALL SELECT n+4 FROM w ORDER BY (n+4) LIMIT 8) SELECT * FROM w"
+    yield "WITH RECURSIVE w(n) AS (VALUES(1) UNION SELECT n FROM w ORDER BY 1 LIMIT -1 OFFSET 1) SELECT * FROM w"
+
+
 def main():
     port, first, seeds = map(int, sys.argv[1:])
     server = subprocess.Popen(["./bin/blade", "serve", "tests/sql", "--port", str(port), "--data", tempfile.mkdtemp(), "--cells", "1"], stderr=subprocess.DEVNULL)
-    same = refused = 0; wrong = []
+    same = strict = refused = 0; wrong = []
     try:
         for seed in range(first, first + seeds):
             r = random.Random(seed); db = sqlite3.connect(":memory:")
@@ -183,8 +230,22 @@ def main():
                 sys.exit("FAIL  sql: blade does not answer")
             failed = [answer for answer in ask(setup) if isinstance(answer, str)]
             if failed: sys.exit(f"FAIL  sql: seed {seed}: {failed[0]}")
-            for body in ENDLESS:
-                sql = f"WITH RECURSIVE w(n) AS ({body}) SELECT count(*) FROM w"; got = ask([sql])[0]
+            # These features must agree on every query. A refusal here fails the test.
+            named = [*outer_joins(r), *priorities(r)]
+            for at in range(0, len(named), 10):
+                batch = named[at:at + 10]
+                for sql, got in zip(batch, ask([{"sql": sql} for sql in batch]), strict=True):
+                    cursor = db.execute(sql)
+                    want = [[col[0] for col in cursor.description], *map(list, cursor)]
+                    if got == want: strict += 1
+                    else: wrong.append((len(sql), seed, sql, got, want))
+            limits = [f"WITH RECURSIVE w(n) AS ({body}) SELECT count(*) FROM w" for body in ENDLESS]
+            if seed == first:
+                limits += ["WITH RECURSIVE w(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM w ORDER BY 1 DESC) SELECT count(*) FROM w",
+                           "WITH RECURSIVE w(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM w WHERE n<20000) "
+                           "SELECT count(*) FROM w a FULL JOIN w b ON a.n<b.n"]
+            for sql in limits:
+                got = ask([sql])[0]
                 if "resource limit" not in str(got): wrong.append((len(sql), seed, sql, got, "a refusal"))
             for at in range(0, len(queries), 20):
                 for sql, got in zip(queries[at:at + 20], ask(queries[at:at + 20])):
@@ -194,6 +255,7 @@ def main():
                     else: wrong.append((len(sql), seed, sql, got, want))
     finally:
         server.terminate(); server.wait()
+    print(f"      sql: {strict} join and priority queries matched rows and column names across {seeds} seeds")
     for _, seed, sql, got, want in sorted(wrong)[:5]: print(f"FAIL  sql: seed {seed}: {sql}\n      got:  {str(got)[:400]}\n      want: {str(want)[:400]}")
     print(f"{'FAIL' if wrong or refused * 10 > same else 'ok'}    sql: {same} random queries as SQLite {sqlite3.sqlite_version}, {refused} refused, {len(wrong)} wrong")
     sys.exit(bool(wrong) or refused * 10 > same)
