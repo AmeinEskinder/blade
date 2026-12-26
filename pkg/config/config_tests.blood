@@ -46,6 +46,12 @@ test "what blade does not do is refused by name" {
     assert reading("{\"services\": [{\"binding\": \"B\", \"service\": \"s\", \"entrypoint\": \"bad-name\"}]}") == "wrangler.json: \"services[0].entrypoint\" must be a class name"
 }
 
+test "a loader is a named binding even when other routes do not need it" {
+    assert reading("{\"worker_loaders\":[{\"binding\":\"B\"}]}") == binding("worker_loader", "null")
+    assert reading("{\"worker_loaders\":[{}]}") == "wrangler.json: every entry of worker_loaders needs a binding"
+    assert reading("{\"worker_loaders\":[{\"binding\":\"B\",\"other\":1}]}") == "wrangler.json: \"worker_loaders[0].other\" is not supported"
+}
+
 test "assets need a relative directory and known options" {
     assert reading("{\"assets\":{\"directory\":\"./public\"}}") == "{\"bindings\":[],\"assets\":{\"directory\":\"./public\"}}"
     assert reading("{\"assets\":[]}") == "wrangler.json: assets must be an object"

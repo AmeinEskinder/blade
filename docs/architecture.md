@@ -72,11 +72,44 @@ In a Durable Object binding, `script_name` names the Worker that exports the cla
 itself. Two Workers cannot own classes of the same name. Neither the name on disk nor a request for the object
 says which Worker it belongs to.
 
+An unscoped id keeps its original encoding. A namespace scoped by `jurisdiction()` puts a tag in the last
+16 hex digits of each id, leaving the partition digit distributed across cells. The tag survives conversion
+to a string, RPC and a restart. The supported names are `eu`, `us`, `fedramp` and `fedramp-high`. These
+separate identities on the same hosts. They provide no placement or regulatory guarantee. Standalone
+workerd refuses all named jurisdictions, so the differential covers its default scope and unknown names.
+The app tests exercise named scopes.
+
+### Facets
+
+A facet runs in its parent's VM with its own instance, input gate, storage and child map. Calls through two
+handles for the same name share startup. Aborting that incarnation rejects calls on its handles and lets
+the next `get` start it again. A child inherits its parent's id unless startup supplies one. Its storage
+key is independent of that id. It concatenates a fixed-length hash of each name on the path from the root,
+so deleting a subtree takes one key range and a slash inside a name is ordinary data.
+
+On the first storage call of a turn, the host opens the facet's SQLite image from the root's reserved
+`_blade_facets` table. Each image has its own schema and KV table. Before the root commits, the host
+writes changed images back into that transaction and closes the private databases. Replication and
+snapshot invalidation therefore cover the whole tree. A facet shares the root's clock and CPU budget.
+Writing a facet copies its database image, so large databases cost more to update. Facet alarms,
+WebSocket hibernation and `facets.clone` are unsupported.
+
+A Worker can declare a `worker_loaders` binding alongside its Durable Objects. The binding throws
+when read. Routes that use only the Durable Objects can run without dynamic code loading.
+
 ## Turns
 
 A cell is single-threaded and runs one **turn** at a time: it delivers one message to one VM and lets every microtask
 settle. A turn has a second of processor time, and 2.5 by the clock, and the VM has 64 MB of memory. An `await` on anything outside the VM ends the
 turn, and other events run meanwhile, in the same object too.
+
+For a table scan in the root object, `sql.exec` steps onto the first row and keeps the prepared statement in the store.
+Each `next()` advances it before returning the previous row. Exhaustion, failure, `close()` and disposal
+release the statement. Before the next query, the runtime also releases statements whose JavaScript
+cursors have been collected. A write with `RETURNING` buffers its result and records its own change
+count before another statement can run. Facets buffer query results because the private database closes
+at the end of the turn. Read counters track the rows stepped, so queries that filter or aggregate many
+rows can differ from workerd's counts of underlying index and table reads.
 
 Nothing interrupts a call from the VM into Blood, so the long ones limit themselves: an SQL statement ends 0.9 seconds
 after its turn began, and a regular expression after a number of steps. Both throw. For what is left there is the watchdog.

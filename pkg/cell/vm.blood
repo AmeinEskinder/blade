@@ -30,6 +30,7 @@ priv const FN_CRYPTO: u64 = 11
 priv const FN_COMPRESS: u64 = 12
 priv const FN_INTL: u64 = 13
 priv const FN_ASSET: u64 = 14
+priv const FN_FACET: u64 = 15
 
 priv const CB_FAILED: i64 = -2
 priv const CB_REPLY: i64 = -102
@@ -218,6 +219,10 @@ priv fn store_op(op: u64) -> Option<storage.Op> {
 }
 
 priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec<u8>>) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { HostError, storage.Error } {
+    if op == FN_FACET {
+        let .Some(at) = h.active else { fail HostError { message: "Only a Durable Object has facets" } }
+        return h.stores[at].facet(args)?
+    }
     if store_op(op) is .Some(kind) {
         let .Some(at) = h.active else { fail HostError { message: "Only a Durable Object has storage" } }
         return h.stores[at].call(kind, args)?
@@ -341,7 +346,8 @@ priv fn new_runtime() -> ps.Runtime needs { std.sys.Clock } {
     let _ = ps.rt_set_limits(mut rt, limits)
     let sync = ps.HOST_FLAG_SYNC
     ps.rt_register_host_fn(mut rt, "__blade_asset", 4, sync, HOST_CB, FN_ASSET)
-    ps.rt_register_host_fn(mut rt, "__blade_sql", 2, sync, HOST_CB, FN_SQL)
+    ps.rt_register_host_fn(mut rt, "__blade_facet", 9, sync, HOST_CB, FN_FACET)
+    ps.rt_register_host_fn(mut rt, "__blade_sql", 3, sync, HOST_CB, FN_SQL)
     ps.rt_register_host_fn(mut rt, "__blade_kv", 7, sync, HOST_CB, FN_KV)
     ps.rt_register_host_fn(mut rt, "__blade_alarm", 2, sync, HOST_CB, FN_ALARM)
     ps.rt_register_host_fn(mut rt, "__blade_savepoint", 1, sync, HOST_CB, FN_SAVEPOINT)

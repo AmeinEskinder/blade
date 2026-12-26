@@ -34,7 +34,9 @@ const _buildExports = (): Record<string, unknown> => {
   if (_app !== null) {
     for (const [name, value] of Object.entries(_app)) {
       if (typeof value === "function" && value.prototype instanceof DurableObject) {
-        out[name] = _makeNamespace(name, () => _rpcNames(value as ObjectClass));
+        const namespace = new DurableObjectNamespace(name, () => _rpcNames(_exportedClass(name)));
+        _facetClasses.set(namespace, _exportedClass(name));
+        out[name] = namespace;
       } else if (typeof value === "function" ? value.prototype instanceof WorkerEntrypoint : value !== null && typeof value === "object") {
         out[name] = _loopback(name === "default" ? "" : name);
       }

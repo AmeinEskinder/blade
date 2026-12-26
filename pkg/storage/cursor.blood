@@ -1,0 +1,57 @@
+/// A SELECT parks on the row the JavaScript cursor will return next. Stepping
+/// that statement preserves SQLite's locks and observes intervening writes.
+namespace storage
+
+priv linear struct Cursor { id: u64, statement: bsqlite.Statement }
+
+priv fn finish_statement(move st: bsqlite.Statement, mut db: bsqlite.Database) -> Option<bsqlite.Error> needs { std.sys.Fs } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Failed(e) => .Some(e),
+        .WrongOwner(orphan) => { drop_orphan(move orphan); .Some(.Usage) },
+        .Closed => .None,
+    }
+}
+
+priv fn close_cursor(move c: Cursor, mut db: bsqlite.Database) -> Option<bsqlite.Error> needs { std.sys.Fs } {
+    let Cursor { statement, .. } = move c
+    finish_statement(move statement, mut db)
+}
+
+priv fn step_row(mut c: Cursor, mut db: bsqlite.Database, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        if c.statement.step(mut db)? is .Done { return false }
+        push_row(mut out, c.statement)?
+        true
+    } catch {
+        Error { message } => fail Error { message },
+        e => fail store_fail("SQL error", e),
+    }
+}
+
+priv fn close_cursors(mut s: Store) needs { std.sys.Fs } {
+    while !s.cursors.is_empty_linear() {
+        let .Ok(c) = move (try s.cursors.swap_remove(0)) else { return }
+        let _ = close_cursor(move c, mut s.db)
+    }
+}
+
+priv fn step_cursor(mut s: Store, id: u64, advance: bool) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.cursors.len() {
+        if s.cursors[i].id != id { continue }
+        let .Ok(c) = move (try s.cursors.swap_remove(i)) else { break }
+        let result: Result<bool, Error> = if advance { try step_row(mut c, mut s.db, mut out) } else { .Ok(false) }
+        if result is .Ok(true) {
+            s.cursors.push_linear(move c)
+            return out
+        }
+        let end = close_cursor(move c, mut s.db)
+        match result {
+            .Err(e) => fail e,
+            .Ok(_) => if end is .Some(e) { fail store_fail("SQL error", e) },
+        }
+        break
+    }
+    out.push_str("null")
+    out
+}

@@ -7,8 +7,6 @@ const { moduleAt: _moduleAt } = __ps_lib("wasm") as { moduleAt(index: number): o
 let _self: string | null = null;
 let _app: Record<string, unknown> | null = null;
 let _object: DurableObject | null = null;
-// While set, blockConcurrencyWhile() is running and events wait for it.
-let _gate: Promise<unknown> | null = null;
 
 /// A binding from `wrangler.json`: its `type` picks how the worker sees `value`.
 interface ConfigBinding {
@@ -148,7 +146,14 @@ const _start = (modules: Record<string, ModuleFactory>, main: string, config: Ap
   _compatDate = config.date ?? "";
   for (const flag of _flags) _compatibilityFlags[flag] = true;
   _compatibilityFlags.rpc_dispose_cancels_call = _rpcDisposeCancels();
-  for (const { type, name, value } of config.bindings) _env[name] = _BINDINGS[type](value as never);
+  for (const { type, name, value } of config.bindings) {
+    if (type === "worker_loader") {
+      Object.defineProperty(_env, name, {
+        enumerable: true,
+        get() { throw new Error("Worker Loader bindings are not supported by BLADE."); },
+      });
+    } else _env[name] = _BINDINGS[type](value as never);
+  }
   if (config.assets) {
     _assets = config.assets;
     if (_assets.binding) Object.defineProperty(_env, _assets.binding, { value: _assetBinding(_assets), enumerable: true, writable: true, configurable: true });
@@ -172,135 +177,108 @@ const _exports = {
   },
 };
 
-const _BLOCK_CTX_KEY = {};
 const _MAX_BLOCK_DEPTH = 64;
-let _gateCount = 0;
-let _gateResolve: (() => void) | null = null;
-let _brokenReason: unknown = null;
-let _hibWsTimeout: number | null = null;
-
 interface BlockFrame {
   depth: number;
+  children?: Promise<void>;
 }
-const _currentBlock = (): BlockFrame | null => {
-  const ctx = __ps_async_ctx_get() as unknown[] | undefined;
-  if (ctx === undefined) return null;
-  for (let i = ctx.length - 2; i >= 0; i -= 2) {
-    if (ctx[i] === _BLOCK_CTX_KEY) return ctx[i + 1] as BlockFrame;
-  }
-  return null;
-};
 
-const _enterGate = (): void => {
-  if (_gateCount === 0) {
-    const { promise, resolve } = Promise.withResolvers();
-    _gate = promise;
-    _gateResolve = resolve as () => void;
+// The root and each of its facets have their own input gate. Siblings wait on
+// their parent's queue. A descendant can run while its parent awaits it.
+class ObjectGate {
+  #count = 0;
+  #open: (() => void) | undefined;
+  #fail: (reason: unknown) => void;
+  #parent: ObjectGate | undefined;
+  blocked: Promise<void> | null = null;
+  failure: { reason: unknown } | null = null;
+  constructor(fail: (reason: unknown) => void, parent?: ObjectGate) { this.#fail = fail; this.#parent = parent; }
+  break(reason: unknown): void {
+    if (this.failure) return;
+    this.failure = { reason };
+    this.#fail(reason);
   }
-  _gateCount++;
-};
-const _leaveGate = (): void => {
-  _gateCount--;
-  if (_gateCount === 0) {
-    const done = _gateResolve;
-    _gate = null;
-    _gateResolve = null;
-    done?.();
+  check(): void {
+    this.#parent?.check();
+    if (this.failure) throw this.failure.reason;
   }
-};
-
-const _stateIds = new WeakMap<DurableObjectState, DurableObjectId>();
-const _stateExports = new WeakMap<DurableObjectState, Record<string, unknown>>();
-
-const _abortObject = (reason?: unknown): never => {
-  const err = reason === undefined
-    ? new Error("Application called abort() to reset Durable Object.")
-    : new Error(String(reason));
-  _brokenReason = err;
-  _broken(err);
-  throw err;
-};
-
-const _runBlock = (fn: unknown): Promise<unknown> => {
-  if (typeof fn !== "function") {
-    return Promise.reject(new TypeError("Failed to execute 'blockConcurrencyWhile' on 'DurableObjectState': parameter 1 is not of type 'function'."));
-  }
-  const outer = _currentBlock();
-  if (outer !== null && outer.depth >= _MAX_BLOCK_DEPTH) {
-    return Promise.reject(new Error("blockConcurrencyWhile() calls are nested too deeply."));
-  }
-  const depth = outer === null ? 0 : outer.depth + 1;
-  if (outer !== null) {
-    // Nested block: hold the outer gate open and schedule the callback on a later turn so
-    // the enclosing body's microtasks and returned-promise reactions run first.
-    _enterGate();
-    return new Promise((resolve, reject) => {
-      setTimeout(() => {
-        if (_brokenReason !== null) { _leaveGate(); reject(_brokenReason); return; }
-        const cur = __ps_async_ctx_get() as unknown[] | undefined;
-        const prev = __ps_async_ctx_swap(cur === undefined ? [_BLOCK_CTX_KEY, { depth }] : [...cur, _BLOCK_CTX_KEY, { depth }]);
-        let outcome: Promise<unknown>;
-        try {
-          outcome = Promise.resolve((fn as () => unknown)());
-        } catch (e) {
-          outcome = Promise.reject(e);
-        } finally {
-          __ps_async_ctx_swap(prev);
-        }
-        outcome.then(
-          (v) => { _leaveGate(); resolve(v); },
-          (e) => {
-            _brokenReason = e;
-            _broken(e);
-            _leaveGate();
-            reject(e);
-          },
-        );
-      }, 0);
-    });
-  }
-  return (async (): Promise<unknown> => {
-    while (_gate !== null) await _gate;
-    _enterGate();
-    await Promise.resolve();
-    const cur = __ps_async_ctx_get() as unknown[] | undefined;
-    const prev = __ps_async_ctx_swap(cur === undefined ? [_BLOCK_CTX_KEY, { depth }] : [...cur, _BLOCK_CTX_KEY, { depth }]);
-    let result: unknown;
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (typeof fn !== "function") {
+      throw new TypeError("Failed to execute 'blockConcurrencyWhile' on 'DurableObjectState': parameter 1 is not of type 'function'.");
+    }
+    const ctx = __ps_async_ctx_get() as AsyncContext;
+    let outer: BlockFrame | undefined;
+    if (ctx) {
+      for (let i = ctx.length - 2; i >= 0; i -= 2) {
+        if (ctx[i] === this) { outer = ctx[i + 1] as BlockFrame; break; }
+      }
+    }
+    if (outer && outer.depth >= _MAX_BLOCK_DEPTH) throw new Error("blockConcurrencyWhile() calls are nested too deeply.");
+    const frame: BlockFrame = { depth: outer ? outer.depth + 1 : 0 };
+    const previous = outer?.children;
+    let release: (() => void) | undefined;
+    if (outer) {
+      outer.children = new Promise<void>((done) => { release = done; });
+    } else {
+      while (this.blocked) await this.blocked;
+    }
+    if (!this.#count++) this.blocked = new Promise<void>((done) => { this.#open = done; });
     try {
-      const value = await (fn as () => unknown)();
-      result = value;
+      if (outer) {
+        if (previous) await previous;
+        this.check();
+        await new Promise<void>((done) => setTimeout(() => done(), 0));
+      } else {
+        await Promise.resolve();
+      }
+      this.check();
+      const prev = __ps_async_ctx_swap(ctx ? [...ctx, this, frame] : [this, frame]);
+      let value: Promise<T>;
+      try { value = fn(); } finally { __ps_async_ctx_swap(prev); }
+      const result = await value;
+      if (outer && frame.children) await frame.children;
+      this.check();
+      return result;
     } catch (e) {
-      _brokenReason = e;
-      _broken(e);
+      this.break(e);
       throw e;
     } finally {
-      __ps_async_ctx_swap(prev);
-      _leaveGate();
+      release?.();
+      if (!--this.#count) {
+        this.blocked = null;
+        this.#open?.();
+        this.#open = undefined;
+      }
     }
-    return result;
-  })();
-};
+  }
+}
+const _rootGate = new ObjectGate((reason) => _broken(reason));
 
-class DurableObjectState {
-  declare facets: Record<string, unknown>;
+let _hibWsTimeout: number | null = null;
+class DurableObjectState<Id extends DurableObjectId | string = DurableObjectId> {
+  #gate: ObjectGate;
+  declare facets: DurableObjectFacets;
   declare container: undefined;
   declare storage: DurableObjectStorage;
-  declare id: DurableObjectId;
+  declare id: Id;
   declare props: Record<string, unknown>;
   declare exports: Record<string, unknown>;
-  constructor(id: DurableObjectId) {
-    this.facets = {};
+  constructor(id: Id, gate = _rootGate, path = "") {
+    this.#gate = gate;
+    this.facets = new DurableObjectFacets(id, path, gate);
     this.container = undefined;
-    this.storage = _storage;
+    this.storage = _makeStorage(path ? () => { gate.check(); return path; } : undefined);
     this.id = id;
     this.props = {};
     this.exports = _buildExports();
-    _stateIds.set(this, id);
-    _stateExports.set(this, this.exports);
   }
   waitUntil(work: unknown): void { _waitUntil(work); }
-  blockConcurrencyWhile(run: unknown): Promise<unknown> { return _runBlock(run); }
-  abort(reason?: unknown): never { return _abortObject(reason); }
+  blockConcurrencyWhile<T>(run: () => Promise<T>): Promise<T> { return this.#gate.run(run); }
+  abort(reason?: unknown): never {
+    const err = new Error(reason === undefined ? "Application called abort() to reset Durable Object." : String(reason));
+    this.#gate.break(err);
+    throw err;
+  }
   acceptWebSocket(socket: unknown, tags?: unknown): void { _socketContext.acceptWebSocket(socket, tags); }
   getWebSockets(tag?: unknown): WebSocket[] { return _socketContext.getWebSockets(tag); }
   getTags(socket: unknown): string[] { return _socketContext.getTags(socket); }
@@ -328,7 +306,7 @@ const _boot = async ({ cls, obj, name }: FrameHead): Promise<void> => {
   try {
     const ctx = new DurableObjectState(new DurableObjectId(obj as string, name as string | undefined ?? undefined));
     _object = new (_app as Record<string, ObjectClass>)[cls as string](ctx, _env);
-    while (_gate !== null) await _gate;
+    while (_rootGate.blocked) await _rootGate.blocked;
   } catch (e) {
     _broken(e);
   }
@@ -341,7 +319,7 @@ const _broken = (e: unknown): void => {
 
 type ObjectMethod = (...args: unknown[]) => unknown;
 const _objectEvent = async (method: string, ...args: unknown[]): Promise<void> => {
-  while (_gate !== null) await _gate;
+  while (_rootGate.blocked) await _rootGate.blocked;
   try {
     if (typeof (_object as unknown as Record<string, ObjectMethod>)[method] === "function") await (_object as unknown as Record<string, ObjectMethod>)[method](...args);
   } catch (e) {
@@ -352,7 +330,7 @@ const _objectEvent = async (method: string, ...args: unknown[]): Promise<void> =
 const _alarm = async (): Promise<void> => {
   let error: { name: string; message: string } | null = null;
   try {
-    while (_gate !== null) await _gate;
+    while (_rootGate.blocked) await _rootGate.blocked;
     if (typeof (_object as unknown as { alarm?: unknown }).alarm !== "function") throw new Error("The Durable Object has no alarm handler");
     await (_object as unknown as { alarm: () => unknown }).alarm();
   } catch (e) {
@@ -374,7 +352,7 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
       const read = _rpcDecode(head, payload);
       rpc = read instanceof Promise ? await read : read;
     }
-    while (_gate !== null) await _gate;
+    while (_rootGate.blocked) await _rootGate.blocked;
     const args = rpc?.value;
     if (rpc && !Array.isArray(args)) throw new TypeError("Invalid RPC arguments");
     if (head.kind === "cap-rpc") {

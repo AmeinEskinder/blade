@@ -1,5 +1,5 @@
-/// An app's config: `wrangler.json`, or `wrangler.jsonc`. What BLADE does not do stops the start
-/// with its name. Without that, a program could run that is not the one its author wrote.
+/// An app's config: `wrangler.json`, or `wrangler.jsonc`. Unknown settings stop the start.
+/// A recognized binding can also refuse access by name when a program first reads it.
 namespace config
 
 /// Why an app cannot start.
@@ -22,9 +22,9 @@ pub struct Config {
 }
 
 /// What BLADE reads at the top level.
-priv const TOP_LEVEL: [str; 14] = [
+priv const TOP_LEVEL: [str; 15] = [
     "main", "assets", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
-    "services", "compatibility_date", "compatibility_flags", "migrations", "rules",
+    "services", "compatibility_date", "compatibility_flags", "migrations", "rules", "worker_loaders",
 ]
 /// Only about how Wrangler builds, deploys or serves a program: without them it does the same.
 priv const HARMLESS: [str; 25] = [
@@ -403,6 +403,15 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
             bindings.push(binding_json(service.type_name, name, with_target(found[i], service)))
             if !classes.contains(service.class_name) { classes.push(service.class_name.clone()) }
         }
+    }
+    // A Worker can serve routes independent of a loader. Keep its binding so
+    // reading it fails explicitly, without giving the VM a way to load code.
+    let loaders = list_of(config, "", "worker_loaders")?
+    for i in 0..loaders.len() {
+        check_fields(loaders[i], "worker_loaders[${i}]", ["binding"])?
+        let name = text_of(loaders[i], "binding")
+        if name.is_empty() { fail refused("every entry of worker_loaders needs a binding") }
+        bindings.push(binding_json("worker_loader", name, .Null))
     }
     let bound_services = list_of(config, "", "services")?
     for i in 0..bound_services.len() {

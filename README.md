@@ -202,7 +202,11 @@ more per object in memory.
   `using session = await stub.open()` gives a handle back when it goes out of scope.
 - **Durable Objects:** also those of another Worker (`script_name`).
   `sql.exec`, `kv` and async storage, `transaction` and `transactionSync`; alarms; hibernating WebSockets with tags,
-  attachments and automatic answers.
+  attachments and automatic answers. SQL cursors support early `close()` and `using`.
+  `ctx.facets.get(name, () => ({ class: ctx.exports.Child }))` opens a child with its own SQL and KV storage.
+  `abort(name, error)` resets it and keeps its data. `delete(name)` removes its data and descendants.
+  `env.NS.jurisdiction("eu")` scopes object ids. BLADE preserves the jurisdiction on the id and does
+  not enforce geographic placement or compliance requirements.
 - **KV:** metadata, expiry, listing by prefix. **R2:** ranges, conditions, multipart uploads, MD5. **D1:** `batch`, `exec`,
   sessions.
 - **Queues:** batches, delays, retries, dead letter queues. At least once. A bound service may consume a queue too.

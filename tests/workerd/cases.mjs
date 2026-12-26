@@ -272,6 +272,9 @@ export const cases = [
     path,
   })),
   { name: "do/nested-siblings-fail", fixture: "do", path: "/nested-siblings-fail" },
+  { name: "do/facets", fixture: "do-facets", path: "/facets" },
+  { name: "do/jurisdiction", fixture: "do-facets", path: "/jurisdiction" },
+  { name: "do/storage-arguments", fixture: "do-facets", path: "/storage-arguments" },
   {
     name: "do/nested-block-drain",
     fixture: "do",

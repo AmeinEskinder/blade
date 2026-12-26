@@ -12,6 +12,14 @@ for app in tests/apps/*/; do
     fi
 done
 
+echo "# facet hibernation, crash recovery and deletion"
+fresh tests/apps/facets
+check_app "facet seed" keep
+stop; start tests/apps/facets
+check_app "facet wake" kept
+crash; start tests/apps/facets
+check_app "facet recovery" recover
+
 echo "# RPC disposal and hibernation"
 fresh tests/apps/rpc
 before=$(grep -c 'hibernated Receiver/' "$work/log")

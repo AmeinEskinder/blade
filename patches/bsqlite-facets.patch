@@ -1,0 +1,31 @@
+A facet runs on a private SQLite image. Inherit the parent's turn clock and
+deadline, and let the parent store the committed image in its own transaction.
+
+--- a/bsqlite/memory.blood
++++ b/bsqlite/memory.blood
+@@ -70,6 +70,24 @@
+     Database.open_memory_rw_with_key(default_hash_key())?
+ }
+-
++
++/// Open a nested private volume in this turn.
++pub fn Database.open_child(db: Database, image: [u8]) -> Database needs { std.sys.Fs } fails { Error } {
++    let child = Database.open_memory(image, .Exclusive)?
++    child.session.pager.deadline_ns = db.session.pager.deadline_ns
++    child.session.pager.clock_wall_ns = db.session.pager.clock_wall_ns
++    child
++}
++
++/// The same committed bytes as the C interface's export_volume.
++pub fn Database.memory_image(mut db: Database) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
++    if !(db.session.pager.lease.scope is .PrivateVolume) { fail Error.Usage }
++    if in_transaction(db.session.pager) { fail Error.Transaction }
++    flush_memory(mut db.session.pager)?
++    let size = db.size_bytes()
++    db.session.pager.memory.bytes.resize(size, 0)
++    db.session.pager.memory.bytes.view_of().to_vec()
++}
++
+ /// Patch only the 12 header bytes that change on a counter/extent-only commit:
+ /// change_counter (24..28 BE), page_count (28..32 BE), and version-valid-for
+ /// (92..96 BE), matching `encode_head` when `h.rest.count is .Valid`.

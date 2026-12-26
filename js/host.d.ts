@@ -9,11 +9,24 @@ interface SqlCursorData {
   w: number;
   d: boolean;
   n: number;
+  cursor?: number;
+  read?: number;
 }
 /// Runs `query` with `params` in the running object's database, or answers its
 /// size in bytes when `params` is null.
-declare function __blade_sql(query: string, params: unknown[]): SqlCursorData;
+declare function __blade_sql(query: string, params: unknown[], cursor?: number): SqlCursorData;
 declare function __blade_sql(query: "", params: null): number;
+declare function __blade_sql(cursor: number, advance: boolean): unknown[] | null;
+/// Each facet is a private database stored in the root object's transaction.
+declare function __blade_facet(path: string, op: "delete"): null;
+declare function __blade_facet(path: string, op: "sql", query: string, params: unknown[]): SqlCursorData;
+declare function __blade_facet(path: string, op: "sql", query: "", params: null): number;
+declare function __blade_facet(path: string, op: "kv", action: "get", key: string): string | null;
+declare function __blade_facet(path: string, op: "kv", action: "put", key: string, value: string): null;
+declare function __blade_facet(path: string, op: "kv", action: "delete", key: string): boolean;
+declare function __blade_facet(path: string, op: "kv", action: "deleteAll"): null;
+declare function __blade_facet(path: string, op: "kv", action: "list", prefix: unknown, start: unknown, after: unknown, end: unknown, limit: unknown, reverse: boolean): [string, string][];
+declare function __blade_facet(path: string, op: "savepoint", action: "begin" | "release" | "rollback"): null;
 /// The running object's key-value storage: `get` answers the encoded value
 /// or null, `list` answers `[key, encoded][]`, the rest answer whether they
 /// changed anything.

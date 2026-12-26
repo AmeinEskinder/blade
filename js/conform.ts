@@ -9,8 +9,18 @@ const checkByteLengthQueuingStrategy: typeof CF.ByteLengthQueuingStrategy = Byte
 const checkCountQueuingStrategy: typeof CF.CountQueuingStrategy = CountQueuingStrategy;
 declare const objectId: DurableObjectId;
 const checkDurableObjectId: CF.DurableObjectId = objectId;
+type NamespaceIds = Pick<CF.DurableObjectNamespace, "idFromName" | "idFromString" | "newUniqueId">;
+declare const namespace: DurableObjectNamespace;
+const checkNamespace: NamespaceIds & {
+  jurisdiction(...args: Parameters<CF.DurableObjectNamespace["jurisdiction"]>): NamespaceIds;
+} = namespace;
+declare const cursor: SqlStorageCursor;
+const checkCursor: Pick<CF.SqlStorageCursor<Record<string, CF.SqlStorageValue>>, "close" | "columnNames" | "rowsRead" | "rowsWritten"> & Disposable = cursor;
 declare const state: DurableObjectState;
-const checkState: Pick<CF.DurableObjectState, "id" | "props" | "exports" | "waitUntil"> = state;
+const checkState: Pick<CF.DurableObjectState, "id" | "props" | "exports" | "waitUntil" | "blockConcurrencyWhile" | "abort"> & {
+  facets: Pick<CF.DurableObjectFacets, "abort" | "delete">;
+} = state;
+const checkFacetGet: (...args: Parameters<CF.DurableObjectFacets["get"]>) => Pick<RpcStub, "fetch"> = state.facets.get;
 declare const context: WorkerContext;
 const checkContext: Pick<CF.ExecutionContext, "props" | "exports" | "waitUntil" | "passThroughOnException"> = context;
 declare const objectStub: ReturnType<typeof _makeStub>;
@@ -22,7 +32,7 @@ const checkStructuredClone: typeof CF.structuredClone = structuredClone;
 
 // Reports the checks as one suite: every line above is used here.
 export const conformance: unknown[] = [
-  checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkDurableObjectId, checkState, checkContext, checkObjectStub, checkScheduler,
+  checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkDurableObjectId, checkNamespace, checkCursor, checkState, checkFacetGet, checkContext, checkObjectStub, checkScheduler,
   checkSetInterval, checkSetTimeout, checkStructuredClone,
 ];
 
@@ -42,8 +52,8 @@ export const conformance: unknown[] = [
 // DecompressionStream: readable lacks [Symbol.asyncIterator] at the type level.
 // DOMException: legacy codes also sit on the prototype, which Cloudflare omits.
 // DurableObject: instances lack fetch (subclasses add it); ctx is BLADE's own.
-// DurableObjectNamespace: no jurisdiction; get takes only DurableObjectId.
-// DurableObjectState: storage, facets, WebSockets and blockConcurrencyWhile have different types.
+// DurableObjectNamespace: get and getByName return BLADE’s own stub.
+// DurableObjectState: storage and WebSockets have different types. Facets lack clone and return BLADE’s own fetcher.
 // DurableObjectStub: fetch takes string | Request; no connect; RPC methods are per-class and untyped.
 // ErrorEvent: message/filename/lineno/colno/error are unknown or loosely typed.
 // Event: missing returnValue/srcElement/isTrusted/cancelBubble; composedPath may hold null.
@@ -82,4 +92,3 @@ export const conformance: unknown[] = [
 // queueMicrotask: takes TimerFn; Cloudflare takes Function.
 // subtle: methods take unknown algorithms/keys/data; timingSafeEqual is Workers-only.
 // crypto: a plain object, not a Crypto instance; getRandomValues takes any view.
-// DurableObjectId: no jurisdiction shown; name is string | undefined.

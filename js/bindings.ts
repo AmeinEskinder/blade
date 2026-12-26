@@ -56,7 +56,7 @@ const _BINDINGS: Record<string, (value: never) => unknown> = {
   var: (value: unknown): unknown => value,
   object({ class_name, script_name }: { class_name: string; script_name: string }): unknown {
     // The program, and with it the class, loads after its environment.
-    return _makeNamespace(class_name, script_name ? undefined : () => _rpcNames(_exportedClass(class_name)));
+    return new DurableObjectNamespace(class_name, script_name ? undefined : () => _rpcNames(_exportedClass(class_name)));
   },
   service({ service, entrypoint, props }: { service: string; entrypoint: string; props: object }): unknown {
     return _makeServiceStub(service ? "service:" + service : _localWorker, entrypoint, props);
