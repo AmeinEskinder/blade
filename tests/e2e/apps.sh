@@ -34,6 +34,14 @@ echo "# A cache over its storage limit"
 fresh tests/apps/storage --max-object-bytes 1048576
 check_app "full cache" cache-full
 
+echo "# facet hibernation, crash recovery and deletion"
+fresh tests/apps/facets
+check_app "facet seed" keep
+stop; start tests/apps/facets
+check_app "facet wake" kept
+crash; start tests/apps/facets
+check_app "facet recovery" recover
+
 echo "# RPC disposal and hibernation"
 fresh tests/apps/rpc
 before=$(grep -c 'hibernated Receiver/' "$work/log")

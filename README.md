@@ -374,7 +374,11 @@ more per object in memory.
   connection to the handler. No external TCP connection is made. Binding sockets do not support TLS.
 - **Durable Objects:** also those of another Worker (`script_name`).
   `sql.exec`, `kv` and async storage, `transaction` and `transactionSync`; alarms; hibernating WebSockets with tags,
-  attachments and automatic answers.
+  attachments and automatic answers. SQL cursors support early `close()` and `using`.
+  `ctx.facets.get(name, () => ({ class: ctx.exports.Child }))` opens a child with its own SQL and KV storage.
+  `abort(name, error)` resets it and keeps its data. `delete(name)` removes its data and descendants.
+  `env.NS.jurisdiction("eu")` scopes object ids. BLADE preserves the jurisdiction on the id and does
+  not enforce geographic placement or compliance requirements.
 - **KV:** metadata, expiry, listing by prefix. **R2:** ranges, conditions, multipart uploads, MD5,
   SHA-1, SHA-256, SHA-384, SHA-512 and `ssecKey` (AES-256-GCM). **D1:** `batch`, `exec`, causal sessions with commit
   bookmarks, and `dump()` for databases up to 8 MiB including internal storage. A dump contains the user database

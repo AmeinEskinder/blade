@@ -20,7 +20,7 @@ _SYSTEM.$Queue = class $Queue extends DurableObject {
   declare _consumer: QueueConsumer | null;
   constructor(ctx: DurableObjectCtx, env: Env) {
     super(ctx, env);
-    this._queue = ctx.id.name as string;
+    this._queue = typeof ctx.id === "string" ? ctx.id : ctx.id.name as string;
     this._consumer = null;
     const found = _config.consumers.find(({ consumer }) => consumer.queue === this._queue);
     if (found) {

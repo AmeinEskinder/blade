@@ -1,0 +1,78 @@
+/// A facet has its own schema, KV and savepoints. Keep the private SQLite images inside
+/// the root's transaction so replication, disk limits and crash recovery apply to them too.
+namespace storage
+
+priv fn Store.open_facet(mut s: Store, path: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..s.facets.len() { if s.facets[i].path == path { return i } }
+    begin_store(mut s)?
+    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS _blade_facets(path TEXT PRIMARY KEY, image BLOB NOT NULL) WITHOUT ROWID")?
+    let rows = s.db.query_params("SELECT image FROM _blade_facets WHERE path = ?", [bsqlite.OwnedVal.text(path)])?
+    let image: Vec<u8> = match rows.cell(0, 0) { .Some(v) => match v.as_blob() { .Some(b) => b.to_vec(), .None => [] }, .None => [] }
+    let db = s.db.open_child(image)?
+    if image.is_empty() {
+        let init = try db.exec("PRAGMA cache_size=64; CREATE TABLE _blade_kv(k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID")
+        if init is .Err(e) { bsqlite.Database.close(move db); fail e }
+    }
+    let child = make_store(move db, path, false, false, false, .None, 0)
+    child.is_facet = true
+    child.limit(s.max_used, std.u64.saturating_sub(s.max_size, s.db.size_bytes()))
+    s.facets.push_linear(move child)
+    s.facets.len() - 1
+}
+
+/// Paths are concatenations of fixed-width hex hashes. The interval includes all descendants.
+priv fn Store.delete_facet(mut s: Store, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    begin_store(mut s)?
+    let i: u64 = 0
+    while i < s.facets.len() {
+        if !s.facets[i].path.starts_with(path) { i += 1; continue }
+        let .Ok(f) = move (try s.facets.swap_remove(i)) else { fail bsqlite.Error.Usage }
+        close_child(move f)
+    }
+    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS _blade_facets(path TEXT PRIMARY KEY, image BLOB NOT NULL) WITHOUT ROWID")?
+    let _ = s.db.exec_params("DELETE FROM _blade_facets WHERE path >= ? AND path < ?", [bsqlite.OwnedVal.text(path), bsqlite.OwnedVal.text("${path}g")])?
+}
+
+priv fn close_child(move f: Store) needs { std.sys.Fs } {
+    close_cursors(mut f)
+    let Store { db, facets, cursors, .. } = move f
+    std.Vec.drain_with<Store>(move facets) { move child => close_child(move child) }
+    std.Vec.drain_with<Cursor>(move cursors) { move c => let Cursor { statement, .. } = move c; drop_orphan(move statement) }
+    bsqlite.Database.close(move db)
+}
+
+priv fn discard_facets(mut s: Store) needs { std.sys.Fs } {
+    while !s.facets.is_empty_linear() {
+        let .Ok(f) = move (try s.facets.swap_remove(0)) else { return }
+        close_child(move f)
+    }
+}
+
+priv fn save_facets(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..s.facets.len() {
+        if !s.facets[i].in_tx { continue }
+        s.facets[i].db.set_deadline_ns(0)
+        let _ = s.facets[i].db.exec("COMMIT")?
+        let image = s.facets[i].db.memory_image()?
+        let key = bsqlite.OwnedVal.text(s.facets[i].path)
+        let _ = s.db.exec_params("INSERT OR REPLACE INTO _blade_facets(path, image) VALUES (?, ?)", [key, .Blob(move image)])?
+    }
+    discard_facets(mut s)
+}
+
+pub fn Store.facet(mut s: Store, args: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let path = arg_text(args, 0) ?? ""
+    let op = arg_text(args, 1) ?? ""
+    if path.is_empty() || args.len() < 2 { fail Error { message: "Invalid facet" } }
+    if op == "delete" {
+        try { s.delete_facet(path)? } catch { e => fail store_fail("Facet storage", e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("null")
+        return out
+    }
+    let kind: Op = if op == "sql" { .Sql } else if op == "kv" { .Kv } else if op == "savepoint" { .Savepoint } else {
+        fail Error { message: "Unknown facet operation" }
+    }
+    let at = try { s.open_facet(path)? } catch { e => fail store_fail("Facet storage", e) }
+    s.facets[at].call(kind, args[2..args.len()])?
+}

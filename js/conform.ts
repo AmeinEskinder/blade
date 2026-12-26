@@ -24,8 +24,18 @@ const checkCryptoKey: CF.CryptoKey = cryptoKey;
 const checkSubtle: Pick<CF.SubtleCrypto, "generateKey" | "sign" | "verify" | "deriveBits" | "deriveKey" | "importKey"> = crypto.subtle;
 declare const objectId: DurableObjectId;
 const checkDurableObjectId: CF.DurableObjectId = objectId;
+type NamespaceIds = Pick<CF.DurableObjectNamespace, "idFromName" | "idFromString" | "newUniqueId">;
+declare const namespace: DurableObjectNamespace;
+const checkNamespace: NamespaceIds & {
+  jurisdiction(...args: Parameters<CF.DurableObjectNamespace["jurisdiction"]>): NamespaceIds;
+} = namespace;
+declare const cursor: SqlStorageCursor;
+const checkCursor: Pick<CF.SqlStorageCursor<Record<string, CF.SqlStorageValue>>, "close" | "columnNames" | "rowsRead" | "rowsWritten"> & Disposable = cursor;
 declare const state: DurableObjectState;
-const checkState: Pick<CF.DurableObjectState, "id" | "props" | "exports" | "waitUntil"> = state;
+const checkState: Pick<CF.DurableObjectState, "id" | "props" | "exports" | "waitUntil" | "blockConcurrencyWhile" | "abort"> & {
+  facets: Pick<CF.DurableObjectFacets, "abort" | "delete">;
+} = state;
+const checkFacetGet: (...args: Parameters<CF.DurableObjectFacets["get"]>) => Pick<RpcStub, "fetch"> = state.facets.get;
 declare const context: WorkerContext;
 const checkContext: Pick<CF.ExecutionContext, "props" | "exports" | "waitUntil" | "passThroughOnException"> = context;
 declare const objectStub: ReturnType<typeof _makeStub>;
@@ -78,7 +88,8 @@ export const conformance: unknown[] = [
   checkState, checkContext, checkObjectStub, checkR2Bucket, checkR2Checksums, checkR2Object, checkScheduler,
   checkHeaders, checkRequest, checkResponse, checkSetInterval, checkSetTimeout, checkStructuredClone, checkTrace,
   checkHTMLTokens, checkStubConnect, checkServiceConnect, checkWebSocket, checkWorkflowDelete, checkWorkflowInstance,
-  checkWorkflowCreate, checkWorkflowBatch, checkWorkflowGet, checkWorkflowSleep, checkAi,
+  checkWorkflowCreate, checkWorkflowBatch, checkWorkflowGet, checkWorkflowSleep, checkAi, checkNamespace,
+  checkCursor, checkFacetGet,
 ];
 
 // What does not conform yet, sorted: names with what is missing.
@@ -94,8 +105,8 @@ export const conformance: unknown[] = [
 // D1PreparedStatement: bind takes unknown; first/raw/all answer unknown rows; success is boolean, not true.
 // DOMException: legacy codes also sit on the prototype, which Cloudflare omits.
 // DurableObject: instances lack fetch (subclasses add it); ctx is BLADE's own.
-// DurableObjectNamespace: no jurisdiction; get takes only DurableObjectId.
-// DurableObjectState: storage, facets, WebSockets and blockConcurrencyWhile have different types.
+// DurableObjectNamespace: get and getByName return BLADE’s own stub.
+// DurableObjectState: storage and WebSockets have different types. Facets lack clone and return BLADE’s own fetcher.
 // DurableObjectStub: fetch takes string | Request; Socket uses BLADE streams; RPC methods are per-class and untyped.
 // ErrorEvent: message/filename/lineno/colno/error are unknown or loosely typed.
 // Event: target, currentTarget and srcElement may be null.
@@ -131,4 +142,3 @@ export const conformance: unknown[] = [
 // queueMicrotask: takes TimerFn; Cloudflare takes Function.
 // subtle: exportKey can return a loose JsonWebKey without a typed kty. Named curves are checked at runtime.
 // crypto: a plain object, not a Crypto instance; getRandomValues takes any view.
-// DurableObjectId: no jurisdiction shown; name is string | undefined.
