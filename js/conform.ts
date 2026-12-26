@@ -39,6 +39,15 @@ declare const request: Request;
 const checkRequest: Pick<CF.Request, "url" | "method" | "integrity" | "keepalive" | "bodyUsed"> = request;
 declare const response: Response;
 const checkResponse: Pick<CF.Response, "url" | "status" | "statusText" | "ok" | "redirected" | "bodyUsed"> = response;
+type SocketSurface = Pick<CF.Socket, "closed" | "opened" | "protocol" | "secureTransport" | "upgraded" | "close"> & {
+  readonly readable: Pick<CF.Socket["readable"], "locked" | "cancel">;
+  readonly writable: Pick<CF.Socket["writable"], "locked" | "abort" | "close">;
+  startTls(...args: Parameters<CF.Socket["startTls"]>): SocketSurface;
+};
+const checkStubConnect: (...args: Parameters<CF.DurableObjectStub["connect"]>) => SocketSurface = objectStub.connect;
+const checkServiceConnect: typeof checkStubConnect = _makeServiceStub("worker", "").connect;
+const checkWebSocket: new (...args: ConstructorParameters<typeof CF.WebSocket>) =>
+  Pick<CF.WebSocket, "url" | "readyState" | "protocol" | "extensions" | "binaryType" | "accept" | "close" | "send"> = WebSocket;
 const checkScheduler: typeof CF.scheduler = scheduler;
 const checkSetInterval: typeof CF.setInterval = setInterval;
 const checkSetTimeout: typeof CF.setTimeout = setTimeout;
@@ -50,9 +59,10 @@ const checkHTMLTokens: [CF.Doctype, CF.Comment, CF.DocumentEnd] = htmlTokens;
 export const conformance: unknown[] = [
   checkBlob, checkCompressionStream, checkDecompressionStream, checkFixedLengthStream, checkIdentityTransformStream,
   checkReadableStream, checkWritableStream, checkTransformStream, checkTextEncoderStream, checkTextDecoderStream,
-  checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkCryptoKey, checkSubtle, checkDurableObjectId, checkState, checkContext, checkObjectStub,
-  checkR2Bucket, checkR2Checksums, checkR2Object, checkScheduler,
-  checkHeaders, checkRequest, checkResponse, checkSetInterval, checkSetTimeout, checkStructuredClone, checkHTMLTokens,
+  checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkCryptoKey, checkSubtle, checkDurableObjectId,
+  checkState, checkContext, checkObjectStub, checkR2Bucket, checkR2Checksums, checkR2Object, checkScheduler,
+  checkHeaders, checkRequest, checkResponse, checkSetInterval, checkSetTimeout, checkStructuredClone,
+  checkHTMLTokens, checkStubConnect, checkServiceConnect, checkWebSocket,
 ];
 
 // What does not conform yet, sorted: names with what is missing.
@@ -69,7 +79,7 @@ export const conformance: unknown[] = [
 // DurableObject: instances lack fetch (subclasses add it); ctx is BLADE's own.
 // DurableObjectNamespace: no jurisdiction; get takes only DurableObjectId.
 // DurableObjectState: storage, facets, WebSockets and blockConcurrencyWhile have different types.
-// DurableObjectStub: fetch takes string | Request; no connect; RPC methods are per-class and untyped.
+// DurableObjectStub: fetch takes string | Request; Socket uses BLADE streams; RPC methods are per-class and untyped.
 // ErrorEvent: message/filename/lineno/colno/error are unknown or loosely typed.
 // Event: target, currentTarget and srcElement may be null.
 // EventTarget: not generic over an event map; listeners are loosely typed.
@@ -97,7 +107,7 @@ export const conformance: unknown[] = [
 // TextEncoder: missing encodeInto/encoding.
 // URL: only href; Cloudflare also has canParse/parse/createObjectURL/revokeObjectURL.
 // URLSearchParams: missing size/append/delete/get and the rest; init is not an iterable of iterables.
-// WebSocket: server-side only (accept/send/close/serializeAttachment); no client constructor.
+// WebSocket: event handlers use BLADE events and loosely typed listeners.
 // WebSocketPair: indexed ends with BLADE's server class.
 // queueMicrotask: takes TimerFn; Cloudflare takes Function.
 // subtle: exportKey can return a loose JsonWebKey without a typed kty. Named curves are checked at runtime.

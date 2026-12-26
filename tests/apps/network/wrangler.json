@@ -1,0 +1,10 @@
+{
+  "name": "network",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "durable_objects": { "bindings": [
+    { "name": "ECHO", "class_name": "Echo" },
+    { "name": "NONE", "class_name": "NoHandler" }
+  ] },
+  "services": [{ "binding": "LOCAL", "service": "network", "entrypoint": "Local", "props": { "label": "local" } }]
+}

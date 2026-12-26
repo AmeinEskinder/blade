@@ -1,5 +1,5 @@
-// `cloudflare:sockets`. `egress` has the connection; a socket here is a stream of frames to it (`txSid`)
-// and one from it (`rxSid`), each with its credits.
+// A socket has a stream to its peer (txSid) and one from it (rxSid), each with its
+// own credits. The peer is egress for cloudflare:sockets, another VM for bindings.
 
 interface SocketAddressInput {
   hostname?: unknown;
@@ -17,9 +17,7 @@ type WakeFn = (value?: unknown) => void;
 type SocketInfoRes = (info: SocketInfoData) => void;
 type ErrRej = (err: unknown) => void;
 
-interface SocketInfoData {
-  remoteAddress: string;
-}
+type SocketInfoData = { remoteAddress: string } | { localAddress: string };
 interface TcpRxTarget {
   pieces: Uint8Array[];
   ended: boolean;
@@ -29,8 +27,10 @@ interface TcpRxTarget {
 }
 
 interface TcpState {
+  binding: boolean;
   txSid: number;
-  rxSid: number;
+  // The switch assigns this when it routes the response, independently of the call id.
+  rxSid: number | null;
   allowHalfOpen: boolean;
   // Credit-based backpressure for client->egress writes.
   txCredit: number;
@@ -80,7 +80,9 @@ const _tcpSettleClose = (st: TcpState, err?: Error): void => {
     else st.closedRes();
   }
   _tcpTx.delete(st.txSid);
-  _tcpRx.delete(st.rxSid);
+  if (st.rxSid !== null) _tcpRx.delete(st.rxSid);
+  st.txWake?.();
+  st.txWake = null;
   _tcpReleaseHold(st);
 };
 
@@ -104,6 +106,7 @@ const _tcpHandleCancel = (sid: number): boolean => {
   const st = _tcpTx.get(sid);
   if (!st) return false;
   st.txCancelled = true;
+  if (st.binding && (st.rx.ended || st.rx.cancelled)) _tcpSettleClose(st);
   const w = st.txWake;
   st.txWake = null;
   w?.();
@@ -148,6 +151,10 @@ const _tcpHandleEnd = (sid: number, error: string | null): boolean => {
     _tcpCleanupRx(st.nextRx, err);
     st.nextRx = null;
   }
+  if (st.binding) {
+    if (!err && st.allowHalfOpen && !st.txEnded && !st.txCancelled) return true;
+    _tcpEndTx(st);
+  }
   _tcpSettleClose(st, err);
   return true;
 };
@@ -164,7 +171,7 @@ const _tcpSendBytes = async (st: TcpState, data: Uint8Array): Promise<void> => {
   for (let at = 0; at < data.length;) {
     const n = Math.min(_PIECE, data.length - at);
     while (st.txCredit < n) {
-      if (st.txCancelled || st.txEnded || st.closedSettled) {
+      if (st.txCancelled || st.txEnded || st.closedSettled || (st.binding && st.closePromise)) {
         throw new Error("The socket is closed");
       }
       await _tcpWaitCredit(st, n);
@@ -178,10 +185,10 @@ const _tcpSendBytes = async (st: TcpState, data: Uint8Array): Promise<void> => {
   }
 };
 
-const _tcpEndTx = (st: TcpState): void => {
+const _tcpEndTx = (st: TcpState, error?: string): void => {
   if (st.txEnded || st.txCancelled) return;
   st.txEnded = true;
-  _send({ t: "end", sid: st.txSid });
+  _send({ t: "end", sid: st.txSid, error });
   const w = st.txWake;
   st.txWake = null;
   w?.();
@@ -211,11 +218,11 @@ const _tcpMakeReadable = (st: TcpState, rx: TcpRxTarget): ReadableStream =>
       rx.cancelled = true;
       rx.pieces = [];
       if (st.rx === rx && !st.closedSettled) {
-        _send({ t: "cancel", sid: st.rxSid });
+        if (st.rxSid !== null) _send({ t: "cancel", sid: st.rxSid });
         if (!st.allowHalfOpen) {
           _tcpEndTx(st);
           _tcpSettleClose(st);
-        } else if (st.txEnded) {
+        } else if (st.txEnded || (st.binding && st.txCancelled)) {
           _tcpSettleClose(st);
         }
       }
@@ -247,10 +254,9 @@ const _tcpMakeWritable = (st: TcpState, owner: Socket): WritableStream =>
     },
     abort() {
       if (owner._transferred) return Promise.resolve();
-      if (!st.txEnded && !st.txCancelled) {
-        st.txEnded = true;
-        _send({ t: "end", sid: st.txSid, error: "aborted" });
-      }
+      _tcpEndTx(st, "aborted");
+      if (st.rxSid !== null && !st.rx.ended && !st.rx.cancelled) _send({ t: "cancel", sid: st.rxSid });
+      _tcpCleanupRx(st.rx, new Error("aborted"));
       _tcpSettleClose(st);
       return Promise.resolve();
     },
@@ -334,16 +340,14 @@ class Socket {
     const st = this._state;
     if (st.closePromise !== null) return st.closePromise;
     st.closePromise = (async () => {
-      try {
-        await st.txQueue;
-      } catch {
-        // Ignore prior write errors while closing.
-      }
+      // Closing must also release a writer blocked on an unread binding stream.
+      if (st.binding && st.txWake) _tcpEndTx(st);
+      await st.txQueue;
       _tcpEndTx(st);
       if (!st.rx.cancelled && !st.rx.ended) {
         st.rx.cancelled = true;
         st.rx.pieces = [];
-        _send({ t: "cancel", sid: st.rxSid });
+        if (st.rxSid !== null) _send({ t: "cancel", sid: st.rxSid });
         _tcpCleanupRx(st.rx);
       }
       if (st.nextRx !== null) {
@@ -370,6 +374,15 @@ class Socket {
     st.startTlsRej = tlsOpenedD.reject;
     const upgraded = new Socket(st, "on", newRx);
     upgraded._opened = tlsOpenedD.promise;
+    if (st.binding) {
+      const error = new Error("startTls() is not supported on this connection.");
+      _tcpCleanupRx(newRx, error);
+      tlsOpenedD.reject(error);
+      upgraded._closed = Promise.reject(error);
+      upgraded._closed.catch(() => {});
+      void this.close();
+      return upgraded;
+    }
     st.startTlsSocket = upgraded;
     st.txQueue = st.txQueue.then(() => {
       if (!st.txCancelled && !st.txEnded && !st.closedSettled) {
@@ -380,24 +393,8 @@ class Socket {
   }
 }
 
-const _connect = (address: string | SocketAddressInput, options?: SocketOptionsInput): Socket => {
-  // Rejects in global scope with workerd's exact error, and prevents DO hibernation while open.
+const _tcpState = (binding: boolean, remoteAddress: string, allowHalfOpen: boolean): TcpState => {
   __bless_hold(true);
-  let addr: { hostname: string; port: number };
-  let secure: "off" | "on" | "starttls";
-  let allowHalfOpen: boolean;
-  try {
-    addr = _parseTcpAddress(address);
-    const rawSecure = options?.secureTransport ?? "off";
-    if (rawSecure !== "off" && rawSecure !== "on" && rawSecure !== "starttls") {
-      throw new TypeError("Unsupported value in secureTransport socket option: " + String(rawSecure));
-    }
-    secure = rawSecure;
-    allowHalfOpen = Boolean(options?.allowHalfOpen);
-  } catch (e) {
-    __bless_hold(false);
-    throw e;
-  }
   const openedD = Promise.withResolvers<SocketInfoData>();
   const closedD = Promise.withResolvers<void>();
   openedD.promise.then(undefined, () => {});
@@ -405,28 +402,49 @@ const _connect = (address: string | SocketAddressInput, options?: SocketOptionsI
   const txSid = ++_lastId;
   const rx = _newRxTarget();
   const st: TcpState = {
-    txSid, rxSid: 0, allowHalfOpen,
+    binding, txSid, rxSid: null, allowHalfOpen,
     txCredit: _CREDIT, txEnded: false, txCancelled: false, txWake: null,
     txQueue: Promise.resolve(),
     rx, nextRx: null,
     opened: openedD.promise, openedRes: openedD.resolve, openedRej: openedD.reject,
     closed: closedD.promise, closedRes: closedD.resolve, closedRej: closedD.reject,
     closedSettled: false, holdReleased: false, startTlsSocket: null,
-    startTlsRes: null, startTlsRej: null, remoteAddress: addr.hostname + ":" + addr.port, closePromise: null,
+    startTlsRes: null, startTlsRej: null, remoteAddress, closePromise: null,
   };
   _tcpTx.set(txSid, st);
-  const sock = new Socket(st, secure, rx);
+  return st;
+};
+
+interface SocketBinding {
+  to: string | ObjectAddress;
+  service?: ServiceOptions;
+}
+
+const _socketAddress = (hostname: string, port: number): string =>
+  (hostname.includes(":") && !hostname.startsWith("[") ? "[" + hostname + "]" : hostname) + ":" + port;
+
+const _dial = (address: string | SocketAddressInput, options?: SocketOptionsInput, binding?: SocketBinding): Socket => {
+  const { hostname, port } = _parseTcpAddress(address);
+  const secure = options?.secureTransport ?? "off";
+  if (secure !== "off" && secure !== "on" && secure !== "starttls") {
+    throw new TypeError("Unsupported value in secureTransport socket option: " + String(secure));
+  }
+  if (binding && secure === "on") throw new Error("Incoming CONNECT with TLS not supported");
+  const allowHalfOpen = Boolean(options?.allowHalfOpen);
+  const st = _tcpState(binding !== undefined, _socketAddress(hostname, port), allowHalfOpen);
+  const sock = new Socket(st, secure, st.rx);
   const sent = _call((id) => {
-    st.rxSid = id;
-    _send({ t: "req", id, to: "net", kind: "tcp", host: addr.hostname, port: addr.port, secure, allowHalfOpen, body: txSid });
+    const target = binding ? { to: binding.to, kind: "connect", ...binding.service } : { to: "net", kind: "tcp" };
+    _send({ t: "req", id, ...target, host: hostname, port, secure, allowHalfOpen, body: st.txSid });
   });
   sent.then(({ head }) => {
     const sid = head.body;
     if (typeof sid === "number") {
       st.rxSid = sid;
-      _tcpRx.set(sid, st);
+      if (st.closedSettled || st.rx.cancelled) _send({ t: "cancel", sid });
+      else _tcpRx.set(sid, st);
     }
-    const remote = typeof head.remoteAddress === "string" ? head.remoteAddress : addr.hostname + ":" + addr.port;
+    const remote = typeof head.remoteAddress === "string" ? head.remoteAddress : st.remoteAddress;
     st.remoteAddress = remote;
     st.openedRes({ remoteAddress: remote });
   }, (err) => {
@@ -439,6 +457,40 @@ const _connect = (address: string | SocketAddressInput, options?: SocketOptionsI
     _tcpSettleClose(st, err instanceof Error ? err : new Error(String(err)));
   });
   return sock;
+};
+
+// Keep the public function separate so extra arguments cannot select a binding.
+const _connect = (address: string | SocketAddressInput, options?: SocketOptionsInput): Socket => _dial(address, options);
+const _bindingConnect = (to: string | ObjectAddress, service?: ServiceOptions) =>
+  (...[address, options]: Parameters<typeof _connect>): Socket => _dial(address, options, { to, service });
+
+const _CONNECT_REFUSED = "proxy request failed, cannot connect to the specified address";
+
+// Register the request stream before awaiting the object's input gate. Data can arrive
+// immediately, even when the caller has not yet awaited socket.opened.
+const _incomingSocket = (head: FrameHead): Socket => {
+  if (typeof head.body !== "number" || typeof head.host !== "string" || typeof head.port !== "number") {
+    throw new Error(_CONNECT_REFUSED);
+  }
+  const localAddress = _socketAddress(head.host, head.port);
+  const st = _tcpState(true, "", true);
+  st.rxSid = head.body;
+  _tcpRx.set(head.body, st);
+  st.openedRes({ localAddress });
+  return new Socket(st, "off", st.rx);
+};
+
+const _serveSocket = async (head: FrameHead, socket: Socket, run: (socket: Socket) => unknown): Promise<void> => {
+  const st = socket._state;
+  _send({ t: "res", id: head.id, body: st.txSid });
+  try {
+    await run(socket);
+  } catch (e) {
+    // The open response has gone out. Report a handler failure on the stream.
+    _tcpEndTx(st, _failure(e).message);
+  } finally {
+    await socket.close();
+  }
 };
 
 const _SOCKETS_MODULE = { connect: _connect };

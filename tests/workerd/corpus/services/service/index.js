@@ -1,5 +1,13 @@
 import { DurableObject, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
 
+async function answer(socket, who) {
+  const { localAddress } = await socket.opened;
+  const { value } = await socket.readable.getReader().read();
+  const writer = socket.writable.getWriter();
+  await writer.write(new TextEncoder().encode(JSON.stringify([who, localAddress, socket.secureTransport, value[0]])));
+  await writer.close();
+}
+
 class Session extends RpcTarget {
   value = 0;
   add(n) { return this.value += n; }
@@ -7,6 +15,7 @@ class Session extends RpcTarget {
 }
 
 export class Log extends DurableObject {
+  connect(socket) { return answer(socket, this.ctx.id.name); }
   open() { return new Session(); }
   echo(value) { return value; }
   async progress(fn) { return [await fn(1), await fn(2), await fn(3)]; }
@@ -19,6 +28,7 @@ export class Log extends DurableObject {
 }
 
 export class Admin extends WorkerEntrypoint {
+  connect(socket) { return answer(socket, this.ctx.props.role); }
   open() { return new Session(); }
   async use(log) { return [await log.add(), await (await log.fetch("https://log/")).json()]; }
   async merge(a, b) { return new Response(await new Response(a).text() + await new Response(b).text()).body; }

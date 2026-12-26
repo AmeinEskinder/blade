@@ -200,7 +200,7 @@ priv fn Egress.read_link(e: Egress) needs { std.sys.Net, std.sys.Process, std.sy
     }
 }
 
-priv fn Egress.work(e: Egress, me: u64) needs { http.HostLookup, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+priv fn Egress.work(e: Egress, me: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     provide { http.tls.Live } {
         loop {
             let job = try { e.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
@@ -241,7 +241,7 @@ priv fn load_roots() -> (Option<std.bytes.Bytes>, tls.TrustStore) needs { std.sy
     (.None, store)
 }
 
-priv fn Egress.run_worker(e: Egress, me: u64, roots: tls.TrustStore) needs { http.HostLookup, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots } {
+priv fn Egress.run_worker(e: Egress, me: u64, roots: tls.TrustStore) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots } {
     if me == 0 {
         e.read_link()
     } else if me == 1 {
@@ -279,18 +279,15 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>) -> u8 needs { std.sys.Clock, std.s
         tcp_poller: std.sync.Mutex.new<Option<std.sys.Poller>>(.Some(move poller)),
         tcp_tx: std.sync.Mutex.new<Set<u64>>(Set.new<u64>()), tcp_rx: std.sync.Mutex.new<Set<u64>>(Set.new<u64>()),
     }
-    let shared = std.sync.Shared.new_mutex<Vec<str>>(fetch_rules.clone())
-    provide { PublicLookup(shared) } {
-        match override_pem {
-            .Some(pem) => {
-                provide { OverrideRoots(pem) } {
-                    let _ = std.tasks.run_workers<()>(WORKERS, |me: u64| { e.run_worker(me, roots) })
-                }
-            },
-            .None => {
+    match override_pem {
+        .Some(pem) => {
+            provide { OverrideRoots(pem) } {
                 let _ = std.tasks.run_workers<()>(WORKERS, |me: u64| { e.run_worker(me, roots) })
-            },
-        }
+            }
+        },
+        .None => {
+            let _ = std.tasks.run_workers<()>(WORKERS, |me: u64| { e.run_worker(me, roots) })
+        },
     }
     // Only for the compiler: `read_link` has ended the process.
     let Egress { link, sending, rules: _, connect_rules: _, jobs, uploads, ready, serving, notes, tcp_cmds, tcp_waker, tcp_poller, tcp_tx, tcp_rx } = move e
@@ -307,6 +304,5 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>) -> u8 needs { std.sys.Clock, std.s
     Vec.drain_with(move ready) { move n => n.release() }
     tcp_cmds.release()
     Vec.drain_with(move notes) { move n => n.release() }
-    std.sync.Shared.release_mutex(move shared)
     0
 }

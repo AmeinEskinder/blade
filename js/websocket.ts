@@ -1,5 +1,5 @@
-// The server end of WebSockets and in-process WebSocketPairs.
-// `front` holds network connections; this VM owns the WebSocket objects.
+// Client WebSockets, server ends and in-process WebSocketPairs.
+// Egress dials clients, front owns incoming connections and this VM owns the objects.
 
 type SocketQueueItem =
   | { kind: "msg"; text: boolean; data: string | Uint8Array }
@@ -8,6 +8,8 @@ type SocketQueueItem =
 const _MAX_WS_QUEUE_ITEMS = 1024;
 const _MAX_WS_QUEUE_BYTES = 67108864;
 
+type WsBinaryType = "blob" | "arraybuffer";
+
 interface SocketState {
   number: number;
   /// The other end of a pair.
@@ -15,7 +17,7 @@ interface SocketState {
   // null (unaccepted), "events" (accept()), "object" (acceptWebSocket()), "sent" (handed off in 101).
   mode: string | null;
   readyState: number;
-  binaryType: string;
+  binaryType: WsBinaryType;
   allowHalfOpen: boolean;
   remote: boolean;
   remoteName: string | null;
@@ -47,7 +49,7 @@ const _sockets = new Map<number, WebSocket>();
 const _remoteSockets = new Map<string, WebSocket>();
 const _wsStates = new WeakMap<WebSocket, SocketState>();
 
-const _defaultBinaryType = (): string => (_compatDate !== "" && _compatDate < "2026-03-17") ? "arraybuffer" : "blob";
+const _defaultBinaryType = (): WsBinaryType => (_compatDate !== "" && _compatDate < "2026-03-17") ? "arraybuffer" : "blob";
 
 const _wsState = (ws: WebSocket): SocketState => {
   const s = _wsStates.get(ws);
@@ -57,7 +59,7 @@ const _wsState = (ws: WebSocket): SocketState => {
 
 const _wsName = (s: SocketState): string => s.remoteName ?? ((_self as string) + "/" + s.number);
 
-const _standardWsUrls = (): boolean => _flags.has("websocket_standard_url_and_extensions") && !_flags.has("websocket_legacy_url_and_extensions");
+const _standardWsUrls = (): boolean => !_flags.has("websocket_legacy_url_and_extensions");
 
 const _FAILED_WS_CLOSE = "Failed to establish websocket connection";
 
@@ -78,7 +80,6 @@ const _parseWsUrl = (raw: unknown): string => {
     } catch {
       throw new DOMException("WebSocket Constructor: The url is invalid.", "SyntaxError");
     }
-    if (parsed.protocol === "data:") throw new DOMException("WebSocket Constructor: The url is invalid.", "SyntaxError");
     if (parsed.hash !== "" || normalizedInput.endsWith("#")) {
       throw new DOMException("WebSocket Constructor: The url fragment must be empty.", "SyntaxError");
     }
@@ -90,7 +91,7 @@ const _parseWsUrl = (raw: unknown): string => {
     return parsed.href;
   }
   // Legacy parser checks the raw string without WHATWG URL normalization or whitespace trimming.
-  if (input === "" || /\s/.test(input.trim() === input ? "" : " ") || !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(input)) {
+  if (!/^[A-Za-z][A-Za-z0-9+.-]*:/.test(input)) {
     throw new DOMException("WebSocket Constructor: The url is invalid.", "SyntaxError");
   }
   if (input.includes("#")) {
@@ -130,12 +131,10 @@ const _parseWsProtocols = (protocols: unknown): string[] => {
   return list;
 };
 
-// Marks internal constructor call from `fetch()` returning an upgraded `net/*` socket.
-let _creatingOutbound = false;
+// Only a pair or an already upgraded fetch can create a socket without dialing.
+const _WS_INTERNAL = Symbol();
 const _outboundSocket = (name: string, url: string, protocol: string): WebSocket => {
-  _creatingOutbound = true;
-  let ws: WebSocket;
-  try { ws = new WebSocket(); } finally { _creatingOutbound = false; }
+  const ws = new WebSocket(_WS_INTERNAL);
   const s = _wsState(ws);
   s.remote = true;
   s.remoteName = name;
@@ -281,8 +280,9 @@ class WebSocket extends EventTarget {
   declare READY_STATE_CLOSING: number;
   declare CLOSED: number;
   declare READY_STATE_CLOSED: number;
-  constructor(url?: unknown, protocols?: unknown) {
+  constructor(url: unknown, protocols?: unknown) {
     super();
+    if (!arguments.length) throw new TypeError("Failed to construct 'WebSocket': 1 argument required, but only 0 present.");
     const state: SocketState = {
       number: ++_lastId,
       peer: null,
@@ -314,7 +314,7 @@ class WebSocket extends EventTarget {
       held: false,
     };
     _wsStates.set(this, state);
-    if (!_creatingOutbound && arguments.length > 0) {
+    if (url !== _WS_INTERNAL) {
       const target = _parseWsUrl(url);
       const protos = _parseWsProtocols(protocols);
       state.remote = true;
@@ -327,7 +327,7 @@ class WebSocket extends EventTarget {
       _wsHold(state);
       const reqHeaders: [string, string][] = protos.length > 0 ? [["sec-websocket-protocol", protos.join(", ")]] : [];
       _call((id) => {
-        _send({ t: "req", id, to: "net", kind: "ws", url: target, protocol: protos.join(", "), headers: reqHeaders });
+        _send({ t: "req", id, to: "net", kind: "ws", url: target, headers: reqHeaders });
       }).then(
         ({ head }) => {
           state.dialing = false;
@@ -366,7 +366,7 @@ class WebSocket extends EventTarget {
     }
   }
   get readyState(): number { return _wsState(this).readyState; }
-  get binaryType(): string { return _wsState(this).binaryType; }
+  get binaryType(): WsBinaryType { return _wsState(this).binaryType; }
   set binaryType(value: unknown) {
     const s = _wsState(this);
     const v = String(value);
@@ -409,6 +409,7 @@ class WebSocket extends EventTarget {
     if (s.readyState === WebSocket.CLOSING || s.readyState === WebSocket.CLOSED) {
       throw new TypeError("Can't call WebSocket send() after close().");
     }
+    if (s.constructed && !(data instanceof Blob || data instanceof ArrayBuffer || ArrayBuffer.isView(data))) data = String(data);
     const text = typeof data === "string";
     let payload: string | Uint8Array;
     let size: number;
@@ -427,7 +428,14 @@ class WebSocket extends EventTarget {
       const bytes = text ? _utf8(payload as string) : payload as Uint8Array;
       if (bytes.length > _INLINE) throw new RangeError("A WebSocket message is at most 1 MiB");
       if (s.readyState === WebSocket.CONNECTING) s.early.push({ kind: "msg", text, data: bytes.slice() });
-      else _send({ t: "ws-msg", ws: _wsName(s), text }, bytes);
+      else {
+        _send({ t: "ws-msg", ws: _wsName(s), text }, bytes);
+        if (s.constructed) {
+          const sent = bytes.length;
+          s.bufferedAmount += sent;
+          _turnEnd.push(() => { s.bufferedAmount -= sent; });
+        }
+      }
       return;
     }
     const peer = s.peer;
@@ -437,6 +445,13 @@ class WebSocket extends EventTarget {
     const s = _wsState(this);
     const closing = _validateClose(code, reason);
     if (s.mode === "sent" || s.released) return;
+    if (s.constructed && !s.dialing) {
+      // 1005 denotes a close frame with no status, never a status sent on the wire.
+      if (code === undefined) closing.code = 1005;
+      else if (closing.code !== 1000 && closing.code < 3000) {
+        throw new DOMException(`Invalid WebSocket close code: ${closing.code}.`, "InvalidAccessError");
+      }
+    }
     if (s.dialing) {
       // Closing a dialing socket enters workerd's Released state until the handshake settles.
       s.released = true;
@@ -508,8 +523,8 @@ for (const [name, value] of _WS_CONSTS) {
 class WebSocketPair {
   [index: number]: WebSocket;
   constructor() {
-    const a = new WebSocket();
-    const b = new WebSocket();
+    const a = new WebSocket(_WS_INTERNAL);
+    const b = new WebSocket(_WS_INTERNAL);
     _wsState(a).peer = b;
     _wsState(b).peer = a;
     this[0] = a;

@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../.."
 
 revision=a5a31d7582af9a8c2f89b24921346de8ccf043bd
 suite=tests/wpt/.suite
-if [[ ! -d $suite ]]; then
+if [[ ! -d $suite/websockets ]]; then
     work=$(mktemp -d tests/wpt/.fetch.XXXX)
     trap 'rm -rf "$work"' EXIT
     git init -q "$work"
@@ -14,6 +14,6 @@ if [[ ! -d $suite ]]; then
     git -C "$work" fetch -q --depth 1 --filter=blob:none origin "$revision"
     git -C "$work" checkout -q FETCH_HEAD
     rm -rf "$work/.git"
-    mv "$work" "$suite"
+    if [[ -d $suite ]]; then mv "$work/websockets" "$suite/"; else mv "$work" "$suite"; fi
 fi
 node tests/wpt/run.mjs "$@"

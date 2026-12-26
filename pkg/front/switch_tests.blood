@@ -75,3 +75,36 @@ test "a capability pins the exporting shard and only its receiver can call or re
     }
     assert released
 }
+
+test "a binding connection gets independent credits in each direction without egress" {
+    let s = Switch.new(2, false, false, false)
+    s.set_ready(0)
+    s.set_ready(1)
+    s.accept(0, frame(r#"{"t":"req","kind":"connect","id":9,"to":"service:echo","body":20,"host":"x","port":80}"#), 0)?
+    let .Some(call) = s.out.pop_front() else { assert false; return }
+    assert call.port == 1
+    let id = call.frame.number("id") ?? 0
+    let tx = call.frame.number("body") ?? 0
+    s.accept(1, frame("{\"t\":\"res\",\"id\":${id},\"body\":20}"), 0)?
+    let .Some(answer) = s.out.pop_front() else { assert false; return }
+    let rx = answer.frame.number("body") ?? 0
+    assert answer.port == 0 && answer.frame.number("id") == .Some(9) && tx != rx
+    let piece = frame(r#"{"t":"data","sid":20}"#)
+    piece.payload = [8u8]
+    s.accept(0, move piece, 0)?
+    assert s.streams.lookup(tx) is .Some(a) && a.credit == wire.STREAM_CREDIT - 1
+    assert s.streams.lookup(rx) is .Some(b) && b.credit == wire.STREAM_CREDIT
+    s.accept(0, frame(r#"{"t":"end","sid":20}"#), 0)?
+    assert s.streams.len() == 1 && s.streams.contains(rx)
+    s.accept(1, frame(r#"{"t":"end","sid":20}"#), 0)?
+    assert s.streams.is_empty() && s.senders.is_empty()
+}
+
+test "a binding connection can never select network egress" {
+    let s = Switch.new(1, true, true, false)
+    s.set_ready(0)
+    s.accept(0, frame(r#"{"t":"req","kind":"connect","id":3,"to":"net","body":20}"#), 0)?
+    let .Some(answer) = s.out.pop_front() else { assert false; return }
+    assert answer.port == 0 && answer.frame.head.get_view("error") is .Some(_)
+    assert s.streams.is_empty()
+}
