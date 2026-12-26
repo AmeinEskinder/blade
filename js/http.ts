@@ -124,12 +124,11 @@ const _splitBody = (target: Body): BodyData => {
     throw new TypeError(_STREAM_LOCKED_MSG);
   }
   if (!(state.data instanceof ReadableStream)) return state.data;
-  const [mine, copy] = state.data.tee();
+  // Cancelling one body must not wait for the other clone to be consumed.
+  const [mine, copy] = _teeBody(state.data);
   state.data = mine;
   return copy;
 };
-
-_cancelBranchesAlone();
 
 class Body {
   declare [Symbol.toStringTag]: string;

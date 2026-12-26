@@ -69,7 +69,8 @@ const _pump = async (sid: number, reader: ReadableStreamDefaultReader, values = 
       const { done, value } = await reader.read();
       if (out.cancelled) return;
       if (done) return _send({ t: "end", sid });
-      const bytes = values ? _valuePiece(value) : ArrayBuffer.isView(value) || value instanceof ArrayBuffer ? _view(value) : null;
+      const bytes = values ? _valuePiece(value) : typeof value === "string" ? _utf8(value)
+        : ArrayBuffer.isView(value) || value instanceof ArrayBuffer ? _view(value) : null;
       if (!bytes) throw new TypeError("This ReadableStream did not return bytes.");
       for (let at = 0; at < bytes.length;) {
         const n = Math.min(_PIECE, bytes.length - at);

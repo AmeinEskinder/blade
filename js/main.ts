@@ -148,6 +148,15 @@ const _start = (modules: Record<string, ModuleFactory>, main: string, config: Ap
   _compatDate = config.date ?? "";
   for (const flag of _flags) _compatibilityFlags[flag] = true;
   _compatibilityFlags.rpc_dispose_cancels_call = _rpcDisposeCancels();
+  const streamFlag = (name: string, since: string): boolean =>
+    _compatibilityFlags[name] = _flags.has(name) || (_compatDate >= since && !_flags.has(`no_${name}`));
+  const writer = streamFlag("writable_stream_spec_compliant_writer", "2026-03-24");
+  _configureStreams(
+    writer,
+    streamFlag("encoder_stream_spec_compliant_backpressure", "2026-03-24"),
+    streamFlag("pipe_to_backward_propagation", "2026-11-17"),
+    writer || !_compatDate, // Undated apps have always allowed each tee branch to cancel independently.
+  );
   for (const { type, name, value } of config.bindings) _env[name] = _BINDINGS[type](value as never);
   if (config.assets) {
     _assets = config.assets;

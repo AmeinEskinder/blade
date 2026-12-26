@@ -57,6 +57,8 @@ body-string-headers
 body-used
 body-used-fetch-aborted
 body-used-reader
+byte-read-order
+byte-transform-invalid-on-dead
 cache-delete
 cache-match-options
 cache-match-twice
@@ -78,11 +80,27 @@ cloudflare:sockets connect
 codegen-eval
 codegen-wasm-import
 codegen-wasm-runtime
+compression-abort-failing-flush
+compression-abort-racing-push
+compression-brotli
 compression-brotli-roundtrip
 compression-cancel-releases-slot
+compression-cancel-then-abort
+compression-close-abort
+compression-close-cancel-cancel-first
+compression-close-cancel-inflight
+compression-close-cancel-no-write
+compression-close-cancel-queued
+compression-encoder-bytes
+compression-encoder-chunks
 compression-gzip-header-crc
+compression-invalid-chunk
 compression-pipe-fail-releases-slot
+compression-queued-write-cancel
+compression-release-after-failure
 compression-response-cancel-releases-slot
+compression-string-chunks
+compression-trailer-split
 compression-trailing-bytes
 compression-truncated-close
 console methods
@@ -95,6 +113,9 @@ d1-meta
 d1-meta-fresh
 d1-session
 d1-shape
+decompression-close-after-error
+decompression-empty-close
+decompression-invalid-chunk
 deflate-roundtrip
 do-location-hint
 do-offpeak-hint-allowed
@@ -146,6 +167,9 @@ fetch-self
 fetch-upload-large
 file-basics
 fixed-length
+fixed-length-invalid-chunk
+fixed-length-lengths
+fixed-length-overflow-write-close
 generators
 getters and setters
 globalThis
@@ -157,6 +181,8 @@ headers-forbidden-request-names
 headers-immutable-redirect
 headers-incoming-immutable
 headers-set-cookie
+identity-fixed-write-during-abort
+identity-invalid-chunk
 identity-read-order
 identity-string-chunks
 identity-transform
@@ -167,6 +193,7 @@ incoming-get-bodyless
 incoming-get-framed
 incoming-instanceof
 incoming-request
+internal-stream-write-while-closing
 internals-own-keys
 issue-blob-body-content-type
 issue-file-last-modified
@@ -184,6 +211,7 @@ issue-request-url-validation
 issue-status-matrix
 issue-status-text
 iterable-body-lazy
+iterable-infinite-body
 iterable-string-body
 kv-bulk
 kv-get-types
@@ -193,6 +221,7 @@ kv-string-chunk
 kv-view-shadow
 label, comma, exponent, nullish
 localeCompare, normalize
+locked-stream-messages
 new on functions
 node:assert
 node:async_hooks
@@ -220,11 +249,17 @@ performance, navigator
 pipe-backward-cancel-fails
 pipe-backward-cancel-idle
 pipe-backward-dest-closing-idle
+pipe-backward-dest-closing-write
 pipe-backward-dest-error
 pipe-backward-prevent-cancel
 pipe-close-error-no-cancel
+pipe-dest-closing-idle
+pipe-dest-closing-write
+pipe-dest-error-completing
 pipe-through-chain
+pipe-through-locked
 pipe-to-abort
+pipe-to-destination-states
 pipe-to-error
 private fields
 queueMicrotask, scheduler.wait
@@ -247,6 +282,7 @@ raw-string-response
 readable-basics
 readable-byob
 readable-cancel-states
+readable-pull-order
 regex named groups, lookbehind
 regex u, y, d, v
 reportError
@@ -298,26 +334,44 @@ sparse/holes, defineProperty
 sse
 static blocks
 string-chunks
+string-chunks-response
 tee, from
 tee-a-then-b
 tee-basic
 tee-cancel-branch
+tee-cancel-reason
 tee-of-tee
 text-decoder-stream
 text-encoder-stream
 thenable await
 timingSafeEqual, DigestStream
 toLocaleString
+transform-abort-order
 transform-backpressure
+transform-close-after-cancel
 transform-error
 transform-flush-cancel-drain
 transform-order
+transform-parked-cancel-ready
+transform-pipe-cancel-idle
+transform-same-turn-cancel
+transform-write-cancel-running
 url-canparse
 url-idna
 url-relative
 websocket-send-copy
+writable-abort-close-race
+writable-abort-states
 writable-abort-throw-order
+writable-abort-write-order
+writable-backpressure
+writable-close-states
+writable-erroring-desired-size
 writable-order
+writable-ready-queued-close
+writable-release-before-start
+writable-write-states
+writer-released
 ws-do-released-close
 ws-handoff-close
 ws-hib-accept-pair-errors

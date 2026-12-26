@@ -1,0 +1,1431 @@
+Keep the two ends of a Workers stream in sync when a write, close, abort or cancellation races another operation.
+The March writer and encoder flags select the Workers lifecycle and byte validation. The November pipe flag
+controls whether a destination error also rejects the pipe after the source has been cancelled.
+
+Keep the byte count and codec handle on the pair, so pending reads and writes see the same failure and the handle
+can be released once. Use bounded DEFLATE blocks and compact Brotli prefix codes for the streaming encoders.
+
+--- a/bless/js/native.d.ts
++++ b/bless/js/native.d.ts
+@@ -2,12 +2,12 @@
+ interface EventInit { bubbles?: unknown; cancelable?: unknown; composed?: unknown }
+ interface EventListenerObject { handleEvent: (event: Event) => void }
+ type EventListener = ((event: Event) => void) | EventListenerObject;
+-interface AddEventListenerOptions { capture?: unknown; once?: unknown; signal?: AbortSignal | null }
++interface AddEventListenerOptions { capture?: boolean; once?: boolean; signal?: AbortSignal }
+ declare class Event {
+   static readonly NONE: 0; static readonly CAPTURING_PHASE: 1; static readonly AT_TARGET: 2; static readonly BUBBLING_PHASE: 3;
+   constructor(type: string, options?: EventInit);
+   readonly type: string; readonly bubbles: boolean; readonly cancelable: boolean; readonly composed: boolean;
+-  readonly target: EventTarget | null; readonly srcElement: EventTarget | null; readonly currentTarget: EventTarget | null;
++  readonly target: EventTarget | null | undefined; readonly srcElement: EventTarget | null | undefined; readonly currentTarget: EventTarget | null | undefined;
+   readonly eventPhase: number; readonly defaultPrevented: boolean; readonly timeStamp: number; readonly isTrusted: boolean;
+   returnValue: boolean; cancelBubble: boolean;
+   composedPath(): EventTarget[]; preventDefault(): void; stopPropagation(): void; stopImmediatePropagation(): void;
+@@ -28,7 +28,7 @@
+ }
+ declare class EventTarget {
+   addEventListener(type: string, callback: unknown, options?: boolean | AddEventListenerOptions): void;
+-  removeEventListener(type: string, callback: unknown, options?: boolean | { capture?: unknown }): void;
++  removeEventListener(type: string, callback: unknown, options?: boolean | { capture?: boolean }): void;
+   dispatchEvent(event: Event): boolean;
+ }
+ declare class AbortSignal extends EventTarget {
+@@ -60,13 +60,13 @@
+   readonly port: string; readonly pathname: string; readonly search: string; readonly hash: string;
+   readonly hasRegExpGroups: boolean;
+ }
+-interface QueuingStrategy<T = unknown> { highWaterMark?: number; size?: (chunk: T) => number }
++interface QueuingStrategy<T = unknown> { highWaterMark?: number | bigint; size?: (chunk: T) => number | bigint }
+ interface QueuingStrategyInit { highWaterMark: number }
+-interface ReadableStreamReadResult<T = unknown> { done: boolean; value: T }
++type ReadableStreamReadResult<T = unknown> = { done: false; value: T } | { done: true; value?: undefined };
+ interface ReadableStreamPipeOptions { preventClose?: boolean; preventAbort?: boolean; preventCancel?: boolean; signal?: AbortSignal }
+ interface ReadableWritablePair<R = unknown, W = unknown> { readable: ReadableStream<R>; writable: WritableStream<W> }
+ interface UnderlyingSource<R = unknown> {
+-  type?: "bytes";
++  type?: "" | "bytes";
+   autoAllocateChunkSize?: number;
+   start?(controller: ReadableStreamDefaultController<R> | ReadableByteStreamController): unknown;
+   pull?(controller: ReadableStreamDefaultController<R> | ReadableByteStreamController): unknown;
+@@ -89,8 +89,8 @@
+   constructor(underlyingSource?: UnderlyingSource<R>, strategy?: QueuingStrategy<R>);
+   readonly locked: boolean;
+   cancel(reason?: unknown): Promise<void>;
+-  getReader(options: { mode: "byob" }): ReadableStreamBYOBReader;
+   getReader(options?: { mode?: undefined }): ReadableStreamDefaultReader<R>;
++  getReader(options: { mode: "byob" }): ReadableStreamBYOBReader;
+   pipeThrough<T>(transform: ReadableWritablePair<T, R>, options?: ReadableStreamPipeOptions): ReadableStream<T>;
+   pipeTo(destination: WritableStream<R>, options?: ReadableStreamPipeOptions): Promise<void>;
+   tee(): [ReadableStream<R>, ReadableStream<R>];
+@@ -108,6 +108,7 @@
+   constructor(stream: ReadableStream<Uint8Array>);
+   readonly closed: Promise<void>;
+   cancel(reason?: unknown): Promise<void>;
++  readAtLeast<T extends ArrayBufferView>(minElements: number, view: T): Promise<ReadableStreamReadResult<T>>;
+   read<T extends ArrayBufferView>(view: T, options?: { min?: number }): Promise<ReadableStreamReadResult<T>>;
+   releaseLock(): void;
+ }
+@@ -195,11 +196,12 @@
+   readonly readable: ReadableStream<Uint8Array>;
+   readonly writable: WritableStream<ArrayBuffer | ArrayBufferView>;
+ }
++interface IdentityTransformStreamQueuingStrategy { highWaterMark?: number | bigint }
+ declare class IdentityTransformStream extends TransformStream<ArrayBuffer | ArrayBufferView, Uint8Array> {
+-  constructor(strategy?: QueuingStrategy | null);
++  constructor(strategy?: IdentityTransformStreamQueuingStrategy);
+ }
+ declare class FixedLengthStream extends IdentityTransformStream {
+-  constructor(expectedLength: unknown, strategy?: QueuingStrategy | null);
++  constructor(expectedLength: number | bigint, strategy?: IdentityTransformStreamQueuingStrategy);
+ }
+ /// Web Crypto: pkg/bless/src/lib/{crypto_keys,web_crypto}.blood.
+ interface KeyAlgorithm { name: string; [key: string]: unknown }
+--- a/bless/js/form.ts
++++ b/bless/js/form.ts
+@@ -3,7 +3,7 @@
+ interface Blob {
+   readonly size: number; readonly type: string;
+   slice(from?: number, to?: number, type?: string): Blob;
+-  stream(): ReadableStream; bytes(): Promise<Uint8Array>; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string>;
++  stream(): ReadableStream<Uint8Array>; bytes(): Promise<Uint8Array>; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string>;
+ }
+ interface File extends Blob { readonly name: string; readonly lastModified: number }
+ interface FormData extends Iterable<[string, string | File]> {
+--- a/bless/js/streams.ts
++++ b/bless/js/streams.ts
+@@ -1,5 +1,5 @@
+ /// The web's streams are in Blood: pkg/bless/src/lib/streams*.blood.
+-const { disturbed: _disturbed, bytesStream: _bytesStream, closeBytes: _closeBytes, chunkBytes: _chunkBytes, cancelBranchesAlone: _cancelBranchesAlone } = __ps_lib("streams", undefined, {
++const { disturbed: _disturbed, bytesStream: _bytesStream, closeBytes: _closeBytes, chunkBytes: _chunkBytes, configure: _configureStreams, teeBody: _teeBody } = __ps_lib("streams", undefined, {
+   TextDecoder,
+   compress: typeof __bless_compress === "function" ? __bless_compress : undefined,
+   hold: typeof __bless_hold === "function" ? __bless_hold : undefined,
+@@ -8,7 +8,6 @@
+   bytesStream: (bytes: Uint8Array) => ReadableStream;
+   closeBytes: (controller: ReadableByteStreamController | ReadableStreamDefaultController) => void;
+   chunkBytes: (chunk: unknown) => Uint8Array;
+-  /// As in Workers, cancelling one branch of `tee()` does not wait for the other from now on: `await response.clone().body.cancel()`
+-  /// would never end.
+-  cancelBranchesAlone: () => void;
++  teeBody: <T>(stream: ReadableStream<T>) => [ReadableStream<T>, ReadableStream<T>];
++  configure: (writer: boolean, encoder: boolean, pipeBackward: boolean, independentTee: boolean) => void;
+ };
+--- a/bless/pkg/bless/src/lib/streams.blood
++++ b/bless/pkg/bless/src/lib/streams.blood
+@@ -580,8 +580,13 @@
+     st_prom_from_value(mut vm, out)
+ }
+
++priv fn st_strategy_number(mut vm: Vm, value: Slot) -> Option<f64> needs { Js } {
++    if val_is_big(value) { return .Some(big_to_f64(vm.heap.bigints[val_as_id(value).to_u64()])) }
++    ops_to_number(mut vm, value)
++}
++
+ priv fn st_validate_hwm(mut vm: Vm, value: Slot) -> Option<f64> needs { Js } {
+-    let n = ops_to_number(mut vm, value) ?? return .None
++    let n = st_strategy_number(mut vm, value) ?? return .None
+     if std.f64.is_nan(n) || n < 0.0 {
+         vm_throw_range(mut vm, "highWaterMark must be a non-negative number.")
+         return .None
+@@ -608,7 +613,7 @@
+ priv fn st_invoke_size(mut vm: Vm, size_fn: Slot, chunk: Slot) -> Option<f64> needs { Js } {
+     if val_is_undef(size_fn) { return .Some(1.0) }
+     let res = js_call(mut vm, size_fn, SLOT_UNDEF, [chunk]) ?? return .None
+-    ops_to_number(mut vm, res)
++    st_strategy_number(mut vm, res)
+ }
+
+ /// WebIDL `[EnforceRange] unsigned long long` conversion (for `autoAllocateChunkSize` and `min`).
+--- a/bless/pkg/bless/src/lib/streams_byte.blood
++++ b/bless/pkg/bless/src/lib/streams_byte.blood
+@@ -60,6 +60,7 @@
+     js_accessor(mut vm, br_p, "closed", st_data(ST_BYOB_READER_GET, 0), 0, true)
+     js_method(mut vm, br_p, "cancel", st_data(ST_BYOB_READER_METHOD, 0), 0u8, true)
+     js_method(mut vm, br_p, "read", st_data(ST_BYOB_READER_METHOD, 1), 1u8, true)
++    js_method(mut vm, br_p, "readAtLeast", st_data(ST_BYOB_READER_METHOD, 3), 2u8, true)
+     js_method(mut vm, br_p, "releaseLock", st_data(ST_BYOB_READER_METHOD, 2), 0u8, true)
+
+     let (bc, bc_p) = st_class(mut vm, "ReadableByteStreamController", CLASS_RS_BYTE_CTRL, st_data(ST_NEW_BCTRL, 0), 0u8, SLOT_UNDEF)
+@@ -94,7 +95,7 @@
+ priv fn st_byob_reader_setup(mut vm: Vm, reader: Slot, stream: Slot) -> bool needs { Js } {
+     let sat = js_record(vm, stream, CLASS_RS) ?? return false
+     if st_rs_is_locked(mut vm, stream) {
+-        vm_throw_type(mut vm, "ReadableStream is locked")
++        vm_throw_type(mut vm, "This ReadableStream is currently locked to a reader.")
+         return false
+     }
+     if js_record(vm, js_field(mut vm, sat, RS_CTRL), CLASS_RS_BYTE_CTRL) is .None {
+@@ -151,7 +152,7 @@
+         return st_prom_rejected(mut vm, st_type_error(mut vm, "This ReadableStream reader has been released."))
+     }
+     if which == 0 { return st_rs_cancel(mut vm, stream, bi_core_arg(args, 0)) }
+-    let view_slot = bi_core_arg(args, 0)
++    let view_slot = bi_core_arg(args, if which == 3 { 1 } else { 0 })
+     if !val_is_obj(view_slot) {
+         return st_prom_rejected(mut vm, st_type_error(mut vm, "view must be an ArrayBufferView"))
+     }
+@@ -165,7 +166,7 @@
+     if st_is_detached_ab(vm, ab) {
+         return st_prom_rejected(mut vm, st_type_error(mut vm, "view's buffer is detached"))
+     }
+-    let min_opt = js_option(mut vm, bi_core_arg(args, 1), "min")
++    let min_opt: Option<Slot> = if which == 3 { .Some(bi_core_arg(args, 0)) } else { js_option(mut vm, bi_core_arg(args, 1), "min") }
+     let .Some(min_raw) = min_opt else { return st_prom_rejected_caught(mut vm) }
+     let min_val = 1u64
+     if !val_is_undef(min_raw) {
+@@ -178,7 +179,7 @@
+     let p = st_prom_new(mut vm)
+     let req = st_req_new(mut vm, REQ_READ_INTO_PROMISE, p, SLOT_UNDEF, SLOT_UNDEF) ?? return SLOT_UNDEF
+     st_byob_read(mut vm, this_val, view_slot, min_val, req)
+-    p
++    st_read_result(mut vm, stream, p)
+ }
+
+ priv fn st_byob_read(mut vm: Vm, reader: Slot, view_slot: Slot, min_val: u64, req: Slot) needs { Js } {
+@@ -282,6 +283,11 @@
+     js_set_field(mut vm, cat, BCTRL_UNDERLYING, src)
+     js_set_field(mut vm, cat, BCTRL_INTERNAL, val_int(BCTRL_INT_JS))
+     js_set_field(mut vm, sat, RS_CTRL, ctrl)
++    if val_is_undef(start_fn) && st_workers_streams(mut vm) {
++        js_set_field(mut vm, cat, BCTRL_STARTED, SLOT_TRUE)
++        st_bctrl_call_pull_if_needed(mut vm, ctrl)
++        return true
++    }
+     let start_res = if val_is_undef(start_fn) { SLOT_UNDEF } else { js_call(mut vm, start_fn, src, [ctrl]) ?? return false }
+     let start_p = st_prom_from_value(mut vm, start_res)
+     let on_ok = st_closure(mut vm, ST_CB_BCTRL_START_OK, [ctrl])
+@@ -922,12 +928,12 @@
+ // Byte stream tee
+ // ---------------------------------------------------------------------------
+
+-priv fn st_byte_tee(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
++priv fn st_byte_tee(mut vm: Vm, stream: Slot, independent: bool) -> Slot needs { Js } {
+     let reader = st_rdr_create(mut vm, stream) ?? return SLOT_UNDEF
+     let cancel_prom = st_prom_new(mut vm)
+     let ts = js_new(mut vm, CLASS_STREAM_TEE_STATE, false, [
+         stream, reader, SLOT_UNDEF, SLOT_UNDEF, SLOT_FALSE, val_int(0),
+-        SLOT_FALSE, SLOT_FALSE, SLOT_UNDEF, SLOT_UNDEF, cancel_prom, SLOT_TRUE,
++        SLOT_FALSE, SLOT_FALSE, SLOT_UNDEF, SLOT_UNDEF, cancel_prom, SLOT_TRUE, val_bool(independent),
+     ]) ?? return SLOT_UNDEF
+     let b1 = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return SLOT_UNDEF
+     let b2 = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return SLOT_UNDEF
+--- a/bless/pkg/bless/src/lib/streams_extra.blood
++++ b/bless/pkg/bless/src/lib/streams_extra.blood
+@@ -13,6 +13,8 @@
+ priv const CD_FORMAT: u64 = 7
+ priv const CD_USABLE: u64 = 8
+ priv const CD_BYTES_STREAM: u64 = 9
++priv const CD_WRITABLE: u64 = 10
++priv const CD_FAILURE: u64 = 11
+
+ priv const CD_KIND_PASS: i32 = 0
+ priv const CD_KIND_COMPRESS: i32 = 1
+@@ -77,10 +79,13 @@
+     lib_put_function(mut vm, out, "bytesStream", st_data(ST_OPEN_HELPER, 1), 1u8)
+     lib_put_function(mut vm, out, "closeBytes", st_data(ST_OPEN_HELPER, 2), 1u8)
+     lib_put_function(mut vm, out, "chunkBytes", st_data(ST_OPEN_HELPER, 3), 1u8)
+-    lib_put_function(mut vm, out, "cancelBranchesAlone", st_data(ST_OPEN_HELPER, 4), 0u8)
++    lib_put_function(mut vm, out, "configure", st_data(ST_OPEN_HELPER, 4), 4u8)
++    lib_put_function(mut vm, out, "teeBody", st_data(ST_OPEN_HELPER, 5), 1u8)
+     val_obj(out)
+ }
+
++priv fn st_workers_streams(mut vm: Vm) -> bool { js_kept(mut vm, "workers streams") == SLOT_TRUE }
++
+ priv fn st_open_helper(mut vm: Vm, which: i64, args: Vec<Slot>) -> Slot needs { Js } {
+     let first = bi_core_arg(args, 0)
+     if which == 0 {
+@@ -89,7 +94,14 @@
+         return val_bool(ops_truthy(vm, d))
+     }
+     if which == 1 { return st_bytes_stream(mut vm, first) }
+-    if which == 4 { js_keep(mut vm, "branches cancel alone", SLOT_TRUE); return SLOT_UNDEF }
++    if which == 5 { return st_rs_tee_method(mut vm, first, true) }
++    if which == 4 {
++        js_keep(mut vm, "workers streams", first)
++        js_keep(mut vm, "encoder backpressure", bi_core_arg(args, 1))
++        js_keep(mut vm, "pipe backward", bi_core_arg(args, 2))
++        js_keep(mut vm, "branches cancel alone", bi_core_arg(args, 3))
++        return SLOT_UNDEF
++    }
+     if which == 2 {
+         st_close_bytes(mut vm, first)
+         return SLOT_UNDEF
+@@ -142,8 +154,8 @@
+     if which == 3 {
+         if !js_is_new(mut vm, is_new, "FixedLengthStream") { return SLOT_UNDEF }
+         let nt = ops_take_new_target(mut vm)
+-        let len = ops_to_number(mut vm, bi_core_arg(args, 0)) ?? return SLOT_UNDEF
+-        if !(len >= 0.0) || len.floor() != len {
++        let len = st_strategy_number(mut vm, bi_core_arg(args, 0)) ?? return SLOT_UNDEF
++        if !(len >= 0.0) || len > 9007199254740991.0 || len.floor() != len {
+             vm_throw_range(mut vm, "expectedLength must be a non-negative integer")
+             return SLOT_UNDEF
+         }
+@@ -156,10 +168,14 @@
+     if !js_is_new(mut vm, is_new, name) { return SLOT_UNDEF }
+     let nt = ops_take_new_target(mut vm)
+     if args.is_empty() {
+-        vm_throw_type(mut vm, "Failed to construct '${name}': 1 argument required, but only 0 present.")
++        vm_throw_type(mut vm, "Failed to construct '${name}': constructor parameter 1 is not of type 'string'.")
+         return SLOT_UNDEF
+     }
+     let format = js_to_text(mut vm, bi_core_arg(args, 0)) ?? return SLOT_UNDEF
++    if format != "gzip" && format != "deflate" && format != "deflate-raw" && format != "brotli" {
++        vm_throw_type(mut vm, "The compression format must be either 'deflate', 'deflate-raw', 'gzip' or 'brotli'.")
++        return SLOT_UNDEF
++    }
+     let kind = if is_decomp { CD_KIND_DECOMPRESS } else { CD_KIND_COMPRESS }
+     let (r, w) = st_byte_pair(mut vm, kind, SLOT_NULL, format, 65536.0, SLOT_UNDEF) ?? return SLOT_UNDEF
+     let class = if is_decomp { CLASS_DECOMPRESSION_STREAM } else { CLASS_COMPRESSION_STREAM }
+@@ -380,22 +396,22 @@
+
+ priv fn st_byte_pair(mut vm: Vm, kind: i32, left: Slot, format: str, room: f64, strategy: Slot) -> Option<(Slot, Slot)> needs { Js } {
+     if !st_require_dict(mut vm, strategy, "strategy") { return .None }
++    let hwm = st_extract_hwm(mut vm, strategy, 1.0) ?? return .None
+     let handle = 0.0
+     if kind == CD_KIND_COMPRESS || kind == CD_KIND_DECOMPRESS {
+         handle = st_codec_open(mut vm, kind, format) ?? return .None
+     }
+     let state = js_new(mut vm, CLASS_STREAM_CODEC_STATE, false, [
+         SLOT_UNDEF, SLOT_FALSE, SLOT_FALSE, SLOT_UNDEF, val_int(kind),
+-        left, val_num(handle), js_text(mut vm, format), SLOT_TRUE, SLOT_UNDEF,
++        left, val_num(handle), js_text(mut vm, format), SLOT_TRUE, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF,
+     ]) ?? return .None
+     let readable = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return .None
+     let rctrl = st_bctrl_setup_internal(mut vm, readable, room, SLOT_UNDEF, state, BCTRL_INT_EXTRA) ?? return .None
+     let sat = js_record(vm, state, CLASS_STREAM_CODEC_STATE) ?? return .None
+     js_set_field(mut vm, sat, CD_CTRL, rctrl)
+-    let size = st_extract_size(mut vm, strategy) ?? return .None
+-    let hwm = st_extract_hwm(mut vm, strategy, 1.0) ?? return .None
+     let writable = st_ws_alloc(mut vm, false, SLOT_UNDEF) ?? return .None
+-    let _ = st_wctrl_setup_internal(mut vm, writable, hwm, size, state, WCTRL_INT_EXTRA) ?? return .None
++    js_set_field(mut vm, sat, CD_WRITABLE, writable)
++    let _ = st_wctrl_setup_internal(mut vm, writable, hwm, SLOT_UNDEF, state, WCTRL_INT_EXTRA) ?? return .None
+     .Some((readable, writable))
+ }
+
+@@ -411,6 +427,13 @@
+     true
+ }
+
++priv fn st_byte_reason(mut vm: Vm, reason: Slot) -> Slot {
++    if !val_is_str(reason) { return reason }
++    let err = val_obj(error_make(mut vm, vm.protos.error_proto, lib_text(vm, reason), "Error"))
++    vm_hold(mut vm, err)
++    err
++}
++
+ priv fn st_pair_fail(mut vm: Vm, state: Slot, reason: Slot) needs { Js } {
+     if st_pair_end(mut vm, state) {
+         let at = js_record(vm, state, CLASS_STREAM_CODEC_STATE) ?? return
+@@ -426,6 +449,7 @@
+     if js_field(mut vm, at, CD_OVER) == SLOT_TRUE { return st_prom_resolved(mut vm, SLOT_UNDEF) }
+     let ctrl = js_field(mut vm, at, CD_CTRL)
+     let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
++    if bi_typed_view_of(vm, val_as_id(bytes)) is .Some(view) && view.byte_len == 0 { return st_prom_resolved(mut vm, SLOT_UNDEF) }
+     let ds = st_bctrl_desired_size(mut vm, cat)
+     let has_room = !val_is_null(ds) && val_as_num(ds) > 0.0
+     if js_field(mut vm, at, CD_ASKED) == SLOT_TRUE || has_room {
+@@ -461,25 +485,36 @@
+     st_prom_resolved(mut vm, SLOT_UNDEF)
+ }
+
+-priv fn st_extra_byte_cancel(mut vm: Vm, state: Slot) -> Slot needs { Js } {
+-    let _ = st_pair_end(mut vm, state)
+-    let at = js_record(vm, state, CLASS_STREAM_CODEC_STATE) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
++// A cancelled reader no longer applies backpressure. Drain accepted input before
++// freeing the codec, remembering a truncated decoder's finish error for close().
++priv fn st_codec_cancel_idle(mut vm: Vm, state: Slot) needs { Js } {
++    let at = js_record(vm, state, CLASS_STREAM_CODEC_STATE) ?? return
+     let kind = val_as_num(js_field(mut vm, at, CD_KIND)).to_i32()
+-    if kind == CD_KIND_COMPRESS || kind == CD_KIND_DECOMPRESS { st_codec_drop(mut vm, state) }
+-    st_prom_resolved(mut vm, SLOT_UNDEF)
++    if kind == CD_KIND_PASS || kind == CD_KIND_BYTES_STREAM { return }
++    if js_field(mut vm, at, CD_OVER) != SLOT_TRUE || js_field(mut vm, at, CD_USABLE) != SLOT_TRUE { return }
++    let sat = js_record(vm, js_field(mut vm, at, CD_WRITABLE), CLASS_WS) ?? return
++    if st_ws_has_op_in_flight(mut vm, sat) || !st_fifo_empty(mut vm, sat, WS_WRITE_REQS, WS_WRITE_REQS_HEAD) { return }
++    if kind == CD_KIND_DECOMPRESS {
++        let handle = val_as_num(js_field(mut vm, at, CD_HANDLE))
++        let empty = st_make_u8(mut vm, [])
++        if st_compress_call(mut vm, empty, "finish", "${handle.to_i64()}", "") is .None {
++            let err = js_catch(mut vm) ?? return
++            js_set_field(mut vm, at, CD_FAILURE, err)
++        }
++    }
++    st_codec_drop(mut vm, state)
+ }
+
+-priv fn st_extra_byte_abort(mut vm: Vm, state: Slot) -> Slot needs { Js } {
+-    st_extra_byte_cancel(mut vm, state)
++priv fn st_extra_byte_cancel(mut vm: Vm, state: Slot) -> Slot needs { Js } {
++    let _ = st_pair_end(mut vm, state)
++    st_codec_cancel_idle(mut vm, state)
++    st_prom_resolved(mut vm, SLOT_UNDEF)
+ }
+
+-priv fn st_extra_byte_write(mut vm: Vm, state: Slot, chunk: Slot) -> Slot needs { Js } {
+-    let bytes = st_chunk_bytes(mut vm, chunk) ?? {
+-        let err = js_catch(mut vm) ?? return SLOT_UNDEF
+-        st_pair_fail(mut vm, state, err)
+-        return st_prom_rejected(mut vm, err)
+-    }
++priv fn st_extra_byte_write(mut vm: Vm, state: Slot, bytes: Slot) -> Slot needs { Js } {
+     let at = js_record(vm, state, CLASS_STREAM_CODEC_STATE) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
++    let failure = js_field(mut vm, at, CD_FAILURE)
++    if !val_is_undef(failure) { return st_prom_rejected(mut vm, failure) }
+     let kind = val_as_num(js_field(mut vm, at, CD_KIND)).to_i32()
+     if kind == CD_KIND_PASS {
+         let left_slot = js_field(mut vm, at, CD_LEFT)
+@@ -489,8 +524,11 @@
+             let left = val_as_num(left_slot)
+             if blen > left {
+                 let err = st_type_error(mut vm, "Attempt to write too many bytes through a FixedLengthStream.")
++                // The consumer checks the count. The producer sees overflow on its next operation.
++                js_set_field(mut vm, at, CD_FAILURE, err)
+                 st_pair_fail(mut vm, state, err)
+-                return st_prom_rejected(mut vm, err)
++                if !st_workers_streams(mut vm) { return st_prom_rejected(mut vm, err) }
++                return st_prom_resolved(mut vm, SLOT_UNDEF)
+             }
+             let next_left = left - blen
+             js_set_field(mut vm, at, CD_LEFT, val_num(next_left))
+@@ -513,13 +551,16 @@
+
+ priv fn st_extra_byte_close(mut vm: Vm, state: Slot) -> Slot needs { Js } {
+     let at = js_record(vm, state, CLASS_STREAM_CODEC_STATE) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
++    let failure = js_field(mut vm, at, CD_FAILURE)
++    if !val_is_undef(failure) { return st_prom_rejected(mut vm, failure) }
+     let kind = val_as_num(js_field(mut vm, at, CD_KIND)).to_i32()
+     if kind == CD_KIND_PASS {
+         let left = js_field(mut vm, at, CD_LEFT)
+         if !val_is_null(left) && val_as_num(left) > 0.0 {
+             let err = st_type_error(mut vm, "FixedLengthStream did not see all expected bytes before close().")
+             st_pair_fail(mut vm, state, err)
+-            return st_prom_rejected(mut vm, err)
++            if !st_workers_streams(mut vm) { return st_prom_rejected(mut vm, err) }
++            return st_prom_resolved(mut vm, SLOT_UNDEF)
+         }
+         if st_pair_end(mut vm, state) { st_close_bytes(mut vm, js_field(mut vm, at, CD_CTRL)) }
+         return st_prom_resolved(mut vm, SLOT_UNDEF)
+@@ -527,6 +568,10 @@
+     st_hold_call(mut vm, true)
+     let empty = st_make_u8(mut vm, [])
+     let p = st_codec_run_op(mut vm, state, "finish", empty)
++    if st_prom_is_rejected(vm, p) {
++        let err = vm.heap.promises[prom_payload(vm, val_as_id(p))].result
++        st_pair_fail(mut vm, state, err)
++    }
+     let on_ok = st_closure(mut vm, ST_EXTRA_CB, [val_int(EXTRA_CB_FINISH_CLOSE.to_i32()), state])
+     let on_err = st_closure(mut vm, ST_EXTRA_CB, [val_int(EXTRA_CB_HOLD_ERR.to_i32()), state])
+     st_transform_promise(mut vm, p, on_ok, on_err)
+@@ -563,7 +608,10 @@
+     let more = match js_own(mut vm, answer, "m") { .Some(m) => m == SLOT_TRUE, .None => false }
+     let decoded = buf_from_base64(std.bytes.of_str(data_b64))
+     let chunk = st_make_u8(mut vm, move decoded)
+-    let push_p = st_pair_push(mut vm, state, chunk)
++    // Publish the codec's output on its completion turn. A consumer that
++    // cancels while the host call is in flight still owns the pending read.
++    let push = st_closure(mut vm, ST_EXTRA_CB, [val_int(EXTRA_CB_PUSH.to_i32()), state, chunk])
++    let push_p = st_transform_promise(mut vm, st_prom_resolved(mut vm, SLOT_UNDEF), push, SLOT_UNDEF)
+     if !more { return push_p }
+     let next_cb = st_closure(mut vm, ST_EXTRA_CB, [val_int(EXTRA_CB_RUN_STEP.to_i32()), state, js_text(mut vm, op)])
+     st_transform_promise(mut vm, push_p, next_cb, SLOT_UNDEF)
+--- a/bless/pkg/bless/src/lib/streams_pipe.blood
++++ b/bless/pkg/bless/src/lib/streams_pipe.blood
+@@ -78,7 +78,7 @@
+         return st_prom_rejected(mut vm, st_type_error(mut vm, "This ReadableStream is currently locked to a reader."))
+     }
+     if st_ws_is_locked(mut vm, dest) {
+-        return st_prom_rejected(mut vm, st_type_error(mut vm, "This WritableStream is currently locked to a writer."))
++        return st_prom_rejected(mut vm, st_type_error(mut vm, "This WritableStream is currently locked to a writer"))
+     }
+     st_rs_pipe_to_opts(mut vm, source, dest, ops_truthy(vm, pc_v), ops_truthy(vm, pa_v), ops_truthy(vm, px_v), signal)
+ }
+@@ -108,6 +108,11 @@
+         }
+     }
+
++    // A destination already dead on entry always rejects. Later failures follow the date flag.
++    if js_record(vm, ps, CLASS_STREAM_PIPE_STATE) is .Some(pat) {
++        let state = st_ws_state(mut vm, dest)
++        js_set_field(mut vm, pat, PIPE_HAS_ERR, val_bool(!st_workers_streams(mut vm) || state != WS_STATE_WRITABLE || js_kept(mut vm, "pipe backward") == SLOT_TRUE))
++    }
+     st_pipe_attach_errors(mut vm, ps)
+     st_pipe_step(mut vm, ps)
+     p
+@@ -121,7 +126,8 @@
+     let src_close = st_closure(mut vm, ST_CB_PIPE_CLOSE_DEST, [ps])
+     st_upon_settlement(mut vm, js_field(mut vm, rat, RDR_CLOSED), src_close, src_err)
+     let dest_err = st_closure(mut vm, ST_CB_PIPE_ERR_PROP_DEST, [ps])
+-    st_upon_rejection(mut vm, js_field(mut vm, wat, WWR_CLOSED), dest_err)
++    let dest_close = st_closure(mut vm, ST_CB_PIPE_STEP, [ps])
++    st_upon_settlement(mut vm, js_field(mut vm, wat, WWR_CLOSED), dest_close, dest_err)
+ }
+
+ priv fn st_pipe_is_closing_or_closed(mut vm: Vm, dest: Slot) -> bool {
+@@ -151,7 +157,7 @@
+         st_pipe_src_closed(mut vm, ps)
+         return
+     }
+-    if st_pipe_is_closing_or_closed(mut vm, dest) {
++    if dstate == WS_STATE_CLOSED || (!st_workers_streams(mut vm) && st_pipe_is_closing_or_closed(mut vm, dest)) {
+         st_pipe_dest_closed(mut vm, ps)
+         return
+     }
+@@ -229,7 +235,9 @@
+     let src = js_field(mut vm, pat, PIPE_SRC)
+     if js_field(mut vm, pat, PIPE_PREVENT_CANCEL) != SLOT_TRUE && st_rs_state(mut vm, src) == RS_STATE_READABLE {
+         let act = st_closure(mut vm, ST_CB_PIPE_CANCEL_ACT, [ps, e])
+-        st_pipe_shutdown(mut vm, ps, act, true, e)
++        let last = js_field(mut vm, pat, PIPE_LAST_WRITE)
++        let reject = js_field(mut vm, pat, PIPE_HAS_ERR) == SLOT_TRUE || st_prom_is_rejected(vm, last)
++        st_pipe_shutdown(mut vm, ps, act, reject, e)
+     } else {
+         st_pipe_shutdown(mut vm, ps, SLOT_UNDEF, true, e)
+     }
+--- a/bless/pkg/bless/src/lib/streams_readable.blood
++++ b/bless/pkg/bless/src/lib/streams_readable.blood
+@@ -52,6 +52,7 @@
+ priv const TEE_REASON2: u64 = 9
+ priv const TEE_CANCEL_PROM: u64 = 10
+ priv const TEE_IS_BYTE: u64 = 11
++priv const TEE_INDEPENDENT: u64 = 12
+
+ // Async iterator fields (CLASS_STREAM_ASYNC_ITER).
+ priv const AI_READER: u64 = 0
+@@ -317,8 +318,16 @@
+     let state = val_as_num(js_field(mut vm, at, RS_STATE)).to_i32()
+     if state == RS_STATE_CLOSED { return st_prom_resolved(mut vm, SLOT_UNDEF) }
+     if state == RS_STATE_ERRORED { return st_prom_rejected(mut vm, js_field(mut vm, at, RS_STORED_ERROR)) }
+-    st_rs_close(mut vm, stream)
+     let reader = js_field(mut vm, at, RS_READER)
++    // An outstanding native read is interrupted by cancellation, even though future reads see EOF.
++    if js_record(vm, js_field(mut vm, at, RS_CTRL), CLASS_RS_BYTE_CTRL) is .Some(cat) {
++        if st_workers_streams(mut vm) && val_as_num(js_field(mut vm, cat, BCTRL_INTERNAL)).to_i32() == BCTRL_INT_EXTRA && !val_is_undef(reader) {
++            let error = st_byte_reason(mut vm, reason)
++            st_rs_req_error_all(mut vm, reader, error)
++            st_byob_req_error_all(mut vm, reader, error)
++        }
++    }
++    st_rs_close(mut vm, stream)
+     if js_record(vm, reader, CLASS_RS_BYOB_READER) is .Some(_) {
+         st_byob_req_close_all(mut vm, reader)
+     }
+@@ -364,7 +373,7 @@
+     if !st_require_dict(mut vm, strategy, "ReadableStream strategy") { return SLOT_UNDEF }
+     let stream = st_rs_alloc(mut vm, true, nt) ?? return SLOT_UNDEF
+     let kind_val = js_option(mut vm, src, "type") ?? return SLOT_UNDEF
+-    if !val_is_undef(kind_val) {
++    if !val_is_undef(kind_val) && !(st_workers_streams(mut vm) && val_is_str(kind_val) && lib_text(vm, kind_val) == "") {
+         let kind_str = js_to_text(mut vm, kind_val) ?? return SLOT_UNDEF
+         if kind_str != "bytes" {
+             vm_throw_type(mut vm, "Invalid type is specified")
+@@ -394,7 +403,7 @@
+     if which == 0 {
+         // cancel(reason)
+         if js_record(vm, this_val, CLASS_RS) is .None { return st_prom_rejected(mut vm, st_type_error(mut vm, "Illegal invocation")) }
+-        if st_rs_is_locked(mut vm, this_val) { return st_prom_rejected(mut vm, st_type_error(mut vm, "Cannot cancel a stream that already has a reader")) }
++        if st_rs_is_locked(mut vm, this_val) { return st_prom_rejected(mut vm, st_type_error(mut vm, "This ReadableStream is currently locked to a reader.")) }
+         return st_rs_cancel(mut vm, this_val, bi_core_arg(args, 0))
+     }
+     if which == 3 {
+@@ -404,7 +413,7 @@
+     if which == 1 { return st_rs_get_reader(mut vm, this_val, bi_core_arg(args, 0)) }
+     if which == 2 { return st_rs_pipe_through(mut vm, this_val, bi_core_arg(args, 0), bi_core_arg(args, 1)) }
+     if which == 3 { return st_rs_pipe_to_method(mut vm, this_val, bi_core_arg(args, 0), bi_core_arg(args, 1)) }
+-    if which == 4 { return st_rs_tee_method(mut vm, this_val) }
++    if which == 4 { return st_rs_tee_method(mut vm, this_val, js_kept(mut vm, "branches cancel alone") == SLOT_TRUE) }
+     st_rs_values(mut vm, this_val, bi_core_arg(args, 0))
+ }
+
+@@ -435,7 +444,7 @@
+ priv fn st_rdr_setup(mut vm: Vm, reader: Slot, stream: Slot) -> bool needs { Js } {
+     let sat = js_record(vm, stream, CLASS_RS) ?? return false
+     if st_rs_is_locked(mut vm, stream) {
+-        vm_throw_type(mut vm, "ReadableStream is locked")
++        vm_throw_type(mut vm, "This ReadableStream is currently locked to a reader.")
+         return false
+     }
+     let rat = js_record(vm, reader, CLASS_RS_DEFAULT_READER) ?? return false
+@@ -494,6 +503,25 @@
+     let p = st_prom_new(mut vm)
+     let req = st_req_new(mut vm, REQ_READ_PROMISE, p, SLOT_UNDEF, SLOT_UNDEF) ?? return SLOT_UNDEF
+     st_rdr_read(mut vm, this_val, req)
++    st_read_result(mut vm, stream, p)
++}
++
++// A read joining a JS pull crosses the binding on the next promise turn.
++// A read already waiting at startup is fulfilled directly by the first enqueue.
++priv fn st_read_result(mut vm: Vm, stream: Slot, p: Slot) -> Slot needs { Js } {
++    if !st_workers_streams(mut vm) { return p }
++    let at = js_record(vm, stream, CLASS_RS) ?? return p
++    let ctrl = js_field(mut vm, at, RS_CTRL)
++    if js_record(vm, ctrl, CLASS_RS_DEFAULT_CTRL) is .Some(cat) {
++        if js_field(mut vm, cat, RCTRL_PULLING) == SLOT_TRUE && val_as_num(js_field(mut vm, cat, RCTRL_INTERNAL)).to_i32() == RCTRL_INT_JS {
++            return st_transform_promise(mut vm, p, SLOT_UNDEF, SLOT_UNDEF)
++        }
++    }
++    if js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) is .Some(cat) {
++        if val_as_num(js_field(mut vm, cat, BCTRL_INTERNAL)).to_i32() == BCTRL_INT_JS {
++            return st_transform_promise(mut vm, p, SLOT_UNDEF, SLOT_UNDEF)
++        }
++    }
+     p
+ }
+
+@@ -798,6 +826,12 @@
+ priv fn st_from_cancel(mut vm: Vm, from_state: Slot, reason: Slot) -> Slot needs { Js } {
+     let fat = js_record(vm, from_state, CLASS_STREAM_FROM_STATE) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
+     let iter = js_field(mut vm, fat, FR_ITER)
++    // The async-from-sync adapter awaits the value inside an iterator
++    // result. On cancellation Workers instead await return() itself.
++    if st_workers_streams(mut vm) && iter_is_afs(vm, iter) {
++        let p = iter_payload(vm, val_as_id(iter))
++        iter = iter_unwrap_custom(vm, vm.heap.iters[p].target)
++    }
+     let ret = st_get_method(mut vm, iter, "return")
+     let .Some(ret_fn) = ret else { return st_prom_rejected_caught(mut vm) }
+     if val_is_undef(ret_fn) { return st_prom_resolved(mut vm, SLOT_UNDEF) }
+@@ -810,25 +844,25 @@
+ // Default tee
+ // ---------------------------------------------------------------------------
+
+-priv fn st_rs_tee_method(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
++priv fn st_rs_tee_method(mut vm: Vm, stream: Slot, independent: bool) -> Slot needs { Js } {
+     if st_rs_is_locked(mut vm, stream) {
+-        vm_throw_type(mut vm, "ReadableStream is locked")
++        vm_throw_type(mut vm, "This ReadableStream is currently locked to a reader.")
+         return SLOT_UNDEF
+     }
+     let sat = js_record(vm, stream, CLASS_RS) ?? return SLOT_UNDEF
+     let ctrl = js_field(mut vm, sat, RS_CTRL)
+     if js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) is .Some(_) {
+-        return st_byte_tee(mut vm, stream)
++        return st_byte_tee(mut vm, stream, independent)
+     }
+-    st_default_tee(mut vm, stream)
++    st_default_tee(mut vm, stream, independent)
+ }
+
+-priv fn st_default_tee(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
++priv fn st_default_tee(mut vm: Vm, stream: Slot, independent: bool) -> Slot needs { Js } {
+     let reader = st_rdr_create(mut vm, stream) ?? return SLOT_UNDEF
+     let cancel_prom = st_prom_new(mut vm)
+     let ts = js_new(mut vm, CLASS_STREAM_TEE_STATE, false, [
+         stream, reader, SLOT_UNDEF, SLOT_UNDEF, SLOT_FALSE, SLOT_FALSE,
+-        SLOT_FALSE, SLOT_FALSE, SLOT_UNDEF, SLOT_UNDEF, cancel_prom, SLOT_FALSE,
++        SLOT_FALSE, SLOT_FALSE, SLOT_UNDEF, SLOT_UNDEF, cancel_prom, SLOT_FALSE, val_bool(independent),
+     ]) ?? return SLOT_UNDEF
+     let b1 = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return SLOT_UNDEF
+     let b2 = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return SLOT_UNDEF
+@@ -887,10 +921,10 @@
+         js_set_field(mut vm, tat, TEE_REASON2, reason)
+     }
+     if js_field(mut vm, tat, TEE_CANCELED1) == SLOT_TRUE && js_field(mut vm, tat, TEE_CANCELED2) == SLOT_TRUE {
+-        let composite = js_array(mut vm, [js_field(mut vm, tat, TEE_REASON1), js_field(mut vm, tat, TEE_REASON2)])
++        let composite = if st_workers_streams(mut vm) { reason } else { js_array(mut vm, [js_field(mut vm, tat, TEE_REASON1), js_field(mut vm, tat, TEE_REASON2)]) }
+         let cancel_res = st_rs_cancel(mut vm, js_field(mut vm, tat, TEE_STREAM), composite)
+         st_prom_resolve(mut vm, js_field(mut vm, tat, TEE_CANCEL_PROM), cancel_res)
+-    } else if js_kept(mut vm, "branches cancel alone") == SLOT_TRUE { return st_prom_resolved(mut vm, SLOT_UNDEF) }
++    } else if js_field(mut vm, tat, TEE_INDEPENDENT) == SLOT_TRUE { return st_prom_resolved(mut vm, SLOT_UNDEF) }
+     js_field(mut vm, tat, TEE_CANCEL_PROM)
+ }
+
+--- a/bless/pkg/bless/src/lib/streams_transform.blood
++++ b/bless/pkg/bless/src/lib/streams_transform.blood
+@@ -8,6 +8,7 @@
+ priv const TS_CTRL: u64 = 3
+ priv const TS_WRITABLE: u64 = 4
+ priv const TS_FINISH_PROM: u64 = 5
++priv const TS_PARKED: u64 = 6
+
+ // TransformStreamDefaultController fields (CLASS_TS_DEFAULT_CTRL).
+ priv const TCTRL_CANCEL: u64 = 0
+@@ -39,7 +40,7 @@
+
+ priv fn st_ts_create_pair(mut vm: Vm, w_hwm: f64, w_size: Slot, r_hwm: f64, r_size: Slot, internal: i32, underlying: Slot) -> Option<(Slot, Slot, Slot)> needs { Js } {
+     let start_prom = st_prom_new(mut vm)
+-    let ts = js_new(mut vm, CLASS_TS, false, [SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF]) ?? return .None
++    let ts = js_new(mut vm, CLASS_TS, false, [SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_FALSE]) ?? return .None
+     let tctrl = js_new(mut vm, CLASS_TS_DEFAULT_CTRL, false, [SLOT_UNDEF, SLOT_UNDEF, ts, SLOT_UNDEF, underlying, val_int(internal)]) ?? return .None
+     let writable = st_ws_alloc(mut vm, false, SLOT_UNDEF) ?? return .None
+     let readable = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return .None
+@@ -83,7 +84,7 @@
+     let cancel_fn = st_get_method(mut vm, transformer, "cancel") ?? return SLOT_UNDEF
+
+     let start_prom = st_prom_new(mut vm)
+-    let ts_raw = js_new(mut vm, CLASS_TS, false, [SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF]) ?? return SLOT_UNDEF
++    let ts_raw = js_new(mut vm, CLASS_TS, false, [SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_FALSE]) ?? return SLOT_UNDEF
+     let ts = ops_over_target(mut vm, nt, ts_raw)
+     if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+     let tctrl = js_new(mut vm, CLASS_TS_DEFAULT_CTRL, false, [cancel_fn, flush_fn, ts, transform_fn, transformer, val_int(TCTRL_INT_JS)]) ?? return SLOT_UNDEF
+@@ -208,6 +209,7 @@
+     let tat = js_record(vm, ts, CLASS_TS) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
+     let tctrl = js_field(mut vm, tat, TS_CTRL)
+     if js_field(mut vm, tat, TS_BACKPRESSURE) == SLOT_TRUE {
++        js_set_field(mut vm, tat, TS_PARKED, SLOT_TRUE)
+         let bp_prom = js_field(mut vm, tat, TS_BP_PROM)
+         let on_ok = st_closure(mut vm, ST_CB_TS_START_TRANSFORM, [ts, tctrl, chunk])
+         return st_transform_promise(mut vm, bp_prom, on_ok, SLOT_UNDEF)
+@@ -227,6 +229,11 @@
+     let underlying = js_field(mut vm, cat, TCTRL_UNDERLYING)
+     st_tctrl_clear_algos(mut vm, tctrl)
+     let had_cancel = !val_is_undef(cancel_fn)
++    if !from_sink && !had_cancel && st_workers_streams(mut vm) {
++        st_ts_cancel_writes(mut vm, ts, tat, reason)
++        st_prom_resolve(mut vm, fp, SLOT_UNDEF)
++        return fp
++    }
+     let cancel_p = if !had_cancel { st_prom_resolved(mut vm, SLOT_UNDEF) } else {
+         st_promise_call(mut vm, cancel_fn, underlying, [reason])
+     }
+@@ -238,6 +245,32 @@
+     fp
+ }
+
++// Cancelling the consumer settles closed first. A write already running
++// finishes normally. Only a transform waiting for readable demand has
++// to fail its writes because it can no longer enqueue.
++priv fn st_ts_cancel_writes(mut vm: Vm, ts: Slot, tat: u64, reason: Slot) needs { Js } {
++    let stream = js_field(mut vm, tat, TS_WRITABLE)
++    let sat = js_record(vm, stream, CLASS_WS) ?? return
++    if st_ws_state(mut vm, stream) != WS_STATE_WRITABLE { return }
++    js_set_field(mut vm, sat, WS_STATE, val_int(WS_STATE_ERRORED))
++    js_set_field(mut vm, sat, WS_STORED_ERROR, reason)
++    st_web_closed_settle(mut vm, stream, reason, true)
++    st_ws_reject_close_and_closed(mut vm, stream)
++    st_ws_update_backpressure(mut vm, stream, false)
++    let parked = js_field(mut vm, tat, TS_PARKED) == SLOT_TRUE
++    let error = if parked { st_type_error(mut vm, "The readable side of this TransformStream is no longer readable.") } else { SLOT_UNDEF }
++    if parked {
++        st_prom_reject(mut vm, js_field(mut vm, sat, WS_IN_FLIGHT_WRITE), error)
++        js_set_field(mut vm, sat, WS_IN_FLIGHT_WRITE, SLOT_UNDEF)
++    }
++    while !st_fifo_empty(mut vm, sat, WS_WRITE_REQS, WS_WRITE_REQS_HEAD) {
++        let p = st_fifo_pop(mut vm, sat, WS_WRITE_REQS, WS_WRITE_REQS_HEAD)
++        if parked { st_prom_reject(mut vm, p, error) } else { st_prom_resolve(mut vm, p, SLOT_UNDEF) }
++    }
++    st_wctrl_error_steps(mut vm, js_field(mut vm, sat, WS_CTRL))
++    st_ts_unblock_write(mut vm, ts)
++}
++
+ priv fn st_ts_writable_abort(mut vm: Vm, ts: Slot, reason: Slot) -> Slot needs { Js } {
+     st_ts_cancel_once(mut vm, ts, reason, true)
+ }
+@@ -305,7 +338,10 @@
+ }
+
+ priv fn st_ts_start_transform_op(mut vm: Vm, ts: Slot, tctrl: Slot, chunk: Slot) -> Slot needs { Js } {
+-    let writable = js_field(mut vm, js_record(vm, ts, CLASS_TS) ?? return SLOT_UNDEF, TS_WRITABLE)
++    let tat = js_record(vm, ts, CLASS_TS) ?? return SLOT_UNDEF
++    js_set_field(mut vm, tat, TS_PARKED, SLOT_FALSE)
++    let writable = js_field(mut vm, tat, TS_WRITABLE)
++    if st_ws_state(mut vm, writable) == WS_STATE_ERRORED { return SLOT_UNDEF }
+     if st_ws_state(mut vm, writable) == WS_STATE_ERRORING {
+         vm_throw(mut vm, js_field(mut vm, js_record(vm, writable, CLASS_WS) ?? return SLOT_UNDEF, WS_STORED_ERROR))
+         return SLOT_UNDEF
+--- a/bless/pkg/bless/src/lib/streams_writable.blood
++++ b/bless/pkg/bless/src/lib/streams_writable.blood
+@@ -13,6 +13,7 @@
+ priv const WS_WRITE_REQS: u64 = 8
+ priv const WS_WRITE_REQS_HEAD: u64 = 9
+ priv const WS_WRITER: u64 = 10
++priv const WS_ABORT_RESULT: u64 = 11
+
+ priv const WS_STATE_WRITABLE: i32 = 0
+ priv const WS_STATE_CLOSED: i32 = 1
+@@ -83,7 +84,7 @@
+     let reqs = js_array(mut vm, [])
+     let made = js_new(mut vm, CLASS_WS, false, [
+         SLOT_FALSE, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF,
+-        val_int(WS_STATE_WRITABLE), SLOT_UNDEF, SLOT_UNDEF, reqs, val_int(0), SLOT_UNDEF,
++        val_int(WS_STATE_WRITABLE), SLOT_UNDEF, SLOT_UNDEF, reqs, val_int(0), SLOT_UNDEF, SLOT_UNDEF,
+     ]) ?? return .None
+     if is_new {
+         let out = ops_over_target(mut vm, nt, made)
+@@ -99,6 +100,49 @@
+     val_as_num(js_field(mut vm, at, WS_STATE)).to_i32()
+ }
+
++priv fn st_ws_kind(mut vm: Vm, sat: u64) -> i32 {
++    let cat = js_record(vm, js_field(mut vm, sat, WS_CTRL), CLASS_WS_DEFAULT_CTRL) ?? return WCTRL_INT_JS
++    val_as_num(js_field(mut vm, cat, WCTRL_INTERNAL)).to_i32()
++}
++
++// A native sink ends closed even on failure. Only the outstanding requests
++// and writer.closed carry its error. Further writes see a closed sink.
++priv fn st_ws_end_bytes(mut vm: Vm, stream: Slot, reason: Slot) needs { Js } {
++    let sat = js_record(vm, stream, CLASS_WS) ?? return
++    let ctrl = js_field(mut vm, sat, WS_CTRL)
++    let cat = js_record(vm, ctrl, CLASS_WS_DEFAULT_CTRL) ?? return
++    js_set_field(mut vm, sat, WS_STATE, val_int(WS_STATE_CLOSED))
++    js_set_field(mut vm, sat, WS_STORED_ERROR, reason)
++    js_set_field(mut vm, sat, WS_PENDING_ABORT, SLOT_UNDEF)
++    st_ws_reject_in_flight_write_req(mut vm, sat)
++    st_ws_reject_in_flight_close_req(mut vm, sat)
++    st_ws_reject_promises(mut vm, stream)
++    st_wctrl_error_steps(mut vm, ctrl)
++    st_pair_fail(mut vm, js_field(mut vm, cat, WCTRL_UNDERLYING), st_byte_reason(mut vm, reason))
++    st_web_closed_settle(mut vm, stream, reason, true)
++    st_ws_update_backpressure(mut vm, stream, false)
++    st_ws_reject_close_and_closed(mut vm, stream)
++}
++
++priv fn st_ws_abort_bytes(mut vm: Vm, stream: Slot, sat: u64, reason: Slot) -> Slot needs { Js } {
++    let cat = js_record(vm, js_field(mut vm, sat, WS_CTRL), CLASS_WS_DEFAULT_CTRL) ?? return SLOT_UNDEF
++    let pair = js_field(mut vm, cat, WCTRL_UNDERLYING)
++    let at = js_record(vm, pair, CLASS_STREAM_CODEC_STATE) ?? return SLOT_UNDEF
++    let pending = js_field(mut vm, sat, WS_PENDING_ABORT)
++    if !val_is_undef(pending) { return st_prom_resolved(mut vm, SLOT_UNDEF) }
++    // A codec must process input it has already accepted. An invalid push
++    // outranks abort, whereas a pending flush loses to abort.
++    if val_as_num(js_field(mut vm, at, CD_KIND)).to_i32() != CD_KIND_PASS &&
++        (!val_is_undef(js_field(mut vm, sat, WS_IN_FLIGHT_WRITE)) || !st_fifo_empty(mut vm, sat, WS_WRITE_REQS, WS_WRITE_REQS_HEAD)) {
++        js_set_field(mut vm, sat, WS_PENDING_ABORT, SLOT_TRUE)
++        js_set_field(mut vm, sat, WS_STORED_ERROR, reason)
++        if st_pair_end(mut vm, pair) { st_bctrl_error(mut vm, js_field(mut vm, at, CD_CTRL), st_byte_reason(mut vm, reason)) }
++    } else {
++        st_ws_end_bytes(mut vm, stream, reason)
++    }
++    st_prom_resolved(mut vm, SLOT_UNDEF)
++}
++
+ priv fn st_ws_is_locked(mut vm: Vm, stream: Slot) -> bool {
+     let at = js_record(vm, stream, CLASS_WS) ?? return false
+     !val_is_undef(js_field(mut vm, at, WS_WRITER))
+@@ -179,7 +223,16 @@
+         st_ws_reject_close_and_closed(mut vm, stream)
+         return
+     }
++    let cat = js_record(vm, ctrl, CLASS_WS_DEFAULT_CTRL) ?? return
++    if st_workers_streams(mut vm) && st_ws_kind(mut vm, sat) == WCTRL_INT_JS && val_is_undef(js_field(mut vm, cat, WCTRL_ABORT)) {
++        st_prom_resolve(mut vm, js_field(mut vm, aat, AB_PROM), SLOT_UNDEF)
++        st_ws_reject_close_and_closed(mut vm, stream)
++        return
++    }
+     let abort_p = st_wctrl_abort_steps(mut vm, ctrl, js_field(mut vm, aat, AB_REASON))
++    if st_workers_streams(mut vm) && st_ws_kind(mut vm, sat) == WCTRL_INT_TRANSFORM {
++        st_ws_reject_close_and_closed(mut vm, stream)
++    }
+     let on_ok = st_closure(mut vm, ST_CB_WS_ABORT_OK, [js_field(mut vm, aat, AB_PROM), stream])
+     let on_err = st_closure(mut vm, ST_CB_WS_ABORT_ERR, [js_field(mut vm, aat, AB_PROM), stream])
+     st_upon_settlement(mut vm, abort_p, on_ok, on_err)
+@@ -194,7 +247,13 @@
+
+ priv fn st_ws_finish_in_flight_write_error(mut vm: Vm, stream: Slot, reason: Slot) needs { Js } {
+     let sat = js_record(vm, stream, CLASS_WS) ?? return
++    if val_is_undef(js_field(mut vm, sat, WS_IN_FLIGHT_WRITE)) { return }
++    if st_ws_kind(mut vm, sat) == WCTRL_INT_EXTRA { return st_ws_end_bytes(mut vm, stream, reason) }
+     st_prom_reject(mut vm, js_field(mut vm, sat, WS_IN_FLIGHT_WRITE), reason)
++    if st_ws_state(mut vm, stream) == WS_STATE_ERRORED {
++        js_set_field(mut vm, sat, WS_IN_FLIGHT_WRITE, SLOT_UNDEF)
++        return
++    }
+     js_set_field(mut vm, sat, WS_IN_FLIGHT_WRITE, SLOT_UNDEF)
+     let state = val_as_num(js_field(mut vm, sat, WS_STATE)).to_i32()
+     if state == WS_STATE_ERRORING {
+@@ -206,6 +265,7 @@
+
+ priv fn st_ws_finish_in_flight_close(mut vm: Vm, stream: Slot) needs { Js } {
+     let sat = js_record(vm, stream, CLASS_WS) ?? return
++    if val_is_undef(js_field(mut vm, sat, WS_IN_FLIGHT_CLOSE)) { return }
+     st_prom_resolve(mut vm, js_field(mut vm, sat, WS_IN_FLIGHT_CLOSE), SLOT_UNDEF)
+     js_set_field(mut vm, sat, WS_IN_FLIGHT_CLOSE, SLOT_UNDEF)
+     let state = val_as_num(js_field(mut vm, sat, WS_STATE)).to_i32()
+@@ -223,6 +283,7 @@
+     let writer = js_field(mut vm, sat, WS_WRITER)
+     if !val_is_undef(writer) {
+         if js_record(vm, writer, CLASS_WS_DEFAULT_WRITER) is .Some(wat) {
++            if st_prom_is_pending(vm, js_field(mut vm, wat, WWR_READY)) { st_wwr_ensure_ready_resolved(mut vm, writer) }
+             st_prom_resolve(mut vm, js_field(mut vm, wat, WWR_CLOSED), SLOT_UNDEF)
+         }
+     }
+@@ -230,6 +291,8 @@
+
+ priv fn st_ws_finish_in_flight_close_error(mut vm: Vm, stream: Slot, reason: Slot) needs { Js } {
+     let sat = js_record(vm, stream, CLASS_WS) ?? return
++    if val_is_undef(js_field(mut vm, sat, WS_IN_FLIGHT_CLOSE)) { return }
++    if st_ws_kind(mut vm, sat) == WCTRL_INT_EXTRA { return st_ws_end_bytes(mut vm, stream, reason) }
+     st_prom_reject(mut vm, js_field(mut vm, sat, WS_IN_FLIGHT_CLOSE), reason)
+     js_set_field(mut vm, sat, WS_IN_FLIGHT_CLOSE, SLOT_UNDEF)
+     let pending = js_field(mut vm, sat, WS_PENDING_ABORT)
+@@ -294,7 +357,10 @@
+ priv fn st_ws_abort(mut vm: Vm, stream: Slot, reason: Slot) -> Slot needs { Js } {
+     let sat = js_record(vm, stream, CLASS_WS) ?? return SLOT_UNDEF
+     let state = val_as_num(js_field(mut vm, sat, WS_STATE)).to_i32()
++    let previous = js_field(mut vm, sat, WS_ABORT_RESULT)
++    if st_workers_streams(mut vm) && !val_is_undef(previous) { return st_transform_promise(mut vm, previous, SLOT_UNDEF, SLOT_UNDEF) }
+     if state == WS_STATE_CLOSED || state == WS_STATE_ERRORED { return st_prom_resolved(mut vm, SLOT_UNDEF) }
++    if st_ws_kind(mut vm, sat) == WCTRL_INT_EXTRA { return st_ws_abort_bytes(mut vm, stream, sat, reason) }
+     let ctrl = js_field(mut vm, sat, WS_CTRL)
+     if js_record(vm, ctrl, CLASS_WS_DEFAULT_CTRL) is .Some(cat) {
+         signal_abort(mut vm, js_field(mut vm, cat, WCTRL_SIGNAL), reason)
+@@ -311,6 +377,7 @@
+     let p = st_prom_new(mut vm)
+     let ab = js_new(mut vm, CLASS_STREAM_ABORT_REQ, false, [p, effective, val_bool(was_erroring)]) ?? return SLOT_UNDEF
+     js_set_field(mut vm, sat, WS_PENDING_ABORT, ab)
++    if st_workers_streams(mut vm) { js_set_field(mut vm, sat, WS_ABORT_RESULT, p) }
+     if !was_erroring { st_ws_start_erroring(mut vm, stream, reason) }
+     p
+ }
+@@ -318,7 +385,8 @@
+ priv fn st_ws_close(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
+     let sat = js_record(vm, stream, CLASS_WS) ?? return SLOT_UNDEF
+     let state = val_as_num(js_field(mut vm, sat, WS_STATE)).to_i32()
+-    if state == WS_STATE_CLOSED || state == WS_STATE_ERRORED {
++    if st_workers_streams(mut vm) && state == WS_STATE_ERRORED { return st_prom_rejected(mut vm, js_field(mut vm, sat, WS_STORED_ERROR)) }
++    if state == WS_STATE_CLOSED || state == WS_STATE_ERRORED || js_field(mut vm, sat, WS_PENDING_ABORT) == SLOT_TRUE {
+         return st_prom_rejected(mut vm, st_type_error(mut vm, "This WritableStream has been closed."))
+     }
+     if st_ws_close_queued_or_in_flight(mut vm, sat) {
+@@ -399,7 +467,7 @@
+     js_set_field(mut vm, sat, WS_WRITER, writer)
+     let state = val_as_num(js_field(mut vm, sat, WS_STATE)).to_i32()
+     if state == WS_STATE_WRITABLE {
+-        if !st_ws_close_queued_or_in_flight(mut vm, sat) && js_field(mut vm, sat, WS_BACKPRESSURE) == SLOT_TRUE {
++        if (st_workers_streams(mut vm) || !st_ws_close_queued_or_in_flight(mut vm, sat)) && js_field(mut vm, sat, WS_BACKPRESSURE) == SLOT_TRUE {
+             js_set_field(mut vm, wat, WWR_READY, st_prom_new(mut vm))
+         } else {
+             js_set_field(mut vm, wat, WWR_READY, st_prom_resolved(mut vm, SLOT_UNDEF))
+@@ -484,7 +552,7 @@
+         return SLOT_UNDEF
+     }
+     let state = st_ws_state(mut vm, stream)
+-    if state == WS_STATE_ERRORED || state == WS_STATE_ERRORING { return SLOT_NULL }
++    if state == WS_STATE_ERRORED || (state == WS_STATE_ERRORING && !st_workers_streams(mut vm)) { return SLOT_NULL }
+     if state == WS_STATE_CLOSED { return val_num(0.0) }
+     let sat = js_record(vm, stream, CLASS_WS) ?? return SLOT_NULL
+     let cat = js_record(vm, js_field(mut vm, sat, WS_CTRL), CLASS_WS_DEFAULT_CTRL) ?? return SLOT_NULL
+@@ -495,9 +563,11 @@
+     let wat = js_record(vm, writer, CLASS_WS_DEFAULT_WRITER) ?? return
+     let stream = js_field(mut vm, wat, WWR_STREAM)
+     if val_is_undef(stream) { return }
+-    let err = st_type_error(mut vm, "Writer was released and can no longer be used to monitor the stream's closedness")
++    let err = st_type_error(mut vm, "This WritableStream writer has been released.")
+     st_rs_replace_closed_rejected(mut vm, wat, WWR_READY, err)
+-    st_rs_replace_closed_rejected(mut vm, wat, WWR_CLOSED, err)
++    if !st_workers_streams(mut vm) || st_prom_is_pending(vm, js_field(mut vm, wat, WWR_CLOSED)) {
++        st_rs_replace_closed_rejected(mut vm, wat, WWR_CLOSED, err)
++    }
+     if js_record(vm, stream, CLASS_WS) is .Some(sat) { js_set_field(mut vm, sat, WS_WRITER, SLOT_UNDEF) }
+     js_set_field(mut vm, wat, WWR_STREAM, SLOT_UNDEF)
+ }
+@@ -512,13 +582,33 @@
+         return st_prom_rejected(mut vm, st_type_error(mut vm, "This WritableStream writer has been released."))
+     }
+     let state = val_as_num(js_field(mut vm, sat, WS_STATE)).to_i32()
+-    if state == WS_STATE_ERRORED { return st_prom_rejected(mut vm, js_field(mut vm, sat, WS_STORED_ERROR)) }
+-    if st_ws_close_queued_or_in_flight(mut vm, sat) || state == WS_STATE_CLOSED {
+-        return st_prom_rejected(mut vm, st_type_error(mut vm, "This WritableStream has been closed."))
++    if state == WS_STATE_ERRORED {
++        let rejected = st_prom_rejected(mut vm, js_field(mut vm, sat, WS_STORED_ERROR))
++        if st_prom_is_rejected(vm, js_field(mut vm, sat, WS_ABORT_RESULT)) { return st_transform_promise(mut vm, rejected, SLOT_UNDEF, SLOT_UNDEF) }
++        return rejected
++    }
++    let bytes = st_ws_kind(mut vm, sat) == WCTRL_INT_EXTRA
++    if st_ws_close_queued_or_in_flight(mut vm, sat) || state == WS_STATE_CLOSED || js_field(mut vm, sat, WS_PENDING_ABORT) == SLOT_TRUE {
++        let message = if bytes || state == WS_STATE_CLOSED { "This WritableStream has been closed." } else { "This ReadableStream is closed." }
++        return st_prom_rejected(mut vm, st_type_error(mut vm, message))
+     }
+     if state == WS_STATE_ERRORING { return st_prom_rejected(mut vm, js_field(mut vm, sat, WS_STORED_ERROR)) }
++    // Validate and snapshot the exact BufferSource range before accepting a write.
++    let input = if bytes {
++        st_chunk_bytes(mut vm, chunk) ?? {
++            let err = js_catch(mut vm) ?? return SLOT_UNDEF
++            let cat = js_record(vm, ctrl, CLASS_WS_DEFAULT_CTRL) ?? return SLOT_UNDEF
++            let pair = js_field(mut vm, cat, WCTRL_UNDERLYING)
++            let at = js_record(vm, pair, CLASS_STREAM_CODEC_STATE) ?? return SLOT_UNDEF
++            // The newer binding rejects only this write. Older sinks fail both ends.
++            let pass = val_as_num(js_field(mut vm, at, CD_KIND)).to_i32() == CD_KIND_PASS
++            let recoverable = if pass { st_workers_streams(mut vm) } else { js_kept(mut vm, "encoder backpressure") == SLOT_TRUE }
++            if !recoverable { st_ws_end_bytes(mut vm, stream, err) }
++            return st_prom_rejected(mut vm, err)
++        }
++    } else { chunk }
+     let p = st_ws_add_write_req(mut vm, stream)
+-    st_wctrl_write(mut vm, ctrl, chunk, chunk_size)
++    st_wctrl_write(mut vm, ctrl, input, chunk_size)
+     p
+ }
+
+@@ -530,7 +620,23 @@
+
+ priv fn st_wwr_method(mut vm: Vm, which: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+     if which == 2 {
+-        let _ = js_this(mut vm, this_val, CLASS_WS_DEFAULT_WRITER) ?? return SLOT_UNDEF
++        let wat = js_this(mut vm, this_val, CLASS_WS_DEFAULT_WRITER) ?? return SLOT_UNDEF
++        let stream = js_field(mut vm, wat, WWR_STREAM)
++        if js_record(vm, stream, CLASS_WS) is .Some(sat) {
++            let kind = st_ws_kind(mut vm, sat)
++            if kind == WCTRL_INT_EXTRA && st_ws_state(mut vm, stream) == WS_STATE_CLOSED { return SLOT_UNDEF }
++            if kind == WCTRL_INT_JS && st_workers_streams(mut vm) {
++                let cat = js_record(vm, js_field(mut vm, sat, WS_CTRL), CLASS_WS_DEFAULT_CTRL) ?? return SLOT_UNDEF
++                if js_field(mut vm, cat, WCTRL_STARTED) != SLOT_TRUE && !st_ws_close_queued_or_in_flight(mut vm, sat) {
++                    let err = st_type_error(mut vm, "This WritableStream writer has been released.")
++                    while !st_fifo_empty(mut vm, sat, WS_WRITE_REQS, WS_WRITE_REQS_HEAD) {
++                        st_prom_reject(mut vm, st_fifo_pop(mut vm, sat, WS_WRITE_REQS, WS_WRITE_REQS_HEAD), err)
++                    }
++                    st_queue_reset(mut vm, js_field(mut vm, cat, WCTRL_QUEUE))
++                    js_set_field(mut vm, sat, WS_BACKPRESSURE, val_bool(st_wctrl_desired_size_below_hwm(mut vm, cat)))
++                }
++            }
++        }
+         st_wwr_release(mut vm, this_val)
+         return SLOT_UNDEF
+     }
+@@ -540,13 +646,7 @@
+         return st_prom_rejected(mut vm, st_type_error(mut vm, "This WritableStream writer has been released."))
+     }
+     if which == 0 { return st_ws_abort(mut vm, stream, bi_core_arg(args, 0)) }
+-    if which == 1 {
+-        let sat = js_record(vm, stream, CLASS_WS) ?? return SLOT_UNDEF
+-        if st_ws_close_queued_or_in_flight(mut vm, sat) {
+-            return st_prom_rejected(mut vm, st_type_error(mut vm, "Cannot close a writer that is already being closed"))
+-        }
+-        return st_ws_close(mut vm, stream)
+-    }
++    if which == 1 { return st_ws_close(mut vm, stream) }
+     st_wwr_write(mut vm, this_val, bi_core_arg(args, 0))
+ }
+
+@@ -595,7 +695,9 @@
+     let cat = js_record(vm, ctrl, CLASS_WS_DEFAULT_CTRL) ?? return false
+     js_set_field(mut vm, cat, WCTRL_STREAM, stream)
+     let start_res = if val_is_undef(start_fn) { SLOT_UNDEF } else { js_call(mut vm, start_fn, sink, [ctrl]) ?? return false }
+-    st_wctrl_setup(mut vm, stream, ctrl, hwm, size, start_res, write_fn, close_fn, abort_fn, sink, WCTRL_INT_JS)
++    let ok = st_wctrl_setup(mut vm, stream, ctrl, hwm, size, start_res, write_fn, close_fn, abort_fn, sink, WCTRL_INT_JS)
++    if val_is_undef(start_fn) && st_workers_streams(mut vm) { js_set_field(mut vm, cat, WCTRL_STARTED, SLOT_TRUE) }
++    ok
+ }
+
+ priv fn st_wctrl_setup_internal(mut vm: Vm, stream: Slot, hwm: f64, size: Slot, underlying: Slot, internal: i32) -> Option<Slot> needs { Js } {
+@@ -647,14 +749,21 @@
+     let sat = js_record(vm, stream, CLASS_WS) ?? return
+     let cat = js_record(vm, ctrl, CLASS_WS_DEFAULT_CTRL) ?? return
+     if js_field(mut vm, cat, WCTRL_STARTED) != SLOT_TRUE { return }
+-    if !val_is_undef(js_field(mut vm, sat, WS_IN_FLIGHT_WRITE)) { return }
++    if st_ws_has_op_in_flight(mut vm, sat) { return }
++    if st_ws_state(mut vm, stream) == WS_STATE_CLOSED || st_ws_state(mut vm, stream) == WS_STATE_ERRORED { return }
++    if js_field(mut vm, sat, WS_PENDING_ABORT) == SLOT_TRUE && st_fifo_empty(mut vm, sat, WS_WRITE_REQS, WS_WRITE_REQS_HEAD) {
++        return st_ws_end_bytes(mut vm, stream, js_field(mut vm, sat, WS_STORED_ERROR))
++    }
+     let state = val_as_num(js_field(mut vm, sat, WS_STATE)).to_i32()
+     if state == WS_STATE_ERRORING {
+         st_ws_finish_erroring(mut vm, stream)
+         return
+     }
+     let queue = js_field(mut vm, cat, WCTRL_QUEUE)
+-    if st_queue_is_empty(mut vm, queue) { return }
++    if st_queue_is_empty(mut vm, queue) {
++        if st_ws_kind(mut vm, sat) == WCTRL_INT_EXTRA { st_codec_cancel_idle(mut vm, js_field(mut vm, cat, WCTRL_UNDERLYING)) }
++        return
++    }
+     let next = st_queue_peek(mut vm, queue)
+     if next == js_kept(mut vm, WS_CLOSE_SENTINEL) {
+         let _ = st_queue_dequeue(mut vm, queue)
+@@ -710,7 +819,7 @@
+         return st_promise_call(mut vm, abort_fn, underlying, [reason])
+     }
+     if internal == WCTRL_INT_TRANSFORM { return st_ts_writable_abort(mut vm, underlying, reason) }
+-    st_extra_byte_abort(mut vm, underlying)
++    st_extra_byte_cancel(mut vm, underlying)
+ }
+
+ priv fn st_wctrl_clear_algos(mut vm: Vm, cat: u64) {
+@@ -768,10 +877,12 @@
+     if op == ST_CB_WS_WRITE_OK {
+         let stream = bi_core_arg(args, 0)
+         let ctrl = bi_core_arg(args, 1)
+-        st_ws_finish_in_flight_write(mut vm, stream)
+         let sat = js_record(vm, stream, CLASS_WS) ?? return SLOT_UNDEF
++        if val_is_undef(js_field(mut vm, sat, WS_IN_FLIGHT_WRITE)) { return SLOT_UNDEF }
++        st_ws_finish_in_flight_write(mut vm, stream)
+         let cat = js_record(vm, ctrl, CLASS_WS_DEFAULT_CTRL) ?? return SLOT_UNDEF
+         let state = val_as_num(js_field(mut vm, sat, WS_STATE)).to_i32()
++        if state == WS_STATE_ERRORED { return SLOT_UNDEF }
+         let _ = st_queue_dequeue(mut vm, js_field(mut vm, cat, WCTRL_QUEUE))
+         if !st_ws_close_queued_or_in_flight(mut vm, sat) && state == WS_STATE_WRITABLE {
+             let bp = st_wctrl_desired_size_below_hwm(mut vm, cat)
+--- a/bless/pkg/compress/compress.blood
++++ b/bless/pkg/compress/compress.blood
+@@ -1,6 +1,6 @@
+ /// Bounded streaming `gzip` (RFC 1952), `deflate` (RFC 1950), `deflate-raw` and Brotli (RFC 7932) codecs
+ /// behind `__bless_compress`. Each host call moves at most one slice: the encoder emits what
+-/// one 32 KiB block gives, the decoder appends at most 64 KiB and says when more output waits.
++/// one block of up to 64 KiB gives, the decoder appends at most 64 KiB and says when more output waits.
+ /// History grows with what has been decoded, up to 32 KiB for DEFLATE or 16 MiB for Brotli.
+ namespace compress
+
+@@ -15,18 +15,20 @@
+ /// decodes in bounded calls instead of one unbounded one; JavaScript loops the calls and
+ /// honours the readable side's backpressure between them.
+ pub const OUT_PIECE: u64 = 65_536
+-/// Input bytes JavaScript feeds the encoder per `push` call: exactly one block, so a call's
+-/// answer stays small too. Mirrored in `js/streams.ts`.
++/// Input bytes JavaScript feeds the encoder per `push` call: at most one block can fill, so a call's
++/// answer stays small too. Mirrored in `streams_extra.blood`.
+ pub const ENCODE_SLICE: u64 = 32_768
+ /// Input bytes JavaScript feeds the decoder per `push` call: buffered first, then decoded in
+-/// bounded output slices until the reader catches up. Mirrored in `js/streams.ts`.
++/// bounded output slices until the reader catches up. Mirrored in `streams_extra.blood`.
+ pub const DECODE_SLICE: u64 = 65_536
+ priv const WINDOW: u64 = 32_768
+ priv const WIN_MASK: u64 = 32_767
+ priv const HASH_SIZE: u64 = 4096
+ priv const HASH_MASK: u64 = 4095
+-/// Input bytes encoded as one non-final DEFLATE block at a time.
+-priv const ENCODE_BLOCK: u64 = 32_768
++/// One token slot is reserved for the end of block. Buffer at most four
++/// literal blocks, letting a long match span more than one input slice.
++priv const BLOCK_TOKENS: u64 = 16_383
++priv const ENCODE_BLOCK: u64 = 4 * BLOCK_TOKENS
+
+ priv const LEN_BASE: [u64; 29] = [
+     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+@@ -161,6 +163,125 @@
+     if DIST_EXTRA[di] > 0 { bits.put(mut out, dist - DIST_BASE[di], DIST_EXTRA[di]) }
+ }
+
++// Canonical codes for a dynamic block. If a tree would need more bits than
++// the format allows we can always use the fixed tree instead.
++priv struct Codes {
++    width: Vec<u64>
++    bits: Vec<u64>
++}
++
++priv fn Codes.make(freq: [u64], limit: u64) -> Option<Codes> {
++    let count = freq.len()
++    let weights = freq.to_vec()
++    let parent = Vec.filled(count, 0u64)
++    let used: u64 = 0
++    for n in freq { if n > 0 { used += 1 } }
++    for i in 0..count {
++        if used >= 2 { break }
++        if weights[i] == 0 { weights[i] = 1; used += 1 }
++    }
++    while used > 1 {
++        let a = weights.len()
++        let b = a
++        for i in 0..weights.len() {
++            if weights[i] == 0 { continue }
++            if a == weights.len() || weights[i] < weights[a] { b = a; a = i }
++            else if b == weights.len() || weights[i] < weights[b] { b = i }
++        }
++        parent[a] = weights.len()
++        parent[b] = weights.len()
++        weights.push(weights[a] + weights[b])
++        weights[a] = 0
++        weights[b] = 0
++        parent.push(0)
++        used -= 1
++    }
++    let width = Vec.filled(count, 0u64)
++    let next = [0u64; 16]
++    for i in 0..count {
++        let node = i
++        while parent[node] != 0 { width[i] += 1; node = parent[node] }
++        if width[i] > limit { return .None }
++        if width[i] != 0 { next[width[i]] += 1 }
++    }
++    let code: u64 = 0
++    for i in 1..=limit {
++        let n = next[i]
++        next[i] = code
++        code = (code + n) << 1
++    }
++    let bits = Vec.filled(count, 0u64)
++    for i in 0..count {
++        let n = width[i]
++        bits[i] = rev_bits(next[n], n)
++        next[n] += 1
++    }
++    while width.len() > 2 && width[width.len() - 1] == 0 { width.truncate(width.len() - 1) }
++    .Some(Codes { width, bits })
++}
++
++priv fn Codes.emit(c: Codes, mut b: BitOut, mut out: Vec<u8>, symbol: u64) {
++    b.put(mut out, c.bits[symbol], c.width[symbol])
++}
++
++priv fn dynamic_block(mut b: BitOut, mut out: Vec<u8>, tokens: [Token], last: u64) -> bool {
++    let lit_freq = [0u64; 286]
++    let dist_freq = [0u64; 30]
++    lit_freq[256] = 1
++    for tok in tokens {
++        if tok.len == 0 { lit_freq[tok.lit.to_u64()] += 1 }
++        else {
++            lit_freq[257 + len_code(tok.len.to_u64())] += 1
++            dist_freq[dist_code(tok.dist.to_u64())] += 1
++        }
++    }
++    let lit = Codes.make(lit_freq, 15) ?? return false
++    let dist = Codes.make(dist_freq, 15) ?? return false
++    let runs: Vec<(u64, u64)> = []
++    let freq = [0u64; 19]
++    for widths in [lit.width.clone(), dist.width.clone()] {
++        let i: u64 = 0
++        while i < widths.len() {
++            let code = widths[i]
++            let n: u64 = 1
++            if code == 0 {
++                while n < 138 && i + n < widths.len() && widths[i + n] == 0 { n += 1 }
++                if n >= 11 { code = 18 } else if n >= 3 { code = 17 } else { n = 1 }
++            }
++            runs.push((code, n))
++            freq[code] += 1
++            i += n
++        }
++    }
++    let lengths = Codes.make(freq, 7) ?? return false
++    let n: u64 = 19
++    while n > 4 && freq[CL_ORDER[n - 1]] == 0 { n -= 1 }
++    b.put(mut out, 4 | last, 3)
++    b.put(mut out, lit.width.len() - 257, 5)
++    b.put(mut out, dist.width.len() - 1, 5)
++    b.put(mut out, n - 4, 4)
++    for i in 0..n {
++        let code = CL_ORDER[i]
++        b.put(mut out, if code < lengths.width.len() { lengths.width[code] } else { 0 }, 3)
++    }
++    for (symbol, run) in runs {
++        lengths.emit(mut b, mut out, symbol)
++        if symbol == 18 { b.put(mut out, run - 11, 7) }
++        if symbol == 17 { b.put(mut out, run - 3, 3) }
++    }
++    for tok in tokens {
++        if tok.len == 0 { lit.emit(mut b, mut out, tok.lit.to_u64()); continue }
++        let li = len_code(tok.len.to_u64())
++        let di = dist_code(tok.dist.to_u64())
++        lit.emit(mut b, mut out, 257 + li)
++        b.put(mut out, tok.len.to_u64() - LEN_BASE[li], LEN_EXTRA[li])
++        dist.emit(mut b, mut out, di)
++        b.put(mut out, tok.dist.to_u64() - DIST_BASE[di], DIST_EXTRA[di])
++    }
++    lit.emit(mut b, mut out, 256)
++    true
++}
++
+ priv fn hash4(a: u8, b: u8, c: u8, d: u8) -> u64 {
+     let v = a.to_u64() | (b.to_u64() << 8) | (c.to_u64() << 16) | (d.to_u64() << 24)
+     ((v * 2_654_435_761) >> 20) & HASH_MASK
+@@ -177,7 +298,7 @@
+ }
+
+ priv fn Encoder.encode_piece(mut e: Encoder, piece: [u8], final_block: bool, mut out: Vec<u8>) {
+-    if e.format is .Brotli { return e.br.block(piece, mut out) }
++    if e.format is .Brotli { e.pos += piece.len(); return e.br.block(piece, mut out) }
+     if piece.is_empty() {
+         if final_block {
+             e.bits.put(mut out, 3, 3)
+@@ -201,7 +322,7 @@
+             let h = hash4(piece[i], piece[i + 1], piece[i + 2], piece[i + 3])
+             let prev_plus1 = e.head[h]
+             e.head[h] = g + 1
+-            if prev_plus1 > 0 {
++            if prev_plus1 > 1 {
+                 let prev = prev_plus1 - 1
+                 let dist = g - prev
+                 if dist >= 1 && dist <= WINDOW && dist <= g {
+@@ -245,26 +366,42 @@
+     }
+     e.pos += piece.len()
+
+-    let fbit: u64 = if final_block { 1 } else { 0 }
+-    let pad_bits = (8 - ((e.bits.nb + 3) & 7)) & 7
+-    let stored_bits = 3 + pad_bits + 32 + piece.len() * 8
++    let last: u64 = if final_block { 1 } else { 0 }
++    let pad = (8 - ((e.bits.nb + 3) & 7)) & 7
++    let stored_bits = 3 + pad + 32 + piece.len() * 8
++    let saved = e.bits
++    let base = out.len()
++    if piece.len() >= 256 && tokens.len() <= BLOCK_TOKENS && dynamic_block(mut e.bits, mut out, tokens, last) {
++        let cost = (out.len() - base) * 8 + e.bits.nb - saved.nb
++        // With identical byte lengths the fixed tree saves the decoder a table build.
++        if (cost + 7) / 8 < (fixed_bits + 7) / 8 && cost < stored_bits {
++            if final_block { e.bits.align(mut out) }
++            return
++        }
++        e.bits = saved
++        out.truncate(base)
++    }
+     if stored_bits < fixed_bits {
+-        e.bits.put(mut out, fbit, 3) // BTYPE=00
+-        e.bits.align(mut out)
+-        let n = piece.len()
+-        let inv = n ^ 0xffff
+-        out.push((n & 0xff).to_u8())
+-        out.push(((n >> 8) & 0xff).to_u8())
+-        out.push((inv & 0xff).to_u8())
+-        out.push(((inv >> 8) & 0xff).to_u8())
+-        for j in 0..piece.len() { out.push(piece[j]) }
++        let at: u64 = 0
++        while at < piece.len() {
++            let n = std.num.min(BLOCK_TOKENS, piece.len() - at)
++            e.bits.put(mut out, if at + n == piece.len() { last } else { 0 }, 3)
++            e.bits.align(mut out)
++            let inv = n ^ 0xffff
++            out.push((n & 0xff).to_u8())
++            out.push((n >> 8).to_u8())
++            out.push((inv & 0xff).to_u8())
++            out.push((inv >> 8).to_u8())
++            out.push_bytes(piece[at..at + n])
++            at += n
++        }
+     } else {
+-        e.bits.put(mut out, 2 | fbit, 3) // BTYPE=01
++        e.bits.put(mut out, 2 | last, 3)
+         for tok in tokens {
+             if tok.len == 0 { emit_fixed_lit(mut e.bits, mut out, tok.lit.to_u64()) }
+             else { emit_fixed_match(mut e.bits, mut out, tok.len.to_u64(), tok.dist.to_u64()) }
+         }
+-        e.bits.put(mut out, 0, 7) // EOB (256)
++        e.bits.put(mut out, 0, 7)
+     }
+     if final_block { e.bits.align(mut out) }
+ }
+@@ -286,11 +423,7 @@
+         let take = std.num.min(room, chunk.len() - at)
+         for i in 0..take { e.pending.push(chunk[at + i]) }
+         at += take
+-        if e.pending.len() == ENCODE_BLOCK && at < chunk.len() {
+-            let block = std.mem.replace(mut e.pending, [])
+-            e.encode_piece(block, false, mut out)
+-        } else if e.pending.len() == ENCODE_BLOCK {
+-            // Flush full 32 KiB blocks immediately so live memory never grows past one block.
++        if e.pending.len() == ENCODE_BLOCK {
+             let block = std.mem.replace(mut e.pending, [])
+             e.encode_piece(block, false, mut out)
+         }
+@@ -311,6 +444,7 @@
+ pub fn Encoder.finish(mut e: Encoder, mut out: Vec<u8>) {
+     e.emit_header(mut out)
+     let tail = std.mem.replace(mut e.pending, [])
++    if e.format is .Brotli && e.pos == 0 && e.br.last(tail, mut out) { return }
+     e.encode_piece(tail, true, mut out)
+     if e.format is .Brotli { return e.br.finish(mut out) }
+     match e.format {
+@@ -636,7 +770,8 @@
+     if d.win.is_empty() {
+         d.win = Vec.filled(WINDOW, 0u8)
+     }
+-    let tracked = out.len()
++    let initial = out.len()
++    let tracked = initial
+     while true {
+         if out.len() >= out_limit { break }
+         match d.phase {
+@@ -931,7 +1066,12 @@
+             },
+             .Done => {
+                 if !d.has_aligned_bytes(1) { break }
+-                if !d.lenient { fail trailing_data() }
++                if !d.lenient {
++                    // Deliver a complete member before reporting the surplus
++                    // on the next step of the same push.
++                    if out.len() > initial { d.compact_feed(); return true }
++                    fail trailing_data()
++                }
+                 let next = if d.bit_nb >= 8 { (d.bit_acc & 0xff).to_u8() } else { d.feed[d.at] }
+                 if d.format is .Gzip && next != 0 && !d.surplus {
+                     d.step = 0
+--- a/bless/pkg/brotli/encode.blood
++++ b/bless/pkg/brotli/encode.blood
+@@ -1,4 +1,4 @@
+-/// One independent LZ77 parse per 32 KiB meta-block. No promise about the next
++/// One independent LZ77 parse per meta-block. No promise about the next
+ /// block is needed: the last, empty meta-block is written on close.
+ namespace brotli
+
+@@ -151,3 +151,90 @@
+     w.align(mut out)
+     out.push_bytes(src)
+ }
++
++// A one- or two-symbol alphabet needs only a simple prefix code. A final
++// meta-block can use those for all three trees when the input is periodic.
++@derive(Copy)
++priv struct Simple { low: u64, high: u64 }
++
++priv fn Simple.pair(a: u64, b: u64) -> Simple {
++    Simple { low: std.num.min(a, b), high: std.num.max(a, b) }
++}
++
++priv fn Simple.tree(t: Simple, mut w: Writer, mut out: Vec<u8>, width: u64) {
++    w.put(mut out, if t.low == t.high { 1 } else { 5 }, 4)
++    w.put(mut out, t.low, width)
++    if t.low != t.high { w.put(mut out, t.high, width) }
++}
++
++priv fn Simple.emit(t: Simple, mut w: Writer, mut out: Vec<u8>, value: u64) {
++    if t.low != t.high { w.put(mut out, if value == t.low { 0 } else { 1 }, 1) }
++}
++
++// Look for an untransformed initial word in the RFC 7932 dictionary.
++// At position zero its distance is the word index plus one.
++priv fn initial_word(word: [u8]) -> Option<Command> {
++    let n = word.len()
++    if n < 4 || n > 24 { return .None }
++    let base = DICT_OFF[n].to_u64()
++    for i in 0..(1u64 << DICT_BITS[n].to_u64()) {
++        let j: u64 = 0
++        while j < n && DICT[base + i * n + j] == word[j] { j += 1 }
++        if j == n { return .Some(command(0, 0, n, i + 1)) }
++    }
++    .None
++}
++
++pub fn Writer.last(mut w: Writer, src: [u8], mut out: Vec<u8>) -> bool {
++    // A one-block stream needs no large history buffer. The header has
++    // already gone out if the caller flushed an empty block earlier.
++    if w.count == 4 { w.bits = 5 } // WBITS = 19
++    if src.len() < 4 { return false }
++    let parsed = parse_commands(src)
++    if parsed.len() != 1 { return false }
++    let first = parsed[0]
++    let n = first.insert
++    if n == 0 || n + first.copy != src.len() { return false }
++    let dist = ((2 + (first.distance & 1)) << first.width) + first.extra - 3
++    let commands: Vec<Command> = []
++    let start: u64 = 0
++    if n > 2 {
++        let word = initial_word(src[0..n - 1]) ?? return false
++        commands.push(word)
++        start = n - 1
++    }
++    let tail = command(start, n - start, first.copy, dist)
++    // The initial distance cache starts with 4. A dictionary reference
++    // does not change it, so near distances take no extra bits.
++    if dist <= 7 {
++        let short = [0u64, 8, 6, 4, 0, 5, 7, 9]
++        tail.distance = short[dist]
++        tail.width = 0
++        tail.extra = 0
++    }
++    commands.push(tail)
++    let literals = Simple.pair(src[start].to_u64(), src[n - 1].to_u64())
++    let codes = Simple.pair(commands[0].code, tail.code)
++    let distances = Simple.pair(commands[0].distance, tail.distance)
++    let saved = w
++    let base = out.len()
++    // ISLAST, four nibbles of length, one block of each type, UTF-8 literal context.
++    w.put(mut out, 1 | ((src.len() - 1) << 4) | (2u64 << 29), 33)
++    literals.tree(mut w, mut out, 8)
++    codes.tree(mut w, mut out, 10)
++    distances.tree(mut w, mut out, 6)
++    for c in commands {
++        codes.emit(mut w, mut out, c.code)
++        let packed = CMD_LUT[c.code]
++        w.put(mut out, c.insert - ((packed >> 16) & 0xffff), (packed >> 9) & 31)
++        w.put(mut out, c.copy - ((packed >> 32) & 0xffff), (packed >> 4) & 31)
++        for j in c.start..c.start + c.insert { literals.emit(mut w, mut out, src[j].to_u64()) }
++        distances.emit(mut w, mut out, c.distance)
++        w.put(mut out, c.extra, c.width)
++    }
++    w.align(mut out)
++    if out.len() - base < src.len() + 4 { return true }
++    out.truncate(base)
++    w = saved
++    false
++}

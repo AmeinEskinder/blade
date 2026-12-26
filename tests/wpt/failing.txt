@@ -852,9 +852,6 @@ compression/compression-stream.any.js	deflate-raw small amount data should be re
 compression/compression-stream.any.js	gzip empty data should be reinflated back to its origin
 compression/compression-stream.any.js	gzip large amount data should be reinflated back to its origin
 compression/compression-stream.any.js	gzip small amount data should be reinflated back to its origin
-compression/decompression-extra-input.any.js	decompressing deflate input with extra pad should still give the output
-compression/decompression-extra-input.any.js	decompressing deflate-raw input with extra pad should still give the output
-compression/decompression-extra-input.any.js	decompressing gzip input with extra pad should still give the output
 compression/idlharness.https.any.js	idl_test setup
 console/console-is-a-namespace.any.js	The prototype chain must be correct
 console/console-namespace-object-class-string.any.js	@@toStringTag exists on the namespace object with the appropriate descriptor
@@ -1669,13 +1666,6 @@ html/webappapis/structured-clone/structured-clone.any.js	Transferring OOB DataVi
 html/webappapis/structured-clone/structured-clone.any.js	Transferring OOB TypedArray throws
 html/webappapis/timers/evil-spec-example.any.js	(all of it)
 streams/idlharness.any.js	idl_test setup
-streams/piping/abort.any.js	pipeTo on a teed readable byte stream should only be aborted when both branches are aborted
-streams/readable-byte-streams/tee.any.js	ReadableStream teeing with byte source: erroring a teed stream should properly handle canceled branches
-streams/readable-byte-streams/tee.any.js	ReadableStream teeing with byte source: failing to cancel the original stream should cause cancel() to reject on branches
-streams/readable-byte-streams/tee.any.js	ReadableStream teeing with byte source: failing to cancel when canceling both branches in sequence with delay
-streams/readable-streams/tee.any.js	ReadableStream teeing: erroring a teed stream should properly handle canceled branches
-streams/readable-streams/tee.any.js	ReadableStream teeing: failing to cancel the original stream should cause cancel() to reject on branches
-streams/readable-streams/tee.any.js	ReadableStream teeing: failing to cancel when canceling both branches in sequence with delay
 url/historical.any.js	searchParams on location object
 url/idlharness.any.js	idl_test setup
 url/urlencoded-parser.any.js	request.formData() with input: 
