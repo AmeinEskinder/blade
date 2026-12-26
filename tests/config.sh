@@ -29,8 +29,20 @@ echo '{ "main": "worker.js", /* no more */ "vars": { "WORD": "hi // there", }, }
 check "comments and last commas" "hi // there"
 echo '{ "vars": { "WORD": "json" } }' >"$app/wrangler.json"
 check "wrangler.json comes first" "json"
+echo '{ "ai": {} }' >"$app/wrangler.json"
+check "an unknown key" 'blade: wrangler.json: "ai" is not supported'
 echo '{ "assets": {} }' >"$app/wrangler.json"
-check "an unknown key" 'blade: wrangler.json: "assets" is not supported'
+check "no asset directory" 'blade: wrangler.json: "assets.directory" must be a non-empty relative path inside the app'
+echo '{ "assets": { "directory": "missing" } }' >"$app/wrangler.json"
+check "missing asset directory" 'blade: assets.directory must name a directory in the app, without links or .blade'
+ln -s . "$app/link"
+echo '{ "assets": { "directory": "link/data" } }' >"$app/wrangler.json"
+check "a link on the way to the assets" 'blade: assets.directory must name a directory in the app, without links or .blade'
+echo '{ "assets": { "directory": "." } }' >"$app/wrangler.json"; touch "$app/_redirects"
+check "rules among the assets" 'blade: _redirects in the assets is not supported'
+rm "$app/_redirects"
+echo '{ "assets": { "directory": ".", "run_worker_first": true } }' >"$app/wrangler.json"
+check "Worker first without main" 'blade: wrangler.json: "assets.run_worker_first" needs a main module'
 echo '{ "services": [{ "binding": "S", "service": "missing" }] }' >"$app/wrangler.json"
 check "a missing service" 'blade: wrangler.json binds the service "missing": give its directory with --service'
 
@@ -51,7 +63,7 @@ service() { # name config want
 service "a service without a name" '{}' '--service number 1 needs a "name" in its wrangler.json'
 service "a service with the app's name" '{ "name": "app" }' 'two Workers have the name "app"'
 service "a class in two Workers" "{ \"name\": \"other\", $objects }" 'two Workers have the Durable Object class "Room"'
-service "a service blade cannot run" '{ "name": "other", "assets": {} }' '--service number 1: wrangler.json: "assets" is not supported'
+service "a service blade cannot run" '{ "name": "other", "ai": {} }' '--service number 1: wrangler.json: "ai" is not supported'
 
 echo '{ "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "Room", "script_name": "other" }] } }' >"$app/wrangler.json"
 check "an object of a missing service" 'blade: wrangler.json binds the service "other": give its directory with --service'

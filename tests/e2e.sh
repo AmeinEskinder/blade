@@ -12,7 +12,7 @@ if [[ $# == 1 ]]; then
 fi
 
 parts=("$@")
-[[ $# -gt 0 ]] || parts=(units basics apps events network jail limits fleet)
+[[ $# -gt 0 ]] || parts=(units basics apps assets events network jail limits fleet)
 out=$(mktemp -d) failed=0 running=()
 trap 'rm -rf "$out"' EXIT
 for i in "${!parts[@]}"; do

@@ -159,6 +159,7 @@ priv fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Cl
     let workers = c.workers()
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
         h.log_lines = 0
+        h.assets = if at < c.vms.len() && owner_of_class(c.app, c.vms[at].cls) is .Some(i) { .Some(c.app.programs[i].assets.clone()) } else { .None }
         h.active = if at < workers { .None } else { .Some(at - workers) }
         // The top level runs before any VM exists; streams it opens wait under serial zero.
         // They belong to no VM: the worker that runs the module keeps using them.
@@ -1035,7 +1036,7 @@ priv fn bytes_below(dir: str) -> u64 needs { std.sys.Fs } {
 
 /// The `blade cell` process: shard `shard` of `cells`, over its link to `front`.
 /// `replicated` ones own only the objects that `front` gives them.
-pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, service_dirs: Vec<str>) -> u8 needs { handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, service_dirs: Vec<str>) -> u8 needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
     let link = std.os.from_raw(link_fd)
     let inbox = std.sync.Shared.new_mutex<Inbox>(Inbox { input: std.bytes.Bytes.new(), waiting: std.VecDeque.new<wire.Frame>() })
     let pages = std.sync.Shared.new_mutex<bsqlite.PagedFiles>(bsqlite.PagedFiles.new())
@@ -1050,7 +1051,7 @@ pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated
     if done.is_ok() { 0 } else { 1 }
 }
 
-priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, pages: std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, service_dirs: [str]) needs { handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
+priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, pages: std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, service_dirs: [str]) needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
     let inputs = Sources.new(false)
     let app = load_app(dir, service_dirs, mut inputs)?
     let num_workers = app.programs.len()

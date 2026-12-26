@@ -1,0 +1,16 @@
+namespace front
+
+test "a stream of another length cannot start a second answer" {
+    let now = http.Now { ms: 1, date: [0u8; 37] }
+    for n in 1..4 {
+        let c = Client.new(0)
+        c.keep_alive = true
+        c.receive(wire.Frame { head: std.json.Value.parse("{\"t\":\"res\",\"status\":200,\"body\":1,\"length\":${n}}")?, payload: [] }, now)
+        let before = c.output.len()
+        c.receive(wire.Frame { head: std.json.Value.parse("{\"t\":\"data\",\"sid\":1}")?, payload: [65, 66] }, now)
+        c.receive(wire.Frame { head: std.json.Value.parse("{\"t\":\"end\",\"sid\":1}")?, payload: [] }, now)
+        assert c.output.len() == before + (if n < 2 { 0 } else { 2 })
+        assert (c.state is .Head) == (n == 2)
+        assert (c.state is .Closing) == (n != 2)
+    }
+}

@@ -1,24 +1,41 @@
 namespace blade
 
-/// The app or one of its services, bundled when it has esbuild.
+/// The app or one of its services, bundled when it has esbuild. Only the code moves into the bundle: assets stay where they are.
 pub fn prepare(dir: str, data: str, out: str, deploying: bool) -> keeper.ServiceApp needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, keeper.StartError, std.sys.IoError } {
     let app = std.sys.Fs.resolve(dir)?
     let hidden = keeper.data_in_app(app, data)?
+    let options = config.read_file(app)?
     if deploying {
-        let options = config.read_file(app)?
         let _ = config.read(options)?
         let main = config.main_of(options)
         if config.text_of(options, "main").split("/").contains("..") || main.starts_with("-") {
             fail config.AppError { message: "Bad main path ${main}" }
         }
-        config.regular(app, main, config.MAX_APP_BYTES)?
+        if !main.is_empty() { config.regular(app, main, config.MAX_APP_BYTES)? }
     }
-    if bundle(app, hidden, data, out)? { return keeper.ServiceApp { dir: out.clone(), hidden: [] } }
-    keeper.ServiceApp { dir: app, hidden }
+    let assets: Option<keeper.Directory> = match config.assets_of(options)? {
+        .Some(relative) => {
+            let from = keeper.assets_dir(app, relative)?
+            .Some(keeper.Directory { dir: from.clone(), hidden: keeper.data_in_app(from, data)? })
+        },
+        .None => .None,
+    }
+    let bundled = !config.main_of(options).is_empty() && bundle(app, options, hidden, data, out)?
+    let code = if bundled { keeper.Directory { dir: out.clone(), hidden: [] } } else { keeper.Directory { dir: app, hidden } }
+    keeper.ServiceApp { code, assets }
 }
 
-priv fn is_secret_name(name: str) -> bool {
-    name == ".env" || name.starts_with(".env.") || name == ".dev.vars" || name.starts_with(".dev.vars.") || name == ".git"
+/// Adds the files below `assets`, under the names that the config has for them, so that what is deployed is an app of its own.
+priv fn add_assets(assets: keeper.Directory, relative: str, below: str, mut to: config.Source) needs { std.sys.Fs } fails { config.AppError, std.sys.IoError } {
+    for entry in std.sys.Fs.list(if below.is_empty() { assets.dir.clone() } else { "${assets.dir}/${below}" })? {
+        let name = if below.is_empty() { entry.name.clone() } else { "${below}/${entry.name}" }
+        if assets.hidden.contains(name) { continue }
+        if entry.kind == .Dir { add_assets(assets, relative, name, mut to)?; continue }
+        config.regular(assets.dir, name, config.MAX_APP_BYTES)?
+        let path = std.path.normalize("${relative}/${name}")
+        if to.files.len() == config.MAX_FILES { fail config.AppError { message: "More than ${config.MAX_FILES} files" } }
+        to.files.insert(path, std.sys.Fs.read("${assets.dir}/${name}")?)
+    }
 }
 
 priv fn describe_upload(workers: [config.Source], total_bytes: u64) needs { std.sys.Stdio } fails { config.AppError } {
@@ -29,7 +46,7 @@ priv fn describe_upload(workers: [config.Source], total_bytes: u64) needs { std.
         count += names.len()
         for name in names {
             for part in name.split("/") {
-                if is_secret_name(part) { fail config.AppError { message: "Refusing to deploy ${name}" } }
+                if config.is_secret(part) { fail config.AppError { message: "Refusing to deploy ${name}" } }
             }
         }
         let label = if w.name.is_empty() { "app" } else { w.name.clone() }
@@ -46,13 +63,21 @@ pub fn deploy(o: keeper.Options, data: str) -> u8 needs { std.sys.Clock, std.sys
     let stage = "${data}/deploy-${std.enc.hex_str(nonce)}"
     keeper.own_dir(stage)?
     defer { let _ = try std.sys.Fs.remove_tree(stage) }
-    let app = prepare(o.app, data, "${stage}/app", true)?
+    let app = prepare(o.app.code.dir, data, "${stage}/app", true)?
     let services: Vec<str> = []
+    let assets: Vec<Option<keeper.Directory>> = [app.assets.clone()]
     for i in 0..o.services.len() {
-        let service = prepare(o.services[i].dir, data, "${stage}/${i}", true)?
-        services.push(service.dir)
+        let service = prepare(o.services[i].code.dir, data, "${stage}/${i}", true)?
+        services.push(service.code.dir)
+        assets.push(service.assets)
     }
-    let files = cell.sources(app.dir, services)?
+    let files = cell.sources(app.code.dir, services)?
+    for i in 0..files.len() {
+        if assets[i] is .Some(dir) {
+            let relative = config.assets_of(config.read_file(if i == 0 { app.code.dir } else { services[i - 1] })?)? ?? ""
+            add_assets(dir, relative, "", mut files[i])?
+        }
+    }
     let bytes = fleet.pack(files)?
     describe_upload(files, bytes.len())?
     let settings = fleet.Settings {

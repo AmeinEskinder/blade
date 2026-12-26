@@ -9,17 +9,17 @@ priv const NETWORK_MEMORY_BYTES: u64 = 8_589_934_592
 /// What a file may hold beyond the largest object: a snapshot, the log, and one statement too many.
 priv const FILE_MARGIN_BYTES: u64 = 268_435_456
 
-/// An additional Worker directory mounted read-only into every cell for service bindings.
+/// A read-only directory without the data of this run or an earlier one.
+pub struct Directory { dir: str, hidden: Vec<str> }
+
 pub struct ServiceApp {
-    pub dir: str
-    pub hidden: Vec<str>
+    code: Directory
+    assets: Option<Directory>
 }
 
 pub struct Options {
-    app: str
+    app: ServiceApp
     data: str
-    /// Directories in `app` that are not part of it, from `data_in_app`.
-    hidden: Vec<str>
     /// Additional Worker directories passed with `--service`.
     services: Vec<ServiceApp>
     /// The IPv4 address and the port to serve HTTP on.
@@ -129,15 +129,21 @@ priv fn front_jail(o: Options) -> Jailed {
     Jailed { role: .Front { nodes }, memory: NETWORK_MEMORY_BYTES, max_file: 0, binds, args, env: [] }
 }
 
+priv fn Directory.bind(d: Directory, mut binds: Vec<str>, target: str) {
+    binds.append_move(["--ro-bind", d.dir.clone(), target.clone()])
+    for dir in d.hidden { binds.append_move(["--tmpfs", "${target}/${dir}", "--remount-ro", "${target}/${dir}"]) }
+}
+
 /// A cell sees only the partitions it owns: one bind per partition, and nothing else of the data
 /// directory, not even its names. That holds for `/app` too, where the data is by default.
 priv fn cell_jail(o: Options, shard: u64) -> Jailed {
-    let binds: Vec<str> = ["--ro-bind", o.app.clone(), "/app"]
-    for dir in o.hidden { binds.append_move(["--tmpfs", "/app/${dir}", "--remount-ro", "/app/${dir}"]) }
+    let binds: Vec<str> = []
+    o.app.code.bind(mut binds, "/app")
+    if o.app.assets is .Some(d) { d.bind(mut binds, "/assets") }
     let args: Vec<str> = ["/app", "/data", "${shard}", "${o.cells}", if o.bucket is .Some(_) { "replicated" } else { "local" }, "${o.max_object_bytes}", "${o.max_data_bytes}"]
     for i in 0..o.services.len() {
-        binds.append_move(["--ro-bind", o.services[i].dir.clone(), "/services/${i}"])
-        for dir in o.services[i].hidden { binds.append_move(["--tmpfs", "/services/${i}/${dir}", "--remount-ro", "/services/${i}/${dir}"]) }
+        o.services[i].code.bind(mut binds, "/services/${i}")
+        if o.services[i].assets is .Some(d) { d.bind(mut binds, "/service-assets/${i}") }
         args.push("/services/${i}")
     }
     for partition in 0..wire.PARTITIONS {
@@ -172,7 +178,7 @@ priv fn egress_jail(o: Options) -> Jailed {
 priv fn fleet_jail(o: Options, b: BucketOptions) -> Jailed {
     let binds = network()
     binds.append_move(["--bind", o.data.clone(), "/data"])
-    let args: Vec<str> = ["/data", "${o.cells}", b.url.clone(), b.endpoint.clone(), b.zone.clone(), b.advertise.text(), if o.app.is_empty() { "bucket" } else { "local" }]
+    let args: Vec<str> = ["/data", "${o.cells}", b.url.clone(), b.endpoint.clone(), b.zone.clone(), b.advertise.text(), if o.app.code.dir.is_empty() { "bucket" } else { "local" }]
     let env: Vec<str> = ["AWS_ACCESS_KEY_ID=${b.access_key}", "AWS_SECRET_ACCESS_KEY=${b.secret}"]
     if b.token is .Some(token) { env.push("AWS_SESSION_TOKEN=${token}") }
     Jailed { role: .Fleet, memory: NETWORK_MEMORY_BYTES, max_file: o.max_object_bytes + FILE_MARGIN_BYTES, binds, args, env }

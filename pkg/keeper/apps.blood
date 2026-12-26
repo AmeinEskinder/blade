@@ -20,10 +20,20 @@ priv fn check_tree(dir: str, depth: u64, mut files: u64, mut bytes: u64) needs {
     }
 }
 
+/// The code of a staged app is beside its assets, as in a project.
+priv fn app_in(dir: str) -> ServiceApp needs { std.sys.Fs } fails { StartError } {
+    let assets: Option<Directory> = match try config.assets_of(try { config.read_file(dir)? } catch { config.AppError { .. } => fail invalid() }) {
+        .Ok(.Some(relative)) => .Some(Directory { dir: assets_dir(dir, relative)?, hidden: [] }),
+        .Ok(.None) => .None,
+        .Err(_) => fail invalid(),
+    }
+    ServiceApp { code: Directory { dir: dir.clone(), hidden: [] }, assets }
+}
+
 priv fn staged(o: Options) -> Options needs { std.sys.Fs } fails { StartError, std.sys.IoError, std.Malformed } {
     let dir = "${o.data}/apps"
     let current = "${dir}/current"
-    if !std.sys.Fs.exists(dir)? && !o.app.is_empty() { return o.clone() }
+    if !std.sys.Fs.exists(dir)? && !o.app.code.dir.is_empty() { return o.clone() }
     if std.sys.Fs.stat(dir)?.kind != .Dir { fail invalid() }
     let st = std.sys.Fs.stat(current)?
     if st.kind != .File || st.len > 67 { fail invalid() }
@@ -40,9 +50,9 @@ priv fn staged(o: Options) -> Options needs { std.sys.Fs } fails { StartError, s
     for i in 0..n {
         let service = "${root}/services/${i}"
         if std.sys.Fs.stat(service)?.kind != .Dir { fail invalid() }
-        services.push(ServiceApp { dir: service, hidden: [] })
+        services.push(app_in(service)?)
     }
-    Options { app: "${root}/app", hidden: [], services, ..o.clone() }
+    Options { app: app_in("${root}/app")?, services, ..o.clone() }
 }
 
 pub fn current_app(o: Options) -> Options needs { std.sys.Fs } fails { StartError } {

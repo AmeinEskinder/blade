@@ -39,6 +39,10 @@ declare function __blade_alarm(op: "delete"): null;
 declare function __blade_savepoint(op: "begin" | "release" | "rollback"): null;
 /// The id `idFromName` gives for `name` under class `cls`.
 declare function __blade_id(cls: string, name: string): string;
+/// Metadata, then at most 64 KiB of the same file, in base64.
+interface AssetFile { is_dir: false; tag: string; size: number }
+declare function __blade_asset(path: string): AssetFile | { is_dir: true } | null;
+declare function __blade_asset(path: string, offset: number, length: number, tag: string): string | null;
 /// Sends one frame on the cell's link: the payload, then the head as JSON.
 declare function __blade_send(body: Uint8Array | string | null, head: string): void;
 

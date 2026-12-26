@@ -4,7 +4,7 @@ namespace cell
 
 /// Changes when the host functions do, which a snapshot names by number. One of another build is not read. The engine
 /// is in `ENGINE_PIN`, the data of `Intl` in `intl.DATA_PIN`, and the runtime in js/ is part of the program itself.
-priv const HOST_BUILD: str = "blade 0.7.0"
+priv const HOST_BUILD: str = "blade 0.8.0"
 
 /// The largest program, runtime included.
 priv const MAX_SOURCE_BYTES: u64 = 10_485_760
@@ -12,6 +12,7 @@ priv const MAX_SOURCE_BYTES: u64 = 10_485_760
 /// One Worker's linked program: `programs[0]` is the main app, `programs[1..]` are `--service` Workers.
 priv struct WorkerProgram {
     name: str
+    assets: str
     source: str
     wasms: Vec<WasmAsset>
     classes: Vec<str>
@@ -161,7 +162,8 @@ priv fn link_worker(spec: WorkerSpec, at: u64, runtime: str, to: str, move allow
     let own: Vec<str> = [cls.clone() for cls in spec.config.classes if !is_system(cls)]
     let (modules, wasms) = link_modules(spec.dir, spec.main, spec.node, at, mut inputs)?
     let source = "${runtime}return __runtime.start(${modules}, ${std.json.encode<str>(spec.main)}, ${spec.config.json}, ${to}, ${std.json.encode<Vec<str>>(own)});\n"
-    WorkerProgram { name: spec.name.clone(), source, wasms, classes: own, allowed_classes, allowed_workers, build: "" }
+    let assets = if at == 0 { "/assets" } else { "/service-assets/${at - 1}" }
+    WorkerProgram { name: spec.name.clone(), assets, source, wasms, classes: own, allowed_classes, allowed_workers, build: "" }
 }
 
 /// Reads the app in `dir`, then the Workers in `service_dirs`.

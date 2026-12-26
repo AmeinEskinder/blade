@@ -63,6 +63,7 @@ know stops the start with its name:
 ```json
 {
   "main": "worker.js",
+  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*"] },
   "vars": { "GREETING": "hello" },
   "durable_objects": { "bindings": [{ "name": "ROOMS", "class_name": "Room" }] },
   "kv_namespaces": [{ "binding": "KV", "id": "kv" }],
@@ -71,6 +72,13 @@ know stops the start with its name:
   "queues": { "producers": [{ "binding": "JOBS", "queue": "jobs" }], "consumers": [{ "queue": "jobs" }] },
   "triggers": { "crons": ["*/5 * * * *"] }
 }
+```
+
+Here `/api/*` goes to the Worker. Elsewhere a file in `public` answers first, and the Worker gets what has no file.
+It can ask for one itself with `env.ASSETS.fetch(request)`. For just the files, this is the whole `wrangler.json`:
+
+```json
+{ "assets": { "directory": "./public" } }
 ```
 
 ## Packages
@@ -106,7 +114,7 @@ blade serve --host 0.0.0.0 --bucket s3://my-app --endpoint https://ACCOUNT.r2.cl
 
 Run `blade deploy` again to change the app everywhere. Give it each `--service DIR` too. It takes the same
 `--region` and bucket prefix as `serve`. The app and up to 32 services together may have 1024 files and take 16 MiB.
-Only the configs and the files the Workers import go to the bucket, never `.env`, `.dev.vars` or `.git`, and
+Only the configs, the static assets and the files the Workers import go to the bucket, never `.env`, `.dev.vars` or `.git`, and
 `deploy` lists them as it uploads. Anyone who can write there can change the program.
 
 With `blade serve app --bucket ...` the local app runs until the bucket has one. Each node changes one cell at a time.
@@ -176,6 +184,9 @@ more per object in memory.
   `querystring`, `stream`, `string_decoder`, `timers`, `url`, `util`, `zlib` (gzip, deflate and Brotli) and a few smaller ones,
   with workerd's answers. `AsyncLocalStorage` with `nodejs_als` too. `pg`, `postgres`, `mysql2`, `ioredis` and `redis`
   reach their servers.
+- **Static assets:** `GET` and `HEAD`, also with a range or `If-None-Match`. All four ways of `html_handling`. For a path
+  that has no file, `not_found_handling` can give it the nearest `404.html` or, for a single page app, `index.html`.
+  `run_worker_first` for all requests or by path, with `*` and exceptions that begin with `!`.
 - **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
   `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`. `ctx.props` from the binding or from
   `ctx.exports.Name({ props })`; `waitUntil`, also after the answer;
@@ -209,7 +220,8 @@ more per object in memory.
 - Outbound `fetch`: IPv6. A redirect cannot repeat a body after more than 8 MiB have gone out.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - RPC with functions, stubs or streams as arguments.
-- Config for anything else: assets, AI, `define`, environments, limits, most compatibility flags.
+- `_headers`, `_redirects` and `.assetsignore` among the static assets.
+- Config for anything else: AI, `define`, environments, limits, most compatibility flags.
 - `crypto.subtle`: P-521, and RSA with less than 2048 bits or another public exponent than 65537.
 - `TextDecoder` for Chinese, Japanese and Korean encodings other than Unicode.
 - R2's SHA checksums and `ssecKey`. `ignoreSearch` and `ignoreVary` of `caches`.

@@ -255,7 +255,10 @@ def deployments():
     (app / "wrangler.jsonc").write_text(json.dumps({
         "main": "src/main.js", "services": [{"binding": "AUTH", "service": "auth"}],
         "durable_objects": {"bindings": [{"name": "THINGS", "class_name": "Thing"}]},
+        "assets": {"directory": "./public"},
     }))
+    (app / "public/deep").mkdir(parents=True)
+    (app / "public/deep/index.html").write_text("a page")
     (service / "wrangler.json").write_text('{"name":"auth"}')
     (app / "src/main.js").write_text("""
 import { DurableObject } from "cloudflare:workers";
@@ -303,6 +306,7 @@ export default {
 
     def deploy(version, extra="", check_secrets=False):
         (app / "src/version.js").write_text(f'export const version = "{version}"; ' + extra)
+        (app / "public/version.txt").write_text(f"file {version}")
         (service / "worker.js").write_text('import { WorkerEntrypoint } from "cloudflare:workers";\n'
             'export default class extends WorkerEntrypoint { version() { return "' + str(version) + '"; } }')
         done = subprocess.run([blade, "deploy", app, "--service", service, *flags], env=env, capture_output=True, text=True, check=True, timeout=30)
@@ -348,10 +352,12 @@ export default {
     end = time.monotonic() + 15
     while time.monotonic() < end and local.get("up") == "up": time.sleep(0.1)
     check("the first deploy replaces the local app", local.get("up"), "1")
+    check("and brings its files", [local.get("version.txt"), local.get("deep/")], ["file 1", "a page"])
     local.stop()
     check("deploying the same files gives the same digest", deploy(1), first)
     nodes = [Node(i, app=None, prefix="deploy") for i in [6, 7]]
     check("both nodes boot from the bucket", [n.get("up") for n in nodes], ["1", "1"])
+    check("with the files", [n.get("version.txt") for n in nodes], ["file 1", "file 1"])
     check("a v1 write", nodes[0].get("write/cold/old"), "111")
     time.sleep(12)
     check("v1 hibernated", "hibernated Thing/" in Path(work, "log").read_text())

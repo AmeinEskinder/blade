@@ -84,7 +84,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-        parts: [basics apps events network jail fleet, limits]
+        parts: [basics apps assets events network jail fleet, limits]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

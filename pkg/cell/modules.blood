@@ -167,7 +167,7 @@ priv fn link_modules(dir: str, main: str, node: config.Node, at: u64, mut inputs
     if node == .All {
         for core in NODE_CORE { queue.push(core.clone()) }
     }
-    queue.push(main.clone())
+    if !main.is_empty() { queue.push(main.clone()) }
     let seen: Set<str> = Set.new<str>()
     while !queue.is_empty() {
         let file = queue.pop() ?? ""

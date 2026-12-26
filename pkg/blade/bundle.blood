@@ -117,8 +117,7 @@ priv fn take_files(stage: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails
 
 /// Bundles the app in `app` into `out`, and answers whether it did. `out` is then an app of its own:
 /// the script, `.wasm` files and the config. Without an esbuild, or with `no_bundle`, the app runs as it is.
-priv fn bundle(app: str, hidden: [str], data: str, out: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, std.sys.IoError } {
-    let options = config.read_file(app)?
+priv fn bundle(app: str, options: std.json.Value, hidden: [str], data: str, out: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, std.sys.IoError } {
     if options.get_view("no_bundle") is .Some(v) && v.as_bool() == .Some(true) { return false }
     let bundler = find_bundler(app)? ?? return false
     let stage = "${out}.stage"
