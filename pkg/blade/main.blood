@@ -34,6 +34,7 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
     if args.len() < 2 { return .None }
     let deploy = args[0] == "deploy"
     let local = !args[1].starts_with("--")
+    if local && args[1].is_empty() { return .None }
     let i: u64 = if local { 2 } else { 1 }
     if (args.len() - i) % 2 != 0 || (deploy && !local) { return .None }
     let app = if local { args[1].clone() } else { "" }

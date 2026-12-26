@@ -886,12 +886,12 @@ priv fn Cell.refresh_alarm(mut c: Cell, at: u64) needs { std.sys.Fs } {
 // ---------------------------------------------------------------------------
 
 /// Runs one timer and one alarm if they are due: more would keep `front` waiting for its `pong`.
-priv fn Cell.run_due(mut c: Cell) needs { CellServices } {
+priv fn Cell.run_due(mut c: Cell, draining: bool) needs { CellServices } {
     if c.timers.first_cloned() is .Some(t) && t.due_ms <= mono_ms() && c.by_serial(t.serial) is .Some(at) {
         c.clear_timer(at, t.id)
         c.deliver(at, "{\"t\":\"timer\",\"id\":${t.id}}", "")
     }
-    if c.alarm_order.first_cloned() is .Some(alarm) && alarm.due_ms <= wall_ms() { c.fire_alarm(alarm.key) }
+    if !draining && c.alarm_order.first_cloned() is .Some(alarm) && alarm.due_ms <= wall_ms() { c.fire_alarm(alarm.key) }
 }
 
 /// Has the object behind the app's cron triggers loaded, wherever it is. Its constructor sets its
@@ -940,7 +940,7 @@ priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { CellServices, 
             if c.replicated && f.text("t") == .Some("drain") { draining = true } else { c.handle(f) }
         }
         if draining && inbox.is_empty() && c.drained() { return }
-        c.run_due()
+        c.run_due(draining)
         c.sweep()
     }
 }

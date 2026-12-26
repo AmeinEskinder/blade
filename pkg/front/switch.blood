@@ -13,6 +13,7 @@ priv const FIRST_CLIENT: u64 = 4_294_967_296
 /// How long frames wait for a cell that is starting.
 priv const MAX_HELD_MS: u64 = 5000
 priv const MAX_HELD_FRAMES: u64 = 10_000
+priv const MAX_HELD_BYTES: u64 = 16_777_216
 /// More credit than any reader has a use for.
 priv const MAX_CREDIT: u64 = 4_294_967_296
 
@@ -47,6 +48,7 @@ pub struct Link {
     ready: bool
     /// Frames from before it was ready, since when, and how long they may wait.
     held: std.VecDeque<wire.Frame>
+    held_bytes: u64
     held_since: u64
     patience_ms: u64
     /// The object whose place this port keeps until it is found.
@@ -56,8 +58,10 @@ pub struct Link {
 }
 
 priv fn Link.new(patience_ms: u64) -> Link {
-    Link { used: true, ready: false, held: std.VecDeque.new<wire.Frame>(), held_since: 0, patience_ms, finds: .None, stale: false }
+    Link { used: true, ready: false, held: std.VecDeque.new<wire.Frame>(), held_bytes: 0, held_since: 0, patience_ms, finds: .None, stale: false }
 }
+
+priv fn frame_bytes(f: wire.Frame) -> u64 { f.head.encode().len() + f.payload.len() }
 
 pub struct Switch {
     /// By port.
@@ -115,6 +119,7 @@ pub fn Switch.send(mut s: Switch, port: u64, move frame: wire.Frame, now_ms: u64
         s.out.push_back(Routed { port, frame: move frame })
     } else if port < s.links.len() && !s.links[port].ready {
         if s.links[port].held.is_empty() { s.links[port].held_since = now_ms }
+        s.links[port].held_bytes += frame_bytes(frame)
         s.links[port].held.push_back(move frame)
     } else {
         s.out.push_back(Routed { port, frame: move frame })
@@ -136,6 +141,7 @@ pub fn Switch.refuse(mut s: Switch, port: u64, id: u64, name: str, why: str, now
 pub fn Switch.set_ready(mut s: Switch, port: u64) requires port < s.links.len() {
     s.links[port].ready = true
     if port < s.cells { s.links[port].patience_ms = MAX_HELD_MS }
+    s.links[port].held_bytes = 0
     while s.links[port].held.pop_front() is .Some(frame) { s.out.push_back(Routed { port, frame }) }
 }
 
@@ -144,7 +150,7 @@ pub fn Switch.expire(mut s: Switch, now_ms: u64) {
     for port in 0..s.links.len() {
         let link = s.links[port]
         if link.held.is_empty() { continue }
-        if s.draining != .Some(port) && (link.held_since + link.patience_ms <= now_ms || link.held.len() > MAX_HELD_FRAMES) { s.drop_port(port, now_ms) }
+        if s.draining != .Some(port) && (link.held_since + link.patience_ms <= now_ms || link.held.len() > MAX_HELD_FRAMES || link.held_bytes > MAX_HELD_BYTES) { s.drop_port(port, now_ms) }
     }
 }
 
@@ -153,7 +159,10 @@ pub fn Switch.drop_port(mut s: Switch, port: u64, now_ms: u64) {
     let replacing = s.draining == .Some(port)
     if port < s.links.len() {
         s.links[port].ready = false
-        if !replacing { s.links[port].held.clear() }
+        if !replacing {
+            s.links[port].held.clear()
+            s.links[port].held_bytes = 0
+        }
         s.links[port].finds = .None
         s.links[port].used = port <= wire.fleet_port(s.cells)
     }

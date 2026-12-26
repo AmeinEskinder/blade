@@ -56,3 +56,30 @@ test "one cell holds whole requests including the end of the body while it chang
     let .Some(answer) = s.out.pop_front() else { assert false; return }
     assert answer.port == 100 && answer.frame.number("id") == .Some(7)
 }
+
+test "a dead client's held request and stream are dropped when a cell finishes draining" {
+    let s = Switch.new(1, false, false, true)
+    s.set_ready(0)
+    s.drain(0, 0)
+    let _ = s.out.pop_front()
+    s.accept(100, incoming("{\"t\":\"req\",\"id\":7,\"to\":\"worker\",\"body\":4}"), 1)?
+    s.accept(100, incoming("{\"t\":\"end\",\"sid\":4}"), 2)?
+    assert s.links[0].held.len() == 2
+    s.drop_port(100, 3)
+    s.drained(0, 4)
+    assert s.links[0].held.is_empty() && s.links[0].held_bytes == 0
+    s.set_ready(0)
+    assert s.out.is_empty()
+}
+
+test "held frames are bounded by bytes as well as count" {
+    let s = Switch.new(1, false, false, true)
+    let big: Vec<u8> = []
+    big.resize_u8(wire.MAX_PAYLOAD, 1)
+    for i in 0..17 {
+        s.send(0, wire.Frame { head: std.json.Value.parse("{\"t\":\"ws-msg\",\"id\":${i}}") ?? .Null, payload: big.clone() }, 1)
+    }
+    assert s.links[0].held_bytes > MAX_HELD_BYTES
+    s.expire(2)
+    assert s.links[0].held.is_empty() && s.links[0].held_bytes == 0
+}

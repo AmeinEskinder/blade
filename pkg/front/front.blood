@@ -322,7 +322,7 @@ priv fn Front.tick(mut f: Front) needs { FrontServices } fails { StartError, std
         f.switch.drain(shard, f.now.ms)
         f.rollout = .Draining { shard, revert, until: f.now.ms + DRAIN_MS }
     }
-    if f.rollout is .Draining { shard, until, .. } && (f.now.ms >= until || f.switch.links[shard].held.len() > MAX_HELD_FRAMES) { f.stop_process(shard, "did not drain")? }
+    if f.rollout is .Draining { shard, until, .. } && (f.now.ms >= until || f.switch.links[shard].held.len() > MAX_HELD_FRAMES || f.switch.links[shard].held_bytes > MAX_HELD_BYTES) { f.stop_process(shard, "did not drain")? }
     f.tick_nodes(ping)
     f.switch.expire(f.now.ms)
     let late: Vec<u64> = []

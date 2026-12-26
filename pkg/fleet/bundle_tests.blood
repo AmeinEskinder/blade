@@ -46,3 +46,25 @@ test "a deployment stops at the byte and file limits" {
     for i in 0..config.MAX_FILES { many.files.insert("${i}", []) }
     assert (try pack([many])).is_err()
 }
+
+test "a bundle cannot collide a file with a directory or repeat service names" {
+    let w = example("", false)
+    w.files.insert("a", [])
+    w.files.insert("a/b", [])
+    assert (try pack([w])).is_err()
+    // Build a valid sorted bundle with "a" and "a/b" directly to test unpack.
+    let out = std.bytes.Bytes.new()
+    out.push_str(MAGIC)
+    out.push_byte(0)
+    field(mut out, "")
+    out.push_u32_be(3)
+    for name in ["a", "a/b", "wrangler.json"] {
+        field(mut out, name)
+        field(mut out, "{}")
+    }
+    let raw = out.into_vec()
+    assert unpack(raw, bucket.sha256_hex(raw), 0) is .None
+    assert (try pack([example("app", false), example("app", false)])).is_err()
+    assert (try pack([example("app", false), example("s", false), example("s", false)])).is_err()
+    assert (try pack([example("app", false), example("", false)])).is_err()
+}

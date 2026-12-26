@@ -9,6 +9,20 @@ priv fn field(mut out: std.bytes.Bytes, bytes: [u8]) {
     out.push_bytes(bytes)
 }
 
+priv fn has_dir_conflict(files: Map<str, Vec<u8>>) -> bool {
+    let dirs = Set.new<str>()
+    for path in files.keys() {
+        let parts = path.split("/")
+        let prefix = ""
+        for i in 0..parts.len() - 1 {
+            prefix = if i == 0 { parts[i].clone() } else { "${prefix}/${parts[i]}" }
+            dirs.insert(prefix.clone())
+        }
+    }
+    for path in files.keys() { if dirs.contains(path) { return true } }
+    false
+}
+
 /// Service names and file names in order, whatever order the command line and imports were in.
 pub fn pack(workers: [config.Source]) -> Vec<u8> fails { config.AppError } {
     let bad = config.AppError { message: "Too many Workers or files, or more than 16 MiB in the app" }
@@ -18,12 +32,15 @@ pub fn pack(workers: [config.Source]) -> Vec<u8> fails { config.AppError } {
     let out = std.bytes.Bytes.new()
     out.push_str(MAGIC)
     let count: u64 = 0
+    let prev_name = ""
     for at in 0..workers.len() {
         let i = if at == 0 { 0u64 } else { order[at - 1].1 }
         let w = workers[i]
+        if at > 0 && (w.name.is_empty() || w.name == workers[0].name || (at > 1 && w.name <= prev_name)) { fail bad }
+        prev_name = w.name.clone()
         let names = w.files.keys()
         count += names.len()
-        if count > config.MAX_FILES || w.name.len() > 255 || names.is_empty() { fail bad }
+        if count > config.MAX_FILES || w.name.len() > 255 || names.is_empty() || has_dir_conflict(w.files) { fail bad }
         names.sort()
         out.push_byte(if at == 0 { 0 } else { 1 })
         field(mut out, w.name)
@@ -82,7 +99,7 @@ pub fn unpack(bytes: [u8], sha: str, services: u64) -> Option<Vec<config.Source>
             last = path.clone()
             files.insert(path, take_field(bytes, mut at, config.MAX_APP_BYTES)?)
         }
-        if !files.contains("wrangler.json") && !files.contains("wrangler.jsonc") { return .None }
+        if (!files.contains("wrangler.json") && !files.contains("wrangler.jsonc")) || has_dir_conflict(files) { return .None }
         workers.push(config.Source { name, files })
     }
     if at != bytes.len() { return .None }

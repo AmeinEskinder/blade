@@ -34,20 +34,31 @@ pub fn Switch.drained(mut s: Switch, shard: u64, now: u64) {
         if s.links[i].finds.clone() is .Some(o) && wire.partition_of(o.id) % cells == shard { s.links[i].stale = true }
     }
     let held = std.mem.replace(mut s.links[shard].held, std.VecDeque.new<wire.Frame>())
+    s.links[shard].held_bytes = 0
     let bodies = Map.new<u64, u64>()
+    let dropped = Set.new<u64>()
     while held.pop_front() is .Some(frame) {
         let dest = shard
-        if frame.head.get_view("to") is .Some(to) && to.is_object() {
-            let cls = to.get_view("cls") ?? continue
-            let obj = to.get_view("obj") ?? continue
-            dest = s.port_of(cls.as_str() ?? "", obj.as_str() ?? "", now)
+        if frame.text("t") == .Some("req") {
             let id = frame.number("id") ?? continue
-            if s.requests.lookup(id) is .Some(r) { s.requests.insert(id, Request { to: dest, ..r }) }
-            if frame.number("body") is .Some(sid) {
-                bodies.insert(sid, dest)
-                if s.streams.lookup(sid) is .Some(stream) { s.streams.insert(sid, Stream { to: dest, ..stream }) }
+            let .Some(r) = s.requests.lookup(id) else {
+                if frame.number("body") is .Some(sid) { dropped.insert(sid) }
+                continue
             }
-        } else if frame.number("sid") is .Some(sid) { dest = bodies.lookup(sid) ?? shard }
+            if frame.head.get_view("to") is .Some(to) && to.is_object() {
+                let cls = to.get_view("cls") ?? continue
+                let obj = to.get_view("obj") ?? continue
+                dest = s.port_of(cls.as_str() ?? "", obj.as_str() ?? "", now)
+                s.requests.insert(id, Request { to: dest, ..r })
+                if frame.number("body") is .Some(sid) {
+                    bodies.insert(sid, dest)
+                    if s.streams.lookup(sid) is .Some(stream) { s.streams.insert(sid, Stream { to: dest, ..stream }) }
+                }
+            }
+        } else if frame.number("sid") is .Some(sid) {
+            if dropped.contains(sid) { continue }
+            dest = bodies.lookup(sid) ?? shard
+        }
         s.send(dest, move frame, now)
     }
 }

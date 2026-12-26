@@ -216,6 +216,15 @@ export class Thing extends DurableObject {
         this.memory = 0;
         ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS log(value TEXT)");
     }
+    fetch(request) {
+        if (request.headers.get("upgrade") === "websocket") {
+            const pair = new WebSocketPair();
+            this.ctx.acceptWebSocket(pair[1]);
+            return new Response(null, { status: 101, webSocket: pair[0] });
+        }
+        return new Response(version);
+    }
+    webSocketMessage(ws, message) { ws.send(version + ":" + message); }
     write(value) {
         this.ctx.storage.sql.exec("INSERT INTO log VALUES (?)", value);
         this.memory++;
@@ -230,6 +239,7 @@ export default {
         const [, method, name, value] = new URL(request.url).pathname.split("/");
         if (method === "up") return new Response(version);
         const object = env.THINGS.getByName(name);
+        if (method === "ws") return object.fetch(request);
         if (method === "read") return Response.json(await object.read());
         return new Response(version + await object.write(value) + await env.AUTH.version());
     }
@@ -240,24 +250,42 @@ export default {
     env = dict(os.environ, AWS_ACCESS_KEY_ID="key", AWS_SECRET_ACCESS_KEY="secret")
     blade = f"{ROOT}/bin/blade"
 
-    def deploy(version, extra=""):
+    def deploy(version, extra="", check_secrets=False):
         (app / "src/version.js").write_text(f'export const version = "{version}"; ' + extra)
         (service / "worker.js").write_text('import { WorkerEntrypoint } from "cloudflare:workers";\n'
             'export default class extends WorkerEntrypoint { version() { return "' + str(version) + '"; } }')
-        subprocess.run([blade, "deploy", app, "--service", service, *flags], env=env, check=True, timeout=30)
+        done = subprocess.run([blade, "deploy", app, "--service", service, *flags], env=env, capture_output=True, text=True, check=True, timeout=30)
         with urllib.request.urlopen(base + "/test/deploy/app.json") as answer:
             pointer = json.load(answer)
         sha = pointer["sha256"]
         with urllib.request.urlopen(base + f"/test/deploy/apps/{sha}.bundle") as answer:
             data = answer.read()
         assert pointer == {"format": 1, "services": 1, "sha256": hashlib.sha256(data).hexdigest()}
+        if check_secrets:
+            check("deploy lists uploaded files and excludes secrets",
+                  "src/main.js" in done.stderr and "wrangler.jsonc" in done.stderr
+                  and ".env" not in done.stderr and ".dev.vars" not in done.stderr and ".git" not in done.stderr
+                  and b"SECRET_ENV_VALUE" not in data and b"SECRET_DEV_VARS" not in data
+                  and b"SECRET_GIT" not in data and b"SECRET_NODE_MODULES" not in data)
         return sha
 
+    (app / ".env").write_text('export default { fetch() { return new Response("SECRET_ENV_VALUE"); } };')
+    (app / ".dev.vars").write_text("TOKEN=SECRET_DEV_VARS\n")
+    (app / ".git").mkdir()
+    (app / ".git/config").write_text("SECRET_GIT\n")
+    (app / "node_modules/unused").mkdir(parents=True)
+    (app / "node_modules/unused/index.js").write_text("SECRET_NODE_MODULES\n")
     empty = subprocess.run([blade, "serve", *flags, "--data", f"{work}/empty", "--port", "0"],
                            env=env, capture_output=True, timeout=30)
     check("an empty bucket needs an app", empty.returncode == 1 and b"app.json" in empty.stderr)
     # Invalid input must not even probe the bucket.
     (service / "worker.js").write_text("export default {};")
+    orig_config = (app / "wrangler.jsonc").read_text()
+    (app / "wrangler.jsonc").write_text('{"main":".env"}')
+    before = bucket()["requests"]
+    secret_cfg = subprocess.run([blade, "deploy", app, *flags], env=env, capture_output=True, timeout=30)
+    check("deploy refuses .env before touching S3", secret_cfg.returncode == 1 and b"Refusing to deploy .env" in secret_cfg.stderr and bucket()["requests"] == before)
+    (app / "wrangler.jsonc").write_text(orig_config)
     (app / "src/version.js").symlink_to("/etc/hosts")
     before = bucket()["requests"]
     bad = subprocess.run([blade, "deploy", app, "--service", service, *flags], env=env, capture_output=True, timeout=30)
@@ -265,7 +293,7 @@ export default {
     (app / "src/version.js").unlink()
     local = Node(8, prefix="deploy", cells=1)
     check("with no deployment the local app runs", local.get("up"), "up")
-    first = deploy(1)
+    first = deploy(1, check_secrets=True)
     end = time.monotonic() + 15
     while time.monotonic() < end and local.get("up") == "up": time.sleep(0.1)
     check("the first deploy replaces the local app", local.get("up"), "1")
@@ -292,6 +320,8 @@ export default {
 
     threads = [threading.Thread(target=client, args=(i,)) for i in range(4)]
     for thread in threads: thread.start()
+    ws = Socket(nodes[0].port, "/ws/socket")
+    check("websocket open before deploy", ws.echo(b"hi"), (1, b"1:hi"))
     try:
         time.sleep(0.2)
         second = deploy(2)
@@ -305,6 +335,8 @@ export default {
     finally:
         stop.set()
         for thread in threads: thread.join()
+    ws_code = ws.receive()
+    check("websocket closes with 1012 during deploy", (ws_code[0], ws_code[1][:2]), (8, b"\x03\xf4"))
     check(f"{len(writes)} concurrent calls through the change", (errors, len(writes) > 4), ([], True))
     check("all writes occur once", sorted(json.loads(nodes[0].get("read/hot"))[2]), sorted(writes))
     check("v2 has the old rows but no v1 memory", json.loads(nodes[1].get("read/cold")), ["2", 0, ["old"]])
@@ -322,6 +354,46 @@ export default {
               set(n.role("cell")) == old and Path(n.data, "replicas/apps/current").read_text() == second + " 1"
               for n, old in zip(nodes, before)))
 
+    with urllib.request.urlopen(base + f"/test/deploy/apps/{second}.bundle") as answer:
+        full_bundle = answer.read()
+    trunc_sha = hashlib.sha256(full_bundle[:len(full_bundle) // 2]).hexdigest()
+    for key, body in [(f"apps/{trunc_sha}.bundle", full_bundle[:len(full_bundle) // 2]),
+                      ("app.json", json.dumps({"format": 1, "sha256": trunc_sha, "services": 1}).encode())]:
+        with urllib.request.urlopen(urllib.request.Request(base + "/test/deploy/" + key, body, method="PUT")): pass
+    trunc_before = Path(work, "log").read_text().count("Bad app bundle")
+    end = time.monotonic() + 10
+    while time.monotonic() < end and Path(work, "log").read_text().count("Bad app bundle") < trunc_before + 2: time.sleep(0.1)
+    check("a truncated bundle with matching digest is refused",
+          Path(work, "log").read_text().count("Bad app bundle") >= trunc_before + 2 and all(
+              set(n.role("cell")) == old and Path(n.data, "replicas/apps/current").read_text() == second + " 1"
+              for n, old in zip(nodes, before)))
+
+    race_flags = ["--bucket", "s3://test/race", "--endpoint", base]
+    race_apps = []
+    for tag in ("a", "b"):
+        r = Path(work) / f"race-{tag}"
+        r.mkdir()
+        (r / "wrangler.json").write_text('{"main":"worker.js"}')
+        (r / "worker.js").write_text(f'export default {{ fetch() {{ return new Response("{tag}"); }} }};')
+        race_apps.append(r)
+    race_errs = []
+    def race_deploy(r):
+        try: subprocess.run([blade, "deploy", r, *race_flags], env=env, capture_output=True, check=True, timeout=30)
+        except Exception as e: race_errs.append(str(e))
+    rt = [threading.Thread(target=race_deploy, args=(r,)) for r in race_apps]
+    for t in rt: t.start()
+    for t in rt: t.join()
+    with urllib.request.urlopen(base + "/test/race/app.json") as answer:
+        race_ptr = json.load(answer)
+    with urllib.request.urlopen(base + f"/test/race/apps/{race_ptr['sha256']}.bundle") as answer:
+        race_data = answer.read()
+    check("two concurrent deploys leave a valid bundle",
+          race_errs == [] and hashlib.sha256(race_data).hexdigest() == race_ptr["sha256"])
+
+    # Restore app.json to v2 before testing rollback of v3.
+    with urllib.request.urlopen(urllib.request.Request(
+            base + "/test/deploy/app.json",
+            json.dumps({"format": 1, "sha256": second, "services": 1}).encode(), method="PUT")): pass
     deploy(3, 'throw new Error("broken deployment");')
     end = time.monotonic() + 20
     while time.monotonic() < end:

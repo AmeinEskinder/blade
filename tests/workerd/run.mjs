@@ -964,10 +964,13 @@ async function runFixture(key, items) {
           emit(`  blade:   ${JSON.stringify(fromBlade[item.name])}`);
         }
         const wantStatus = item.websocket !== undefined ? 101 : 200;
-        const unexpected = [...fromWorkerd[item.name], ...fromBlade[item.name]]
-          .find((entry) => entry.status !== wantStatus);
+        const workerdBad = fromWorkerd[item.name].find((entry) => entry.status !== wantStatus);
+        const bladeBad = fromBlade[item.name].find((entry) => entry.status !== wantStatus);
+        const unexpected = workerdBad ?? bladeBad;
         if (unexpected) {
-          emit(`${item.name} ... ERROR\n  a request answered ${unexpected.status}, not ${wantStatus}`);
+          const who = workerdBad ? "workerd" : "blade";
+          const detail = unexpected.error ? ` (${who}: ${unexpected.error})` : ` (${who})`;
+          emit(`${item.name} ... ERROR\n  a request answered ${unexpected.status}, not ${wantStatus}${detail}`);
           continue;
         }
         const diff = differences(fromWorkerd[item.name], fromBlade[item.name]);

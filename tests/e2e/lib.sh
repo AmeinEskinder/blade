@@ -1,5 +1,6 @@
 # What the parts share. `$port` and the 19 after it are the part's own.
 work=$(mktemp -d)
+: >"$work/log"
 failed=0
 front=""
 

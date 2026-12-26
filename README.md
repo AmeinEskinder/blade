@@ -106,7 +106,8 @@ blade serve --host 0.0.0.0 --bucket s3://my-app --endpoint https://ACCOUNT.r2.cl
 
 Run `blade deploy` again to change the app everywhere. Give it each `--service DIR` too. It takes the same
 `--region` and bucket prefix as `serve`. The app and up to 32 services together may have 1024 files and take 16 MiB.
-Only the configs and the files the Workers import go to the bucket. Anyone who can write there can change the program.
+Only the configs and the files the Workers import go to the bucket, never `.env`, `.dev.vars` or `.git`, and
+`deploy` lists them as it uploads. Anyone who can write there can change the program.
 
 With `blade serve app --bucket ...` the local app runs until the bucket has one. Each node changes one cell at a time.
 Old and new code can call each other meanwhile. Keep their calls and what they write compatible. WebSockets of a cell

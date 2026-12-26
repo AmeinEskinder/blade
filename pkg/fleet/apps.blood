@@ -45,6 +45,7 @@ priv fn Deployment.stage(d: Deployment, b: bucket.Bucket, dir: str) needs { Flee
     let workers = unpack(object.body, d.sha, d.services) ?? fail CannotJoin { why: "Bad app bundle ${d.sha}" }
     let stage = "${dir}/stage"
     if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
+    defer { if std.sys.Fs.exists(stage) ?? false { let _ = try std.sys.Fs.remove_tree(stage) } }
     for i in 0..workers.len() {
         let root = if i == 0 { "${stage}/app" } else { "${stage}/services/${i - 1}" }
         for file in workers[i].files.keys() {
@@ -107,8 +108,12 @@ pub fn Fleet.watch_app(f: Fleet) needs { FleetServices } {
         } else {
             refused = d.sha.clone()
             try {
-                if active is .Some(a) { a.point(dir)? } else { std.sys.Fs.remove_tree("${dir}/current")? }
-                retire("${dir}/${d.sha}")
+                if active is .Some(a) { a.point(dir)? } else {
+                    std.sys.Fs.remove_tree("${dir}/current")?
+                    retire("${dir}/${d.sha}")
+                    if (try std.sys.Fs.list(dir)) is .Ok(left) && left.is_empty() { let _ = try std.sys.Fs.remove_tree(dir) }
+                }
+                if active is .Some(_) { retire("${dir}/${d.sha}") }
             } catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("[blade] cannot restore ${path}") }
         }
     }

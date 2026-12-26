@@ -17,6 +17,27 @@ pub fn prepare(dir: str, data: str, out: str, deploying: bool) -> keeper.Service
     keeper.ServiceApp { dir: app, hidden }
 }
 
+priv fn is_secret_name(name: str) -> bool {
+    name == ".env" || name.starts_with(".env.") || name == ".dev.vars" || name.starts_with(".dev.vars.") || name == ".git"
+}
+
+priv fn describe_upload(workers: [config.Source], total_bytes: u64) needs { std.sys.Stdio } fails { config.AppError } {
+    let count: u64 = 0
+    for w in workers {
+        let names = w.files.keys()
+        names.sort()
+        count += names.len()
+        for name in names {
+            for part in name.split("/") {
+                if is_secret_name(part) { fail config.AppError { message: "Refusing to deploy ${name}" } }
+            }
+        }
+        let label = if w.name.is_empty() { "app" } else { w.name.clone() }
+        std.sys.Stdio.eprintln("[blade] ${label}: ${std.text.join(names, ", ")}")
+    }
+    std.sys.Stdio.eprintln("[blade] uploading ${count} files (${total_bytes} bytes)")
+}
+
 pub fn deploy(o: keeper.Options, data: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } fails { config.AppError, keeper.StartError, std.sys.IoError } {
     let .Some(b) = o.bucket else { return usage() }
     if o.services.len() > config.MAX_SERVICES { fail config.AppError { message: "Too many services" } }
@@ -33,6 +54,7 @@ pub fn deploy(o: keeper.Options, data: str) -> u8 needs { std.sys.Clock, std.sys
     }
     let files = cell.sources(app.dir, services)?
     let bytes = fleet.pack(files)?
+    describe_upload(files, bytes.len())?
     let settings = fleet.Settings {
         url: b.url.clone(), endpoint: b.endpoint.clone(), zone: b.zone.clone(), access_key: b.access_key.clone(),
         secret: b.secret.clone(), token: b.token.clone(), address: "", local: false,
