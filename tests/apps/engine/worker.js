@@ -289,6 +289,7 @@ export class Probe extends DurableObject {
     for (let i = 0; i < 400; i++) sql.exec("INSERT INTO n VALUES (?)", i);
     return sql.exec("SELECT sum(a.x * b.x * c.x * d.x) AS s FROM n a, n b, n c, n d").one();
   }
+  spin() { for (;;) {} }
   async poison() {
     this.ctx.storage.kv.put("poison", 0);
     await this.ctx.storage.setAlarm(Date.now());

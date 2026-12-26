@@ -321,7 +321,7 @@ and deletes its lease, so nobody waits for it to expire. Unlike with one node, o
 
 ## Watchdog
 
-`front` pings each cell every second. A cell answers between turns, so one that is silent for three seconds is stuck
+`front` pings each cell every second. A cell answers between turns, so one that is silent for 4.5 seconds is stuck
 inside something the VM can't interrupt. It is killed and replaced; whatever was waiting for it gets an error.
 
 ## Frames

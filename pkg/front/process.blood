@@ -1,8 +1,8 @@
 /// The other processes of this node, as `front` knows them: a link, and whether something is heard on it.
 namespace front
 
-/// Silence after which a process is stuck: longer than one turn and what it may overrun.
-priv const MAX_SILENCE_MS: u64 = 3000
+/// Silence after which a process is stuck. A turn may begin just before the next ping, and overrun by a second.
+priv const MAX_SILENCE_MS: u64 = PING_MS + wire.LONGEST_TURN_MS + 1000
 /// Loading and compiling the app, or making sure of the bucket.
 priv const MAX_START_MS: u64 = 30_000
 

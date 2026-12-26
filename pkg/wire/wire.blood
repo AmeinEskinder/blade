@@ -13,6 +13,8 @@ pub const MAX_ATTACHMENTS: u64 = 32
 
 /// The largest head, and the headroom of a frame above its payload.
 pub const MAX_HEAD: u64 = 65_536
+/// How long one turn of a cell may take by the clock, during which the cell answers no ping.
+pub const LONGEST_TURN_MS: u64 = 2500
 priv const LENGTHS: u64 = 8
 
 pub struct Frame {

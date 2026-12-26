@@ -2,8 +2,8 @@
 namespace cell
 
 priv const TURN_TIMEOUT_NS: u64 = TURN_TIMEOUT_MS * 1_000_000
-/// A turn that has to wait for a processor ends here. After three seconds of silence `front` would end the whole cell.
-priv const TURN_WAIT_NS: u64 = 2_500_000_000
+/// A turn that has to wait for a processor ends here. `front` ends a cell that is silent for much longer.
+priv const TURN_WAIT_NS: u64 = wire.LONGEST_TURN_MS * 1_000_000
 
 /// When a turn began, by both clocks, and the time of day that its program sees.
 @derive(Copy)

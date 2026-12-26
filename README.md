@@ -150,7 +150,7 @@ stays closed. Older versions of BLADE cannot use such a bucket any more.
 - **`blade serve`** only starts and ends the others. Each gets a `bwrap` jail of its own: no capabilities, no files but
   those named here, no network unless it needs one, and a short list of system calls, any other of which ends it.
   With Ctrl-C or `SIGTERM` the objects in memory are saved first, for up to 12 seconds. When it is killed, all end at once.
-- **Front process:** serves HTTP and WebSockets, routes, and has any other process replaced that is silent for 3 seconds.
+- **Front process:** serves HTTP and WebSockets, routes, and has any other process replaced that is silent for 4.5 seconds.
   Runs no program code. It has no files, and can open no connection but to other nodes.
 - **Cell processes:** no network, 2 GB of address space, and only the app and the data of its own objects. A cell holds
   one VM per Worker and one per object, and owns its share of the objects. A full object still reads and deletes.

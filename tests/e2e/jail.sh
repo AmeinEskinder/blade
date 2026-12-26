@@ -26,6 +26,16 @@ check "status and headers" "$(tr -d '\r' <"$work/head" | grep -icE '^(HTTP/1.1 2
 get poison >/dev/null; sleep 2.5
 check "an alarm that never returns is stopped" "$(get poisoned)" 0
 
+# Beside three others on one processor a turn takes the 2.5 seconds that it has by the clock. Each begins at another
+# time between two pings. Linux shares a processor out by session, so each of the others has its own.
+cells=$(processes cell) busy=()
+for _ in 1 2 3; do setsid taskset -c 0 sh -c 'while :; do :; done' & busy+=($!); done
+for cell in $cells; do taskset -apc 0 "$cell" >/dev/null; done
+for _ in 1 2 3; do sleep 0.83; check "a long turn on a busy processor ends" "$(get spin)" "Internal error"; done
+check "and nothing ends with it" "$(processes cell)" "$cells"
+kill "${busy[@]}"
+for cell in $(processes cell); do taskset -apc "0-$(($(nproc --all) - 1))" "$cell" >/dev/null; done
+
 cell=$(processes cell | head -1); jail="/proc/$cell"
 check "jail: no network" "$(awk 'NR>2 && $1!="lo:"' "$jail/net/dev" | wc -l)" 0
 check "jail: no files of the system" "$(ls "$jail/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "app blade data "
