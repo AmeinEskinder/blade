@@ -30,6 +30,7 @@ priv const FN_CRYPTO: u64 = 11
 priv const FN_COMPRESS: u64 = 12
 priv const FN_INTL: u64 = 13
 priv const FN_ASSET: u64 = 14
+priv const FN_HTML: u64 = 15
 
 priv const CB_FAILED: i64 = -2
 priv const CB_REPLY: i64 = -102
@@ -85,10 +86,11 @@ pub linear struct Host {
 @derive(Copy)
 pub struct Disk { pub max_object_bytes: u64, pub max_bytes: u64, pub used: u64 }
 
-/// One VM's streaming codec and incremental digest states, found by its serial.
+/// One VM's streaming codec, HTML parser and incremental digest states, found by its serial.
 priv struct CodecTable {
     serial: u64,
     table: compress.Table,
+    html: html.Table,
     md5: crypto.Md5Table,
 }
 
@@ -118,7 +120,7 @@ priv fn Host.codecs_for(mut h: Host, serial: u64) -> u64 needs { std.sys.Random 
     let first: u32 = 0
     // The top level of a program has to come to the same bytes in every process.
     if !h.global { for byte in std.sys.Random.bytes(4) ?? [] { first = (first << 8) | byte.to_u32() } }
-    h.codecs.push_linear(CodecTable { serial, table: compress.Table.new(first), md5: crypto.Md5Table.new() })
+    h.codecs.push_linear(CodecTable { serial, table: compress.Table.new(first), html: html.Table.new(first), md5: crypto.Md5Table.new() })
     h.codecs.len() - 1
 }
 
@@ -253,6 +255,16 @@ priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec
         } else {
             compress.call(mut h.codecs[at].table, op, a, b, lent ?? [])
         }
+    } else if op == FN_HTML {
+        if args.len() != 3 { fail HostError { message: "Bad host call" } }
+        let name = arg_text(args, 1) ?? ""
+        if name == "check" {
+            html.call(mut html.Table.new(0), name, args[2], [])
+        } else {
+            if h.global { fail HostError { message: GLOBAL_SCOPE } }
+            let at = h.codecs_for(h.vm_serial)
+            html.call(mut h.codecs[at].html, name, args[2], lent ?? [])
+        }
     } else if op == FN_INTL {
         h.languages.answer(arg_text(args, 0) ?? "", arg_text(args, 1) ?? "", arg_text(args, 2) ?? "")
     } else if op == FN_ID {
@@ -341,6 +353,7 @@ priv fn new_runtime() -> ps.Runtime needs { std.sys.Clock } {
     let _ = ps.rt_set_limits(mut rt, limits)
     let sync = ps.HOST_FLAG_SYNC
     ps.rt_register_host_fn(mut rt, "__blade_asset", 4, sync, HOST_CB, FN_ASSET)
+    ps.rt_register_host_fn(mut rt, "__blade_html", 3, sync, HOST_CB, FN_HTML)
     ps.rt_register_host_fn(mut rt, "__blade_sql", 2, sync, HOST_CB, FN_SQL)
     ps.rt_register_host_fn(mut rt, "__blade_kv", 7, sync, HOST_CB, FN_KV)
     ps.rt_register_host_fn(mut rt, "__blade_alarm", 2, sync, HOST_CB, FN_ALARM)

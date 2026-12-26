@@ -1,0 +1,172 @@
+/// Open elements retain selector prefixes and sibling counters only. A matching
+/// end tag carries the number of unclosed children to discard before it.
+namespace html
+
+priv const XHTML: str = "http://www.w3.org/1999/xhtml"
+priv const SVG: str = "http://www.w3.org/2000/svg"
+priv const MATH: str = "http://www.w3.org/1998/Math/MathML"
+
+priv struct Frame {
+    name: str
+    uri: str
+    prefixes: Prefixes = Prefixes {}
+    children: i64 = 0
+    types: Map<str, i64> = Map.new<str, i64>()
+    bytes: u64 = 0
+}
+
+pub struct Stack {
+    frames: Vec<Frame> = []
+    root: Frame = Frame { name: "", uri: XHTML }
+    bytes: u64 = 0
+    raw: str = ""
+}
+
+priv fn one_of(name: str, names: [str]) -> bool {
+    for s in names { if s == name { return true } }
+    false
+}
+
+priv fn void_tag(name: str) -> bool {
+    one_of(name, ["area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img",
+        "input", "keygen", "link", "meta", "param", "source", "track", "wbr"])
+}
+
+priv fn implied(open: str, next: str) -> bool {
+    if open == "p" {
+        return one_of(next, ["address", "article", "aside", "blockquote", "div", "dl", "fieldset", "footer", "form",
+            "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "main", "menu", "nav", "ol",
+            "p", "pre", "search", "section", "table", "ul"])
+    }
+    if open == "td" || open == "th" { return next == "td" || next == "th" || next == "tr" }
+    if open == "dt" || open == "dd" { return next == "dt" || next == "dd" }
+    if open == "option" { return next == "option" || next == "optgroup" }
+    open == next && one_of(next, ["li", "tr", "optgroup", "rt", "rp"])
+}
+
+priv fn Stack.pop(mut stack: Stack) {
+    let frame = stack.frames.pop() ?? return
+    stack.bytes -= frame.bytes
+    stack.raw = ""
+}
+
+pub fn json(s: str) -> str { std.json.encode<str>(s) }
+
+priv fn Stack.end(mut stack: Stack, raw: str, name: str) -> str {
+    let i = stack.frames.len()
+    while i > 0 {
+        i -= 1
+        if stack.frames[i].name != name { continue }
+        let skipped = stack.frames.len() - i - 1
+        while stack.frames.len() > i { stack.pop() }
+        return "[\"close\",${json(raw)},${skipped},${json(name)}]"
+    }
+    "[\"raw\",${json(raw)}]"
+}
+
+priv fn Cursor.tag_name(mut p: Cursor) -> str {
+    let start = p.pos
+    while p.pos < p.source.len() && !space(p.peek()) && p.peek() != '/' && p.peek() != '>' { p.pos += 1 }
+    p.part(start)
+}
+
+/// Keep the original attribute lexeme so changing another attribute need not
+/// re-quote it or decode its character references.
+priv fn Cursor.attributes(mut p: Cursor) -> (Vec<Attribute>, bool) fails { Error } {
+    let attrs: Vec<Attribute> = []
+    while p.pos < p.source.len() {
+        let _ = p.skip()
+        if p.eat('/') {
+            if p.peek() == '>' { return (attrs, true) }
+            continue
+        }
+        if p.peek() == '>' || p.pos == p.source.len() { break }
+        let start = p.pos
+        p.pos += 1
+        while p.pos < p.source.len() && !space(p.peek()) && p.peek() != '=' && p.peek() != '/' && p.peek() != '>' { p.pos += 1 }
+        let spelling = p.part(start)
+        let name = std.text.ascii_lower_str(spelling)
+        let end = p.pos
+        let _ = p.skip()
+        let value = ""
+        if p.eat('=') {
+            let _ = p.skip()
+            if p.peek() == '"' || p.peek() == '\'' { value = p.quoted()? }
+            else {
+                let at = p.pos
+                while p.pos < p.source.len() && !space(p.peek()) && p.peek() != '>' { p.pos += 1 }
+                value = p.part(at)
+            }
+            end = p.pos
+        }
+        if attrs.len() >= 256 { fail error(LIMIT) }
+        attrs.push(Attribute { name, value, raw: p.source[start..end].clone(), spelling })
+    }
+    (attrs, false)
+}
+
+priv fn Frame.child(mut f: Frame, name: str, typed: bool) -> (i64, i64, u64) {
+    f.children += 1
+    if !typed { return (f.children, 0, 0) }
+    let count = (f.types.lookup(name) ?? 0) + 1
+    let extra: u64 = if count == 1 { name.len() + 64 } else { 0 }
+    f.types.insert(name.clone(), count)
+    f.bytes += extra
+    (f.children, count, extra)
+}
+
+pub fn Stack.tag(mut stack: Stack, rules: Selectors, raw: str) -> str fails { Error } {
+    let p = Cursor { source: raw.clone(), pos: 1 }
+    let closing = p.eat('/')
+    let spelling = p.tag_name()
+    let name = std.text.ascii_lower_str(spelling)
+    if closing { return stack.end(raw, name) }
+    let (attrs, slash) = p.attributes()?
+    let depth = stack.frames.len()
+    while !stack.frames.is_empty() && implied(stack.frames[stack.frames.len() - 1].name, name) { stack.pop() }
+    let n = stack.frames.len()
+    let parent = if n == 0 { Prefixes {} } else { stack.frames[n - 1].prefixes }
+    let ns = if n == 0 || stack.frames[n - 1].name == "foreignobject" { XHTML }
+        else { stack.frames[n - 1].uri.clone() }
+    let uri = if name == "svg" { SVG } else if name == "math" { MATH } else { ns }
+    let paired = if uri == XHTML { !void_tag(name) } else { !slash }
+    let (child, of_type, extra) = if n == 0 { stack.root.child(name, rules.typed) }
+        else { stack.frames[n - 1].child(name, rules.typed) }
+    stack.bytes += extra
+    if n >= 256 || stack.bytes + name.len() > 65_536 { fail error(LIMIT) }
+    let el = Element { name: name.clone(), attrs, child, of_type }
+    let (prefixes, matches) = rules.matching(parent, el)
+    if paired {
+        if uri == XHTML && one_of(name, ["script", "style", "title", "textarea", "xmp", "iframe", "noembed", "noframes"]) {
+            stack.raw = name.clone()
+        }
+        stack.bytes += name.len()
+        stack.frames.push(Frame { name: name.clone(), uri: uri.clone(), prefixes, bytes: name.len() })
+    }
+    let fields: Vec<str> = []
+    if !matches.is_empty() {
+        for a in el.attrs {
+            fields.push("[${json(a.name)},${json(a.value)},${json(a.raw)},${json(a.spelling)}]")
+        }
+    }
+    let ids = std.text.join(["${id}" for id in matches], ",")
+    "[\"open\",${json(raw)},${depth - n},${paired},[${ids}],${json(spelling)},[${std.text.join(fields, ",")}],${slash},${json(uri)}]"
+}
+
+priv fn Cursor.quoted_id(mut p: Cursor) -> str {
+    let _ = p.skip()
+    if p.peek() != '"' && p.peek() != '\'' { return "null" }
+    try { json(p.quoted()?) } catch { Error { .. } => "null" }
+}
+
+pub fn doctype(raw: str) -> str {
+    let p = Cursor { source: raw.clone(), pos: 9 }
+    let _ = p.skip()
+    let name = std.text.ascii_lower_str(p.tag_name())
+    let _ = p.skip()
+    let kind = std.text.ascii_lower_str(p.tag_name())
+    let public_id = if kind == "public" { p.quoted_id() } else { "null" }
+    let system_id = if kind == "system" || kind == "public" { p.quoted_id() } else { "null" }
+    let encoded = if name.is_empty() { "null" } else { json(name) }
+    "[\"doctype\",${json(raw)},${encoded},${public_id},${system_id}]"
+}

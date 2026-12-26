@@ -46,6 +46,20 @@ declare function __blade_asset(path: string, offset: number, length: number, tag
 /// Sends one frame on the cell's link: the payload, then the head as JSON.
 declare function __blade_send(body: Uint8Array | string | null, head: string): void;
 
+/// One pull from pkg/html returns the consumed byte count and ordered token events.
+/// A string answer from any operation is a parser error.
+type HTMLAttribute = [name: string, value: string, raw: string, spelling: string];
+type HTMLEvent =
+  | ["open", string, number, boolean, number[], string, HTMLAttribute[], boolean, string]
+  | ["close", string, number, string]
+  | ["text", string, boolean]
+  | ["comment", string, string]
+  | ["doctype", string, string | null, string | null, string | null]
+  | ["raw", string];
+declare function __blade_html(data: null, op: "check" | "open", selectors: (string | null)[]): number | null | string;
+declare function __blade_html(data: Uint8Array | null, op: "push" | "finish", id: number): [number, HTMLEvent[]] | string;
+declare function __blade_html(data: null, op: "close", id: number): null | string;
+
 /// Ambient type declarations for `cloudflare:sockets`, implemented in `js/sockets.ts`.
 declare module "cloudflare:sockets" {
   export interface SocketAddress {

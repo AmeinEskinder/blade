@@ -12,6 +12,7 @@ EventTarget, CustomEvent
 FinalizationRegistry
 FormData multipart
 Function constructor refused
+HTMLRewriter
 Headers getSetCookie
 IdentityTransformStream, FixedLength
 Intl.DateTimeFormat
@@ -157,6 +158,17 @@ headers-forbidden-request-names
 headers-immutable-redirect
 headers-incoming-immutable
 headers-set-cookie
+htmlrewriter-async
+htmlrewriter-attributes
+htmlrewriter-document
+htmlrewriter-edits
+htmlrewriter-errors
+htmlrewriter-headers
+htmlrewriter-invalid
+htmlrewriter-operators
+htmlrewriter-rawtext
+htmlrewriter-selectors
+htmlrewriter-split
 identity-read-order
 identity-string-chunks
 identity-transform

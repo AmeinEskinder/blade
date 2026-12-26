@@ -1,0 +1,218 @@
+/// One streaming tokenizer. Only an unfinished markup token or a split UTF-8
+/// scalar survives an input slice. The returned event batch is bounded even
+/// when every byte of the input starts another token.
+namespace html
+
+@derive(Copy, Eq)
+priv enum State {
+    Data, Open, Slash, RawName, Bang, BangDash, Declaration, Comment,
+    Tag, BeforeAttr, Attr, AfterAttr, Value, Bare, Single, Double,
+}
+
+pub struct Parser {
+    id: u64
+    rules: Selectors
+    stack: Stack = Stack {}
+    state: State = .Data
+    token: std.bytes.Bytes = std.bytes.Bytes.new()
+    in_text: bool = false
+}
+
+/// A continuation at the end of the chunk may belong to a scalar that will
+/// finish in the next chunk. Invalid sequences go to the lossy decoder.
+priv fn complete(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    let i = n
+    while i > 0 && n - i < 4 {
+        i -= 1
+        let c = bytes[i]
+        if c < 128 { break }
+        if c < 192 { continue }
+        let width: u64 = if c >= 240 { 4 } else if c >= 224 { 3 } else { 2 }
+        if n - i < width { return i }
+        break
+    }
+    n
+}
+
+priv fn Parser.text(mut p: Parser, mut events: Vec<str>, boundary: bool) {
+    let n = if boundary { p.token.len() } else { complete(p.token.view_of()) }
+    if n > 0 {
+        let data = std.text.from_utf8_lossy(p.token.view_of()[0..n])
+        events.push("[\"text\",${json(data)},false]")
+        p.in_text = true
+        p.token.consume(n)
+    }
+}
+
+priv fn Parser.end_text(mut p: Parser, mut events: Vec<str>) {
+    if p.in_text { events.push("[\"text\",\"\",true]"); p.in_text = false }
+}
+
+priv fn Parser.markup(mut p: Parser, mut events: Vec<str>) fails { Error } {
+    let raw = std.text.from_utf8_lossy(p.token)
+    p.end_text(mut events)
+    if p.state == .Comment {
+        let end = if raw.ends_with("--!>") { raw.len() - 4 } else { raw.len() - 3 }
+        let content = raw[4..std.num.max(end, 4)]
+        events.push("[\"comment\",${json(raw)},${json(content)}]")
+    } else if raw.starts_with("<!") || raw.starts_with("<?") {
+        if raw.len() >= 9 && std.text.ascii_lower_str(raw).starts_with("<!doctype") {
+            events.push(doctype(raw))
+        } else {
+            let start: u64 = if raw.starts_with("<?") { 1 } else { 2 }
+            events.push("[\"comment\",${json(raw)},${json(raw[start..raw.len() - 1])}]")
+        }
+    } else {
+        events.push(p.stack.tag(p.rules, raw)?)
+    }
+    p.state = .Data
+    p.token.clear()
+}
+
+priv fn ends_comment(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    n == 5 || (n == 6 && bytes[4] == '-') || (bytes[n - 2] == '-' && bytes[n - 3] == '-') ||
+        (n > 6 && bytes[n - 2] == '!' && bytes[n - 3] == '-' && bytes[n - 4] == '-')
+}
+
+/// A rejected tag opener is character data. Reconsume the rejecting byte,
+/// since it may itself be the start of another tag.
+priv fn Parser.accept(mut p: Parser, c: u8) -> bool {
+    match p.state {
+        .Open => {
+            if c == '/' { p.state = .Slash }
+            else if !p.stack.raw.is_empty() { return false }
+            else if c == '!' { p.state = .Bang }
+            else if c == '?' { p.state = .Declaration }
+            else if alpha(c) { p.state = .Tag }
+            else { return false }
+        },
+        .Slash => {
+            if !alpha(c) { return false }
+            p.state = if p.stack.raw.is_empty() { .Tag } else { .RawName }
+        },
+        .RawName => {
+            if alpha(c) { return true }
+            if !(space(c) || c == '/' || c == '>') ||
+                std.text.ascii_lower_str(std.text.from_utf8_lossy(p.token.view_of()[2..p.token.len()])) != p.stack.raw {
+                return false
+            }
+            p.state = .BeforeAttr
+        },
+        .Bang => { p.state = if c == '-' { .BangDash } else { .Declaration } },
+        .BangDash => { p.state = if c == '-' { .Comment } else { .Declaration } },
+        .Tag => { if space(c) || c == '/' { p.state = .BeforeAttr } },
+        .BeforeAttr => { if !space(c) && c != '/' { p.state = .Attr } },
+        .Attr => {
+            if c == '=' { p.state = .Value }
+            else if space(c) { p.state = .AfterAttr }
+            else if c == '/' { p.state = .BeforeAttr }
+        },
+        .AfterAttr => {
+            if c == '=' { p.state = .Value }
+            else if c == '/' { p.state = .BeforeAttr }
+            else if !space(c) { p.state = .Attr }
+        },
+        .Value => {
+            if c == '"' { p.state = .Double }
+            else if c == '\'' { p.state = .Single }
+            else if !space(c) { p.state = .Bare }
+        },
+        .Bare => { if space(c) { p.state = .BeforeAttr } },
+        .Single => { if c == '\'' { p.state = .BeforeAttr } },
+        .Double => { if c == '"' { p.state = .BeforeAttr } },
+        .Declaration | .Comment | .Data => (),
+    }
+    true
+}
+
+pub fn Parser.push(mut p: Parser, bytes: [u8], finish: bool) -> str fails { Error } {
+    if bytes.len() > 16_384 { fail error(LIMIT) }
+    let events: Vec<str> = []
+    let i: u64 = 0
+    while i < bytes.len() && events.len() < 128 {
+        if p.state == .Data {
+            let start = i
+            while i < bytes.len() && bytes[i] != '<' { i += 1 }
+            p.token.push_bytes(bytes[start..i])
+            p.text(mut events, i < bytes.len())
+            if i == bytes.len() { break }
+            p.state = .Open
+        } else if !p.accept(bytes[i]) {
+            p.text(mut events, true)
+            p.state = .Data
+            continue
+        }
+        let c = bytes[i]
+        if p.token.len() >= 65_536 { fail error(LIMIT) }
+        p.token.push_byte(c)
+        i += 1
+        if c == '>' && p.state != .Single && p.state != .Double && (p.state != .Comment || ends_comment(p.token.view_of())) {
+            p.markup(mut events)?
+        }
+    }
+    if finish {
+        if p.state == .Data || p.state == .Open || p.state == .Slash || p.state == .RawName {
+            p.text(mut events, true)
+        }
+        p.end_text(mut events)
+        if !p.token.is_empty() {
+            let raw = std.text.from_utf8_lossy(p.token)
+            if p.state == .Comment { events.push("[\"comment\",${json(raw)},${json(raw[4..raw.len()])}]") }
+            else { events.push("[\"raw\",${json(raw)}]") }
+        }
+    }
+    "[${i},[${std.text.join(events, ",")}]]"
+}
+
+/// Scoped to the same VM and lifetime as the streaming compression table.
+pub struct Table {
+    active: Vec<Parser> = []
+    next: u64
+}
+
+pub fn Table.new(first: u32) -> Table { Table { next: first.to_u64() + 1 } }
+
+priv fn compile(list: std.json.Value) -> Selectors fails { Error } {
+    let rules = Selectors {}
+    let bytes: u64 = 0
+    if list.len() > 64 { fail error(LIMIT) }
+    for i in 0..list.len() {
+        let item = list.at_view(i) ?? fail error(INVALID)
+        if item is .Null { continue }
+        let selector = item.as_str() ?? fail error(INVALID)
+        bytes += selector.len()
+        if bytes > 16_384 { fail error(LIMIT) }
+        rules.add(selector, i)?
+    }
+    rules
+}
+
+priv fn Table.run(mut t: Table, op: str, arg: std.json.Value, data: [u8]) -> str fails { Error } {
+    if op == "check" || op == "open" {
+        let rules = compile(arg)?
+        if op == "check" { return "null" }
+        if t.active.len() >= 16 { fail error(LIMIT) }
+        let id = t.next
+        t.next += 1
+        t.active.push(Parser { id, rules })
+        return "${id}"
+    }
+    let id = arg.as_u64() ?? 0
+    for i in 0..t.active.len() {
+        if t.active[i].id != id { continue }
+        if op == "close" {
+            let _ = t.active.swap_remove(i) ?? fail error("Closed HTMLRewriter stream.")
+            return "null"
+        }
+        if op == "push" || op == "finish" { return t.active[i].push(data, op == "finish")? }
+    }
+    fail error("Closed HTMLRewriter stream.")
+}
+
+/// Errors are JSON strings so the web binding can throw a TypeError. A failed
+/// pull, cancellation, and EOF all release the handle in that binding.
+pub fn call(mut t: Table, op: str, arg: std.json.Value, data: [u8]) -> str {
+    try { t.run(op, arg, data)? } catch { Error { message } => json(message) }
+}

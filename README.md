@@ -189,6 +189,10 @@ more per object in memory.
 - **Static assets:** `GET` and `HEAD`, also with a range or `If-None-Match`. All four ways of `html_handling`. For a path
   that has no file, `not_found_handling` can give it the nearest `404.html` or, for a single page app, `index.html`.
   `run_worker_first` for all requests or by path, with `*` and exceptions that begin with `!`.
+- **`HTMLRewriter`** transforms UTF-8 response bodies as they arrive. Element, text, comment, doctype, end-tag and
+  document-end handlers can be async. Select by tag, id, class, attribute, child or descendant, with `:not()`,
+  `:first-child`, `:first-of-type`, `:nth-child()`, `:nth-of-type()` and selector lists. A transform preserves the
+  content type and drops the old content length. [Parser limits](docs/architecture.md#htmlrewriter) bound unfinished markup.
 - **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
   `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`. `ctx.props` from the binding or from
   `ctx.exports.Name({ props })`; `waitUntil`, also after the answer;

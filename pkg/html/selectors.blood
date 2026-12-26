@@ -1,0 +1,283 @@
+/// A selector is a sequence of compound tests. Each bit in a stack frame says
+/// whether the prefix ending at that step matched here, or above us. There is
+/// no backtracking, and no ancestor attributes or sibling nodes to retain.
+namespace html
+
+priv const INVALID: str = "Parser error: Invalid selector."
+priv const EMPTY: str = "Parser error: The selector is empty."
+priv const PSEUDO: str = "Parser error: Unsupported pseudo-class or pseudo-element in selector."
+priv const BAD_ATTR: str = "Parser error: Unexpected token in the attribute selector."
+priv const UNEXPECTED_END: str = "Parser error: Unexpected end of selector."
+pub const LIMIT: str = "HTMLRewriter resource limit exceeded."
+
+pub struct Error { message: str }
+pub fn error(message: str) -> Error { Error { message: message.clone() } }
+
+pub fn space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 12 }
+pub fn alpha(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn ident_start(c: u8) -> bool { alpha(c) || c == '_' || c >= 128 }
+
+pub struct Cursor { source: str, pos: u64 = 0 }
+
+pub fn Cursor.peek(p: Cursor) -> u8 {
+    if p.pos < p.source.len() { p.source.byte(p.pos) } else { 0 }
+}
+
+pub fn Cursor.eat(mut p: Cursor, c: u8) -> bool {
+    if p.peek() != c { return false }
+    p.pos += 1
+    true
+}
+
+pub fn Cursor.skip(mut p: Cursor) -> bool {
+    let start = p.pos
+    while space(p.peek()) { p.pos += 1 }
+    p.pos != start
+}
+
+pub fn Cursor.part(p: Cursor, start: u64) -> str { p.source[start..p.pos].clone() }
+
+priv fn Cursor.ident(mut p: Cursor) -> str fails { Error } {
+    let start = p.pos
+    let dash = p.eat('-')
+    if !ident_start(p.peek()) && !(dash && p.peek() == '-') { fail error(EMPTY) }
+    while ident_start(p.peek()) || digit(p.peek()) || p.peek() == '-' { p.pos += 1 }
+    p.part(start)
+}
+
+pub fn Cursor.quoted(mut p: Cursor) -> str fails { Error } {
+    let quote = p.peek()
+    p.pos += 1
+    let start = p.pos
+    while p.peek() != quote && p.pos < p.source.len() { p.pos += 1 }
+    let value = p.part(start)
+    if !p.eat(quote) { fail error(UNEXPECTED_END) }
+    value
+}
+
+priv enum Test {
+    Tag { name: str },
+    Attr { name: str, op: u8, value: str, fold: bool },
+    Nth { typed: bool, a: i64, b: i64 },
+    Not { choices: Vec<Compound> },
+}
+
+priv struct Compound { tests: Vec<Test> }
+
+@derive(Copy, Eq)
+priv enum Relation { Root, Child, Descendant }
+priv struct Step { relation: Relation, compound: Compound, handler: Option<u64> }
+pub struct Selectors { steps: Vec<Step> = [], typed: bool = false, tests: u64 = 0 }
+
+priv fn Cursor.attribute(mut p: Cursor) -> Test fails { Error } {
+    let _ = p.skip()
+    if p.peek() == 0 { fail error(UNEXPECTED_END) }
+    let name = std.text.ascii_lower_str(p.ident()?)
+    let _ = p.skip()
+    if p.eat(']') { return Test.Attr { name, op: 0, value: "", fold: false } }
+    let op = p.peek()
+    if op == '~' || op == '|' || op == '^' || op == '$' || op == '*' { p.pos += 1 }
+    if !p.eat('=') { fail error(BAD_ATTR) }
+    let _ = p.skip()
+    let value = if p.peek() == '"' || p.peek() == '\'' { p.quoted()? }
+        else if digit(p.peek()) { fail error(BAD_ATTR) }
+        else { p.ident()? }
+    let _ = p.skip()
+    let fold = p.eat('i') || p.eat('I')
+    if !fold { let _ = p.eat('s') || p.eat('S') }
+    let _ = p.skip()
+    if !p.eat(']') { fail error(BAD_ATTR) }
+    Test.Attr { name, op, value: if fold { std.text.ascii_lower_str(value) } else { value }, fold }
+}
+
+priv fn Cursor.number(mut p: Cursor) -> i64 fails { Error } {
+    if !digit(p.peek()) { fail error(UNEXPECTED_END) }
+    let n: i64 = 0
+    while digit(p.peek()) {
+        n = n * 10 + (p.peek() - '0').to_i64()
+        if n > 2_147_483_647 { fail error(INVALID) }
+        p.pos += 1
+    }
+    n
+}
+
+priv fn Cursor.nth(mut p: Cursor, typed: bool) -> Test fails { Error } {
+    let _ = p.skip()
+    let a: i64 = 0
+    let b: i64 = 0
+    if std.text.ascii_lower(p.peek()) == 'o' || std.text.ascii_lower(p.peek()) == 'e' {
+        let word = std.text.ascii_lower_str(p.ident()?)
+        if word != "odd" && word != "even" { fail error(INVALID) }
+        a = 2
+        if word == "odd" { b = 1 }
+    } else {
+        let negative = p.eat('-')
+        if !negative { let _ = p.eat('+') }
+        let sign: i64 = if negative { -1 } else { 1 }
+        let count = if std.text.ascii_lower(p.peek()) == 'n' { 1i64 } else { p.number()? }
+        if p.eat('n') || p.eat('N') {
+            a = count * sign
+            let _ = p.skip()
+            let minus = p.eat('-')
+            if minus || p.eat('+') {
+                let _ = p.skip()
+                b = p.number()?
+                if minus { b = -b }
+            }
+        } else { b = count * sign }
+    }
+    let _ = p.skip()
+    if !p.eat(')') { fail error(INVALID) }
+    Test.Nth { typed, a, b }
+}
+
+priv fn Cursor.pseudo(mut p: Cursor, mut rules: Selectors, depth: u64) -> Test fails { Error } {
+    let name = std.text.ascii_lower_str(p.ident()?)
+    let typed = name == "nth-of-type" || name == "first-of-type"
+    if typed { rules.typed = true }
+    if name == "first-child" || name == "first-of-type" { return Test.Nth { typed, a: 0, b: 1 } }
+    if !p.eat('(') { fail error(PSEUDO) }
+    if name == "nth-child" || name == "nth-of-type" { return p.nth(typed)? }
+    if name != "not" { fail error(PSEUDO) }
+    if depth >= 8 { fail error(LIMIT) }
+    let choices: Vec<Compound> = []
+    loop {
+        let _ = p.skip()
+        choices.push(p.compound(mut rules, depth + 1)?)
+        let _ = p.skip()
+        if !p.eat(',') { break }
+    }
+    if !p.eat(')') { fail error(PSEUDO) }
+    Test.Not { choices }
+}
+
+priv fn Cursor.compound(mut p: Cursor, mut rules: Selectors, depth: u64) -> Compound fails { Error } {
+    let start = p.pos
+    let tests: Vec<Test> = []
+    if ident_start(p.peek()) || p.peek() == '-' {
+        tests.push(Test.Tag { name: std.text.ascii_lower_str(p.ident()?) })
+    } else { let _ = p.eat('*') }
+    loop {
+        if p.eat('.') {
+            tests.push(Test.Attr { name: "class", op: '~', value: p.ident()?, fold: false })
+        } else if p.eat('#') {
+            tests.push(Test.Attr { name: "id", op: '=', value: p.ident()?, fold: false })
+        } else if p.eat('[') { tests.push(p.attribute()?) }
+        else if p.eat(':') {
+            if p.peek() == ':' { fail error(PSEUDO) }
+            tests.push(p.pseudo(mut rules, depth)?)
+        } else { break }
+    }
+    if p.pos == start { fail error(EMPTY) }
+    rules.tests += 1 + tests.len()
+    if rules.tests > 512 { fail error(LIMIT) }
+    Compound { tests }
+}
+
+pub fn Selectors.add(mut rules: Selectors, source: str, handler: u64) fails { Error } {
+    if source.len() > 4096 { fail error(LIMIT) }
+    let p = Cursor { source: source.clone() }
+    let relation: Relation = .Root
+    loop {
+        let _ = p.skip()
+        if rules.steps.len() >= 64 { fail error(LIMIT) }
+        let compound = p.compound(mut rules, 0)?
+        let separated = p.skip()
+        let last = p.pos == source.len() || p.peek() == ','
+        rules.steps.push(Step { relation, compound, handler: if last { .Some(handler) } else { .None } })
+        if p.pos == source.len() { break }
+        if p.eat(',') { relation = .Root }
+        else if p.eat('>') {
+            let _ = p.skip()
+            if p.pos == source.len() || p.peek() == '>' || p.peek() == ',' {
+                fail error("Parser error: Dangling combinator in selector.")
+            }
+            relation = .Child
+        }
+        else if p.peek() == '+' || p.peek() == '~' {
+            let op = source[p.pos..p.pos + 1]
+            fail error("Parser error: Unsupported combinator `${op}` in selector.")
+        } else if p.peek() == '|' { fail error("Parser error: Selectors with explicit namespaces are not supported.") }
+        else if separated { relation = .Descendant }
+        else { fail error(INVALID) }
+    }
+}
+
+pub struct Attribute { name: str, value: str, raw: str, spelling: str }
+pub struct Element { name: str, attrs: Vec<Attribute>, child: i64, of_type: i64 }
+
+priv fn attr_matches(actual: str, op: u8, value: str) -> bool {
+    if op == 0 { return true }
+    if op == '=' { return actual == value }
+    if op == '|' { return actual == value || actual.starts_with("${value}-") }
+    if value.is_empty() { return false }
+    if op == '^' { return actual.starts_with(value) }
+    if op == '$' { return actual.ends_with(value) }
+    if op == '*' { return actual.contains(value) }
+    let start: u64 = 0
+    for i in 0..actual.len() + 1 {
+        if i == actual.len() || space(actual.byte(i)) {
+            if actual[start..i] == value { return true }
+            start = i + 1
+        }
+    }
+    false
+}
+
+priv fn Test.matches(predicate: Test, el: Element) -> bool {
+    match predicate {
+        .Tag { name } => name == el.name,
+        .Attr { name, op, value, fold } => {
+            for attr in el.attrs {
+                if attr.name == name {
+                    if fold { return attr_matches(std.text.ascii_lower_str(attr.value), op, value) }
+                    return attr_matches(attr.value, op, value)
+                }
+            }
+            false
+        },
+        .Nth { typed, a, b } => {
+            let delta = (if typed { el.of_type } else { el.child }) - b
+            a == 0 && delta == 0 || a != 0 && delta % a == 0 && delta / a >= 0
+        },
+        .Not { choices } => {
+            // workerd negates each simple selector in a compound separately:
+            // :not(.a.b) excludes elements with either class.
+            for choice in choices {
+                if choice.tests.is_empty() { return false }
+                for part in choice.tests { if part.matches(el) { return false } }
+            }
+            true
+        },
+    }
+}
+
+priv fn Compound.matches(c: Compound, el: Element) -> bool {
+    for predicate in c.tests { if !predicate.matches(el) { return false } }
+    true
+}
+
+@derive(Copy)
+pub struct Prefixes { here: u64 = 0, above: u64 = 0 }
+
+pub fn Selectors.matching(rules: Selectors, parent: Prefixes, el: Element) -> (Prefixes, Vec<u64>) {
+    let next = Prefixes { above: parent.above }
+    let handlers: Vec<u64> = []
+    for i in 0..rules.steps.len() {
+        let bit = 1u64 << i
+        let enabled = match rules.steps[i].relation {
+            .Root => true,
+            .Child => parent.here & (bit >> 1) != 0,
+            .Descendant => parent.above & (bit >> 1) != 0,
+        }
+        if enabled && rules.steps[i].compound.matches(el) {
+            next.here = next.here | bit
+            next.above = next.above | bit
+            if rules.steps[i].handler is .Some(id) && (handlers.is_empty() || handlers[handlers.len() - 1] != id) {
+                handlers.push(id)
+            }
+        }
+    }
+    (next, handlers)
+}

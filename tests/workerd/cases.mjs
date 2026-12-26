@@ -9,6 +9,8 @@ export const cases = [
   { name: "rpc-streams", fixture: "services", path: "/rpc-streams" },
   { name: "rpc-bodies", fixture: "services", path: "/rpc-bodies" },
   { name: "rpc-stream-state", fixture: "services", path: "/rpc-stream-state" },
+  ...["attributes", "edits", "selectors", "operators", "document", "split", "rawtext", "async", "errors", "invalid", "headers"]
+    .map(name => ({ name: "htmlrewriter-" + name, fixture: "htmlrewriter", path: "/" + name })),
   { name: "services-object", fixture: "services", requests: [{ path: "/object" }, { path: "/object" }] },
   { name: "services-props", fixture: "services", path: "/props" },
   { name: "services-queue", fixture: "services", path: "/queue" },

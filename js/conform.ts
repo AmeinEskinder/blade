@@ -19,11 +19,13 @@ const checkScheduler: typeof CF.scheduler = scheduler;
 const checkSetInterval: typeof CF.setInterval = setInterval;
 const checkSetTimeout: typeof CF.setTimeout = setTimeout;
 const checkStructuredClone: typeof CF.structuredClone = structuredClone;
+declare const htmlTokens: [Doctype, Comment, DocumentEnd];
+const checkHTMLTokens: [CF.Doctype, CF.Comment, CF.DocumentEnd] = htmlTokens;
 
 // Reports the checks as one suite: every line above is used here.
 export const conformance: unknown[] = [
   checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkDurableObjectId, checkState, checkContext, checkObjectStub, checkScheduler,
-  checkSetInterval, checkSetTimeout, checkStructuredClone,
+  checkSetInterval, checkSetTimeout, checkStructuredClone, checkHTMLTokens,
 ];
 
 // What does not conform yet, sorted: names with what is missing.
@@ -55,6 +57,8 @@ export const conformance: unknown[] = [
 // FixedLengthStream: readable lacks [Symbol.asyncIterator] at the type level; length is unknown.
 // FormData: names/values are unknown; no other methods differ.
 // Headers: the VM's own; missing getAll/getSetCookie/forEach/entries and the rest.
+// HTMLRewriter: transform and the content accepted by Element, EndTag and TextChunk use BLADE's
+// Response and ReadableStream. Cloudflare's Response lacks BLADE's required Symbol.toStringTag.
 // IdentityTransformStream: readable lacks [Symbol.asyncIterator] at the type level; two strategies, not one.
 // KVNamespace: get answers unknown, not string | null; keys and options are loosely typed.
 // MessageEvent: data/origin/ports are unknown or loosely typed.

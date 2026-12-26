@@ -168,6 +168,29 @@ encodes 32 KiB or decodes at most 64 KiB and the reader sets the pace. Even a si
 calls. What the next copy can refer to stays in a window, 32 KiB for DEFLATE, up to 16 MiB for Brotli, grown as
 bytes come out. The state does not hibernate: a stream that was open then fails.
 
+### HTMLRewriter
+
+`js/html.ts` takes the response body once and returns a byte stream. Its first pull opens a parser in the VM's
+table in `pkg/cell`. Each call to `pkg/html` takes up to 16 KiB, returns the consumed length and a batch of at most
+129 events, and leaves the rest of the input chunk with the reader. A split UTF-8 scalar waits for the next chunk.
+Ordinary text goes out immediately, with a final empty text event when the node ends. A quoted attribute, comment
+or partial end tag can span calls. Script, style, title and textarea content only ends at its own closing tag.
+
+`on` checks selectors synchronously. Each open element has two bit sets for selector prefixes that matched it
+or any ancestor, so a child or descendant test takes one lookup. Only selectors that count siblings of the same
+type need a table of tag names. Changes to a tag affect the output, while selectors continue to see the input.
+The binding keeps callbacks and pending end-tag edits in the VM, awaits each handler and lets the output reader
+set the pace. EOF, cancellation and errors release the parser. Cancelling also cancels the source and any active
+content insertion. A thrown or rejected handler errors the output with the original exception.
+
+One VM may have 16 active parsers. Each accepts 64 registrations, 16 KiB of selectors in total, 4 KiB per
+selector, 64 compound steps and 8 levels of negation. A markup token may take 64 KiB, with up to 256 attributes.
+The stack holds up to 256 open elements with a separate 64 KiB budget for names and sibling counters. Exceeding
+a limit raises a `TypeError`. The tokenizer works on UTF-8 and does not transcode legacy encodings. It handles
+common implied end tags but does not implement a browser's full tree repair for malformed markup.
+The pinned workerd keeps a supplied `Content-Length` on the JavaScript response. BLADE removes it because the
+transformed length is unknown. Both leave `Content-Type` unchanged.
+
 ## Hibernation
 
 An object with nothing outstanding (no request, call, timer, stream or RPC handle, and no WebSocket taken with `accept()`) is
