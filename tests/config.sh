@@ -12,6 +12,7 @@ check() { # name want [option...]: what the app answers, or why it does not star
     local got name=$1 want=$2
     shift 2
     rm -rf "$app/data"
+    : >"$app/log" # the background process empties it later than the first look at it
     ./bin/blade serve "$app" --port "$port" --data "$app/data" --cells 1 "$@" 2>"$app/log" &
     for _ in $(seq 200); do
         got=$(curl -s -m 20 "localhost:$port/") && break

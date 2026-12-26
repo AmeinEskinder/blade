@@ -38,7 +38,8 @@ jobs:
         with:
           node-version: 24
       - run: npm --prefix tests/npm ci --ignore-scripts
-      - run: ./tests/e2e.sh
+      - run: ./tests/e2e.sh basics apps events network jail fleet
+      - run: ./tests/e2e.sh limits
       - run: ./scripts/package.sh
       - run: ./tests/install.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

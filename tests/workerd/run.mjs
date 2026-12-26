@@ -552,12 +552,14 @@ function exchange(addr, spec) {
         socket.write(Buffer.concat([...head, Buffer.from("\r\n")]));
         return;
       }
-      socket.write(Buffer.concat([...head, Buffer.from("Transfer-Encoding: chunked\r\n\r\n")]));
+      // In one write: a server that answers without reading the body closes, and workerd resets what comes later.
+      const sent = [...head, Buffer.from("Transfer-Encoding: chunked\r\n\r\n")];
       for (const chunk of chunks) {
         const bytes = Buffer.from(chunk);
-        socket.write(Buffer.concat([Buffer.from(bytes.length.toString(16) + "\r\n"), bytes, Buffer.from("\r\n")]));
+        sent.push(Buffer.from(bytes.length.toString(16) + "\r\n"), bytes, Buffer.from("\r\n"));
       }
-      socket.write("0\r\n\r\n");
+      sent.push(Buffer.from("0\r\n\r\n"));
+      socket.write(Buffer.concat(sent));
     });
   });
 }

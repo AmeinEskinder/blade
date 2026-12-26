@@ -32,8 +32,8 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run check
 
-  e2e:
-    name: e2e ${{ matrix.arch }}
+  units:
+    name: units ${{ matrix.arch }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 20
     strategy:
@@ -46,38 +46,87 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/blood
         with:
-          job: e2e
-          packages: bubblewrap file jq
-      # Ubuntu forbids the namespaces that bubblewrap makes jails of.
-      - run: sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: 24
-      - run: npm --prefix tests/npm ci --ignore-scripts
-      - run: ./scripts/build.sh
-      - run: ./tests/e2e.sh
-      - name: System calls that a jail refused
-        if: failure()
-        run: sudo dmesg | grep type=1326 || true
+          job: units
+          packages: bubblewrap
+      - run: ./scripts/prepare.sh
+      - run: ./tests/e2e.sh units
 
-  # Against the web platform's tests, workerd, Node and ICU.
-  compare:
-    runs-on: ubuntu-24.04
+  # Once for each processor, for all jobs below.
+  build:
+    name: build ${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: ./.github/actions/blood
         with:
-          job: compare
-          packages: bubblewrap file jq
-      - run: sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          job: build
+      - run: ./scripts/build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: blade-${{ matrix.arch }}
+          path: bin/blade
+          retention-days: 1
+
+  # The limits measure time and memory, so they have a machine to themselves.
+  e2e:
+    name: ${{ matrix.parts == 'limits' && 'limits' || 'e2e' }} ${{ matrix.arch }}
+    needs: build
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        parts: [basics apps events network jail fleet, limits]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: blade-${{ matrix.arch }}
+          path: bin
+      - run: chmod +x bin/blade
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
+      # Ubuntu forbids the namespaces that bubblewrap makes jails of.
+      - run: sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+      - run: npm --prefix tests/npm ci --ignore-scripts
+      - run: ./tests/e2e.sh ${{ matrix.parts }}
+      - name: System calls that a jail refused
+        if: failure()
+        run: sudo dmesg | grep type=1326 || true
+
+  # Against the web platform's tests, workerd, Node and ICU.
+  compare:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: blade-amd64
+          path: bin
+      - run: chmod +x bin/blade
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
+      # Ubuntu forbids the namespaces that bubblewrap makes jails of.
+      - run: sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
       - run: npm --prefix tests/workerd ci --ignore-scripts
-      - run: ./scripts/build.sh
       - run: ./tests/wpt/run.sh
       - run: node tests/workerd/run.mjs
       - run: node tests/node/check.mjs
