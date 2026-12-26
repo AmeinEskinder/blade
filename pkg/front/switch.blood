@@ -60,10 +60,12 @@ pub struct Link {
     finds: Option<Sought>
     /// The cell ended while a locate was on its way.
     stale: bool
+    /// Its object is about to go to another node.
+    leaving: bool
 }
 
 priv fn Link.new(patience_ms: u64) -> Link {
-    Link { used: true, ready: false, held: std.VecDeque.new<wire.Frame>(), held_bytes: 0, held_since: 0, patience_ms, finds: .None, stale: false }
+    Link { used: true, ready: false, held: std.VecDeque.new<wire.Frame>(), held_bytes: 0, held_since: 0, patience_ms, finds: .None, stale: false, leaving: false }
 }
 
 priv fn frame_bytes(f: wire.Frame) -> u64 { f.head.encode().len() + f.payload.len() }
@@ -85,6 +87,8 @@ pub struct Switch {
     draining: Option<u64>
     /// Requests and streams for the next cell, by the switch's numbers.
     waiting: Set<u64>
+    /// Requests to objects since the fleet process last asked.
+    object_turns: u64
     last_number: u64
     /// By the switch's own numbers.
     requests: Map<u64, Request>
@@ -100,7 +104,7 @@ pub struct Switch {
 
 pub fn Switch.new(cells: u64, fetch_ok: bool, connect_ok: bool, replicated: bool) -> Switch requires cells > 0 && cells <= wire.PARTITIONS {
     Switch {
-        links: [Link.new(MAX_HELD_MS) for _ in 0..=wire.fleet_port(cells)], cells, egress: fetch_ok || connect_ok, fetch_ok, connect_ok, replicated, routes: Map.new<str, u64>(), turn: 0, draining: .None, waiting: Set.new<u64>(), last_number: 0,
+        links: [Link.new(MAX_HELD_MS) for _ in 0..=wire.fleet_port(cells)], cells, egress: fetch_ok || connect_ok, fetch_ok, connect_ok, replicated, routes: Map.new<str, u64>(), turn: 0, draining: .None, waiting: Set.new<u64>(), object_turns: 0, last_number: 0,
         requests: Map.new<u64, Request>(), streams: Map.new<u64, Stream>(), senders: Map.new<Sender, u64>(),
         caps: Map.new<u64, Capability>(), exports: Map.new<Sender, u64>(),
         sockets: Map.new<str, u64>(), out: std.VecDeque.new<Routed>(),
@@ -270,6 +274,7 @@ priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64)
     let cls = match to.get_view("cls") { .Some(v) => v.as_str() ?? "", .None => "" }
     if !wire.valid_object_id(obj) || cls.is_empty() { return .Err(wire.NO_OBJECT) }
     let port = s.port_of(cls, obj, now_ms)
+    if port < s.cells { s.object_turns += 1 }
     if s.links[port].finds is .None { s.redirect(from, port, Sought { cls, id: obj }, now_ms) }
     .Ok(port)
 }

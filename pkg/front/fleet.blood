@@ -33,7 +33,19 @@ pub fn Front.join_fleet(mut f: Front, frame: wire.Frame) {
 pub fn Front.take_from_fleet(mut f: Front, t: str, frame: wire.Frame) -> bool needs { FrontServices } {
     let port = frame.number("port") ?? 0
     let now = f.now.ms
-    if t == "here" {
+    if t.starts_with("peer-") {
+        f.to_peer(frame)
+    } else if t == "quiesce" {
+        f.switch.quiesce(frame, now)
+    } else if t == "handover" {
+        if f.switch.is_finding(port, frame) {
+            let node = frame.text("node") ?? ""
+            let address = frame.text("address") ?? ""
+            let head = "{\"t\":\"peer-handover\",\"from\":\"${f.fleet.membership.name}\",\"node\":\"${node}\",\"address\":${std.json.encode<str>(address)},\"cls\":${std.json.encode<str>(frame.text("cls") ?? "")},\"obj\":\"${frame.text("obj") ?? ""}\"}"
+            if (try std.json.Value.parse(head)) is .Ok(value) { f.to_peer(wire.Frame { head: value, payload: [] }) }
+            f.reach(port, node, address)
+        }
+    } else if t == "here" {
         if f.switch.is_finding(port, frame) { f.switch.here(port, frame, now) }
     } else if t == "there" {
         if f.switch.is_finding(port, frame) { f.reach(port, frame.text("node") ?? "", frame.text("address") ?? "") }
@@ -55,11 +67,39 @@ pub fn Front.place_of_node(f: Front, port: u64) -> Option<u64> {
     .None
 }
 
+/// Fleet traffic needs no request number. Use the same authenticated ports and the
+/// same greeting as requests. Lack of a link never holds up a bucket write.
+priv fn Front.to_peer(mut f: Front, frame: wire.Frame) needs { FrontServices } {
+    let name = frame.text("node") ?? return
+    for i in 0..f.fleet.nodes.len() {
+        let n = f.fleet.nodes[i]
+        if n.link.name != name { continue }
+        if n.socket.output.len() < BUSY_LINK_BYTES || frame.text("t") == .Some("peer-handover") {
+            f.switch.send(n.port, frame.clone(), f.now.ms)
+        }
+        return
+    }
+    if f.fleet.nodes.len() >= MAX_NODES { return }
+    let to = std.sys.SocketAddr.parse(frame.text("address") ?? "") ?? return
+    let port = f.switch.open_port(MAX_GREETING_MS)
+    match move (try Node.dial(port, name, to, f.now.ms)) {
+        .Ok(n) => {
+            f.switch.send(port, frame.clone(), f.now.ms)
+            f.add_node(move n)
+        },
+        .Err(_) => f.switch.drop_port(port, f.now.ms),
+    }
+}
+
 /// Sends what waits at `sought` to the node `name`, over a link that may have to be made first.
 priv fn Front.reach(mut f: Front, sought: u64, name: str, address: str) needs { FrontServices } {
     for i in 0..f.fleet.nodes.len() {
         if f.fleet.nodes[i].link.name != name { continue }
-        if f.fleet.nodes[i].link.stage is .Ready { f.switch.found(sought, f.fleet.nodes[i].port, f.now.ms) } else { f.fleet.nodes[i].waiting.push(sought) }
+        // A link opened for votes may still look ready long after the node froze.
+        // Leave the request here until we hear back. A lost link can then retry the
+        // locate without risking a second delivery of a write.
+        f.fleet.nodes[i].waiting.push(sought)
+        if f.fleet.nodes[i].link.stage is .Ready { f.fleet.nodes[i].send("{\"t\":\"ping\",\"port\":${sought}}", []) }
         return
     }
     let to = try { std.sys.SocketAddr.parse(address)? } catch { std.Malformed { .. } => return f.ask_again(sought) }
@@ -128,9 +168,34 @@ pub fn Front.hear_node(mut f: Front, port: u64) needs { FrontServices } {
 /// Handles one decrypted frame of node `i`. `false` means it breaks the rules.
 priv fn Front.take_from_node(mut f: Front, i: u64, port: u64, frame: wire.Frame) -> bool {
     let t = frame.text("t") ?? ""
-    if t == "pong" { return true }
+    if t == "pong" {
+        if frame.number("port") is .Some(sought) {
+            for j in 0..f.fleet.nodes[i].waiting.len() {
+                if f.fleet.nodes[i].waiting[j] != sought { continue }
+                let _ = try f.fleet.nodes[i].waiting.swap_remove(j)
+                f.switch.found(sought, port, f.now.ms)
+                break
+            }
+        }
+        return true
+    }
     if t == "ping" {
-        f.fleet.nodes[i].send("{\"t\":\"pong\"}", [])
+        let reply = match frame.number("port") {
+            .Some(sought) => "{\"t\":\"pong\",\"port\":${sought}}",
+            .None => "{\"t\":\"pong\"}",
+        }
+        f.fleet.nodes[i].send(reply, [])
+        return true
+    }
+    if t.starts_with("peer-") {
+        if frame.text("from") != .Some(f.fleet.nodes[i].link.name.clone()) || frame.text("node") != .Some(f.fleet.membership.name.clone()) { return false }
+        if t == "peer-handover" {
+            let key = named_key(frame)
+            if f.switch.routes.lookup(key) is .Some(at) && at >= f.cells && f.switch.links[at].finds is .None {
+                let _ = f.switch.routes.remove(key)
+            }
+            let _ = f.switch.port_of(frame.text("cls") ?? "", frame.text("obj") ?? "", f.now.ms)
+        } else { f.switch.send(wire.fleet_port(f.cells), frame.clone(), f.now.ms) }
         return true
     }
     (try f.switch.accept(port, frame.clone(), f.now.ms)).is_ok()

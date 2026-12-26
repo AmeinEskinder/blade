@@ -17,6 +17,161 @@ def check(name, got, want=True):
         print(f"FAIL  fleet: {name}\n      got:  {got!r:.300}\n      want: {want!r:.300}", flush=True)
 
 
+def eventually(test, seconds=10):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if test(): return True
+        time.sleep(0.05)
+    return False
+
+
+def quorum():
+    if ENDPOINT: return
+    a, b, c = Node(1, peers=True), Node(2, peers=True), Node(3, peers=True)
+    before = set(bucket()["owners"])
+    check("first change", a.get("add/quick/first"), "1")
+    key, = set(bucket()["owners"]) - before
+    def ready():
+        owner = bucket()["owners"][key]
+        return set(owner["voters"].split(",")) == {Path(n.data, "replicas/node").read_text() for n in (a, b, c)}
+    check("the owner has found both peers", eventually(ready))
+    base = bucket()
+    # The server reads a PUT before sleeping. Dropping that request is essential:
+    # killing its sender alone would let the server finish the write anyway.
+    bucket(write_delay_ms=150, reject_ltx=True)
+    try:
+        reply, seconds = took(lambda: a.get("add/quick/second", timeout=3))
+        check(f"confirmation ahead of a 150 ms PUT ({seconds * 1000:.1f} ms)", (reply, seconds < .11), ("2", True))
+        check("the delayed PUT began", eventually(lambda: bucket()["requests"].get("rejected", 0) > 0, .1))
+        check("the bucket still lacks the changes", bucket()["sizes"], base["sizes"])
+        a.crash()
+    finally:
+        bucket(write_delay_ms=0, reject_ltx=False)
+    check("a surviving voter has every confirmed change", b.get("list/quick"), "first,second")
+    # Bring the original disk back before starting another round.
+    a = Node(1, a.data, peers=True)
+    before = set(bucket()["owners"])
+    check("another object", c.get("add/power/x"), "1")
+    key, = set(bucket()["owners"]) - before
+    check("the new voters are recorded", eventually(ready))
+    bucket(write_delay_ms=150, reject_ltx=True)
+    try:
+        check("changes can follow one another before the first upload",
+              [c.get(f"add/power/{i}", timeout=3) for i in range(3)], ["2", "3", "4"])
+        for n in (a, b, c): n.crash()
+    finally:
+        bucket(write_delay_ms=0, reject_ltx=False)
+    b = Node(2, b.data, peers=True)
+    a = Node(1, a.data, peers=True)
+    c = Node(3, c.data, peers=True)
+    check("journals survive a simultaneous restart", b.get("list/power"), "x,0,1,2")
+    # The next owner has a new disk and was not a voter. Leave only the third
+    # voter up, with an alarm as well as a row that the bucket never received.
+    before = set(bucket()["owners"])
+    check("one more object", a.get("add/remote/x"), "1")
+    key, = set(bucket()["owners"]) - before
+    check("three voters for the remote recovery", eventually(ready))
+    bucket(reject_ltx=True)
+    try:
+        check("a change and an alarm on the voters", [a.get("add/remote/y", timeout=3),
+              a.get("wake/remote/600000", timeout=3)], ["2", "set"])
+        a.crash()
+        b.crash()
+        d = Node(4, peers=True)
+        check("the surviving disk still has votes", any(Path(c.data, "replicas/peer-wal").rglob("*.ltx")))
+        check("no hint in the bucket yet", not any("/wake/" in k for k in bucket()["keys"]))
+    finally:
+        bucket(reject_ltx=False, expire=[Path(n.data, "replicas/node").read_text() for n in (a, b)])
+    check("a new owner recovers through the last voter", d.get("list/remote"), "x,y")
+    check("the hint came back with the change", any("/wake/" in k for k in bucket()["keys"]))
+    d.stop()
+    c.stop()
+
+
+def majority():
+    if ENDPOINT: return
+    before = set(bucket()["owners"])
+    a, b, c, d, e = nodes = [Node(i, peers=True) for i in range(1, 6)]
+    check("first change of five voters", a.get("add/five/x"), "1")
+    key, = set(bucket()["owners"]) - before
+    names = [Path(n.data, "replicas/node").read_text() for n in nodes]
+    check("five voters enrolled", eventually(lambda: set(bucket()["owners"][key]["voters"].split(",")) == set(names)))
+    # Leave exactly a majority. After the write, take two of those three away.
+    d.signal(signal.SIGSTOP)
+    e.signal(signal.SIGSTOP)
+    try:
+        bucket(reject_ltx=True)
+        check("three of five can confirm without the bucket", a.get("add/five/y", timeout=3), "2")
+        a.crash()
+        b.crash()
+        fresh = Node(6, peers=True)
+        name = Path(fresh.data, "replicas/node").read_text()
+        bucket(expire=names[:2], reject_ltx=False)
+        thread, out = in_background(lambda: fresh.get("list/five"))
+        check("a new node took over", eventually(lambda: bucket()["owners"][key]["node"] == name))
+        thread.join(.6)
+        check("one old disk and a new one cannot vouch for a majority of five", thread.is_alive())
+    finally:
+        bucket(reject_ltx=False)
+        d.signal(signal.SIGCONT)
+        e.signal(signal.SIGCONT)
+    thread.join(10)
+    check("three old disks recover the change", out, {"result": "x,y"})
+    for node in (c, d, e, fresh): node.stop()
+
+
+def spreading():
+    if ENDPOINT: return
+    a = Node(1)
+    names = [f"spread{i}" for i in range(6)]
+    before = set(bucket()["owners"])
+    check("six objects on one node", [a.get(f"add/{k}/start") for k in names], ["1"] * len(names))
+    owners = bucket()["owners"]
+    keys = set(owners) - before
+    first = Path(a.data, "replicas/node").read_text()
+    check("one owner before the move", {owners[k]["node"] for k in keys}, {first})
+    b = Node(2)
+    second = Path(b.data, "replicas/node").read_text()
+    stop = threading.Event()
+    histories = {name: ["start"] for name in names}
+    errors = []
+
+    def drive(name):
+        writes = histories[name]
+        try:
+            while not stop.is_set():
+                i = len(writes)
+                who = (a, b)[i % 2]
+                answer = who.get(f"add/{name}/w{i}")
+                if answer != str(i + 1): raise ValueError((name, i, answer))
+                writes.append(f"w{i}")
+                if who.get(f"count/{name}") != str(i + 1): raise ValueError((name, "read", i))
+                time.sleep(.025)
+        except Exception as e:
+            errors.append(str(e))
+
+    def balanced():
+        now = bucket()["owners"]
+        return sum(now[k]["node"] == second and now[k]["base"] == now[k]["epoch"] for k in keys) == 3
+
+    threads = [threading.Thread(target=drive, args=(k,)) for k in names]
+    for thread in threads: thread.start()
+    try:
+        check("three of six moved while both nodes served", eventually(balanced, 20))
+        time.sleep(2)
+        check("the split holds", balanced())
+    finally:
+        stop.set()
+        for thread in threads: thread.join()
+    check("no failed calls during the moves", errors, [])
+    now = bucket()["owners"]
+    check("one new epoch per move", sorted(now[k]["epoch"] - owners[k]["epoch"] for k in keys), [0, 0, 0, 1, 1, 1])
+    check("both routes see every change in order",
+          all(n.get(f"list/{k}") == ",".join(history) for k, history in histories.items() for n in (a, b)))
+    a.stop()
+    b.stop()
+
+
 def hydration():
     if ENDPOINT: return
     a, b, c = Node(1), Node(2), Node(3)
@@ -465,6 +620,9 @@ export default {
 
 def everything():
     if not ENDPOINT: deployments()
+    quorum()
+    majority()
+    spreading()
     hydration()
     outages(merging(restarts(together())))
     return not failed

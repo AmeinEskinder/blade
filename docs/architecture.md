@@ -221,8 +221,8 @@ down still backs off.
 
 ## Several nodes
 
-With `--bucket`, everything an object has is in the bucket, and a node's disk only holds copies. One node owns an object
-at a time. `fleet.blood` and the files around it do this; Cello's bucket mode is the model.
+With `--bucket`, one node owns an object at a time. Every change goes to the bucket. With `--confirm peers`
+it may already count before that, once enough nodes have it on disk. The fleet processes do this over the links their fronts already have.
 
 | Key | |
 |---|---|
@@ -230,8 +230,9 @@ at a time. `fleet.blood` and the files around it do this; Cello's bucket mode is
 | `apps/SHA256.bundle` | That app and all its services |
 | `fleet.json` | The format of all this, and the secret that nodes prove to each other |
 | `nodes/NAME.json` | A node's lease, which it renews. Every start of a node makes a new name |
-| `cells/CLASS/ID/own.json` | The object's owner: `node`, `epoch`, and `base`, the epoch whose changes are the database |
-| `cells/CLASS/ID/ltx/eEPOCH/FROM-TO.ltx` | The database: the pages that the changes `FROM` to `TO` left |
+| `drained/NAME` | Everything that name voted for has reached the bucket |
+| `cells/CLASS/ID/own.json` | The object's owner, its `epoch`, the epoch `base` that holds the database, its `voters` and whether it is `offered` to the next owner |
+| `cells/CLASS/ID/ltx/eEPOCH/FROM-TO.ltx` | The database, as the pages that changes `FROM` to `TO` left |
 | `wake/DUE-EPOCH-NUMBER-CLASS-ID` | A hint that the object has an alarm |
 
 **The app.** `blade deploy` follows imports as a cell does, adds the assets, writes the files in order by Worker and name, then
@@ -249,16 +250,40 @@ the cells tried go back to the previous app in reverse order. The fleet process 
 hears how that ended, then looks for the next change.
 
 **A write.** The turn commits to SQLite, whose log then holds the changed pages. The cell writes them to an LTX file,
-keeps the turn's frames and sends `commit`. The fleet process uploads the file and says `stored`. Then it asks the bucket
-whether `own.json` has changed (a `HEAD` and its ETag) and, if the object is still its own, says `durable`; then the
-frames leave. Changes of one object are uploaded one at a time, and what is committed meanwhile goes with the next, but
-the next need not wait for the last one's check. A check vouches for every change that was stored before it began, so
-one check often serves several. When sixteen files have grown to one size, they become one.
+keeps the turn's frames and sends `commit`. What it kept leaves when the fleet process says `durable`. There are two
+ways to get there. Whichever finishes first counts.
 
-**Taking over.** A node asked for an object that nobody owns, or whose owner's lease has expired, replaces `own.json` on
-the condition that nobody else did, with the next epoch. Only then does it list the changes of `base` and build the
-database. So whatever the old owner uploaded before that is found, and whatever it uploads later it cannot confirm. The
-new owner copies the database to its own epoch before it adds to it, points `base` there and deletes the older ones.
+- Upload the file, say `stored` and ask the bucket whether the object is still this node's (a `HEAD` and the ETag of
+  `own.json`). One such check vouches for every change stored before it began.
+- With `--confirm peers`, keep the file here and send it to the other voters. Each checks the change number and checksum, writes the file
+  with the alarm time in its name, and syncs the file and directory before answering. With two or three voters all
+  have to answer, with more a majority, in either case including the owner. The owner needs two seconds to spare
+  on both clocks before it would stop. A file larger than a node frame goes by the bucket alone.
+
+The first node with that option sets the format in `fleet.json` to 2, which keeps older versions out: they would take an
+object over without asking the voters. Every node votes and answers, whether it has the option itself or not. Without it
+the list of voters is empty.
+
+The voters are the nodes with leases when the list was made, owner first. A change of that list takes a conditional
+write of `own.json`, with everything that counted under the old one in the bucket first. Its `revision` goes up so a
+late write cannot match an old ETag even if the same set of voters comes back. Until the lists agree the
+bucket alone can confirm a write. Changes of one object are uploaded in order, at most sixteen behind the cell.
+Each upload frees the copies in the voters' journals. When sixteen files have grown to one size, they become one.
+
+**Taking over.** A node asked for an object that nobody owns, or whose owner's lease has expired, replaces `own.json`
+on the condition that nobody else did, with the next epoch. It keeps `base` and its list of voters. Even if this node
+dies too, whoever comes next still knows whose disks to ask.
+
+Before listing the changes of `base`, it asks enough of those voters to hear from at least one of every possible
+majority that could have confirmed a write. With three, one disk suffices since all three had to have the file.
+The old owner's disk always suffices. A voter stops voting in that epoch before it answers. The new owner checks
+the files it gets and puts them and their alarm hints in the bucket. Too few answers and it cannot serve the object.
+Only then does it build the database. It copies it to its own epoch before adding to it, points `base` there and
+deletes the older ones.
+
+The journal in `replicas/peer-wal` stays when the other local copies go. Before joining again, a node uploads
+what it still has for each object's `base` and leaves word under `drained/` for its old name. That counts as its
+answer. A running node does the same for files that linger, so an alarm can be found even if nobody calls the object.
 
 Up to 32 MiB of changes, the new owner gets the files whole. Above that, the fleet process reads their headers
 and the indexes at their ends. The last change to name a page says where to get it. Fleet makes a file of the right
@@ -270,8 +295,8 @@ more with one range request, checks each frame and writes the pages in place. Be
 and checks each file's checksum. Until it finishes, new writes stay in SQLite's log, even across a close. SQLite
 looks there first, so a page from the bucket can never take the place of a newer one.
 
-**Leases** only decide when others may try. A node that cannot renew its lease ends a second and a half before it
-expires, by the monotonic and by the wall clock. Writes stay correct whatever clocks do. Reads of pages already here do
+**Leases** decide when others may try. A node that cannot renew its lease ends a second and a half before it
+expires, by the monotonic and by the wall clock. Reads of pages already here do
 not wait for the bucket, so a node that was frozen past its lease can answer some from old state in the moment before
 it ends.
 
@@ -279,6 +304,13 @@ it ends.
 process (`locate`). It remembers the answer until the object moves: a node that is asked for an object it does not have
 finds it, passes the request on and tells the sender (`moved`). Links between nodes carry the same frames as those to
 processes, once both ends have proven that they know the secret.
+
+**Sharing the work.** About once a second each node tells the others how many objects it owns and how many
+requests it has just seen. A node with at least two more objects than the lightest one can give it one. The front
+holds requests as for a `locate`. The cell finishes the turn, hibernates the object and waits for the last upload.
+A busy object or one with a WebSocket stays where it is. The owner replaces `own.json` by its ETag, naming the
+recipient and the next epoch, and passes the waiting requests on. The recipient claims the offer once and brings
+the object back as above. The difference of one object when the number is odd never starts a move.
 
 **Alarms.** A hint is written before the change that sets an alarm, and deleted after the next one. Every node looks for
 hints that are due and asks the object, wherever it is, which loads it. The object's own database has the truth.
@@ -416,7 +448,17 @@ An object is named by `cls` and `obj` here. For a database that is still coming,
 | `complete` | fleet, cell | object, `epoch` | The database is all here. SQLite may checkpoint again |
 | `commit` | cell, fleet | object, `epoch`, `number`, `alarm` | Change `number` is in its file. The alarm is due then, or `null` |
 | `stored` | fleet, cell | object, `epoch`, `number` | The bucket has the changes up to that one. The next can follow |
-| `durable` | fleet, cell | object, `epoch`, `number` | They count: the node still owned the object after that |
+| `durable` | fleet, cell | object, `epoch`, `number` | The changes through this one count. May precede `stored` |
+| `peer-ltx` | fleet, fleet | object, `epoch`, `number`, `alarm` | Keep this change. Its LTX file is the payload |
+| `peer-ack` | fleet, fleet | object, `epoch`, `number` | It is on this disk |
+| `peer-prune` | fleet, fleet | object, `epoch`, `number`, `alarm` | The bucket has the file. Drop it |
+| `peer-query` | fleet, fleet | object, `epoch`, `ticket` | Stop voting in this epoch and send what remains |
+| `peer-have` | fleet, fleet | object, `epoch`, `ticket`, `number`, `alarm` | One file as for `peer-ltx`. A final frame gives the `count` instead |
+| `peer-load` | fleet, fleet | `objects`, `turns`, `moving` | Objects here, requests since last time and whether one is moving |
+| `quiesce` | fleet, front, cell | object, `epoch`, `port` | Hold new requests at this port and close the object |
+| `quiet`, `busy` | cell, front, fleet | object, `epoch`, `port` | Closed through `number`, or leave it here |
+| `handover` | fleet, front | object, `epoch`, `port`, `node`, `address` | Send what waited to the new owner |
+| `peer-handover` | front, front | object | Claim the offer in the bucket |
 | `lost` | either way | object, `epoch` | The object is not this node's any more |
 | `forget` | front, fleet | `shard` | That cell has ended |
 | `moved` | front, another front | object | It is not on this node; look again next time |
@@ -465,8 +507,8 @@ flowchart TD
 | `pkg/keeper` | `keeper.blood` starting, replacing and ending processes, `spawn.blood` and `seccomp.blood` jails, `data.blood` the data directory |
 | `pkg/handover` | Open descriptors for other processes. A few lines of C, the only ones, for what Blood's library lacks |
 | `pkg/front` | `front.blood` main loop, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `process.blood` the other processes; for several nodes `routes.blood` where objects are, `nodes.blood` and `fleet.blood` the links to other nodes |
-| `pkg/cell` | `cell.blood` main loop and turns, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `modules.blood` its files and the `node:` modules it imports, `replicate.blood` waiting for the bucket |
-| `pkg/fleet` | `fleet.blood` the link and the threads, `apps.blood` deployments, `bundle.blood` their format, `objects.blood` one job after another per object, `replica.blood` taking over, committing and merging, `lease.blood`, `wake.blood` alarms, `sweep.blood` deleting, `records.blood` what the bucket holds |
+| `pkg/cell` | `cell.blood` main loop and turns, `clock.blood` the time a turn has, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `modules.blood` its files and the `node:` modules it imports, `assets.blood`, `replicate.blood` waiting for confirmation |
+| `pkg/fleet` | `fleet.blood` the link and the threads, `apps.blood` deployments, `bundle.blood` their format, `objects.blood` one job after another per object, `replica.blood` taking over, committing and merging, `lease.blood`, `peers.blood` votes, `journal.blood`, `recovery.blood`, `balance.blood` moving objects, `wake.blood` alarms, `sweep.blood` deleting, `records.blood` what the bucket holds |
 | `pkg/bucket` | An S3 client, on connections that it keeps |
 | `pkg/delta` | Bytes as their differences from others |
 | `pkg/ltx` | Reading and writing LTX files. No capabilities |

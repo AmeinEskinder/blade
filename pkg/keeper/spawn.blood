@@ -49,6 +49,8 @@ pub struct BucketOptions {
     token: Option<str>
     /// Where other nodes reach this one.
     advertise: std.sys.SocketAddr
+    /// Other nodes may confirm a change before the bucket has it.
+    peers: bool = false
 }
 
 /// The binary that runs in every jail, and what it needs there.
@@ -178,7 +180,7 @@ priv fn egress_jail(o: Options) -> Jailed {
 priv fn fleet_jail(o: Options, b: BucketOptions) -> Jailed {
     let binds = network()
     binds.append_move(["--bind", o.data.clone(), "/data"])
-    let args: Vec<str> = ["/data", "${o.cells}", b.url.clone(), b.endpoint.clone(), b.zone.clone(), b.advertise.text(), if o.app.code.dir.is_empty() { "bucket" } else { "local" }]
+    let args: Vec<str> = ["/data", "${o.cells}", b.url.clone(), b.endpoint.clone(), b.zone.clone(), b.advertise.text(), if o.app.code.dir.is_empty() { "bucket" } else { "local" }, if b.peers { "peers" } else { "alone" }]
     let env: Vec<str> = ["AWS_ACCESS_KEY_ID=${b.access_key}", "AWS_SECRET_ACCESS_KEY=${b.secret}"]
     if b.token is .Some(token) { env.push("AWS_SESSION_TOKEN=${token}") }
     Jailed { role: .Fleet, memory: NETWORK_MEMORY_BYTES, max_file: o.max_object_bytes + FILE_MARGIN_BYTES, binds, args, env }

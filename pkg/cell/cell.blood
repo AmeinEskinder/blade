@@ -12,6 +12,8 @@ priv const MAX_OBJECTS: u64 = 500
 priv const MAX_UNDER_WAY: u64 = 10_000
 /// Bytes to read from the link at a time.
 priv const READ_BYTES: u64 = 1_048_576
+/// How long requests for an object wait to see whether it can go to another node now.
+priv const MAX_LEAVING_MS: u64 = 250
 /// The longest timer: `setTimeout`'s own limit, a little over 24 days.
 priv const MAX_DELAY_MS: u64 = 2_147_483_647
 /// Far more than a VM within its limits can need.
@@ -76,6 +78,7 @@ pub struct Cell {
     replicated: bool
     /// The objects this node owns, by `class/id`. Empty without a bucket.
     replicas: Map<str, Replica>
+    draining: Option<Draining> = .None
     link: view std.os.Fd
     inbox: view std.sync.Shared<std.sync.Mutex<Inbox>>
     pages: view std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>
@@ -529,6 +532,8 @@ priv fn Cell.handle(mut c: Cell, f: wire.Frame) needs { handover.ThreadTime, Cel
         c.handle_socket(f, t)
     } else if t == "own" {
         c.own(f)
+    } else if t == "quiesce" {
+        c.draining = .Some(Draining { request: f.clone(), until: mono_ms() + MAX_LEAVING_MS })
     } else if t == "complete" {
         c.complete(f)
     } else if t == "stored" || t == "durable" {
@@ -801,7 +806,7 @@ priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u6
 }
 
 /// Whether the VM can be saved or dropped without anyone noticing.
-priv fn Cell.is_idle(c: Cell, at: u64) -> bool {
+pub fn Cell.is_idle(c: Cell, at: u64) -> bool {
     let vm = c.vms[at]
     if vm.alarm || c.waits(at) { return false }
     for serial in c.owed.values_view() { if serial == vm.serial { return false } }
@@ -821,7 +826,7 @@ priv fn Cell.make_room(mut c: Cell) -> bool needs { std.sys.Clock, std.sys.Fs, s
 }
 
 /// Removes an object from memory, first saving its VM beside its storage if it is idle.
-priv fn Cell.close_object(mut c: Cell, at: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+pub fn Cell.close_object(mut c: Cell, at: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     let workers = c.workers()
     if at < workers { return }
     let saved = c.vms[at].dead is .None && c.is_idle(at) && c.save_vm(at)
@@ -1072,8 +1077,9 @@ priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { handover.Threa
         if c.inbox.with_mutex(|mut i: Inbox| -> Option<wire.Frame> { i.waiting.pop_front() }) is .Some(f) {
             if c.replicated && f.text("t") == .Some("drain") { draining = true } else { c.handle(f) }
         }
+        if c.draining is .Some(_) { c.drain() }
         // A page that a turn waited for may have brought more.
-        if draining && c.inbox.with_mutex(|mut i: Inbox| -> bool { i.waiting.is_empty() }) && c.drained() { return }
+        if draining && c.draining is .None && c.inbox.with_mutex(|mut i: Inbox| -> bool { i.waiting.is_empty() }) && c.drained() { return }
         c.run_due(draining)
         c.sweep()
     }

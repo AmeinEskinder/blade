@@ -15,7 +15,7 @@ priv const MAX_STORAGE_LIMIT_BYTES: u64 = 1_099_511_627_776
 priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: blade serve [APP_DIR] [--port N] [--host ADDR] [--data DIR] [--cells N] [--max-object-bytes N] [--max-data-bytes N]")
     std.sys.Stdio.eprintln("                   [--service DIR]... [--allow-fetch HOST]... [--allow-connect HOST:PORT]...")
-    std.sys.Stdio.eprintln("                   [--bucket s3://NAME --endpoint URL [--region NAME] [--advertise ADDR:PORT]]")
+    std.sys.Stdio.eprintln("                   [--bucket s3://NAME --endpoint URL [--region NAME] [--advertise ADDR:PORT] [--confirm bucket|peers]]")
     std.sys.Stdio.eprintln("       blade deploy APP_DIR [--service DIR]... --bucket s3://NAME[/PREFIX] --endpoint URL [--region NAME]")
     std.sys.Stdio.eprintln("       blade --version")
     2
@@ -69,6 +69,10 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
         else if args[i] == "--bucket" { b.url = value.clone() }
         else if args[i] == "--endpoint" { b.endpoint = value.clone() }
         else if args[i] == "--region" { b.zone = value.clone() }
+        else if args[i] == "--confirm" {
+            if value != "peers" && value != "bucket" { return .None }
+            b.peers = value == "peers"
+        }
         else if args[i] == "--advertise" { b.advertise = std.sys.SocketAddr.parse(value) ?? return .None }
         else { return .None }
         i += 2
@@ -92,10 +96,10 @@ priv fn run_jailed(role: str, link: i32, args: Vec<str>) -> u8 needs { std.os.Li
         if (try handover.limit_threads(egress.MAX_THREADS)) is .Err(_) { fail front.StartError { message: "Cannot limit threads" } }
         return egress.run(link, args)
     }
-    if role == "fleet" && args.len() == 7 {
+    if role == "fleet" && args.len() == 8 {
         if (try handover.limit_threads(fleet.MAX_THREADS)) is .Err(_) { fail front.StartError { message: "Cannot limit threads" } }
         let settings = fleet.Settings {
-            local: args[6] == "local", url: args[2].clone(), endpoint: args[3].clone(), zone: args[4].clone(), address: args[5].clone(), access_key: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "",
+            local: args[6] == "local", peers: args[7] == "peers", url: args[2].clone(), endpoint: args[3].clone(), zone: args[4].clone(), address: args[5].clone(), access_key: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "",
             secret: std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? "", token: std.sys.Env.var("AWS_SESSION_TOKEN"),
         }
         return fleet.run(link, args[0], std.num.parse_u64(args[1]) ?? 1, settings)?

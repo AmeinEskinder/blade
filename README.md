@@ -125,10 +125,10 @@ goes back to the last one. Deploy that one again before starting more nodes.
 Any node answers any request. It works as [Cello](https://github.com/ryuzcorp/cello) does with a bucket:
 
 - **One owner:** every object runs on one node, and the others pass its requests on. Nodes find each other through the
-  bucket; there is no other server.
+  bucket. A node with more objects than another gives it some, one at a time.
 - **Nothing is said before it is safe:** an object's changes go to the bucket as [LTX](https://github.com/superfly/ltx)
   files. An answer, a call or a WebSocket message that depends on a write leaves once the bucket has it. A write
-  therefore takes as long as two requests to the bucket. A read need not wait for that.
+  therefore takes as long as two requests to the bucket, or less with `--confirm peers`. A read need not wait for that.
 - **A node that dies** loses nothing it confirmed. The others take over its objects as they are needed, after about ten
   seconds, or at once after a clean stop. Alarms that were due run then.
 - **A database of more than 32 MB** comes back page by page. The new owner gets the pages the object asks for first, and
@@ -140,8 +140,10 @@ Nodes prove to each other that they know a secret from the bucket, and encrypt w
 connection (X25519, AES-256-GCM). Nobody has audited Blood's cryptography, so use a private network for `--advertise`
 as well. All nodes of a fleet run the same version of BLADE.
 
-What Cello has and this has not: confirming a write once other nodes have it, which is faster than a bucket, and moving
-objects to spread the load.
+With `--confirm peers` on every node, a write counts as soon as enough nodes have it on disk: all of two or three, or a
+majority of more. That is faster than the bucket, which still gets it a moment later. Then keep each `--data` directory
+across restarts: if so many nodes crash and lose their disks that nobody can tell what was confirmed last, the object
+stays closed. Older versions of BLADE cannot use such a bucket any more.
 
 ## How it works
 
@@ -165,7 +167,7 @@ objects to spread the load.
 
 [docs/architecture.md](docs/architecture.md) has the rest, down to the protocol between the processes.
 
-A VM gets 1 second without an `await`, and 64 MB of memory. An SQL statement that takes 0.9 seconds and a regular
+A VM gets 1 second of processor time without an `await`, and 64 MB of memory. An SQL statement that takes 0.9 seconds and a regular
 expression that searches too long fail with an error that the program can catch. On a laptop: 0.2 ms for a call to an
 object that writes a row, 2 ms to create an object, 4 ms to wake one, 60 MB/s into R2. A cell takes 30 MB, and 0.4 MB
 more per object in memory.
@@ -237,7 +239,7 @@ runs in `tests/training`; it needs clang, lld and llvm 23, and `musl-dev`:
 ./scripts/build.sh [--static]            # makes bin/blade
 ./scripts/check.sh                       # check and lint
 ./tests/e2e.sh                           # a minute and a half; also needs curl, jq and python3; `e2e.sh limits` runs tests/e2e/limits.sh
-./tests/chaos.py SEED SECONDS            # three nodes that fail at random; no confirmed write may get lost
+./tests/chaos.py SEED SECONDS [peers]    # three nodes that fail at random; no confirmed write may get lost
 npm --prefix tests/npm ci --ignore-scripts  # once, for the tests with packages
 npm --prefix tests/workerd ci --ignore-scripts && node tests/workerd/run.mjs    # against workerd; about a minute
 ```

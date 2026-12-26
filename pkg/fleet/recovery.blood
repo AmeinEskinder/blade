@@ -1,0 +1,118 @@
+/// A takeover has to hear from at least one voter of every possible winning set. New
+/// leases cannot answer for old ones. Replacing own.json preserves this obligation until
+/// the new owner has copied the database and changed base.
+namespace fleet
+
+priv struct Copy { change: Change, bytes: Vec<u8> }
+
+priv struct Recovery {
+    epoch: u64
+    ticket: u64
+    waiting: Set<str>
+    answers: Set<str>
+    files: Map<str, Vec<Copy>>
+}
+
+pub fn Fleet.close_epoch(f: Fleet, key: str, epoch: u64) {
+    f.peers.with(|mut p: Peers| {
+        let last = p.closed.lookup(key) ?? 0
+        if epoch > last { p.closed.insert(key.clone(), epoch) }
+    })
+}
+
+/// The link reader also writes the journal. Nothing can vote between the fence and the list.
+/// The last frame says how many files to expect, in case the link broke during the answer.
+pub fn Fleet.answer_query(f: Fleet, node: str, frame: wire.Frame) needs { FleetServices } {
+    let o = ObjectId.from_frame(frame) ?? return
+    let epoch = frame.number("epoch") ?? return
+    let ticket = frame.number("ticket") ?? return
+    f.close_epoch(o.key(), epoch)
+    let count: u64 = 0
+    let changes = scan(f.journal) ?? return
+    for c in changes {
+        if c.object != o || c.epoch != epoch { continue }
+        let bytes = (read_change(f.journal, c) ?? return) ?? continue
+        f.packet(node, "", "peer-have", "${c.fields()},\"ticket\":${ticket}", bytes)
+        count += 1
+    }
+    f.packet(node, "", "peer-have", "${o.fields()},\"epoch\":${epoch},\"ticket\":${ticket},\"count\":${count}", [])
+}
+
+pub fn Fleet.have(f: Fleet, node: str, frame: wire.Frame) {
+    let o = ObjectId.from_frame(frame) ?? return
+    let key = o.key()
+    let epoch = frame.number("epoch") ?? return
+    let ticket = frame.number("ticket") ?? return
+    f.peers.with(|mut p: Peers| {
+        let r = p.reading.remove(key) ?? return
+        if r.epoch == epoch && r.ticket == ticket && r.waiting.contains(node) {
+            let files: Vec<Copy> = r.files.remove(node) ?? []
+            if frame.number("count") is .Some(n) {
+                if n == files.len() {
+                    r.waiting.remove(node)
+                    r.answers.insert(node.clone())
+                }
+            } else if Change.read(frame) is .Some(c) {
+                files.push(Copy { change: c, bytes: frame.payload.clone() })
+            }
+            r.files.insert(node.clone(), files)
+        }
+        p.reading.insert(key.clone(), r)
+    })
+}
+
+pub fn Fleet.recover(f: Fleet, o: ObjectId, owner: Owner) needs { FleetServices } fails { BadChanges, bucket.Unavailable, std.sys.IoError } {
+    if owner.voters.is_empty() { return }
+    let names = owner.voters.split(",")
+    let need = names.len() - votes_needed(names.len()) + 1
+    let key = o.key()
+    let epoch = owner.base
+    let known = Set.new<str>()
+    if names.contains(f.node) {
+        f.close_epoch(key, epoch)
+        for c in scan(f.journal)? { if c.object == o && c.epoch == epoch { repair(f.bucket, f.journal, c)? } }
+        known.insert(f.node.clone())
+    }
+    // Every confirmation includes the old owner.
+    if known.len() >= need || known.contains(names[0]) { return }
+    for _ in 0..MAX_TRIES {
+        let ticket = mono_ms()
+        let others: Vec<Lease> = []
+        let waiting = Set.new<str>()
+        for name in names {
+            if known.contains(name) { continue }
+            if f.address_of(name)? is .Some(address) {
+                waiting.insert(name.clone())
+                others.push(Lease { node: name.clone(), address, expires_ms: 0 })
+            } else if f.bucket.etag_of("drained/${name}")? is .Some(_) {
+                known.insert(name.clone())
+            }
+        }
+        if known.len() >= need || known.contains(names[0]) { return }
+        f.peers.with(|mut p: Peers| {
+            p.reading.insert(key.clone(), Recovery { epoch, ticket, waiting: waiting.clone(), answers: Set.new<str>(), files: Map.new<str, Vec<Copy>>() })
+        })
+        for l in others { f.packet(l.node, l.address, "peer-query", "${o.fields()},\"epoch\":${epoch},\"ticket\":${ticket}", []) }
+        let end = mono_ms() + RETRY_MS
+        while mono_ms() < end {
+            if f.peers.with(|mut p: Peers| -> bool {
+                let r = p.reading.get_view(key) ?? return false
+                r.answers.len() + known.len() >= need || r.answers.contains(names[0])
+            }) { break }
+            pause(5)
+        }
+        let r = f.peers.with(|mut p: Peers| -> Option<Recovery> { p.reading.remove(key) }) ?? continue
+        for node in r.answers.items_view() {
+            if r.files.remove(node) is .Some(files) {
+                for file in files {
+                    if !sound_change(file.bytes, file.change.number) { fail BadChanges { why: "damaged peer change" } }
+                    upload_vote(f.bucket, file.change, file.bytes)?
+                }
+            }
+            known.insert(node.clone())
+        }
+        if known.len() >= need || known.contains(names[0]) { return }
+        f.check_lease()
+    }
+    fail bucket.Unavailable { why: "too few of the last owner's disks have answered" }
+}

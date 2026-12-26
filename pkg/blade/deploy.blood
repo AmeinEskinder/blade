@@ -82,7 +82,7 @@ pub fn deploy(o: keeper.Options, data: str) -> u8 needs { std.sys.Clock, std.sys
     describe_upload(files, bytes.len())?
     let settings = fleet.Settings {
         url: b.url.clone(), endpoint: b.endpoint.clone(), zone: b.zone.clone(), access_key: b.access_key.clone(),
-        secret: b.secret.clone(), token: b.token.clone(), address: "", local: false,
+        secret: b.secret.clone(), token: b.token.clone(), address: "", local: false, peers: false,
     }
     let sha = fleet.publish(settings, bytes, services.len())?
     std.sys.Stdio.eprintln("[blade] deployed ${sha}")

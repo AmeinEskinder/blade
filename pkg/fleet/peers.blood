@@ -1,0 +1,255 @@
+/// Once the bucket has named the voters, the link reader can count their answers while
+/// another thread uploads the change. No vote carries over to another change or another epoch.
+namespace fleet
+
+priv const MARGIN_MS: u64 = 2000
+priv const ROUND_MS: u64 = 1000
+priv const FRESH_MS: u64 = 3500
+
+priv fn node_name(name: str) -> bool { name.len() == NAME_BYTES * 2 && std.enc.is_lower_hex(name) }
+
+/// For two or three keep a copy on every disk. Any one of them can then recover the object.
+priv fn votes_needed(n: u64) -> u64 { if n <= 3 { n } else { n / 2 + 1 } }
+
+pub struct Votes {
+    epoch: u64
+    voters: str
+    /// The prefix known to be safe on peers or already in the bucket.
+    through: u64
+    pending: u64 = 0
+    heard: Set<str>
+}
+
+pub fn Votes.count(mut v: Votes, node: str, epoch: u64, number: u64) -> bool {
+    if v.epoch != epoch || number == 0 || v.pending != number || v.voters.is_empty() { return false }
+    let names = v.voters.split(",")
+    if !names.contains(node) || names[0] == node { return false }
+    v.heard.insert(node.clone())
+    if v.heard.len() + 1 < votes_needed(names.len()) { return false }
+    v.through = std.num.max(v.through, number)
+    v.pending = 0
+    true
+}
+
+priv struct Peers {
+    others: Vec<Lease>
+    voters: str
+    fresh: u64
+    votes: Map<str, Votes>
+    /// After answering a recovery question, never vote again in that epoch.
+    closed: Map<str, u64>
+    reading: Map<str, Recovery>
+    loads: Map<str, Load>
+    moving: Option<Transfer> = .None
+    next_move: u64 = 0
+    turns: u64
+}
+
+pub fn Peers.new() -> Peers {
+    Peers { others: [], voters: "", fresh: 0, votes: Map.new<str, Votes>(), closed: Map.new<str, u64>(),
+        reading: Map.new<str, Recovery>(), loads: Map.new<str, Load>(), turns: 0 }
+}
+
+pub fn Fleet.margin(f: Fleet) -> bool needs { std.sys.Clock } {
+    f.lease.with(|mut h: Held| -> bool { mono_ms() + MARGIN_MS < h.until_ms && wall_ms() + MARGIN_MS < h.until_wall_ms })
+}
+
+pub fn Fleet.packet(f: Fleet, node: str, address: str, kind: str, fields: str, data: [u8]) needs { std.sys.Net } {
+    let head = "{\"t\":\"${kind}\",\"from\":\"${f.node}\",\"node\":\"${node}\",\"address\":${std.json.encode<str>(address)},${fields}}"
+    f.sending.with(|mut _held: ()| { let _ = try std.sys.Net.send(f.link, wire.encode(head, data)) })
+}
+
+/// The list is ordered by lease key. A failed or partial listing cannot shrink a quorum.
+pub fn Fleet.members(f: Fleet) -> Vec<Lease> needs { FleetServices } fails { bucket.Unavailable } {
+    let after: Option<str> = .None
+    let others: Vec<Lease> = []
+    loop {
+        let page = f.bucket.list("nodes/", after, 1000)?
+        for entry in page.entries {
+            after = .Some(entry.key.clone())
+            if !entry.key.starts_with("nodes/") || entry.key == lease_key(f.node) { continue }
+            let name = entry.key[6..entry.key.len()]
+            if !name.ends_with(".json") || !node_name(name[0..name.len() - 5]) { continue }
+            if f.gone.with(|mut gone: Set<str>| -> bool { gone.contains(name[0..name.len() - 5]) }) { continue }
+            let raw = f.bucket.get(entry.key)? ?? continue
+            let l = Lease.parse(raw.body) ?? fail bucket.Unavailable { why: "damaged lease" }
+            if lease_key(l.node) != entry.key { fail bucket.Unavailable { why: "lease has the wrong name" } }
+            if l.expires_ms + CLOCK_SLACK_MS >= wall_ms() { others.push(l) }
+            else { f.gone.with(|mut gone: Set<str>| { gone.insert(l.node.clone()) }) }
+        }
+        if !page.more { return others }
+    }
+}
+
+pub fn Fleet.discover(f: Fleet) needs { FleetServices } {
+    let old: Vec<Change> = []
+    let since = mono_ms()
+    let last = ""
+    let turn: u64 = 0
+    while true {
+        let began = mono_ms()
+        if (try f.members()) is .Ok(others) {
+            let names: Vec<str> = [f.node.clone()]
+            for l in others { names.push(l.node.clone()) }
+            let voters = if others.is_empty() || !f.confirming { "" } else { std.text.join(names, ",") }
+            if voters != last {
+                since = began
+                last = voters.clone()
+            }
+            f.peers.with(|mut p: Peers| {
+                p.others = others.clone()
+                p.voters = voters.clone()
+                p.fresh = began + FRESH_MS
+            })
+            f.balance(others, since, turn)
+            turn += 1
+        }
+        // A lost prune or a dead owner. Leave ordinary uploads alone for a full round.
+        for c in old { let _: Option<()> = try repair(f.bucket, f.journal, c) }
+        old = scan(f.journal) ?? []
+        pause(ROUND_MS)
+    }
+}
+
+pub fn Fleet.voters(f: Fleet) -> str needs { std.sys.Clock } {
+    f.peers.with(|mut p: Peers| -> str { if p.fresh > mono_ms() { p.voters.clone() } else { "" } })
+}
+
+pub fn Fleet.arm(f: Fleet, o: ObjectId, mine: Owned) {
+    f.peers.with(|mut p: Peers| {
+        p.votes.insert(o.key(), Votes { epoch: mine.epoch, voters: mine.voters.clone(), through: mine.last(), heard: Set.new<str>() })
+    })
+}
+
+pub fn Fleet.disarm(f: Fleet, o: ObjectId) {
+    f.peers.with(|mut p: Peers| {
+        let _ = p.votes.remove(o.key())
+        if p.moving is .Some(m) && m.key == o.key() { p.moving = .None }
+    })
+}
+
+/// Change the list only between uploads, after every change that could have counted under the
+/// old rule has reached the bucket. No new vote can start while the record is being replaced.
+pub fn Fleet.enlist(f: Fleet, o: ObjectId, mine: Owned) -> Owned needs { FleetServices } fails { Lost, bucket.Unavailable } {
+    let voters = f.voters()
+    if mine.voters == voters || mine.base != mine.epoch { return mine.clone() }
+    let ready = f.peers.with(|mut p: Peers| -> bool {
+        if p.votes.get_view(o.key()) is .Some(v) && std.num.max(v.through, v.pending) > mine.last() { return false }
+        let _ = p.votes.remove(o.key())
+        true
+    })
+    if !ready { return mine.clone() }
+    let revision = mine.revision + 1
+    let record = Owner { node: f.node.clone(), epoch: mine.epoch, base: mine.epoch, voters: voters.clone(), revision }
+    let etag = f.swap_owner(o, record, mine.etag)?
+    let after = Owned { voters, revision, etag, ..mine.clone() }
+    f.arm(o, after)
+    after
+}
+
+priv fn Peers.can_vote(p: Peers, key: str, epoch: u64) -> bool needs { std.sys.Clock } {
+    if p.fresh <= mono_ms() || p.others.is_empty() || (p.closed.lookup(key) ?? 0) >= epoch { return false }
+    for l in p.others { if l.expires_ms <= wall_ms() + MARGIN_MS { return false } }
+    true
+}
+
+/// The upload proceeds whether or not a proposal can be made. A change too large for a
+/// node frame, or one after a gap, goes by the bucket alone.
+pub fn Fleet.replicate(f: Fleet, c: Change) -> Option<Vec<u8>> needs { FleetServices } {
+    if !f.margin() { return .None }
+    let key = c.object.key()
+    let others = f.peers.with(|mut p: Peers| -> Vec<Lease> {
+        if !p.can_vote(key, c.epoch) { return [] }
+        let v = p.votes.get_view(key) ?? return []
+        if v.voters.is_empty() || v.epoch != c.epoch || v.voters != p.voters || v.through + 1 != c.number || v.pending != 0 { return [] }
+        p.others.clone()
+    })
+    if others.is_empty() { return .None }
+    let path = wire.change_file(f.data, c.object.cls, c.object.id, c.epoch, c.number, c.number)
+    if (std.sys.Fs.stat(path) ?? return .None).len > wire.MAX_PAYLOAD { return .None }
+    let data = std.sys.Fs.read(path) ?? return .None
+    if data.len() > wire.MAX_PAYLOAD || !sound_change(data, c.number) { return .None }
+    let begun = f.peers.with(|mut p: Peers| -> bool {
+        let v = p.votes.remove(key) ?? return false
+        let yes = v.epoch == c.epoch && v.voters == p.voters && others == p.others && p.can_vote(key, c.epoch)
+        if yes {
+            v.pending = c.number
+            v.heard = Set.new<str>()
+        }
+        p.votes.insert(key.clone(), v)
+        yes
+    })
+    if !begun { return .None }
+    for l in others { f.packet(l.node, l.address, "peer-ltx", c.fields(), data) }
+    .Some(data)
+}
+
+/// The other disks and the upload can all start before this sync. Only this thread
+/// counts answers, so none can count before it finishes. If the bucket was faster
+/// than the rename, remove the late copy here.
+pub fn Fleet.keep_vote(f: Fleet, c: Change, data: [u8]) needs { std.sys.Fs } {
+    let written = (try keep_file(f.journal, c.name(), data)).is_ok()
+    let stored = f.peers.with(|mut p: Peers| -> bool {
+        let v = p.votes.remove(c.object.key()) ?? return false
+        let stored = v.epoch == c.epoch && v.through >= c.number
+        if !written && v.epoch == c.epoch && v.pending == c.number { v.pending = 0 }
+        p.votes.insert(c.object.key(), v)
+        stored
+    })
+    if written && stored { let _ = try std.sys.Fs.remove("${f.journal}/${c.name()}") }
+}
+
+pub fn Fleet.ack(f: Fleet, node: str, c: Change) needs { FleetServices } {
+    let key = c.object.key()
+    let won = f.peers.with(|mut p: Peers| -> bool {
+        if !p.can_vote(key, c.epoch) { return false }
+        let v = p.votes.remove(key) ?? return false
+        let won = v.voters == p.voters && v.count(node, c.epoch, c.number)
+        p.votes.insert(key.clone(), v)
+        won
+    })
+    if won && f.margin() { f.send("{\"t\":\"durable\",${c.fields()}}") }
+}
+
+pub fn Fleet.uploaded(f: Fleet, c: Change) needs { FleetServices } {
+    let others = f.peers.with(|mut p: Peers| -> Vec<Lease> {
+        let v = p.votes.remove(c.object.key()) ?? return []
+        let proposed = v.epoch == c.epoch && (v.pending == c.number || v.through >= c.number)
+        if v.epoch == c.epoch {
+            v.through = std.num.max(v.through, c.number)
+        }
+        p.votes.insert(c.object.key(), v)
+        if proposed { p.others.clone() } else { [] }
+    })
+    if !others.is_empty() {
+        let _ = try std.sys.Fs.remove("${f.journal}/${c.name()}")
+        for l in others { f.packet(l.node, l.address, "peer-prune", c.fields(), []) }
+    }
+}
+
+pub fn Fleet.checked(f: Fleet, o: ObjectId, epoch: u64, number: u64) {
+    f.peers.with(|mut p: Peers| {
+        let v = p.votes.remove(o.key()) ?? return
+        if v.epoch == epoch && v.pending <= number { v.pending = 0 }
+        p.votes.insert(o.key(), v)
+    })
+}
+
+pub fn Fleet.from_peer(f: Fleet, t: str, frame: wire.Frame) needs { FleetServices } {
+    let node = frame.text("from") ?? return
+    if !node_name(node) || frame.text("node") != .Some(f.node.clone()) { return }
+    if t == "peer-load" { return f.hear_load(node, frame) }
+    if t == "peer-query" { return f.answer_query(node, frame) }
+    if t == "peer-have" { return f.have(node, frame) }
+    let c = Change.read(frame) ?? return
+    if t == "peer-ack" { f.ack(node, c) }
+    else if t == "peer-prune" { let _ = try std.sys.Fs.remove("${f.journal}/${c.name()}") }
+    else if t == "peer-ltx" && f.margin() {
+        if f.peers.with(|mut p: Peers| -> bool { (p.closed.lookup(c.object.key()) ?? 0) >= c.epoch }) { return }
+        if !sound_change(frame.payload, c.number) { return }
+        if (try keep_file(f.journal, c.name(), frame.payload)).is_err() { return }
+        // A local takeover can fence this epoch on another thread during the sync.
+        let open = f.peers.with(|mut p: Peers| -> bool { (p.closed.lookup(c.object.key()) ?? 0) < c.epoch })
+        if open && f.margin() { f.packet(node, "", "peer-ack", c.fields(), []) }
+    }
+}

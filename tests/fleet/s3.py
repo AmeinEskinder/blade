@@ -3,7 +3,8 @@
 
 POST /_control takes {"delay_ms": N, "fail": N, "down": BOOL}: how long every request takes, how
 many of the next ones get a 503, and whether connections close without an answer. range_delay_ms
-and range_fail apply only to ranges. ignore_range answers the next N ranges with the whole file."""
+and range_fail apply only to ranges. ignore_range answers the next N ranges with the whole file.
+write_delay_ms delays PUT and HEAD. reject_ltx refuses changes that begin while set. expire removes leases."""
 
 import hashlib, json, re, sys, time, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,7 +12,7 @@ from urllib.parse import urlsplit, parse_qsl, quote, unquote
 
 STORE, UPLOADS, COUNTS = {}, {}, {}
 LTX = {"ranges": 0, "whole": 0, "bytes": 0}
-CONTROL = {"delay_ms": 0, "fail": 0, "down": False, "rewrite": {}, "range_delay_ms": 0, "range_fail": 0, "ignore_range": 0}
+CONTROL = {"write_delay_ms": 0, "reject_ltx": False, "delay_ms": 0, "fail": 0, "down": False, "rewrite": {}, "range_delay_ms": 0, "range_fail": 0, "ignore_range": 0}
 LOCK, SEQ = threading.Lock(), [0]
 def etag(data): return '"%s"' % hashlib.md5(data).hexdigest()
 def err(code, msg): return "<Error><Code>%s</Code><Message>%s</Message></Error>" % (code, msg)
@@ -42,6 +43,9 @@ class H(BaseHTTPRequestHandler):
         with LOCK:
             down = CONTROL["down"]
             delay, fail = CONTROL["delay_ms"], CONTROL["fail"] > 0
+            if self.command in ("HEAD", "PUT"): delay += CONTROL["write_delay_ms"]
+            reject = self.command == "PUT" and self.path.endswith(".ltx") and CONTROL["reject_ltx"]
+            if reject: COUNTS["rejected"] = COUNTS.get("rejected", 0) + 1
             CONTROL["fail"] = max(0, CONTROL["fail"] - 1)
             COUNTS[self.command] = COUNTS.get(self.command, 0) + 1
         if down:
@@ -50,7 +54,7 @@ class H(BaseHTTPRequestHandler):
             except OSError: pass
             return
         if delay: time.sleep(delay / 1000.0)
-        if fail: return self.send(503, "slow down")
+        if fail or reject: return self.send(503, "slow down")
         parts = urlsplit(self.path)
         q = dict(parse_qsl(parts.query, keep_blank_values=True))
         segs = parts.path.lstrip("/").split("/", 1)
@@ -70,6 +74,7 @@ class H(BaseHTTPRequestHandler):
         if self.command == "GET":
             with LOCK:
                 r = {"requests": dict(COUNTS), "keys": sorted(STORE), "ltx": dict(LTX),
+                     "owners": {k: json.loads(v) for k, v in STORE.items() if k.endswith("/own.json")},
                      "sizes": {k: len(v) for k, v in STORE.items() if k.endswith(".ltx")}}
             return self.send(200, json.dumps(r))
         try:
@@ -77,8 +82,11 @@ class H(BaseHTTPRequestHandler):
         except ValueError:
             return self.send(400, "bad control")
         with LOCK:
-            for k in ("delay_ms", "fail", "range_delay_ms", "range_fail", "ignore_range"):
+            for k in ("write_delay_ms", "reject_ltx", "delay_ms", "fail", "range_delay_ms", "range_fail", "ignore_range"):
                 if k in cmd: CONTROL[k] = int(cmd[k])
+            for name in cmd.get("expire", []):
+                for key in list(STORE):
+                    if key.endswith(f"/nodes/{name}.json"): del STORE[key]
             if "down" in cmd:
                 CONTROL["down"] = bool(cmd["down"])
             if "rewrite" in cmd:

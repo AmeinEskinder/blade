@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Kills, freezes and starves nodes at random while clients write, and checks that every confirmed
-write is there, once, in order. Usage: chaos.py SEED SECONDS"""
+write is there, once, in order. Usage: chaos.py SEED SECONDS [peers]
+With `peers` the nodes confirm writes to each other, and keep their disks."""
 import os, random, signal, sys, threading, time
 from nodes import ENDPOINT, Node, bucket, run
 
 SEED, SECONDS = int(sys.argv[1]), int(sys.argv[2])
+PEERS = sys.argv[3:] == ["peers"]
 OBJECTS = [f"object{i}" for i in range(12)]
 CLIENTS = 8
 live = {}
@@ -35,7 +37,7 @@ def client(number):
 
 def revive():
     for number, node in list(live.items()):
-        if node.process.poll() is not None: live[number] = Node(number, node.data)
+        if node.process.poll() is not None: live[number] = Node(number, node.data, peers=PEERS)
 
 
 def disturb(choose):
@@ -44,7 +46,7 @@ def disturb(choose):
     what = choose.choice(["crash", "stop", "cell", "fleet", "freeze"] + ([] if ENDPOINT else ["slow", "errors"]))
     if what in ("crash", "stop"):
         getattr(node, what)()
-        live[number] = Node(number, node.data if choose.random() < 0.5 else None)
+        live[number] = Node(number, node.data if PEERS or choose.random() < 0.5 else None, peers=PEERS)
     elif what in ("cell", "fleet"):
         for pid in node.role(what)[:1]: os.kill(pid, signal.SIGKILL)
     elif what == "freeze":
@@ -76,7 +78,7 @@ def wrong(name):
 
 def test():
     choose = random.Random(SEED)
-    for number in (1, 2, 3): live[number] = Node(number)
+    for number in (1, 2, 3): live[number] = Node(number, peers=PEERS)
     clients = [threading.Thread(target=client, args=(number,), daemon=True) for number in range(CLIENTS)]
     for thread in clients: thread.start()
     end = time.monotonic() + SECONDS

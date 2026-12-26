@@ -1,0 +1,110 @@
+/// Once a round each node tells the others how many objects it has. Move only one at
+/// a time, and only from a node that has at least two more than the recipient.
+namespace fleet
+
+priv const SETTLE_MS: u64 = 3000
+
+priv struct Transfer { key: str, epoch: u64, target: Lease }
+
+@derive(Copy)
+priv struct Load { objects: u64, turns: u64, moving: bool, at: u64 }
+
+pub fn Fleet.hear_load(f: Fleet, node: str, frame: wire.Frame) needs { std.sys.Clock } {
+    let objects = frame.number("objects") ?? return
+    let turns = frame.number("turns") ?? return
+    let moving = frame.number("moving") == .Some(1)
+    f.peers.with(|mut p: Peers| { p.loads.insert(node.clone(), Load { objects, turns, moving, at: mono_ms() }) })
+}
+
+priv fn lightest(mine: u64, others: [Lease], loads: Map<str, Load>, now: u64) -> Option<Lease> {
+    let best: Option<Lease> = .None
+    let few = std.u64.MAX
+    let quiet = std.u64.MAX
+    for l in others {
+        let load = loads.lookup(l.node) ?? continue
+        if load.moving || load.at + FRESH_MS <= now || mine < 2 || load.objects > mine - 2 { continue }
+        if load.objects < few || (load.objects == few && load.turns < quiet) {
+            best = .Some(l.clone())
+            few = load.objects
+            quiet = load.turns
+        }
+    }
+    best
+}
+
+priv fn object_key(key: str) -> Option<ObjectId> {
+    let slash = key.find("/") ?? return .None
+    ObjectId.parse(key[0..slash].clone(), key[slash + 1..key.len()].clone())
+}
+
+pub fn Fleet.balance(f: Fleet, others: [Lease], since: u64, turn: u64) needs { FleetServices } {
+    let now = mono_ms()
+    let (keys, turns, moving) = f.peers.with(|mut p: Peers| -> (Vec<str>, u64, u64) {
+        for node in p.loads.keys() {
+            if p.loads.lookup(node) is .Some(l) && l.at + FRESH_MS <= now { let _ = p.loads.remove(node) }
+        }
+        (p.votes.keys(), std.mem.replace(mut p.turns, 0), if p.moving is .None { 0 } else { 1 })
+    })
+    for l in others {
+        f.packet(l.node, l.address, "peer-load", "\"objects\":${keys.len()},\"turns\":${turns},\"moving\":${moving}", [])
+    }
+    if now < since + ROUND_MS || !f.margin() { return }
+    for key in keys {
+        let epoch = f.peers.with(|mut p: Peers| -> Option<u64> {
+            let v = p.votes.get_view(key)?
+            if v.voters == p.voters { .None } else { .Some(v.epoch) }
+        })
+        if epoch is .Some(e) && object_key(key) is .Some(o) { f.enqueue(o, .Enlist { epoch: e }) }
+    }
+    if now < since + SETTLE_MS || keys.len() < 2 || moving != 0 { return }
+    let key = keys[turn % keys.len()].clone()
+    let o = object_key(key) ?? return
+    let picked = f.peers.with(|mut p: Peers| -> Option<u64> {
+        if now < p.next_move { return .None }
+        let l = lightest(keys.len(), others, p.loads, now)?
+        let epoch = p.votes.get_view(key)?.epoch
+        p.moving = .Some(Transfer { key: key.clone(), epoch, target: l })
+        p.next_move = now + 2 * ROUND_MS
+        .Some(epoch)
+    })
+    if picked is .Some(epoch) {
+        f.send("{\"t\":\"quiesce\",\"port\":0,${o.fields()},\"epoch\":${epoch}}")
+    }
+}
+
+pub fn Fleet.quiet(f: Fleet, frame: wire.Frame) {
+    let o = ObjectId.from_frame(frame) ?? return
+    let epoch = frame.number("epoch") ?? return
+    let port = frame.number("port") ?? 0
+    let last = frame.number("number") ?? 0
+    let ready = frame.text("t") == .Some("quiet")
+    let target = f.peers.with(|mut p: Peers| -> Option<Lease> {
+        let m = p.moving.clone()?
+        if m.key != o.key() || m.epoch != epoch { return .None }
+        if ready { return .Some(m.target) }
+        p.moving = .None
+        .None
+    })
+    if target is .Some(l) { f.enqueue(o, .Move { epoch, port, last, node: l.node, address: l.address }) }
+}
+
+/// The old cell has closed the store and all its uploads precede this job. Even if the
+/// answer to the conditional write is lost, never let that cell resume on a guess.
+pub fn Fleet.handoff(f: Fleet, o: ObjectId, mine: Owned, port: u64, last: u64, node: str, address: str) needs { FleetServices } {
+    let next = Owner { node: node.clone(), epoch: mine.epoch + 1, base: mine.epoch, offered: true }
+    if last == mine.last() && mine.base == mine.epoch {
+        loop {
+            let done = try { let _ = f.swap_owner(o, next, mine.etag)?; true } catch {
+                Lost { .. } => break,
+                bucket.Unavailable { .. } => false,
+            }
+            if done {
+                f.send("{\"t\":\"handover\",${o.fields()},\"port\":${port},\"node\":\"${node}\",\"address\":${std.json.encode<str>(address)},\"epoch\":${next.epoch}}")
+                return
+            }
+            f.check_lease()
+            pause(RETRY_MS)
+        }
+    }
+    f.enqueue(o, .Locate(port))
+}
