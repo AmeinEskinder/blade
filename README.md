@@ -237,7 +237,8 @@ more per object in memory.
   `TextDecoder` for UTF-8, UTF-16 and the encodings of one byte per character; `FormData` and `Blob`; `structuredClone`;
   `MessageChannel`; `reportError`; the whole `console`.
 - **Caches:** `caches.default` and `caches.open(name)`, shared by the cells and Workers of the app. Streamed bodies,
-  expiry, `Vary`, ranges and conditional requests. Also `HEAD`, `ignoreSearch` and `ignoreVary`.
+  expiry, `Vary`, ranges and conditional requests. Also `HEAD`, `ignoreSearch` and `ignoreVary`. Each cache keeps up to
+  1 GiB in 50,000 responses. After that, or when its storage is full, the oldest make room.
 - **RPC** to objects and Workers, with everything a structured clone can carry, and also `ReadableStream`, `Request`,
   `Response`, stubs of objects and services, functions and instances of `RpcTarget`. Arguments and answers alike.
   `using session = await stub.open()` gives a handle back when it goes out of scope.

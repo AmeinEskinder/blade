@@ -33,13 +33,40 @@ const _notModified = (request: Headers, stored: Headers): boolean => {
 };
 
 type CacheVariant = [string, string | null][];
+
+// What one cache keeps before its oldest entries make room, and the largest response it takes.
+const _MAX_CACHE_BYTES = 1073741824;
+const _MAX_CACHE_ENTRIES = 50000;
+const _MAX_CACHED_RESPONSE = 536870912;
 _SYSTEM.$Cache = class $Cache extends _BlobStore {
+  // Of all entries. Counted once, then kept.
+  declare _held: { bytes: number; entries: number };
   constructor(ctx: DurableObjectCtx, env: Env) {
     super(ctx, env);
     this._sql("CREATE TABLE IF NOT EXISTS entries(id INTEGER PRIMARY KEY, url TEXT NOT NULL, path TEXT NOT NULL, variant TEXT NOT NULL, meta TEXT NOT NULL, size INTEGER NOT NULL, expires INTEGER NOT NULL)");
     this._sql("CREATE INDEX IF NOT EXISTS entries_url ON entries(url)");
     this._sql("CREATE INDEX IF NOT EXISTS entries_path ON entries(path)");
     this._sql("CREATE INDEX IF NOT EXISTS entries_expires ON entries(expires)");
+    this._count();
+  }
+
+  _count(): void {
+    const [{ bytes, entries }] = this._sql("SELECT coalesce(sum(size), 0) AS bytes, count(*) AS entries FROM entries");
+    this._held = { bytes: Number(bytes), entries: Number(entries) };
+  }
+
+  _remove(which: string, ...params: unknown[]): SqlRow[] {
+    const gone = this._sql("DELETE FROM entries WHERE " + which + " RETURNING id, size", ...params);
+    this._held.entries -= gone.length;
+    for (const { size } of gone) this._held.bytes -= Number(size);
+    return gone;
+  }
+  _forget(which: string, ...params: unknown[]): void {
+    for (const { id } of this._remove(which, ...params)) this._release({ id });
+  }
+  // The oldest go first, some at a time: to know which was read last would cost a write for each read.
+  _oldest(): SqlRow[] {
+    return this._remove("id IN (SELECT id FROM entries ORDER BY id LIMIT ?)", Math.max(1, this._held.entries - _MAX_CACHE_ENTRIES, this._held.entries >> 6));
   }
 
   async write(url: string, variant: CacheVariant, meta: CacheResponse, body: BlobBody): Promise<void> {
@@ -49,17 +76,39 @@ _SYSTEM.$Cache = class $Cache extends _BlobStore {
       if (body instanceof ReadableStream) for await (const _ of body) { /* consume without storing */ }
       return;
     }
-    const blob = await this._write(body);
+    try {
+      await this._store(url, variant, { ...meta, headers: [...headers] }, expires, body);
+    } catch (e) {
+      if (!String(e).includes("SQLITE_FULL")) throw e;
+      // No room, which is no reason for a cache to fail. Half of it goes, and at once: a full object
+      // takes nothing but deletions, so even who still reads one of these is cut off.
+      this._count();
+      for (const goal = this._held.bytes / 2; this._held.bytes > goal;) {
+        for (const { id } of this._oldest()) await this._erase(id);
+      }
+    }
+    await this._schedule();
+  }
+
+  async _store(url: string, variant: CacheVariant, meta: CacheResponse, expires: number, body: BlobBody): Promise<void> {
+    const blob = await this._write(body, _MAX_CACHED_RESPONSE);
     if (expires <= Date.now()) return;
+    const headers = new Headers(meta.headers);
     headers.delete("cache-tag");
     headers.set("cf-cache-status", "HIT");
     headers.set("content-length", String(blob.size));
     meta.headers = [...headers];
     const fields = JSON.stringify(variant);
-    for (const { id } of this._sql("DELETE FROM entries WHERE url = ? AND (variant = ? OR variant = '[]' OR ? = '[]') RETURNING id", url, fields, fields)) this._release({ id });
-    this._sql("INSERT INTO entries VALUES (?, ?, ?, ?, ?, ?, ?)", blob.id, url, url.split("?")[0], fields, JSON.stringify(meta), blob.size, expires);
-    this._use(blob);
-    await this._schedule();
+    this.ctx.storage.transactionSync(() => {
+      this._forget("url = ? AND (variant = ? OR variant = '[]' OR ? = '[]')", url, fields, fields);
+      this._sql("INSERT INTO entries VALUES (?, ?, ?, ?, ?, ?, ?)", blob.id, url, url.split("?")[0], fields, JSON.stringify(meta), blob.size, expires);
+      this._use(blob);
+    });
+    this._held.bytes += blob.size;
+    this._held.entries++;
+    while (this._held.bytes > _MAX_CACHE_BYTES || this._held.entries > _MAX_CACHE_ENTRIES) {
+      for (const { id } of this._oldest()) this._release({ id });
+    }
   }
 
   _matches(query: CacheQuery): SqlRow[] {
@@ -110,10 +159,7 @@ _SYSTEM.$Cache = class $Cache extends _BlobStore {
 
   async remove(query: CacheQuery): Promise<{ result: boolean }> {
     const entries = this._matches(query);
-    for (const { id } of entries) {
-      this._sql("DELETE FROM entries WHERE id = ?", id);
-      this._release({ id });
-    }
+    for (const { id } of entries) this._forget("id = ?", id);
     if (entries.length) await this._schedule();
     return { result: entries.length > 0 };
   }
@@ -122,6 +168,6 @@ _SYSTEM.$Cache = class $Cache extends _BlobStore {
     return expires === null ? null : Number(expires);
   }
   _expire(): void {
-    for (const { id } of this._sql("DELETE FROM entries WHERE expires <= ? RETURNING id", Date.now())) this._release({ id });
+    this._forget("expires <= ?", Date.now());
   }
 };

@@ -219,7 +219,7 @@ Workers. Its `$Queue` calls that Worker, whoever sent the messages.
 
 All Workers may call `$Cache`. Each name has one object, shared by the app and its services, and `caches.default`
 has one of its own. SQLite indexes a response by URL with and without its query. Only the request headers named
-in `Vary` go into the entry. A read checks expiry even if the alarm that drops old entries has yet to run.
+in `Vary` go into the entry. At 1 GiB or 50,000 responses the oldest entries go. A read checks expiry even if the alarm that drops old entries has yet to run.
 Conditional requests and ranges are answered there, so only the bytes the caller needs cross the link.
 
 A cached response body, a KV value or an R2 object part is a **blob**: its bytes in rows, written as they arrive. The name points to a

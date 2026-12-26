@@ -50,16 +50,22 @@ class _BlobStore extends DurableObject {
       held = [];
       heldSize = 0;
     };
-    for await (const piece of body ?? []) {
-      const bytes = piece as Uint8Array;
-      if (onChunk !== undefined) onChunk(bytes);
-      held.push(bytes);
-      heldSize += bytes.length;
-      size += bytes.length;
-      if (size > limit) throw new RangeError("The value is larger than " + limit + " bytes");
-      if (heldSize >= _PIECE) await store();
+    try {
+      for await (const piece of body ?? []) {
+        const bytes = piece as Uint8Array;
+        if (onChunk !== undefined) onChunk(bytes);
+        held.push(bytes);
+        heldSize += bytes.length;
+        size += bytes.length;
+        if (size > limit) throw new RangeError("The value is larger than " + limit + " bytes");
+        if (heldSize >= _PIECE) await store();
+      }
+      if (heldSize > 0) await store();
+    } catch (e) {
+      // Nobody reads it yet. An object that is full needs the room now.
+      await this._erase(id);
+      throw e;
     }
-    if (heldSize > 0) await store();
     return { id, size };
   }
   _use({ id }: { id: unknown }): void { this._sql("UPDATE blobs SET unused = NULL WHERE id = ?", id); }
@@ -99,11 +105,14 @@ class _BlobStore extends DurableObject {
   async alarm(): Promise<void> {
     this._expire();
     for (const { id } of this._sql("SELECT id FROM blobs WHERE unused <= ?", Date.now() - _KEEP_UNUSED_MS)) {
-      // A few at a time: a turn is too short for all the pieces of a large one.
-      while (this._sql("DELETE FROM chunks WHERE blob = ? AND at IN (SELECT at FROM chunks WHERE blob = ? LIMIT 500) RETURNING at", id, id).length > 0) await scheduler.wait(0);
-      this._sql("DELETE FROM blobs WHERE id = ?", id);
+      await this._erase(id);
     }
     await this._schedule();
+  }
+  async _erase(id: unknown): Promise<void> {
+    // A few at a time: a turn is too short for all the pieces of a large one.
+    while (this._sql("DELETE FROM chunks WHERE blob = ? AND at IN (SELECT at FROM chunks WHERE blob = ? LIMIT 500) RETURNING at", id, id).length > 0) await scheduler.wait(0);
+    this._sql("DELETE FROM blobs WHERE id = ?", id);
   }
 }
 

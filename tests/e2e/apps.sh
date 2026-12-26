@@ -30,6 +30,10 @@ check "fill D1" "$(get fill)" filled
 crash; start tests/apps/storage --max-object-bytes 65536
 check_app "full D1" shrink
 
+echo "# A cache over its storage limit"
+fresh tests/apps/storage --max-object-bytes 1048576
+check_app "full cache" cache-full
+
 echo "# RPC disposal and hibernation"
 fresh tests/apps/rpc
 before=$(grep -c 'hibernated Receiver/' "$work/log")

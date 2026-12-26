@@ -312,6 +312,29 @@ const cacheTest = async (path, R2) => {
     ], ["hello", "hallo", null, "hallo", "hello", "named", "other", null, "5", "the encrypted cross-cell value"]);
     return Response.json({ cell, result });
   }
+  if (path === "/cache-full") {
+    const size = 200000;
+    const urls = Array.from({ length: 12 }, (_, i) => "https://full.test/" + i);
+    const failed = [];
+    for (const url of urls) {
+      const answer = new Response(new Uint8Array(size).fill(7), { headers: { "cache-control": "max-age=120" } });
+      await cache.put(url, answer).catch((e) => failed.push(String(e)));
+    }
+    const sizes = [];
+    for (const url of urls) sizes.push((await (await cache.match(url))?.arrayBuffer())?.byteLength ?? 0);
+    const kept = sizes.filter((n) => n > 0);
+    // At most one put in a full cache is lost: it makes the room for the next.
+    const again = async () => {
+      for (let i = 0; i < 2; i++) await cache.put("https://full.test/again", new Response(new Uint8Array(size), { headers: { "cache-control": "max-age=120" } }));
+      return (await (await cache.match("https://full.test/again"))?.arrayBuffer())?.byteLength;
+    };
+    return Response.json({
+      "no put fails": equal(failed, []),
+      "some are kept, and whole": equal(kept.length > 0 && kept.length < urls.length && kept.every((n) => n === size), true),
+      "the oldest made room": equal(sizes[0], 0),
+      "a new one is kept again": equal(await again(), size),
+    });
+  }
   if (path === "/cache-restart") {
     const error = await failure(async () => (await R2.get("cross-cell", { ssecKey: secret })).text());
     return Response.json({
