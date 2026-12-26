@@ -487,7 +487,7 @@ const _REDIRECT_ERROR = 'Received a redirect response with redirect mode set to 
 const _BAD_LOCATION = "Invalid Location header; unable to follow redirect.";
 const _STREAM_REDIRECT = "A request with a one-time-use body (it was initialized from a stream, not a buffer) encountered a redirect requiring the body to be retransmitted. To avoid this error in the future, construct this request from a buffer-like body initializer.";
 
-const _fetch = async (to: ObjectAddress | string, request: Request, service?: ServiceOptions): Promise<Response> => {
+const _fetch = async (to: ObjectAddress | string, request: Request, service?: ServiceOptions | { kind: "ai"; model: string }): Promise<Response> => {
   const s = _reqStateOf(request);
   if (request.bodyUsed) throw new TypeError("Cannot reconstruct a Request with a used body.");
   const body = _takeBody(request);

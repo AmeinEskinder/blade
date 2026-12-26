@@ -15,6 +15,8 @@ const checkWritableStream: typeof CF.WritableStream = WritableStream;
 const checkTransformStream: typeof CF.TransformStream = TransformStream;
 const checkTextEncoderStream: typeof CF.TextEncoderStream = TextEncoderStream;
 const checkTextDecoderStream: typeof CF.TextDecoderStream = TextDecoderStream;
+declare const ai: Ai;
+const checkAi: Pick<CF.Ai, "aiGatewayLogId"> = ai;
 const checkByteLengthQueuingStrategy: typeof CF.ByteLengthQueuingStrategy = ByteLengthQueuingStrategy;
 const checkCountQueuingStrategy: typeof CF.CountQueuingStrategy = CountQueuingStrategy;
 declare const cryptoKey: CryptoKey;
@@ -76,12 +78,13 @@ export const conformance: unknown[] = [
   checkState, checkContext, checkObjectStub, checkR2Bucket, checkR2Checksums, checkR2Object, checkScheduler,
   checkHeaders, checkRequest, checkResponse, checkSetInterval, checkSetTimeout, checkStructuredClone, checkTrace,
   checkHTMLTokens, checkStubConnect, checkServiceConnect, checkWebSocket, checkWorkflowDelete, checkWorkflowInstance,
-  checkWorkflowCreate, checkWorkflowBatch, checkWorkflowGet, checkWorkflowSleep,
+  checkWorkflowCreate, checkWorkflowBatch, checkWorkflowGet, checkWorkflowSleep, checkAi,
 ];
 
 // What does not conform yet, sorted: names with what is missing.
 // AbortController: its event target is not generic over an event map.
 // AbortSignal: same Event mismatch as AbortController.
+// Ai: run returns model-dependent data as unknown. Search, WebSockets and batch jobs are missing.
 // clearInterval: does not take null.
 // clearTimeout: does not take null.
 // CloseEvent: missing returnValue/srcElement/isTrusted/cancelBubble.

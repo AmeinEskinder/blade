@@ -1,0 +1,40 @@
+/// The operator chooses the only endpoint that may receive the AI bearer token.
+namespace egress
+
+pub fn ai_endpoint(url: str) -> Option<str> {
+    let _ = (try http.parse_url(url)).ok()?
+    if url.contains("?") || url.contains("#") { return .None }
+    if url.ends_with("/ai/run/") { return .Some(url[0..url.len() - 1].clone()) }
+    .Some(url.clone())
+}
+
+/// The model is a path below /ai/run. No encoded delimiters, dot segments or query.
+priv fn valid_model(model: str) -> bool {
+    if model.is_empty() || model.len() > 512 { return false }
+    for part in model.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    for i in 0..model.len() {
+        let c = model.byte(i)
+        if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' { continue }
+        if c != '/' && c != '@' && c != '-' && c != '_' && c != '.' && c != ':' { return false }
+    }
+    true
+}
+
+/// Rebuild the request even for a forged frame. Its URL, method, framing, authentication
+/// and redirect policy never come from the program.
+priv fn ai_fetch(e: Egress, f: wire.Frame, id: u64) -> Option<Fetch> {
+    let model = f.text("model")?
+    if e.ai_endpoint.is_empty() || !valid_model(model) { return .None }
+    let url = if e.ai_endpoint.ends_with("/ai/run") { "${e.ai_endpoint}/${model}" } else { e.ai_endpoint.clone() }
+    let headers: Vec<(str, str)> = [("content-type", "application/json")]
+    if !e.ai_token.is_empty() { headers.push(("authorization", "Bearer ${e.ai_token}")) }
+    for (name, value) in request_headers(f)? {
+        let key = std.text.lower(name)
+        if key.starts_with("cf-aig-") || key == "accept" || key.starts_with("x-") && !key.starts_with("x-forwarded-") && key != "x-original-url" && key != "x-rewrite-url" && key != "x-http-method-override" {
+            headers.push((key, value.clone()))
+        }
+    }
+    .Some(Fetch { id, ai: true, url, method: "POST", headers, redirect: "error", length: f.number("bodyLength"), body: [] })
+}

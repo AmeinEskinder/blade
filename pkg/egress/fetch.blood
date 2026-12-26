@@ -6,6 +6,7 @@ priv const MAX_REDIRECTS: u64 = 20
 /// What a program asked for. Nothing in it can be trusted.
 pub struct Fetch {
     pub id: u64
+    ai: bool = false
     url: str
     method: str
     headers: Vec<(str, str)>
@@ -18,8 +19,7 @@ pub struct Fetch {
 /// Why a request got no response, for the program to read.
 pub struct FetchFailed { why: str }
 
-/// The fetch a `req` frame asks for, or `None` when its fields make no sense. The body is separate.
-pub fn Fetch.parse(f: wire.Frame, id: u64) -> Option<Fetch> {
+priv fn request_headers(f: wire.Frame) -> Option<Vec<(str, str)>> {
     let headers: Vec<(str, str)> = []
     let list = f.head.get_view("headers")?
     for i in 0..list.len() {
@@ -27,6 +27,12 @@ pub fn Fetch.parse(f: wire.Frame, id: u64) -> Option<Fetch> {
         headers.push((pair.at_view(0)?.as_str()?, pair.at_view(1)?.as_str()?))
     }
     // A caller-supplied Content-Length cannot promise how many bytes a stream will yield.
+    .Some(headers)
+}
+
+/// The fetch a `req` frame asks for, or `None` when its fields make no sense. The body is separate.
+pub fn Fetch.parse(f: wire.Frame, id: u64) -> Option<Fetch> {
+    let headers = request_headers(f)?
     let length = f.number("bodyLength")
     .Some(Fetch { id, length, url: f.text("url")?, method: f.text("method")?, headers, redirect: f.text("redirect") ?? "follow", body: [] })
 }
@@ -148,7 +154,7 @@ priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs
         let host = plain_host(at.host)
         if host == "invalid" || host.ends_with(".invalid") { fail FetchFailed { why: "no public address for ${at.host}" } }
         let hosts = fetch_hosts_for_port(e.rules, at.port)
-        if !host_allowed(at.host, hosts) { fail FetchFailed { why: "${at.host} is not allowed; start blade with --allow-fetch ${at.host}" } }
+        if !f.ai && !host_allowed(at.host, hosts) { fail FetchFailed { why: "${at.host} is not allowed; start blade with --allow-fetch ${at.host}" } }
         let r = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 0, idle_ms: 60_000 })
         for i in 0..headers.len() {
             if is_connection_header(headers[i].0) { continue }

@@ -412,7 +412,7 @@ def deployments():
     service.mkdir()
     (app / "src").mkdir()
     (app / "wrangler.jsonc").write_text(json.dumps({
-        "main": "src/main.js", "vars": {"SECRET": "SECRET_DEFAULT"},
+        "main": "src/main.js", "ai": {"binding": "AI"}, "vars": {"SECRET": "SECRET_DEFAULT"},
         "env": {
             "dev": {"vars": {"SECRET": "SECRET_OTHER"}},
             "prod": {
@@ -484,6 +484,7 @@ export default {
     base = f"http://127.0.0.1:{S3_PORT}"
     flags = ["--bucket", "s3://test/deploy", "--endpoint", base]
     env = dict(os.environ, AWS_ACCESS_KEY_ID="key", AWS_SECRET_ACCESS_KEY="secret")
+    env["BLADE_AI_TOKEN"] = "SECRET_AI_TOKEN"
     blade = f"{ROOT}/bin/blade"
 
     def deploy(version, extra="", check_secrets=False):
@@ -516,6 +517,7 @@ export default class extends WorkerEntrypoint {
             data = answer.read()
         assert pointer == {"format": 1, "services": 1, "sha256": hashlib.sha256(data).hexdigest()}
         if check_secrets:
+            check("deploy includes the AI declaration without the token", b'"ai": {"binding": "AI"}' in data and b"SECRET_AI_TOKEN" not in data)
             check("deploy lists uploaded files and excludes secrets",
                   "src/main.js" in done.stderr and "wrangler.jsonc" in done.stderr
                   and ".env" not in done.stderr and ".dev.vars" not in done.stderr and ".git" not in done.stderr

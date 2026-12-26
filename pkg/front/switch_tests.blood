@@ -5,7 +5,7 @@ priv fn frame(head: str) -> wire.Frame {
 }
 
 test "a long RPC value and its streams have separate credits, and lose their reader together" {
-    let s = Switch.new(2, false, false, false)
+    let s = Switch.new(2, false, false, false, false)
     s.set_ready(0)
     s.set_ready(1)
     s.accept(0, frame(r#"{"t":"req","kind":"rpc","id":43,"to":"worker","body":70,"streams":[71,72]}"#), 0)?
@@ -34,7 +34,7 @@ test "a long RPC value and its streams have separate credits, and lose their rea
 }
 
 test "a refusal and an answer too late give back every attachment" {
-    let s = Switch.new(1, false, false, false)
+    let s = Switch.new(1, false, false, false, false)
     s.set_ready(0)
     s.accept(0, frame(r#"{"t":"req","id":1,"to":"none","body":5,"streams":[6,7],"caps":[8]}"#), 0)?
     s.accept(0, frame(r#"{"t":"res","id":42,"streams":[9,10],"caps":[11]}"#), 0)?
@@ -49,7 +49,7 @@ test "a refusal and an answer too late give back every attachment" {
 }
 
 test "a capability pins the exporting shard and only its receiver can call or release it" {
-    let s = Switch.new(3, false, false, false)
+    let s = Switch.new(3, false, false, false, false)
     for port in 0..3 { s.set_ready(port) }
     s.accept(2, frame(r#"{"t":"req","id":1,"to":"worker","kind":"rpc","caps":[42]}"#), 0)?
     let .Some(call) = s.out.pop_front() else { assert false; return }

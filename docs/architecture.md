@@ -21,7 +21,7 @@ Five kinds of process, all the same binary. They talk only through **links**: Un
 | `blade serve` | Starts and ends the others. Holds the TLS signing key | Everything the user can |
 | `front` | No program code. Serves HTTP, HTTPS and WebSockets, routes frames, watches the others | Its sockets. With a bucket, the network too, for the other nodes |
 | `cell` | Every VM of its shard | Its link, the app and its assets (read-only), its partitions' directories |
-| `egress` | Outbound `fetch` and sockets, only when a host is allowed | Its link and the network |
+| `egress` | Outbound `fetch`, sockets and Workers AI, when enabled | Its link, the network and the optional AI token |
 | `fleet` | Everything about the bucket, only when there is one | Its link, the data directory and the network |
 
 Each but the first runs in a jail that `bwrap` makes, as its only process: no files but the binary and what the table
@@ -332,7 +332,7 @@ paused one only queues it. A new run after termination, deletion or explicit res
 from an old in-flight callback. An explicit restart clears the journal and queue. Process restarts and
 changes of owner keep both, using the existing alarm index and replicated changes.
 
-## Outbound fetch and sockets
+## Outbound fetch, sockets and Workers AI
 
 A cell has no network. `fetch`, `new WebSocket` and `cloudflare:sockets` (also used by `node:net` and
 `node:tls`) go to `egress`, a process with neither the app nor its data. Each HTTP hop and WebSocket handshake
@@ -344,6 +344,18 @@ destination. For every other rule, including an exact DNS name, the resolver dro
 before dialing. It checks IPv4-mapped addresses against the IPv4 policy and excludes NAT64, transition,
 documentation, local and multicast ranges. A redirect repeats these checks at the new host and port.
 TLS verifies the original host against the system's certificates or those in `SSL_CERT_FILE`.
+process with neither the app nor its data. For those calls it connects only to the hosts that `--allow-fetch` and the hosts and ports that
+
+For `env.AI.run()`, `keeper` gives `egress` the URL from `--ai-endpoint` and, in its private environment, the bearer
+token from `BLADE_AI_TOKEN`. The cell gets only the request format. `js/ai.ts` sends the JSON inputs, with the
+model in the body for an OpenAI-compatible endpoint. The cell checks the sending VM's owning Worker for an
+`ai` binding before forwarding any `ai` frame, even one the VM made itself. A binding with `ai.service` instead
+uses ordinary service requests to that Worker and confers no AI network access.
+
+`egress` builds a POST to the configured endpoint. For Workers AI REST it appends the model after checking each path
+segment. It supplies the authorization header itself, accepts only selected extra headers, and refuses redirects.
+A literal loopback address here grants no access through the ordinary fetch or socket allowlists. The same
+credit and cancellation rules apply to AI response streams, including binary images and server-sent events.
 
 A request goes out as soon as its head arrives. The thread that writes the body to the socket grants credit for
 what it wrote. The sender derives `bodyLength` from the buffer or the stream. Both branches of a tee retain this
@@ -547,6 +559,7 @@ call gets a fresh copy as `ctx.props`, or an empty object without it.
 | `connect` | `host`, `port`, `body` stream, optional `entrypoint` on a binding | `body` stream |
 | `tcp` | `to` is `"net"`, `host`, `port`, `secure`, `allowHalfOpen`, `body` stream | `remoteAddress`, `body` stream |
 | `ws` | `to` is `"net"`, `url`, `headers` | `status`, `headers`, `ws`, `protocol` |
+| `ai` | `to` is `"net"`, `model`, `headers`, `body` | as for `http` |
 | `rpc` | `method`, optional `entrypoint`; payload: the encoded argument list, or `body` when it is over 1 MiB | the encoded value, likewise |
 | `cap-rpc` | `to` is `"cap"`, `cap` the handle, `method` the name or `null` to call the function itself, `get` to read a property | as for `rpc` |
 | `scheduled` | optional `entrypoint`; payload: `[cron, scheduledTime]` | `undefined` |
@@ -700,7 +713,7 @@ flowchart TD
 | `pkg/delta` | Bytes as their differences from others |
 | `pkg/ltx` | Reading and writing LTX files. No capabilities |
 | `pkg/storage` | An object's SQLite file, with its alarm and snapshot. `capture.blood` takes changes out of SQLite's log |
-| `pkg/egress` | `egress.blood` the link and the threads, `fetch.blood` one request, `tcp.blood` the sockets, `hosts.blood` which hosts and addresses are allowed |
+| `pkg/egress` | `egress.blood` the link and the threads, `fetch.blood` one request, `ai.blood` authenticated inference, `tcp.blood` the sockets, `hosts.blood` which hosts and addresses are allowed |
 | `js/` | What BLADE adds to Bless's runtime: requests, sockets, storage and bindings, and in `js/system/` the built-in objects. `scripts/js.sh` puts both together and embeds them in `pkg/cell` |
 | `vendor/` | [Bless](https://github.com/ryuzcorp/bless), the JavaScript engine with the web's interfaces, `Intl` and the `node:` modules, and `bsqlite`. Not in the repository: `scripts/deps.sh` fetches the pinned sources and applies `patches/`, where each patch says why it is needed |
 | `tests/` | `e2e.sh` runs the parts in `e2e/`, all at once: `apps/` are programs that check themselves, `fleet.py` runs several nodes on `fleet/s3.py`, an S3 server in memory, `escape.py` tries to leave the jails, `npm/` uses packages from npm, `workerd/` runs the same programs on workerd and compares the answers, `node/` does so for the `node:` modules, on Node too, `intl/` asks workerd and BLADE random questions about `Intl`, and `sql/` compares random queries with SQLite |

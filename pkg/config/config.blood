@@ -27,13 +27,14 @@ pub struct Config {
     services: Vec<BoundWorker>
     workflows: Vec<Workflow>
     tail_consumers: Vec<str>
+    ai_egress: bool
     consumers: Vec<std.json.Value>
     crons: Vec<std.json.Value>
 }
 
 /// What BLADE reads at the top level.
-priv const TOP_LEVEL: [str; 19] = [
-    "main", "assets", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
+priv const TOP_LEVEL: [str; 20] = [
+    "main", "assets", "ai", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
     "worker_loaders", "services", "workflows", "tail_consumers", "compatibility_date", "compatibility_flags", "migrations", "rules", "define", "limits",
 ]
 /// Only about how Wrangler builds, deploys or serves a program: without them it does the same.
@@ -465,6 +466,18 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
         .Some(.Object { keys, values }) => { for i in 0..keys.len() { bindings.push(binding_json("var", keys[i], values[i])) } },
         .Some(_) => fail refused("vars must be an object"),
     }
+    let ai_egress = false
+    if config.get_view("ai") is .Some(ai) {
+        check_fields(ai, "ai", ["binding", "service"])?
+        let name = text_of(ai, "binding")
+        if !is_identifier(name) { fail refused("\"ai.binding\" must be a binding name") }
+        let target = text_of(ai, "service")
+        if ai.get_view("service") is .Some(_) {
+            if target.is_empty() { fail refused("\"ai.service\" must be a non-empty string") }
+            if target != own_name { bound.push(BoundWorker { name: target.clone(), class_name: "" }) }
+        } else { ai_egress = true }
+        bindings.push(binding_json("ai", name, .Str { value: if target.is_empty() { "net" } else if target == own_name { "" } else { "service:${target}" } }))
+    }
     let objects = list_of(config, "durable_objects", "bindings")?
     for i in 0..objects.len() {
         check_fields(objects[i], "durable_objects.bindings[${i}]", ["name", "class_name", "script_name"])?
@@ -599,7 +612,7 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
     let date_json = if date_val.is_empty() { "" } else { ",\"date\":${std.json.encode<str>(date_val)}" }
     let assets_json = match config.get_view("assets") { .Some(a) => ",\"assets\":${a.encode()}", .None => "" }
     let json = "{\"bindings\":[${std.text.join(bindings, ",")}]${assets_json}${flags_json}${date_json}${node_json(config)}}"
-    Config { json, classes, services: bound, workflows, tail_consumers, consumers, crons, limits: limits_of(config)?, defines: defines_of(config)? }
+    Config { json, classes, services: bound, workflows, tail_consumers, ai_egress, consumers, crons, limits: limits_of(config)?, defines: defines_of(config)? }
 }
 
 priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
