@@ -16,10 +16,7 @@ interface FrameHead {
 }
 
 let _lastId = 0;
-const _send = (head: FrameHead, payload?: Uint8Array | string | null): void => {
-  if (typeof head.to === "string" && head.to.startsWith("dynamic:")) head.parent = 0;
-  __blade_send(payload ?? null, JSON.stringify(head));
-};
+const _send = (head: FrameHead, payload?: Uint8Array | string | null): void => { __blade_send(payload ?? null, JSON.stringify(head)); };
 
 // What belongs to the event that a program works on. It is the first pair of the async context, so
 // it follows the work across turns, also through an AsyncLocalStorage.
@@ -36,6 +33,9 @@ const _event = (): EventState | undefined => {
   const ctx = __ps_async_ctx_get() as AsyncContext;
   return ctx?.[0] === _EVENT ? ctx[1] as EventState : undefined;
 };
+
+// Counts the events. What the program sends goes out when it is done with one.
+let _turn = 0;
 
 let _subrequestLimit = 10_000;
 const _chargeSubrequest = (): void => {

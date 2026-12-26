@@ -6,6 +6,12 @@ interface Binding { $: string; to?: string; cls?: string; [key: string]: unknown
 class Fetcher {
   #to: Binding | ObjectAddress;
   constructor(to: Binding | ObjectAddress) { this.#to = to; }
+  connect(...[address, options]: Parameters<typeof _connect>): Socket {
+    const to = this.#to;
+    if (!("$" in to)) return _dial(address, options, { to });
+    const { to: service, entrypoint, props } = to as unknown as ServiceOptions & { to: string };
+    return _dial(address, options, { to: service, service: { entrypoint, props } });
+  }
   dup(): this { return this; }
   [Symbol.dispose](): void {}
   static binding(v: object): Binding | undefined {

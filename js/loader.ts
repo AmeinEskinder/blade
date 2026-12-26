@@ -54,7 +54,7 @@ const _loadWorker = async (binding: string, code: LoaderCode): Promise<string> =
   if (globalOutbound != null && !outbound) throw new TypeError("globalOutbound must be a Fetcher or null");
   const payload = JSON.stringify({ mainModule, modules, capabilities, resources, outbound,
     options: { compatibility_date: compatibilityDate, compatibility_flags: compatibilityFlags, vars } });
-  const { head } = await _call((id) => _send({ t: "req", to: "loader", kind: "load", binding, parent: 0, id }, payload));
+  const { head } = await _call((id) => _send({ t: "req", to: "loader", kind: "load", binding, id }, payload));
   if (typeof head.address !== "string") throw new Error("Worker Loader did not return an address");
   return head.address;
 };
@@ -66,7 +66,7 @@ const _workerLoader = (binding: string) => {
       const known = id === null ? undefined : cache.get(id);
       const load = () => Promise.resolve().then(getCode).then((code) => _loadWorker(binding, code));
       const ready = known ? known.then(async (to) => {
-        const { head } = await _call((id) => _send({ t: "req", to, parent: 0, kind: "probe", id }));
+        const { head } = await _call((id) => _send({ t: "req", to, kind: "probe", id }));
         return head.live ? to : load();
       }) : load();
       if (id !== null) {

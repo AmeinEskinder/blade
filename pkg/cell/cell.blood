@@ -425,7 +425,7 @@ pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) 
         c.vms[at].calls.insert(own)
         let to = head_text(head, "to")
         if (to == "loader" || to.starts_with("dynamic:")) && head_text(head, "kind") != "cap-rpc" {
-            c.send_with_body(at, wire.renumber(head, "parent", serial), link_number(serial, own), payload)
+            c.send_with_body(at, wire.with_number(head, "parent", serial), link_number(serial, own), payload)
             return
         }
         // A forged or expired handle gets the usual refusal from the switch. Zero is never a handle.
@@ -933,7 +933,7 @@ priv fn Cell.save_vm(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
     c.lend_program(at)
     // Garbage would be saved too, and more of it every time.
     let _ = ps.abi_gc_collect(mut c.vms[at].rt)
-    let saved = ps.rt_snapshot_to_bytes(c.vms[at].rt)
+    let saved = ps.rt_snapshot_fork_bytes(c.vms[at].rt)
     c.take_program_back(at)
     let .Ok(bytes) = saved else { return false }
     let .Some(program) = c.program_of(c.vms[at].cls) else { return false }

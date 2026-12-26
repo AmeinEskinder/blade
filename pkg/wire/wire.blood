@@ -77,6 +77,16 @@ pub fn renumber(head: std.json.Value, key: str, number: u64) -> std.json.Value {
     replace_field(head, key, std.json.Value.from_u64(number))
 }
 
+/// `head` with field `key` as the program that wrote it may not decide.
+pub fn with_number(head: std.json.Value, key: str, number: u64) -> std.json.Value {
+    if head.get_view(key) is .Some(_) { return renumber(head, key, number) }
+    let .Object { keys, values } = head else { return head.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() { out.push(keys[i], values[i].clone()) }
+    out.push(key, std.json.Value.from_u64(number))
+    out.finish()
+}
+
 priv fn replace_field(head: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
     let .Object { keys, values } = head else { return head.clone() }
     let out = std.json.object()

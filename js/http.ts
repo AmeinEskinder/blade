@@ -399,10 +399,10 @@ const _resStateOf = (res: Response): ResponseState => {
 // A response can replay a record containing field names that HTTP cannot carry.
 // Ignore those names without losing the other fields or weakening Headers validation.
 const _responseHeaders = (init?: HeadersInit | null): Headers => {
-  if (init && typeof init === "object" && !(Symbol.iterator in init)) {
+  try { return new Headers(init as HeadersInit); } catch (e) {
+    if (!init || typeof init !== "object" || Symbol.iterator in init) throw e;
     return new Headers(Object.entries(init).filter(([name]) => name !== "" && !/[^\x00-\x7f]/.test(name)));
   }
-  return new Headers(init as HeadersInit);
 };
 
 class Response extends Body {
@@ -425,7 +425,7 @@ class Response extends Body {
       if (_isZeroLengthBody(body)) actualBody = null;
       else throw new TypeError("Response with null body status (101, 204, 205, or 304) cannot have a body.");
     }
-    const headers = _responseHeaders(o.headers);
+    const headers = o.headers === undefined ? new Headers() : _responseHeaders(o.headers);
     super();
     _initBody(this, actualBody, headers, false);
     _resStates.set(this, {

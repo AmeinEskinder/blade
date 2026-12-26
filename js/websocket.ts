@@ -24,7 +24,10 @@ interface SocketState {
   url: string;
   extensions: string | null;
   protocol: string | null;
+  /// What was sent after the close, and in the event `sentIn`.
   bufferedAmount: number;
+  sentIn: number;
+  sent: number;
   dialing: boolean;
   released: boolean;
   constructed: boolean;
@@ -296,6 +299,8 @@ class WebSocket extends EventTarget {
       protocol: "",
       extensions: "",
       bufferedAmount: 0,
+      sentIn: 0,
+      sent: 0,
       dialing: false,
       released: false,
       constructed: false,
@@ -372,7 +377,10 @@ class WebSocket extends EventTarget {
     const v = String(value);
     if (v === "blob" || v === "arraybuffer") s.binaryType = v;
   }
-  get bufferedAmount(): number { return _wsState(this).bufferedAmount; }
+  get bufferedAmount(): number {
+    const s = _wsState(this);
+    return s.bufferedAmount + (s.sentIn === _turn ? s.sent : 0);
+  }
   get extensions(): string | null { return _wsState(this).extensions; }
   get protocol(): string | null { return _wsState(this).protocol; }
   get url(): string { return _wsState(this).url; }
@@ -431,9 +439,8 @@ class WebSocket extends EventTarget {
       else {
         _send({ t: "ws-msg", ws: _wsName(s), text }, bytes);
         if (s.constructed) {
-          const sent = bytes.length;
-          s.bufferedAmount += sent;
-          _turnEnd.push(() => { s.bufferedAmount -= sent; });
+          if (s.sentIn !== _turn) { s.sentIn = _turn; s.sent = 0; }
+          s.sent += bytes.length;
         }
       }
       return;

@@ -123,8 +123,8 @@ A missing environment stops the command. Each `--service` directory uses its own
 }
 ```
 
-The environment can override `main`, the compatibility date and flags, `no_bundle`, `rules` and assets. Give it
-its own `vars`, KV, R2, D1, Durable Object and service bindings, queues, triggers, `define` and `limits`.
+As in Wrangler, an environment that says nothing else inherits `main`, the compatibility date and flags, `no_bundle`,
+`rules`, assets, triggers and `limits`. It inherits no `vars`, `define`, bindings, queues or tail consumers: give it its own.
 Deploy only sends the selected configuration. Its vars and constants are visible to anyone who can read the bucket.
 Keep secrets out of them.
 
@@ -451,12 +451,11 @@ more per object in memory.
   words in Thai, Chinese and Japanese, only characters.
 - WebAssembly: threads, exceptions, `promising` and `Suspending`. Compiling from
   bytes throws, as on Cloudflare.
-- AI bindings and most compatibility flags.
-- Dynamic Worker loading. Apps can declare `worker_loaders`, but calling a loader throws.
+- Of Workers AI: search, WebSockets and batch jobs. Of Worker Loaders: Durable Object classes, tails and limits per Worker.
 - RSA key generation outside 2048 through 4096 bits in steps of 128, or with another exponent than 65537.
   `node:crypto` has no encrypted private keys, JWK for RSA-PSS or separate digest for MGF1.
 - A `fetch` redirect cannot repeat a body after more than 8 MiB have gone out.
-- Config for anything else: `define`, environments, limits, most compatibility flags.
+- Config for anything else, and most compatibility flags.
 - `TextDecoder` for Chinese, Japanese and Korean encodings other than Unicode.
 
 ## Build

@@ -123,9 +123,6 @@ snapshot invalidation therefore cover the whole tree. A facet shares the root's 
 Writing a facet copies its database image, so large databases cost more to update. Facet alarms,
 WebSocket hibernation and `facets.clone` are unsupported.
 
-A Worker can declare a `worker_loaders` binding alongside its Durable Objects. The binding throws
-when read. Routes that use only the Durable Objects can run without dynamic code loading.
-
 ## Turns
 
 A cell is single-threaded and runs one **turn** at a time: it delivers one message to one VM and lets every microtask
@@ -198,10 +195,10 @@ The top level of a program, with the runtime before it, runs once per cell and p
 the VM that ran it, which costs about a millisecond. So the top level cannot do I/O, set timers or get random values:
 its result is everyone's. The compiled program and the strings that exist then are not copied: a cell runs one VM at a
 time and lends it both for that turn. Neither ever changes, so a VM holds, collects and saves only the strings it made
-itself.
+itself. The functions that the top level made are shared too. A VM takes its own copy of one that it changes.
 
-Before bundling, `config.select` resolves the main app's `--env`, discarding the other environments and
-taking bindings, queues, triggers, defines and limits only from the selected section. Unbundled cells select
+Before bundling, `config.select` resolves the main app's `--env`, discarding the other environments. It inherits what
+Wrangler does, and takes bindings, queues, vars and defines only from the selected section. Unbundled cells select
 again when reading the local source. Deploy writes the resolved JSON into the archive even for unbundled apps.
 Nodes read the limits from that archive and apply their own ceilings. Both effective limits enter the snapshot key.
 
@@ -356,7 +353,7 @@ transformed length is unknown. Both leave `Content-Type` unchanged.
 
 An object with nothing outstanding (no request, call, timer, stream or RPC handle, and no WebSocket taken with `accept()`) is
 hibernated after ten idle seconds: its VM, memory included, is saved in its own SQLite file and dropped. It is saved as
-its difference from the VM it was a copy of (`pkg/delta`), usually a few kilobytes. The next message resumes it without running the constructor. The first write afterwards
+its difference from the VM it was a copy of (`pkg/delta`), usually a few kilobytes. It names its program by hash instead of holding it. The next message resumes it without running the constructor. The first write afterwards
 deletes the snapshot in the same transaction, so a crash can lose memory but never pair old memory with newer storage. A snapshot loads only in the
 build and app that wrote it.
 
@@ -773,6 +770,7 @@ flowchart TD
   cell --> storage
   storage --> ltx
   cell --> crypto
+  cell --> html
   cell --> intl
 ```
 
@@ -787,6 +785,7 @@ flowchart TD
 | `pkg/cell` | `cell.blood` main loop and turns, `clock.blood` the time a turn has, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `modules.blood` its imports, `loader.blood` the dynamic Worker VMs, `assets.blood`, `replicate.blood` waiting for confirmation |
 | `pkg/fleet` | `fleet.blood` the link and the threads, `apps.blood` deployments, `bundle.blood` their format, `objects.blood` one job after another per object, `replica.blood` taking over, committing and merging, `lease.blood`, `peers.blood` votes, `journal.blood`, `recovery.blood`, `balance.blood` moving objects, `wake.blood` alarms, `sweep.blood` deleting, `records.blood` what the bucket holds |
 | `pkg/bucket` | An S3 client, on connections that it keeps |
+| `pkg/html` | The tokenizer and selectors of `HTMLRewriter`. No capabilities |
 | `pkg/delta` | Bytes as their differences from others |
 | `pkg/ltx` | Reading and writing LTX files. No capabilities |
 | `pkg/storage` | An object's SQLite file, with its alarm and snapshot. `capture.blood` takes changes out of SQLite's log |

@@ -464,9 +464,6 @@ const _connect = (address: string | SocketAddressInput, options?: SocketOptionsI
   if (_outbound !== undefined) throw _outboundDenied();
   return _dial(address, options);
 };
-const _bindingConnect = (to: string | ObjectAddress, service?: ServiceOptions) =>
-  (...[address, options]: Parameters<typeof _connect>): Socket => _dial(address, options, { to, service });
-
 const _CONNECT_REFUSED = "proxy request failed, cannot connect to the specified address";
 
 // Register the request stream before awaiting the object's input gate. Data can arrive

@@ -177,41 +177,32 @@ const _start = (modules: ModuleTable, main: string, config: AppConfig, to: strin
   return root?.pending ? root.pending.then(ready) : ready();
 };
 
-// Bless drains microtasks after deliver returns its promise, then serializes its
-// result just before Cell.turn takes the outbox. A finally in deliver itself
-// would run before those microtasks, including sends from an open handler.
-const _turnEnd: (() => void)[] = [];
-const _turnResult = {
-  __proto__: null,
-  toJSON(): null {
-    try {
-      for (let i = 0; i < _turnEnd.length; i++) _turnEnd[i]();
-    } finally {
-      _turnEnd.length = 0;
-    }
-    return null;
-  },
+const _handle = (event: EventState, head: FrameHead, payload: string, traced: boolean): unknown =>
+  head.t !== "req" ? _DELIVER[head.t](head, payload)
+    : traced || head.kind === "event" ? _request(event, head, payload, traced) : _serve(head, payload);
+
+// Delivery must finish this turn so that the cell can send any I/O the handler awaits. The
+// directory stays until the handler settles.
+const _withFiles = (event: EventState, run: () => unknown): void => {
+  const files = event.files = new FsScope();
+  try { _holdFiles(Promise.resolve(run())).catch((e) => console.error("Uncaught", e)); } finally { files.release(); }
 };
+
+// The events a handler of the app may run for.
+const _HANDLED = new Set<unknown>(["req", "boot", "alarm", "ws-open", "ws-msg", "ws-close"]);
 
 // What the cell process calls.
 const _exports = {
-  async deliver(head: FrameHead, payload: string, traced = false): Promise<typeof _turnResult> {
+  async deliver(head: FrameHead, payload: string, traced = false): Promise<void> {
+    _turn++;
     // A fresh root for each event. Resumed promises and timers restore their own context, and share
     // its state across awaits even when several requests overlap in this VM.
     const event: EventState = { remaining: _subrequestLimit };
-    if (_fsHost && ["req", "boot", "alarm", "ws-open", "ws-msg", "ws-close"].includes(head.t)) event.files = new FsScope();
     __ps_async_ctx_swap([_EVENT, event]);
     try {
-      const result = head.t === "req" ? _request(event, head, payload, traced) : _DELIVER[head.t](head, payload);
-      // Delivery must finish this turn so the cell can send any I/O the
-      // handler awaits. Keep the directory alive until the handler settles.
-      if (event.files) _holdFiles(Promise.resolve(result)).catch((e) => console.error("Uncaught", e));
-    } catch (e) {
-      console.error("Uncaught", e);
-    } finally {
-      event.files?.release();
-    }
-    return _turnResult;
+      if (_fsHost && _HANDLED.has(head.t)) _withFiles(event, () => _handle(event, head, payload, traced));
+      else _handle(event, head, payload, traced);
+    } catch (e) { console.error("Uncaught", e); }
   },
 };
 

@@ -116,7 +116,7 @@ const _rpc = (to: ObjectAddress, method: string, args: unknown[]): Promise<unkno
 interface RpcStub {
   id: DurableObjectId;
   name: string | undefined;
-  connect: typeof _connect;
+  connect: Fetcher["connect"];
   fetch: (input: string | Request, init?: RequestInit) => Promise<Response>;
 }
 const _NO_DO_RPC =
@@ -127,6 +127,7 @@ const _NO_DO_RPC =
 const _rpcProxy = <T extends object>(stub: T, call: (method: string, args: unknown[]) => Promise<unknown>): T =>
   new Proxy(stub, {
     get(target, prop, receiver) {
+      if (prop === "connect" && target instanceof Fetcher) return (...args: Parameters<Fetcher["connect"]>) => target.connect(...args);
       if (typeof prop === "symbol" || prop === "dup" || Object.hasOwn(target, prop)) return Reflect.get(target, prop, receiver);
       if (prop === "then" || prop === "toJSON") return undefined;
       return (...args: unknown[]): Promise<unknown> => call(prop, args);
@@ -138,7 +139,6 @@ const _makeStub = (cls: string, id: DurableObjectId, names: string[] | null | un
   const stub = new Fetcher(to) as Fetcher & RpcStub;
   stub.id = id;
   stub.name = id.name;
-  stub.connect = _bindingConnect(to);
   stub.fetch = async (input: string | Request, init?: RequestInit): Promise<Response> =>
     _fetch(to, _fetchRequest(input, init));
   if (names === undefined) return _bindingProxy(_rpcProxy(stub, (method, args) => _rpc(to, method, args)), to);
@@ -149,10 +149,11 @@ const _makeStub = (cls: string, id: DurableObjectId, names: string[] | null | un
 };
 
 const _idFromName = (cls: string, name: string, scope?: Jurisdiction): DurableObjectId =>
-  new DurableObjectId(_scopedHex(__blade_id(cls, name), scope), name);
+  new DurableObjectId(scope ? _scopedHex(__blade_id(cls, name), scope) : __blade_id(cls, name), name);
 
 // A loopback export identifies the local constructor a facet can start.
 const _facetClasses = new WeakMap<object, ObjectClass>();
+// A parameter with a default does not count in a method's `length`, which is zero on Workers.
 class DurableObjectNamespace {
   #cls: string;
   #scope: Jurisdiction | undefined;
@@ -167,12 +168,10 @@ class DurableObjectNamespace {
     const [name] = args;
     return new DurableObjectNamespace(this.#cls, this.#rpcNames, _jurisdiction(name));
   }
-  idFromName(...args: [name: string]): DurableObjectId {
-    const [name] = args;
+  idFromName(name: string = undefined!): DurableObjectId {
     return _idFromName(this.#cls, String(name), this.#scope);
   }
-  idFromString(...args: [hex: string]): DurableObjectId {
-    const [hex] = args;
+  idFromString(hex: string = undefined!): DurableObjectId {
     if (!/^[0-9a-f]{64}$/.test(hex)) throw new TypeError("Invalid Durable Object ID: must be 64 hex digits");
     const id = new DurableObjectId(hex, undefined);
     this.#checkScope(id);
@@ -188,19 +187,19 @@ class DurableObjectNamespace {
   #checkScope(id: DurableObjectId): void {
     if (this.#scope && id.jurisdiction !== this.#scope) throw new TypeError("Jurisdiction does not match the namespace.");
   }
-  get(...args: [id: DurableObjectId, options?: unknown]): RpcStub {
-    const [id, rawOptions] = args;
+  get(id: DurableObjectId = undefined!, rawOptions?: unknown): RpcStub {
     if (!(id instanceof DurableObjectId)) throw new TypeError("get() takes a DurableObjectId");
-    this.#checkScope(id);
-    const options = _checkDict(rawOptions, "get", "DurableObjectNamespace", 2, "GetDurableObjectOptions");
-    if (options.locationHint === "offpeak" && !_flags.has("offpeak_location_hint")) {
-      throw new TypeError('get called with an unsupported locationHint: "offpeak"');
+    if (this.#scope) this.#checkScope(id);
+    if (rawOptions !== undefined) {
+      const options = _checkDict(rawOptions, "get", "DurableObjectNamespace", 2, "GetDurableObjectOptions");
+      if (options.locationHint === "offpeak" && !_flags.has("offpeak_location_hint")) {
+        throw new TypeError('get called with an unsupported locationHint: "offpeak"');
+      }
     }
     if (this.#names === undefined && this.#rpcNames) this.#names = this.#rpcNames();
     return _makeStub(this.#cls, id, this.#names);
   }
-  getByName(...args: [name: string, options?: unknown]): RpcStub {
-    const [name, options] = args;
+  getByName(name: string = undefined!, options?: unknown): RpcStub {
     return this.get(this.idFromName(name), options);
   }
 }
