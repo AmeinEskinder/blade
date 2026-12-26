@@ -151,9 +151,6 @@ WebCryptoAPI/generateKey/successes_ECDSA.https.any.js	Success: generateKey({name
 WebCryptoAPI/generateKey/successes_ECDSA.https.any.js	Success: generateKey({name: ecdsa, namedCurve: P-521}, true, [sign]) produces consistent length key
 WebCryptoAPI/generateKey/successes_ECDSA.https.any.js	Success: generateKey({name: ecdsa, namedCurve: P-521}, true, [verify, sign])
 WebCryptoAPI/generateKey/successes_ECDSA.https.any.js	Success: generateKey({name: ecdsa, namedCurve: P-521}, true, [verify, sign]) produces consistent length key
-WebCryptoAPI/getRandomValues.any.js	DataView
-WebCryptoAPI/getRandomValues.any.js	Float arrays
-WebCryptoAPI/getRandomValues.any.js	Float16 arrays
 WebCryptoAPI/getRandomValues.any.js	Large length: BigInt64Array
 WebCryptoAPI/getRandomValues.any.js	Large length: BigUint64Array
 WebCryptoAPI/getRandomValues.any.js	Large length: Int16Array
@@ -932,7 +929,6 @@ dom/events/AddEventListenerOptions-signal.any.js	Passing null as the signal shou
 dom/events/Event-constructors.any.js	Event-constructors 3
 dom/events/Event-constructors.any.js	Event-constructors 4
 dom/events/Event-isTrusted.any.js	Event-isTrusted
-dom/events/EventTarget-constructible.any.js	A constructed EventTarget implements dispatch correctly
 encoding/api-basics.any.js	Default inputs
 encoding/encodeInto.any.js	Invalid encodeInto() destination: BigInt64Array, backed by: SharedArrayBuffer
 encoding/encodeInto.any.js	Invalid encodeInto() destination: BigUint64Array, backed by: SharedArrayBuffer

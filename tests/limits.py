@@ -388,6 +388,10 @@ export class Obj extends DurableObject {
         return new Response("ok:" + /(a+)+b/.test(s));
       } catch (e) { return new Response("caught:" + e.name + ":" + e.message); }
     }
+    if (u === "/join") {
+      try { return new Response("ok:" + new Uint8Array(1e6).join("x".repeat(1e5)).length); }
+      catch (e) { return new Response("caught:" + e.name + ":" + e.message); }
+    }
     return new Response("?");
   }
 }
@@ -412,6 +416,7 @@ export default {
             ("/re-wide", "caught:RangeError:Regular expression match limit exceeded."),
             ("/re-exec", "caught:RangeError:Regular expression match limit exceeded."),
             ("/re-huge", "caught:RangeError:Regular expression match limit exceeded."),
+            ("/join", "caught:RangeError:Invalid string length"),
         ]:
             t0 = time.monotonic()
             _, body = get(f"{path}?obj=bad")

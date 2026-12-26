@@ -45,7 +45,7 @@ const dirs = new Set();
 let cleaning;
 
 /** Resolves once the child has actually exited. */
-const exited = (child) => new Promise((done) => (child.exitCode === null ? child.once("exit", done) : done()));
+const exited = (child) => new Promise((done) => (child.exitCode === null && child.signalCode === null ? child.once("exit", done) : done()));
 
 /** Kills every child and removes every fixture copy, once. */
 function cleanUp() {
@@ -57,7 +57,7 @@ function cleanUp() {
     children.clear();
     await Promise.all([...dirs].map((dir) => rm(dir, { recursive: true, force: true })));
     dirs.clear();
-    if (helperServer) await new Promise((done) => helperServer.close(done));
+    if (helperServer) await new Promise((done) => { helperServer.close(done); helperServer.closeAllConnections(); });
   })();
   return cleaning;
 }
