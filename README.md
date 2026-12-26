@@ -197,7 +197,8 @@ more per object in memory.
 
 ## Build
 
-With Blood 0.0.22, clang and git, and `musl-dev` for a binary that runs on any Linux:
+With Blood 0.0.22, clang and git. The binary of a release (`--static`) runs on any Linux and is optimized by what a first build
+runs in `tests/training`; it needs clang, lld and llvm 23, and `musl-dev`:
 
 ```sh
 ./scripts/build.sh [--static]            # makes bin/blade

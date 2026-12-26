@@ -47,7 +47,9 @@ export class WasmState {
 const churn = () => {
   const gone = new WeakRef({});
   let junk = [];
-  while (gone.deref() !== undefined) { junk.push({ junk: 1 }); if (junk.length > 1000) junk = []; }
+  // A loop of one length can bring every collection to the moment that has the answer of `deref` in use.
+  let length = 1000;
+  do { junk = []; for (let i = 0; i < length; i++) junk.push({ junk: 1 }); length += 7; } while (gone.deref() !== undefined);
   for (let i = 0; i < 5000; i++) junk.push({ junk: 2 }, () => ({ from: "junk" }));
   return junk;
 };
