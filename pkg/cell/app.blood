@@ -12,7 +12,6 @@ priv const MAX_SOURCE_BYTES: u64 = 10_485_760
 /// One Worker's linked program: `programs[0]` is the main app, `programs[1..]` are `--service` Workers.
 priv struct WorkerProgram {
     name: str
-    assets: str
     source: str
     wasms: Vec<WasmAsset>
     classes: Vec<str>
@@ -83,9 +82,9 @@ priv fn build_of_class(app: App, cls: str) -> str {
 }
 
 /// Only deploy keeps a copy of the inputs. Bound the total while walking the graph.
-pub struct Sources { keep: bool, bytes: u64, count: u64, workers: Vec<config.Source> }
+pub struct Sources { keep: bool, bytes: u64, count: u64, workers: Vec<config.Source>, mounts: Vec<AssetMount> }
 
-pub fn Sources.new(keep: bool) -> Sources { Sources { keep, bytes: 0, count: 0, workers: [] } }
+pub fn Sources.new(keep: bool) -> Sources { Sources { keep, bytes: 0, count: 0, workers: [], mounts: [] } }
 
 /// For the Worker number `at`.
 pub fn Sources.add(mut s: Sources, at: u64, file: str, bytes: [u8]) fails { config.AppError } {
@@ -97,9 +96,9 @@ pub fn Sources.add(mut s: Sources, at: u64, file: str, bytes: [u8]) fails { conf
 }
 
 /// Link exactly as a cell would, without running any of the program.
-pub fn sources(dir: str, services: [str]) -> Vec<config.Source> needs { std.sys.Clock, std.sys.Fs } fails { config.AppError } {
+pub fn sources(dir: str, services: [str], asset_dirs: [str]) -> (Vec<config.Source>, Vec<AssetMount>) needs { std.sys.Clock, std.sys.Fs } fails { config.AppError } {
     let inputs = Sources.new(true)
-    let app = load_app(dir, services, mut inputs)?
+    let app = load_app(dir, services, asset_dirs, mut inputs)?
     for program in app.programs {
         if program.source.len() > MAX_SOURCE_BYTES { fail config.AppError { message: "The program is too large" } }
         let rt = ps.rt_new()
@@ -107,7 +106,7 @@ pub fn sources(dir: str, services: [str]) -> Vec<config.Source> needs { std.sys.
             if ps.rt_add_wasm_bytes(mut rt, w.bytes) is .Err(why) { fail config.AppError { message: "${w.name}: ${why}" } }
         }
     }
-    inputs.workers
+    (inputs.workers, inputs.mounts)
 }
 
 /// Before linking, another Worker may name a class this one does not bind itself.
@@ -117,16 +116,31 @@ priv struct WorkerSpec {
     main: str
     node: config.Node
     config: config.Config
+    rules: str
 }
 
-priv fn read_worker(dir: str, mut inputs: Sources) -> WorkerSpec needs { std.sys.Fs } fails { config.AppError } {
+priv fn read_worker(dir: str, assets: str, mut inputs: Sources) -> WorkerSpec needs { std.sys.Fs } fails { config.AppError } {
     let options = config.read_file(dir)?
     if inputs.keep {
         let file = config.config_file(dir)
         inputs.workers.push(config.Source { name: config.text_of(options, "name"), files: Map.new<str, Vec<u8>>() })
         inputs.add(inputs.workers.len() - 1, file, read_text(std.path.join(dir, file))?)?
     }
+    let rules = "null"
+    let ignore: Vec<config.Ignore> = []
+    if config.assets_of(options)? is .Some(relative) {
+        let parsed = config.asset_rules(assets)?
+        if inputs.keep {
+            for (name, text) in parsed.files {
+                inputs.add(inputs.workers.len() - 1, std.path.normalize("${relative}/${name}"), text)?
+            }
+        }
+        rules = parsed.json
+        ignore = parsed.ignore
+    }
+    inputs.mounts.push(AssetMount { dir: assets.clone(), ignore })
     WorkerSpec {
+        rules,
         name: config.text_of(options, "name"), dir: dir.clone(), main: config.main_of(options),
         node: config.node_of(options), config: config.read(options)?,
     }
@@ -161,19 +175,19 @@ priv fn resolve_bindings(mut specs: Vec<WorkerSpec>) -> (Vec<Vec<str>>, Vec<Vec<
 priv fn link_worker(spec: WorkerSpec, at: u64, runtime: str, to: str, move allowed_classes: Vec<str>, move allowed_workers: Vec<u64>, mut inputs: Sources) -> WorkerProgram needs { std.sys.Fs } fails { config.AppError } {
     let own: Vec<str> = [cls.clone() for cls in spec.config.classes if !is_system(cls)]
     let (modules, wasms) = link_modules(spec.dir, spec.main, spec.node, at, mut inputs)?
-    let source = "${runtime}return __runtime.start(${modules}, ${std.json.encode<str>(spec.main)}, ${spec.config.json}, ${to}, ${std.json.encode<Vec<str>>(own)});\n"
-    let assets = if at == 0 { "/assets" } else { "/service-assets/${at - 1}" }
-    WorkerProgram { name: spec.name.clone(), assets, source, wasms, classes: own, allowed_classes, allowed_workers, build: "" }
+    let source = "${runtime}return __runtime.start(${modules}, ${std.json.encode<str>(spec.main)}, ${spec.config.json}, ${to}, ${std.json.encode<Vec<str>>(own)}, ${spec.rules});\n"
+    WorkerProgram { name: spec.name.clone(), source, wasms, classes: own, allowed_classes, allowed_workers, build: "" }
 }
 
 /// Reads the app in `dir`, then the Workers in `service_dirs`.
-priv fn load_app(dir: str, service_dirs: [str], mut inputs: Sources) -> App needs { std.sys.Fs } fails { config.AppError } {
+priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], mut inputs: Sources) -> App needs { std.sys.Fs } fails { config.AppError } {
     let runtime = strip_runtime(RUNTIME_JS, "the runtime")?
     let builtin = strip_runtime(SYSTEM_JS, "the built-in objects")?
     let specs: Vec<WorkerSpec> = []
     for at in 0..service_dirs.len() + 1 {
         let from = if at == 0 { dir } else { service_dirs[at - 1] }
-        let spec = match try read_worker(from, mut inputs) {
+        let assets = if inputs.keep { asset_dirs[at].clone() } else if at == 0 { "/assets" } else { "/service-assets/${at - 1}" }
+        let spec = match try read_worker(from, assets, mut inputs) {
             .Ok(spec) => spec,
             .Err(config.AppError { message }) => fail config.AppError { message: if at == 0 { message } else { "--service number ${at}: ${message}" } },
         }

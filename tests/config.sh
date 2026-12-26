@@ -38,9 +38,28 @@ check "missing asset directory" 'blade: assets.directory must name a directory i
 ln -s . "$app/link"
 echo '{ "assets": { "directory": "link/data" } }' >"$app/wrangler.json"
 check "a link on the way to the assets" 'blade: assets.directory must name a directory in the app, without links or .blade'
-echo '{ "assets": { "directory": "." } }' >"$app/wrangler.json"; touch "$app/_redirects"
-check "rules among the assets" 'blade: _redirects in the assets is not supported'
+echo '{ "assets": { "directory": "." } }' >"$app/wrangler.json"
+echo 'ok' >"$app/index.html"
+echo '/old / 301' >"$app/_redirects"
+printf '/*\n  X-Test: ok\n' >"$app/_headers"
+check "rules among the assets" ok
+echo '/old javascript:alert(1)' >"$app/_redirects"
+check "redirect scheme" 'blade: _redirects:1: expected a local path or HTTP(S) URL'
+echo '/old /new 400' >"$app/_redirects"
+check "redirect status" 'blade: _redirects:1: invalid redirect status 400'
+printf '# a comment\n/broken\n' >"$app/_redirects"
+check "missing destination" 'blade: _redirects:2: expected <from> <to> [status]'
 rm "$app/_redirects"
+printf '/ok\n  Bad Header: bad\n' >"$app/_headers"
+check "bad header name" 'blade: _headers:2: invalid header name'
+printf '/*\n  broken\n' >"$app/_headers"
+check "bad header line" 'blade: _headers:2: expected Header: Value or ! Header'
+truncate -s 262145 "$app/_headers"
+check "oversized headers" 'blade: _headers: expected a regular file without links of at most 262144 bytes'
+rm "$app/_headers" "$app/index.html"
+ln -s worker.js "$app/.assetsignore"
+check "linked ignore file" 'blade: .assetsignore: expected a regular file without links of at most 262144 bytes'
+rm "$app/.assetsignore"
 echo '{ "assets": { "directory": ".", "run_worker_first": true } }' >"$app/wrangler.json"
 check "Worker first without main" 'blade: wrangler.json: "assets.run_worker_first" needs a main module'
 echo '{ "services": [{ "binding": "S", "service": "missing" }] }' >"$app/wrangler.json"

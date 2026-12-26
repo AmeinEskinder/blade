@@ -59,7 +59,8 @@ pub linear struct Host {
     /// The object whose VM is running; `None` while the worker's is.
     active: Option<u64>
     /// Of the Worker whose program is running, also inside its objects.
-    assets: Option<str>
+    assets: Option<u64>
+    mounts: Vec<AssetMount>
     /// The top level of a program is running, for every VM that will be a copy of it.
     global: bool
     outbox: Vec<Posted>
@@ -92,9 +93,9 @@ priv struct CodecTable {
     md5: crypto.Md5Table,
 }
 
-pub fn Host.new(move alarms: Vec<bsqlite.Database>, cells: u64, disk: Disk) -> Host {
+pub fn Host.new(move alarms: Vec<bsqlite.Database>, cells: u64, disk: Disk, move mounts: Vec<AssetMount>) -> Host {
     Host {
-        stores: Vec.new_linear<storage.Store>(), active: .None, assets: .None, global: false, outbox: [], outbox_bytes: 0, log_lines: 0,
+        stores: Vec.new_linear<storage.Store>(), active: .None, assets: .None, mounts: move mounts, global: false, outbox: [], outbox_bytes: 0, log_lines: 0,
         reply: std.bytes.Bytes.new(), alarms: move alarms, codecs: Vec.new_linear<CodecTable>(), languages: intl.Tables.new(), vm_serial: 0, cells, disk,
     }
 }
@@ -224,7 +225,7 @@ priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec
     }
     if h.global && (op == FN_SEND || op == FN_TIMER || op == FN_HOLD || op == FN_RANDOM || op == FN_ASSET) { fail HostError { message: GLOBAL_SCOPE } }
     let text = if op == FN_ASSET {
-        asset(h.assets, args) ?? "null"
+        if h.assets is .Some(i) { asset(h.mounts[i], args) ?? "null" } else { "null" }
     } else if op == FN_SEND {
         h.send(args, lent)?
     } else if op == FN_TIMER {

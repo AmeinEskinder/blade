@@ -117,7 +117,21 @@ Each Worker may have a directory of files, relative to the config even when the 
 read-only at `/assets`, or `/service-assets/N` for the Worker at `/services/N`. As under `/app`, an empty read-only
 directory stands in for the data wherever it would show, and for `.blade` left by an earlier run.
 
-`js/assets.ts` looks for the file before calling the Worker's `fetch`, unless `run_worker_first` says otherwise.
+Each Worker reads its own `.assetsignore`, `_redirects` and `_headers` at link time. Deploy packs those files as
+configuration so a cell starting from the bucket reads the same rules. The host and the uploader both check each
+path component. A basename matches at any depth, a leading slash anchors a pattern, `*` stays in one name and
+`**` can span directories. A trailing slash selects directories. A later `!` can restore a file under a visible
+parent. Even a negation cannot publish the control files, `.env*`, `.dev.vars*`, `.git`, `.DS_Store` or `.blade`.
+
+After `run_worker_first`, `js/assets.ts` checks `_redirects` before looking up a file or its clean URL. The first
+match wins. Up to 2,000 literal paths share a lookup table, with at most 100 dynamic rules for `:name` or `*`.
+A redirect keeps query keys the destination did not supply. A `200` rewrite looks up the local target once,
+without another redirect or a change to the browser's URL. Up to 100 `_headers` blocks run in declaration order
+on file responses, including ranges, conditional responses and fallbacks. A rewrite can match the incoming
+path and the target. The first assignment replaces a default, later ones append, and `!` removes a header.
+Responses the Worker makes itself keep their own headers.
+
+The file lookup normally precedes the Worker's `fetch`.
 A call to the binding looks for it the same way, but never calls the Worker. Without a script there is only this lookup.
 With one, a miss goes to the Worker. The single page or the nearest `404.html` can answer instead for a navigation
 (from 2025-04-01 on), or when a list of routes leaves the request to the files.

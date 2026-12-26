@@ -2,14 +2,16 @@
 /// Each component is opened relative to the preceding descriptor, never through a link.
 namespace cell
 
-priv fn asset(root: Option<str>, args: [std.json.Value]) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+pub struct AssetMount { dir: str, ignore: Vec<config.Ignore> }
+
+priv fn asset(root: AssetMount, args: [std.json.Value]) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
     let path = arg_text(args, 0) ?? return .None
     if !path.starts_with("/") || path.len() > 4096 || path.contains("\0") || path.contains("\\") { return .None }
-    let dir = root ?? return .None
-    let .Ok(file) = move (try std.sys.Fs.open(dir, .ReadNonBlockNoFollow)) else { return .None }
-    for part in path.split("/") {
-        if part.is_empty() { continue }
-        if part == "." || part == ".." || part == ".blade" || config.is_secret(part) {
+    let .Ok(file) = move (try std.sys.Fs.open(root.dir, .ReadNonBlockNoFollow)) else { return .None }
+    let names = [name.clone() for name in path.split("/") if !name.is_empty()]
+    for i in 0..names.len() {
+        let part = names[i]
+        if part == "." || part == ".." || config.private_asset(part) || (i + 1 < names.len() && config.ignored(root.ignore, names[0..i + 1], true)) {
             std.sys.Fs.close_quiet(move file)
             return .None
         }
@@ -20,6 +22,7 @@ priv fn asset(root: Option<str>, args: [std.json.Value]) -> Option<str> needs { 
     }
     defer std.sys.Fs.close_quiet(move file)
     let stat = std.sys.Fs.stat_fd(file) ?? return .None
+    if !names.is_empty() && config.ignored(root.ignore, names, stat.kind == .Dir) { return .None }
     if stat.kind == .Dir { return .Some("{\"is_dir\":true}") }
     if stat.kind != .File || stat.nlink != 1 || path.ends_with("/") { return .None }
     // A replacement, a write and even setting the old modification time change this tag.

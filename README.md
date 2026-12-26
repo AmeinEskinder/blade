@@ -189,6 +189,9 @@ more per object in memory.
 - **Static assets:** `GET` and `HEAD`, also with a range or `If-None-Match`. All four ways of `html_handling`. For a path
   that has no file, `not_found_handling` can give it the nearest `404.html` or, for a single page app, `index.html`.
   `run_worker_first` for all requests or by path, with `*` and exceptions that begin with `!`.
+  In the assets directory, `_redirects` can redirect or rewrite a path with status `200`, and `_headers` can set,
+  append or remove headers. Both take `*` and `:name` captures. `.assetsignore` keeps matching files out of both
+  static responses and the deployed assets. Restart or deploy again to pick up changes to the rules.
 - **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
   `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`. `ctx.props` from the binding or from
   `ctx.exports.Name({ props })`; `waitUntil`, also after the answer;
@@ -224,7 +227,6 @@ more per object in memory.
 - SQL: `RIGHT`, `FULL` and `NATURAL JOIN`, and `ORDER BY` inside a `WITH RECURSIVE`.
 - Outbound `fetch`: IPv6. A redirect cannot repeat a body after more than 8 MiB have gone out.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
-- `_headers`, `_redirects` and `.assetsignore` among the static assets.
 - Config for anything else: AI, `define`, environments, limits, most compatibility flags.
 - `crypto.subtle`: P-521, and RSA with less than 2048 bits or another public exponent than 65537.
 - `TextDecoder` for Chinese, Japanese and Korean encodings other than Unicode.

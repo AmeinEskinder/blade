@@ -1,0 +1,155 @@
+/// Static asset controls are private configuration. Deploy packs the exact files it checked.
+namespace config
+
+pub struct AssetRules {
+    files: Vec<(str, str)>
+    ignore: Vec<Ignore>
+    json: str
+}
+
+pub fn asset_rules(dir: str) -> AssetRules needs { std.sys.Fs } fails { AppError } {
+    let files: Vec<(str, str)> = []
+    let ignore: Vec<Ignore> = []
+    let headers = "[]"
+    let redirects = "[]"
+    for name in [".assetsignore", "_headers", "_redirects"] {
+        let path = std.path.join(dir, name)
+        if !(std.sys.Fs.exists(path) ?? fail AppError { message: "Cannot check ${path}" }) { continue }
+        let stat = std.sys.Fs.stat(path) ?? fail AppError { message: "Cannot read ${path}" }
+        let limit: u64 = if name == "_redirects" { 2_104_200 } else { 262_144 }
+        if stat.kind != .File || stat.nlink != 1 || stat.len > limit {
+            fail AppError { message: "${name}: expected a regular file without links of at most ${limit} bytes" }
+        }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) ?? fail AppError { message: "Cannot read ${path}" }
+        let text = bytes.to_str() ?? fail AppError { message: "${name}: expected UTF-8" }
+        if name == ".assetsignore" { ignore = ignore_rules(text)? }
+        if name == "_headers" { headers = header_rules(text)? }
+        if name == "_redirects" { redirects = redirect_rules(text)? }
+        files.push((name.clone(), text))
+    }
+    AssetRules { files, ignore, json: "{\"headers\":${headers},\"redirects\":${redirects}}" }
+}
+
+priv fn clean_line(line: str) -> bool {
+    for b in std.bytes.of_str(line) {
+        if (b < 32 && b != '\t') || b == 127 { return false }
+    }
+    true
+}
+
+priv fn local_path(path: str) -> bool {
+    path.starts_with("/") && !path.starts_with("//") && !path.contains("\\")
+}
+
+/// Returns whether a source needs captures. Keep the two rule languages in step.
+priv fn dynamic_pattern(pattern: str, where: str, allow_host: bool) -> bool fails { AppError } {
+    let absolute = allow_host && pattern.starts_with("https://")
+    if (!local_path(pattern) && !absolute) || pattern.contains("?") || pattern.contains("#") || pattern.contains(" ") || pattern.contains("\t") || pattern.contains("\\") {
+        fail AppError { message: "${where}expected a URL path pattern" }
+    }
+    if absolute {
+        let host = pattern[8..pattern.len()].clone().split("/")[0].clone()
+        if host.is_empty() || host.contains("@") || host.contains(":") && !host.starts_with(":") {
+            fail AppError { message: "${where}expected an HTTPS host without a port" }
+        }
+    }
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        i += 1
+        let name = if b == '*' { "splat" } else if b == ':' && i < pattern.len() && is_letter(pattern.byte(i)) {
+            let start = i
+            while i < pattern.len() {
+                let c = pattern.byte(i)
+                if !is_letter(c) && c != '_' && !(c >= '0' && c <= '9') { break }
+                i += 1
+            }
+            pattern[start..i].clone()
+        } else { continue }
+        if names.contains(name) { fail AppError { message: "${where}duplicate capture :${name}" } }
+        names.push(name)
+    }
+    !names.is_empty()
+}
+
+priv fn header_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let symbols = std.bytes.ByteSet.of(b"!#$%&'*+-.^_`|~")
+    for b in std.bytes.of_str(name) {
+        if !is_letter(b) && !(b >= '0' && b <= '9') && !symbols.contains(b) { return false }
+    }
+    true
+}
+
+priv fn header_rules(text: str) -> str fails { AppError } {
+    let rules: Vec<str> = []
+    let pattern = ""
+    let changes: Vec<str> = []
+    let number: u64 = 0
+    for raw in text.lines() {
+        number += 1
+        let where = "_headers:${number}: "
+        if raw.len() > 2000 || !clean_line(raw) { fail AppError { message: "${where}expected at most 2000 bytes without control characters" } }
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if !raw.starts_with(" ") && !raw.starts_with("\t") {
+            if !pattern.is_empty() {
+                if changes.is_empty() { fail AppError { message: "${where}missing headers for ${pattern}" } }
+                rules.push("[${std.json.encode<str>(pattern)},[${std.text.join(changes, ",")}]]")
+                changes = []
+            }
+            if rules.len() == 100 { fail AppError { message: "${where}at most 100 header rules" } }
+            let _ = dynamic_pattern(line, where, true)?
+            pattern = line.clone()
+            continue
+        }
+        if pattern.is_empty() { fail AppError { message: "${where}expected a URL pattern before a header" } }
+        let (name, value) = if line.starts_with("! ") || line.starts_with("!\t") {
+            (line[1..line.len()].trim().clone(), "null")
+        } else {
+            let at = line.find(":") ?? fail AppError { message: "${where}expected Header: Value or ! Header" }
+            (line[0..at].clone(), std.json.encode<str>(line[at + 1..line.len()].trim()))
+        }
+        if !header_name(name) { fail AppError { message: "${where}invalid header name" } }
+        changes.push("[${std.json.encode<str>(name)},${value}]")
+    }
+    if !pattern.is_empty() {
+        if changes.is_empty() { fail AppError { message: "_headers:${number}: missing headers for ${pattern}" } }
+        rules.push("[${std.json.encode<str>(pattern)},[${std.text.join(changes, ",")}]]")
+    }
+    "[${std.text.join(rules, ",")}]"
+}
+
+priv fn redirect_rules(text: str) -> str fails { AppError } {
+    let rules: Vec<str> = []
+    let fixed: u64 = 0
+    let dynamic: u64 = 0
+    let number: u64 = 0
+    for raw in text.lines() {
+        number += 1
+        let where = "_redirects:${number}: "
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if raw.len() > 1000 || !clean_line(raw) { fail AppError { message: "${where}expected at most 1000 bytes without control characters" } }
+        let words = [word.clone() for word in line.replace("\t", " ").split(" ") if !word.is_empty()]
+        if words.len() < 2 || words.len() > 3 { fail AppError { message: "${where}expected <from> <to> [status]" } }
+        let status = if words.len() == 3 { words[2] } else { "302" }
+        if !holds(["200", "301", "302", "303", "307", "308"], status) { fail AppError { message: "${where}invalid redirect status ${status}" } }
+        if dynamic_pattern(words[0], where, false)? { dynamic += 1 } else { fixed += 1 }
+        if fixed > 2000 || dynamic > 100 { fail AppError { message: "${where}at most 2000 static and 100 dynamic rules" } }
+        let target = words[1]
+        if !local_path(target) {
+            if status == "200" { fail AppError { message: "${where}a 200 rewrite needs a local path" } }
+            if !(target.starts_with("https://") || target.starts_with("http://")) || target.contains("\\") {
+                fail AppError { message: "${where}expected a local path or HTTP(S) URL" }
+            }
+            let url = std.url.parse(target) ?? fail AppError { message: "${where}invalid redirect URL" }
+            if url.host.is_empty() || !url.userinfo.is_empty() || target.split("/")[2].is_empty() {
+                fail AppError { message: "${where}invalid redirect host" }
+            }
+        }
+        rules.push("[${std.json.encode<str>(words[0])},${std.json.encode<str>(target)},${status}]")
+    }
+    "[${std.text.join(rules, ",")}]"
+}

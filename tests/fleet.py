@@ -416,6 +416,14 @@ def deployments():
     }))
     (app / "public/deep").mkdir(parents=True)
     (app / "public/deep/index.html").write_text("a page")
+    (app / "public/.assetsignore").write_text("*.tmp\n!keep.tmp\nartifacts/\n")
+    (app / "public/_redirects").write_text("/alias /deep/index.html 200\n")
+    (app / "public/_headers").write_text("/alias\n  X-Deploy: yes\n")
+    (app / "public/keep.tmp").write_text("kept")
+    for name in [".env.local", ".dev.vars.old", ".git/config", ".DS_Store", "deep/drop.tmp", "artifacts/build.js"]:
+        path = app / "public" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("SECRET_ASSET_BYTES")
     (service / "wrangler.json").write_text('{"name":"auth"}')
     (app / "src/main.js").write_text("""
 import { DurableObject } from "cloudflare:workers";
@@ -478,7 +486,9 @@ export default {
                   "src/main.js" in done.stderr and "wrangler.jsonc" in done.stderr
                   and ".env" not in done.stderr and ".dev.vars" not in done.stderr and ".git" not in done.stderr
                   and b"SECRET_ENV_VALUE" not in data and b"SECRET_DEV_VARS" not in data
-                  and b"SECRET_GIT" not in data and b"SECRET_NODE_MODULES" not in data)
+                  and b"SECRET_GIT" not in data and b"SECRET_NODE_MODULES" not in data
+                  and b"SECRET_ASSET_BYTES" not in data and b"public/keep.tmp" in data
+                  and "drop.tmp" not in done.stderr and "artifacts/build.js" not in done.stderr)
         return sha
 
     (app / ".env").write_text('export default { fetch() { return new Response("SECRET_ENV_VALUE"); } };')
@@ -503,6 +513,14 @@ export default {
     bad = subprocess.run([blade, "deploy", app, "--service", service, *flags], env=env, capture_output=True, timeout=30)
     check("deploy refuses a link before touching S3", bad.returncode == 1 and b"regular file" in bad.stderr and bucket()["requests"] == before)
     (app / "src/version.js").unlink()
+    redirects = app / "public/_redirects"
+    good = redirects.read_text()
+    redirects.write_text("/external https://example.com 200\n")
+    (app / "src/version.js").write_text('export const version = "1";')
+    bad = subprocess.run([blade, "deploy", app, "--service", service, *flags], env=env, capture_output=True, timeout=30)
+    check("deploy refuses an external rewrite before touching S3",
+          bad.returncode == 1 and b"_redirects:1:" in bad.stderr and bucket()["requests"] == before)
+    redirects.write_text(good)
     local = Node(8, prefix="deploy", cells=1)
     check("with no deployment the local app runs", local.get("up"), "up")
     first = deploy(1, check_secrets=True)
@@ -510,6 +528,9 @@ export default {
     while time.monotonic() < end and local.get("up") == "up": time.sleep(0.1)
     check("the first deploy replaces the local app", local.get("up"), "1")
     check("and brings its files", [local.get("version.txt"), local.get("deep/")], ["file 1", "a page"])
+    with urllib.request.urlopen(f"http://127.0.0.1:{local.port}/alias", timeout=10) as answer:
+        check("deployed rewrite and headers", (answer.read(), answer.headers.get("X-Deploy")), (b"a page", "yes"))
+    check("deployed ignore exception", local.get("keep.tmp"), "kept")
     local.stop()
     check("deploying the same files gives the same digest", deploy(1), first)
     nodes = [Node(i, app=None, prefix="deploy") for i in [6, 7]]
