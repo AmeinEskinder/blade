@@ -1,6 +1,74 @@
-The page pool of a connection starts with 16 KiB of frames instead of 64 and doubles, so that thousands of
-connections to small databases hold little memory.
+The page pool of a connection starts with 16 KiB of frames instead of 64 and grows by halves, the tables beside it
+grow with it, and no buffer for the log is kept between commits, so that thousands of connections to small databases
+hold little memory.
 
+--- a/bsqlite/pager_pool_tests.blood
++++ b/bsqlite/pager_pool_tests.blood
+@@ -292,8 +292,7 @@
+             if i == 2 { assert p.bytes_read == 5 * 512 }
+             if i == 6 { assert p.bytes_read == 21 * 512 }
+             if i == 22 { assert p.bytes_read == 85 * 512 }
+-            // 64 KiB of frames first, then 256 KiB windows.
+-            if i == 86 { assert p.bytes_read == 341 * 512 && p.pool.frames.len() == 640 }
++            if i == 86 { assert p.bytes_read == 341 * 512 && p.pool.frames.len() == 364 }
+             if i == 342 {
+                 assert p.bytes_read == 853 * 512 && p.io.read.len() == WINDOW_BYTES
+                 assert p.pool.frames.len() == 1024 && p.pool.buckets.len() == 4096
+--- a/bsqlite/storage/pager/sidecars.blood
++++ b/bsqlite/storage/pager/sidecars.blood
+@@ -748,9 +748,9 @@
+ 
+ /// Direct-mapped page slots for a pool of `ceiling` frames: a power of two
+ /// from 16 to 1,024, so a small pool keeps a small memo.
+-priv fn memo_slots(ceiling: u32) -> u64 {
++priv fn memo_slots(frames: u32) -> u64 {
+     let n = 16u64
+-    while n < ceiling.to_u64() && n < 1024 { n *= 2 }
++    while n < frames.to_u64() && n < 1024 { n *= 2 }
+     n
+ }
+ 
+@@ -894,9 +894,13 @@
+ }
+ 
+ priv fn ensure_memo_pages(mut p: Pager) {
+-    if p.memo.pages.len() == 0 {
+-        p.memo.pages = Vec.filled(memo_slots(p.pool.ceiling), PageMemo { gen: 0, page: 0, slot: 0, incarnation: Epoch { raw: 0 } })
+-    }
++    let have = p.memo.pages.len()
++    if have != 0 && have >= std.num.min(std.num.min(p.pool.frames.len() * 2, p.pool.ceiling.to_u64()), 1024) { return }
++    let want = std.num.min(memo_slots(p.pool.frames.len().to_u32() * 4), memo_slots(p.pool.ceiling))
++    if want <= have { return }
++    let next = Vec.filled(want, PageMemo { gen: 0, page: 0, slot: 0, incarnation: Epoch { raw: 0 } })
++    for m in p.memo.pages { if m.gen != 0 { next[m.page.to_u64() & (want - 1)] = m } }
++    p.memo.pages = next
+ }
+ 
+ priv fn memo_note(mut p: Pager, gen: u64, t: Ticket) {
+--- a/bsqlite/storage/pager.blood
++++ b/bsqlite/storage/pager.blood
+@@ -328,9 +328,7 @@
+     // The sampled and confirming index prefixes of a live pin.
+     pub index: std.bytes.Bytes = std.bytes.Bytes.new(),
+     pub confirm: std.bytes.Bytes = std.bytes.Bytes.new(),
+-    // The staged WAL frames and page numbers of one append, and a weak handle
+-    // to the writable index map.
+-    pub wal_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
++    // The page numbers of one append, and a weak handle to the writable index map.
+     pub frame_pages: Vec<u32> = [],
+     pub shm_rw: Option<ShmRw> = .None,
+     // Reused bounded DFS stack for count_cells (at most MAX_BTREE_DEPTH frames).
+--- a/bsqlite/storage/pool/pages.blood
++++ b/bsqlite/storage/pool/pages.blood
+@@ -35,7 +35,7 @@
+         if p.pool.hand.to_u64() >= frames { p.pool.hand = 0 }
+     }
+     p.pool.ceiling = frames.to_u32()
+-    if p.pool.recent.len() != 0 { reset_ghosts(mut p.pool) }
++    if p.pool.recent.len() != 0 { reset_ghosts(mut p.pool, p.pool.frames.len().to_u32()) }
+     memo_after_resize(mut p, frames < have)
+ }
+ 
 --- a/bsqlite/storage/pool.blood
 +++ b/bsqlite/storage/pool.blood
 @@ -120,9 +120,9 @@
@@ -10,18 +78,60 @@ connections to small databases hold little memory.
 -/// The first chunk of frames is small, so a short-lived handle zeroes
 -/// 64 KiB rather than a whole window.
 -priv const FIRST_FRAME_BYTES: u64 = 65_536
-+/// The first chunk of frames is small and the pool doubles, so many handles of
-+/// small databases hold little.
++/// The first chunk of frames is small and the pool grows by halves, so many handles
++/// of small databases hold little. So do the tables that go with the frames.
 +priv const FIRST_FRAME_BYTES: u64 = 16_384
  /// Bounded 32 KiB read-ahead window for stride-2 chains and reader scans.
  priv const CHAIN_WINDOW_BYTES: u64 = 32_768
  
-@@ -482,7 +482,7 @@
+@@ -474,21 +474,21 @@
+     pool.slabs[slot.raw].view_range(0, pool.geometry.size)
+ }
+ 
+-priv fn reset_ghosts(mut pool: BufferPool) {
++priv fn reset_ghosts(mut pool: BufferPool, frames: u32) {
+     pool.recent.clear()
+-    for i in 0..ghost_slots(pool.ceiling) { pool.recent.push(.None) }
++    for i in 0..ghost_slots(frames) { pool.recent.push(.None) }
+ }
+ 
  priv fn grow_pool(mut pool: BufferPool) -> FrameId fails { Error } {
      let first = pool.frames.len()
      let size = pool.geometry.size
 -    let chunk = if first == 0 { FIRST_FRAME_BYTES / size } else { WINDOW_BYTES / size }
-+    let chunk = std.num.min(WINDOW_BYTES / size, std.num.max(first, FIRST_FRAME_BYTES / size))
++    let chunk = std.num.min(WINDOW_BYTES / size, if first == 0 { FIRST_FRAME_BYTES / size } else { std.num.max(2, first / 2) })
      let n = std.num.min(pool.ceiling.to_u64(), first + std.num.max(1, chunk))
      if first >= n { fail Error.ResourceLimit }
      if first == 0 {
+         pool.scratch.occupied = Vec.with_capacity((pool.geometry.usable + 63) / 64)
+     }
+-    if pool.recent.len() == 0 { reset_ghosts(mut pool) }
++    if pool.recent.len() < ghost_slots(n.to_u32()) { reset_ghosts(mut pool, n.to_u32()) }
+     for i in first..n {
+         pool.slabs.push(std.bytes.Bytes.zeroed(size))
+         pool.frames.push(.None)
+--- a/bsqlite/storage/wal_write.blood
++++ b/bsqlite/storage/wal_write.blood
+@@ -628,11 +628,9 @@
+     let staged = 0u64
+     let written = 0u64
+     let last = prior
+-    // The staging buffer and page list live on the pager between commits: no
+-    // allocation per commit once they have grown. A failure simply drops them.
+-    let buf = std.mem.replace(mut p.io.wal_buf, std.bytes.Bytes.new())
+-    buf.clear()
+-    buf.reserve(std.num.min(changed, WW_BATCH_FRAMES) * stride)
++    // The page list lives on the pager between commits; a failure simply drops it. The staging
++    // buffer does not: a connection at rest would hold at least a page for it.
++    let buf = std.bytes.Bytes.with_capacity(std.num.min(changed, WW_BATCH_FRAMES) * stride)
+     let frame_pages: Vec<u32> = if shared {
+         let fp = std.mem.replace(mut p.io.frame_pages, [])
+         fp.clear()
+@@ -669,7 +667,6 @@
+         written += staged
+         buf.clear()
+     }
+-    let _ = std.mem.replace(mut p.io.wal_buf, move buf)
+     if written != changed { fail Error.Corrupt }
+     // Inherited logs are trimmed in adopt and new generations truncate to zero;
+     // only the first warm commit of a newly entered IdleLocked hold needs to

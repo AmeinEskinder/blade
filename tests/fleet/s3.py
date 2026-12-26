@@ -4,7 +4,8 @@
 POST /_control takes {"delay_ms": N, "fail": N, "down": BOOL}: how long every request takes, how
 many of the next ones get a 503, and whether connections close without an answer. range_delay_ms
 and range_fail apply only to ranges. ignore_range answers the next N ranges with the whole file.
-write_delay_ms delays PUT and HEAD. reject_ltx refuses changes that begin while set. expire removes leases."""
+write_delay_ms delays PUT and HEAD. reject_ltx refuses changes that begin while set, and the hints
+about alarms, which are written ahead of them. expire removes leases."""
 
 import hashlib, json, re, sys, time, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -44,7 +45,7 @@ class H(BaseHTTPRequestHandler):
             down = CONTROL["down"]
             delay, fail = CONTROL["delay_ms"], CONTROL["fail"] > 0
             if self.command in ("HEAD", "PUT"): delay += CONTROL["write_delay_ms"]
-            reject = self.command == "PUT" and self.path.endswith(".ltx") and CONTROL["reject_ltx"]
+            reject = self.command == "PUT" and (self.path.endswith(".ltx") or "/wake/" in self.path) and CONTROL["reject_ltx"]
             if reject: COUNTS["rejected"] = COUNTS.get("rejected", 0) + 1
             CONTROL["fail"] = max(0, CONTROL["fail"] - 1)
             COUNTS[self.command] = COUNTS.get(self.command, 0) + 1
