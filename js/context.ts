@@ -25,16 +25,16 @@ const _alsStorages = new WeakSet<object>();
 const _alsResources = new WeakSet<object>();
 
 // A bound callback may have been created at module scope or in another request.
-// Capture only the user context. The subrequest budget belongs to the calling event.
+// Capture only the user context. The state of the event belongs to who calls it.
 const _userContext = (): AsyncContext => {
   const ctx = __ps_async_ctx_get() as AsyncContext;
-  return ctx?.[0] === _BUDGET ? ctx.slice(2) : ctx;
+  return ctx?.[0] === _EVENT ? ctx.slice(2) : ctx;
 };
 
 // Runs `fn` with the context `ctx` installed, putting back the old one afterwards.
 const _alsIn = (ctx: AsyncContext, fn: AnyFn, thisArg: unknown, args: unknown[]): unknown => {
   const current = __ps_async_ctx_get() as AsyncContext;
-  const prev = __ps_async_ctx_swap(current?.[0] === _BUDGET ? [_BUDGET, current[1], ...(ctx ?? [])] : ctx);
+  const prev = __ps_async_ctx_swap(current?.[0] === _EVENT ? [_EVENT, current[1], ...(ctx ?? [])] : ctx);
   try {
     return Reflect.apply(fn, thisArg, args);
   } finally {

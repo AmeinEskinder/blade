@@ -1,6 +1,6 @@
 // npm packages as they come, bundled by the esbuild beside them. `/` checks itself.
 import { DurableObject } from "cloudflare:workers";
-import { createServer } from "node:http";
+import { execFile } from "node:child_process";
 import { generateKeyPairSync, verify } from "node:crypto";
 import { Buffer } from "node:buffer";
 import { and, desc, eq, gt, relations, sql } from "drizzle-orm";
@@ -177,7 +177,7 @@ Object.assign(CHECKS, {
     const schema = buildSchema("type Query { hello(name: String!): String, list: [Int] }");
     return await graphql({ schema, source: '{ hello(name: "ada") list }', rootValue: { hello: async ({ name }) => "hi " + name, list: [1, 2] } });
   },
-  "a node: module that is missing": () => { try { createServer(); } catch (e) { return e.message; } },
+  "a node: module that is missing": () => { try { execFile(); } catch (e) { return e.message; } },
 });
 
 const WANT = {
@@ -186,7 +186,7 @@ const WANT = {
   "xml2js": [{ _: "t", $: { x: "1" } }, "<a>1</a>"],
   "marked": "<h1>hi &copy;</h1>\n<ul>\n<li>a</li>\n<li><strong>b</strong></li>\n</ul>\n",
   "graphql": { data: { hello: "hi ada", list: [1, 2] } },
-  "a node: module that is missing": "node:http.createServer is not supported by BLADE",
+  "a node: module that is missing": "node:child_process.execFile is not supported by BLADE",
   "hono: route, query, middleware": [{ id: "7", q: "x", user: "ada" }, "1", "https://example.com"],
   "hono: body and status": [201, { got: [1] }],
   "hono: errors": [[418, "teapot"], [500, "handled broken"], [404, "nothing here"]],

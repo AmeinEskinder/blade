@@ -28,18 +28,38 @@ interface AppConfig {
   bindings: ConfigBinding[];
   date?: string;
   flags?: string[];
-  node?: { date: string; env: Record<string, string> };
+  node?: { noBundle?: boolean; date: string; env: Record<string, string> };
 }
+
+// Workerd's Buffers have no pool. Its inspect method is also usable as
+// a formatter on other receivers, which need not have native Buffer slots.
+interface NodeBufferModule {
+  Buffer: { prototype: { inspect(depth?: number, options?: unknown): string }; isBuffer(value: unknown): boolean };
+}
+const _nodeBuffer = ({ Buffer }: NodeBufferModule): void => {
+  Object.defineProperty(Buffer, "poolSize", { writable: false, configurable: false });
+  for (const name of ["offset", "parent"]) {
+    const getter = Object.getOwnPropertyDescriptor(Buffer.prototype, name)?.get;
+    if (getter) Object.defineProperty(getter, "name", { value: "get" });
+  }
+  const format = Buffer.prototype.inspect;
+  Buffer.prototype.inspect = function inspect(depth, options) {
+    if (Buffer.isBuffer(this)) return format.call(this, depth, options);
+    const text = (this as unknown as { toString(encoding: string): string }).toString("hex");
+    return "<Buffer " + (text.match(/.{1,2}/g) ?? []).join(" ") + ">";
+  };
+};
 
 interface NodeProcessModule {
-  default: { env: Record<string, string> };
+  default: { env: Record<string, string>; getBuiltinModule: ModuleRequire };
+  getBuiltinModule: ModuleRequire;
 }
 
-type ModuleFactory = ((module: { exports: unknown }, exports: unknown, require: (name: string) => unknown) => void) | number;
+type ModuleFactory = ((module: { exports: unknown }, exports: unknown, require: (name: string) => unknown, fs?: FsHost) => void) | number;
 // The modules of Node that BLADE does not have. Packages import some that they need for a few of their functions, or on
 // Node alone, so one loads: what it is asked for is there, and throws when it is used.
 const _NODE_MISSING = new Set((
-  "child_process cluster console dgram dns dns/promises domain fs fs/promises http http2 https inspector module path/win32 perf_hooks " +
+  "child_process cluster console dgram dns dns/promises domain http2 inspector module path/win32 perf_hooks " +
   "readline readline/promises repl sys tty util/types v8 vm worker_threads"
 ).split(" "));
 const _missing = (name: string) => function (): never { throw new Error(name + " is not supported by BLADE"); };
@@ -68,6 +88,7 @@ const _nodeExports = (exports: Record<string, unknown>): unknown => {
 
 type ModuleRequire = (name: string) => unknown;
 const _require = (modules: Record<string, ModuleFactory>, node: AppConfig["node"]): ModuleRequire => {
+  if (Object.hasOwn(modules, "node:internal/fs")) _fsHost = _makeFsHost(modules, node?.noBundle === true);
   const loaded: Record<string, { exports: unknown }> = {
     "cloudflare:workflows": { exports: { NonRetryableError } },
     "cloudflare:workers": { exports: _WORKERS_MODULE },
@@ -77,6 +98,7 @@ const _require = (modules: Record<string, ModuleFactory>, node: AppConfig["node"
   const require = (given: string): unknown => {
     // `process/` is `process`, see `node_short` in pkg/cell.
     let name = given.replace(/\/$/, "");
+    if (name === "cloudflare:node") name = "node:internal/cloudflare";
     const known = (name: string): boolean => Object.hasOwn(loaded, name) || Object.hasOwn(modules, name);
     // A bare name reaches its `node:` module: `require("buffer")` loads "node:buffer".
     if (!known(name) && known("node:" + name)) name = "node:" + name;
@@ -91,10 +113,21 @@ const _require = (modules: Record<string, ModuleFactory>, node: AppConfig["node"
       if (typeof entry === "number") {
         module.exports = { __esModule: true, default: _moduleAt(entry) };
       } else {
-        entry(module, module.exports, require);
+        entry(module, module.exports, require, name === "node:internal/fs" ? _fsHost : undefined);
+        if (name === "node:buffer") _nodeBuffer(module.exports as NodeBufferModule);
         // The `process.env` workerd populates for compatibility dates from 2025-04-01 on. Assign into
         // the object, never a new one: the named `env` import is the same reference.
-        if (name === "node:process" && node !== undefined && node.date >= "2025-04-01") Object.assign((module.exports as NodeProcessModule).default.env, node.env);
+        if (name === "node:process" && node !== undefined) {
+          const proc = module.exports as NodeProcessModule;
+          if (node.date >= "2025-04-01") Object.assign(proc.default.env, node.env);
+          // Bless knows its own builtins. The fs and HTTP modules live here.
+          const builtin = proc.getBuiltinModule;
+          proc.default.getBuiltinModule = proc.getBuiltinModule = (id) => {
+            if (typeof id !== "string" || !/^(node:)?(fs(\/promises)?|https?)$/.test(id)) return builtin(id);
+            const key = id.startsWith("node:") ? id : "node:" + id;
+            return known(key) ? (require(key) as { default: unknown }).default : undefined;
+          };
+        }
         if (name.startsWith("node:")) module.exports = _nodeExports(module.exports as Record<string, unknown>) as {};
       }
     }
@@ -175,6 +208,7 @@ const _start = (modules: Record<string, ModuleFactory>, main: string, config: Ap
   _defineIntl();
   if (config.node !== undefined) _defineNodeGlobals(require, config.node);
   _app = main ? require(main) as Record<string, unknown> : {};
+  _fsHost?.current().release();
   // Including classes bound only by another Worker.
   for (const flow of workflows) {
     _workflowClass(flow);
@@ -203,13 +237,21 @@ const _turnResult = {
 // What the cell process calls.
 const _exports = {
   async deliver(head: FrameHead, payload: string, traced = false): Promise<typeof _turnResult> {
-    // A fresh root for each event. Resumed promises and timers restore their own context,
-    // sharing one counter across awaits even when several requests overlap in this VM.
-    __ps_async_ctx_swap([_BUDGET, { remaining: _subrequestLimit }]);
+    // A fresh root for each event. Resumed promises and timers restore their own context, and share
+    // its state across awaits even when several requests overlap in this VM.
+    const event: EventState = { remaining: _subrequestLimit };
+    if (_fsHost && ["req", "boot", "alarm", "ws-open", "ws-msg", "ws-close"].includes(head.t)) event.files = new FsScope();
+    __ps_async_ctx_swap([_EVENT, event]);
     try {
-      if (head.t === "req") _request(head, payload, traced);
-      else _DELIVER[head.t](head, payload);
-    } catch (e) { console.error("Uncaught", e); }
+      const result = head.t === "req" ? _request(event, head, payload, traced) : _DELIVER[head.t](head, payload);
+      // Delivery must finish this turn so the cell can send any I/O the
+      // handler awaits. Keep the directory alive until the handler settles.
+      if (event.files) _holdFiles(Promise.resolve(result)).catch((e) => console.error("Uncaught", e));
+    } catch (e) {
+      console.error("Uncaught", e);
+    } finally {
+      event.files?.release();
+    }
     return _turnResult;
   },
 };

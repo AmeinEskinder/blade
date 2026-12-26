@@ -64,6 +64,7 @@ body-string-headers
 body-used
 body-used-fetch-aborted
 body-used-reader
+buffer-surface
 byte-read-order
 byte-transform-invalid-on-dead
 cache-body-and-url
@@ -286,6 +287,8 @@ localeCompare, normalize
 locked-stream-messages
 mime-type-parse
 new on functions
+node-fs
+node-http
 node:assert
 node:async_hooks
 node:buffer
@@ -325,6 +328,7 @@ pipe-to-abort
 pipe-to-destination-states
 pipe-to-error
 private fields
+process-surface
 queueMicrotask, scheduler.wait
 queues-ack
 queues-retry-all

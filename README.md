@@ -339,6 +339,12 @@ more per object in memory.
   and `createVerify`, and computes shared secrets with `diffieHellman`. The same curves work in `crypto.subtle`.
 - **Compression:** `node:zlib` streams Zstandard with an 8 MiB decoding window limit and writes checksummed 32 KiB
   blocks. `level` sets the search effort for gzip and deflate (0 stores the bytes). Brotli uses `BROTLI_PARAM_QUALITY`.
+- **`node:fs` and `node:fs/promises`** with the same Node compatibility setting. Read the linked JavaScript under
+  `/bundle`, or write temporary files under `/tmp`. Each invocation gets its own directory. All temporary files in one
+  VM share 16 MiB and 4,096 entries. There are also `/dev/null`, `/dev/zero`, `/dev/full` and `/dev/random`.
+- **`node:http` and `node:https`** clients use `fetch` and its `--allow-fetch` list. To serve requests, import
+  `httpServerHandler` from `cloudflare:node` and `export default httpServerHandler(http.createServer(listener))`.
+  Request and response bodies stream in both directions.
 - **Static assets:** `GET` and `HEAD`, also with a range or `If-None-Match`. All four ways of `html_handling`. For a path
   that has no file, `not_found_handling` can give it the nearest `404.html` or, for a single page app, `index.html`.
   `run_worker_first` for all requests or by path, with `*` and exceptions that begin with `!`.
@@ -391,8 +397,9 @@ more per object in memory.
 
 ## Doesn't
 
-- `node:fs`, `http` and the other `node:` modules. A package may import them, and gets an error when it uses one. So do
-  `net.createServer` and `tls.createServer`. `node:zlib` has no custom dictionaries. Zstandard uses fixed settings.
+- Host files, persistent files in `/tmp`, filesystem watchers and OS listening sockets. HTTP servers receive Worker
+  requests only. `net.createServer` and `tls.createServer` throw. A package may import other unsupported `node:` modules
+  and gets an error when it uses one. `node:zlib` has no custom dictionaries. Zstandard uses fixed settings.
   As in workerd, the web's `CompressionStream` and `DecompressionStream` reject `"zstd"`.
 - TLS older than 1.3 for sockets.
 - Top-level `await`, and classes that extend `Function`. A `FinalizationRegistry` never calls back. `eval` and

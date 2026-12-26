@@ -18,14 +18,28 @@ interface FrameHead {
 let _lastId = 0;
 const _send = (head: FrameHead, payload?: Uint8Array | string | null): void => { __blade_send(payload ?? null, JSON.stringify(head)); };
 
-const _BUDGET = {};
+// What belongs to the event that a program works on. It is the first pair of the async context, so
+// it follows the work across turns, also through an AsyncLocalStorage.
+interface EventState {
+  /// The subrequests it may still make.
+  remaining: number;
+  /// Its trace, if a tail worker wants one.
+  run?: Invocation;
+  /// Its `/tmp`, if the program has `node:fs`.
+  files?: FsScope;
+}
+const _EVENT = {};
+const _event = (): EventState | undefined => {
+  const ctx = __ps_async_ctx_get() as AsyncContext;
+  return ctx?.[0] === _EVENT ? ctx[1] as EventState : undefined;
+};
+
 let _subrequestLimit = 10_000;
 const _chargeSubrequest = (): void => {
-  const ctx = __ps_async_ctx_get() as AsyncContext;
-  if (ctx?.[0] !== _BUDGET) return;
-  const budget = ctx[1] as { remaining: number };
-  if (budget.remaining === 0) throw new Error("Too many subrequests.");
-  budget.remaining--;
+  const event = _event();
+  if (!event) return;
+  if (event.remaining === 0) throw new Error("Too many subrequests.");
+  event.remaining--;
 };
 
 // Requests this VM is waiting for.
@@ -79,7 +93,7 @@ const _sendBody = (head: FrameHead, body: BodyData | undefined, signal?: AbortSi
     _stopBody(out, signal?.reason);
   };
   signal?.addEventListener("abort", abort);
-  const sending = _pump(sid, reader, head.to === "net" ? "upload" : (head.to as Partial<ObjectAddress> | undefined)?.cls === "$Cache" ? "cache" : "bytes");
+  const sending = _holdFiles(_pump(sid, reader, head.to === "net" ? "upload" : (head.to as Partial<ObjectAddress> | undefined)?.cls === "$Cache" ? "cache" : "bytes"));
   if (signal) sending.finally(() => signal.removeEventListener("abort", abort));
 };
 const _wireBytes = (value: unknown): Uint8Array => {

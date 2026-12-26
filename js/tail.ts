@@ -22,7 +22,6 @@ interface TraceItem<RequestInfo = TraceRequest, Message = unknown> {
   wallTime: number;
 }
 
-const _TRACE_KEY = {};
 interface Invocation {
   id: number;
   tail: boolean;
@@ -34,11 +33,7 @@ interface Invocation {
   recording: boolean;
 }
 
-const _invocation = (): Invocation | undefined => {
-  const ctx = __ps_async_ctx_get() as AsyncContext;
-  if (ctx?.[0] === _TRACE_KEY) return ctx[1] as Invocation;
-  return undefined;
-};
+const _invocation = (): Invocation | undefined => _event()?.run;
 
 // Never hold references to the program's values. Send each observation while the turn is still
 // running so even a fatal VM limit leaves the cell what was recorded before it.
@@ -85,7 +80,7 @@ const _settled = (run: Invocation): void => {
 
 const _waitUntil = (work: unknown): void => {
   const run = _invocation();
-  const waiting = Promise.resolve(work).catch((e) => { _uncaught("Uncaught in waitUntil", e); });
+  const waiting = _holdFiles(Promise.resolve(work)).catch((e) => { _uncaught("Uncaught in waitUntil", e); });
   if (run?.pending) {
     run.pending++;
     waiting.then(() => _settled(run));
@@ -128,9 +123,9 @@ const _invokeWorker = async (run: Invocation, head: FrameHead, payload: string):
   }
 };
 
-const _request = (head: FrameHead, payload: string, traced: boolean): void => {
+const _request = (event: EventState, head: FrameHead, payload: string, traced: boolean): Promise<void> => {
   const tail = head.kind === "event" && head.method === "tail";
-  if (!tail && !traced) { void _serve(head, payload); return; }
-  const run: Invocation = { id: Number(head.id), tail, pending: 1, bytes: 0, records: 0, truncated: false, failed: false, recording: false };
-  _alsIn([_TRACE_KEY, run], () => _invokeWorker(run, head, payload), undefined, []);
+  if (!tail && !traced) return _serve(head, payload);
+  event.run = { id: Number(head.id), tail, pending: 1, bytes: 0, records: 0, truncated: false, failed: false, recording: false };
+  return _invokeWorker(event.run, head, payload);
 };
