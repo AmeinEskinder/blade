@@ -1,0 +1,6 @@
+{
+  "name": "workflow-test",
+  "main": "worker.js",
+  "workflows": [{ "name": "process", "binding": "JOBS", "class_name": "Job" }],
+  "durable_objects": { "bindings": [{ "name": "COUNTS", "class_name": "Counter" }] }
+}

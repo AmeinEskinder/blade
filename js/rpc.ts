@@ -180,6 +180,9 @@ const _NOTHING_RECEIVED: Received = { raw: [], streams: [], caps: [] };
 let _reading = _NOTHING_RECEIVED;
 const _rpcRead = (node: { $?: unknown }) => {
   const { raw, streams, caps } = _reading;
+  if (node.$ === "workflow" && "cls" in node && typeof node.cls === "string" && node.cls.startsWith("$Workflow_")) {
+    return "id" in node && typeof node.id === "string" ? _workflowInstance(node.cls, node.id) : _workflowBinding(node.cls);
+  }
   if (node.$ === "objectStub" && "cls" in node && typeof node.cls === "string" && "obj" in node && typeof node.obj === "string") {
     const name = "name" in node && typeof node.name === "string" ? node.name : undefined;
     return _makeStub(node.cls, new DurableObjectId(node.obj, name), undefined);

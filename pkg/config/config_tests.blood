@@ -194,3 +194,14 @@ test "limits are bounded integers, named on refusal and capped by the host" {
     assert safe.cpu_ms == 1000 && safe.subrequests == 10_000
     assert reading(r#"{"limits":{"cpu_ms":10,"subrequests":1}}"#) == EMPTY
 }
+
+test "a workflow grants a class specific to its script and workflow name" {
+    let flow = "{\"name\":\"send\",\"binding\":\"B\",\"class_name\":\"Job\""
+    let local = reading("{\"name\":\"app\",\"workflows\":[${flow}}]}")
+    assert local.starts_with("{\"bindings\":[{\"type\":\"workflow\",\"name\":\"B\",\"value\":\"$$Workflow_")
+    assert local == reading("{\"workflows\":[${flow},\"script_name\":\"app\"}]}")
+    assert local != reading("{\"workflows\":[${flow},\"script_name\":\"other\"}]}")
+    assert local != reading("{\"name\":\"app\",\"workflows\":[{\"name\":\"copy\",\"binding\":\"B\",\"class_name\":\"Job\"}]}")
+    assert reading("{\"workflows\":[{}]}").contains("needs a name, binding and class_name")
+    assert reading("{\"workflows\":[${flow},\"script_name\":null}]}").contains("script_name must be a non-empty string")
+}

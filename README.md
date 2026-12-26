@@ -91,6 +91,7 @@ know stops the start with its name:
   "kv_namespaces": [{ "binding": "KV", "id": "kv" }],
   "d1_databases": [{ "binding": "DB", "database_id": "db" }],
   "r2_buckets": [{ "binding": "FILES", "bucket_name": "files" }],
+  "workflows": [{ "name": "orders", "binding": "ORDERS", "class_name": "Order" }],
   "queues": { "producers": [{ "binding": "JOBS", "queue": "jobs" }], "consumers": [{ "queue": "jobs" }] },
   "triggers": { "crons": ["*/5 * * * *"] }
 }
@@ -134,6 +135,39 @@ A Worker and its objects get 1000 ms per turn and 10000 subrequests per invocati
 values that Cloudflare takes. Each is capped by the corresponding
 `serve` option on each node. A larger ceiling alone leaves the default unchanged. Fetches and binding calls
 share the invocation's counter across awaits.
+
+## Workflows
+
+With the `ORDERS` binding above, export the class from the main module. For a class in a different Worker,
+add its `script_name` to the binding and give its directory with `--service`.
+
+```js
+import { WorkflowEntrypoint } from "cloudflare:workers";
+
+export class Order extends WorkflowEntrypoint {
+  async run(event, step) {
+    const order = await step.do("record", async () => {
+      await this.env.KV.put(event.instanceId, JSON.stringify(event.payload));
+      return event.instanceId;
+    });
+    const payment = await step.waitForEvent("payment", { type: "paid", timeout: "1 day" });
+    await step.sleep("settle", "5 minutes");
+    return { order, receipt: payment.payload };
+  }
+}
+```
+
+Start an instance with `await env.ORDERS.create({ id, params })`. Omit `id` for a UUID. A later request can
+get the same instance with `await env.ORDERS.get(id)`, call `await instance.sendEvent({ type: "paid", payload })`
+and read `await instance.status()`. Events can arrive before the wait or while paused. The binding also has
+`createBatch([...])` and `deleteBatch(ids)`.
+
+`pause()` and `resume()` keep completed steps. `terminate()` ends the run and `restart()` starts over with the
+original input. After a sleep, a retry or a process restart, BLADE calls `run` again and returns saved results
+by step name and occurrence. Keep external effects inside `step.do` and make them idempotent. A crash after an
+effect but before its result is saved can repeat the effect. Use `NonRetryableError` from `cloudflare:workflows`
+to stop retries. Durations take milliseconds or strings like `"5 minutes"`. `step.sleepUntil` takes a Date or
+a timestamp in milliseconds.
 
 ## Packages
 
@@ -289,6 +323,8 @@ more per object in memory.
   bookmarks, and `dump()` for databases up to 8 MiB including internal storage. A dump contains the user database
   without BLADE's bookkeeping tables.
 - **SQL** supports `RIGHT`, `FULL` and `NATURAL JOIN`, and priority traversal with `ORDER BY` in a recursive CTE.
+- **Workflows:** durable steps, retries with constant, linear or exponential backoff, timeouts, sleep and event waits.
+  No subscriptions, rollback handlers or partial restarts.
 - **Queues:** batches, delays, retries, dead letter queues. At least once. A bound service may consume a queue too.
 - **Cron triggers:** on the app and its services. A run that was due while BLADE was down happens once, at the next start.
 

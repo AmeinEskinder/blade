@@ -207,7 +207,7 @@ priv fn link_modules(dir: str, main: str, node: config.Node, defines: Map<str, s
         if !lowered.ok { fail config.AppError { message: "${file}: ${lowered.error}" } }
         out.push("${std.json.encode<str>(file)}: (module, exports, __outer) => {\nconst __names = {")
         for dep in lowered.deps {
-            if dep.specifier == "cloudflare:workers" || dep.specifier == "cloudflare:sockets" { continue }
+            if dep.specifier == "cloudflare:workers" || dep.specifier == "cloudflare:sockets" || dep.specifier == "cloudflare:workflows" { continue }
             if inputs.keep && !file.starts_with("node:") && dep.specifier.split("/").contains("..") {
                 fail config.AppError { message: "${file} imports ${dep.specifier} with .. in its path" }
             }
