@@ -202,7 +202,8 @@ runs in `tests/training`; it needs clang, lld and llvm 23, and `musl-dev`:
 
 ```sh
 ./scripts/build.sh [--static]            # makes bin/blade
-./tests/e2e.sh                           # about three minutes; also needs curl, jq and python3
+./scripts/check.sh                       # check and lint
+./tests/e2e.sh                           # a minute and a half; also needs curl, jq and python3; `e2e.sh limits` runs tests/e2e/limits.sh
 ./tests/chaos.py SEED SECONDS            # three nodes that fail at random; no confirmed write may get lost
 npm --prefix tests/npm ci --ignore-scripts  # once, for the tests with packages
 npm --prefix tests/workerd ci --ignore-scripts && node tests/workerd/run.mjs    # against workerd; about a minute

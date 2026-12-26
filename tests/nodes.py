@@ -2,7 +2,7 @@
 import json, os, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-S3_PORT = 8790
+S3_PORT = 8780
 # Another S3 server and its bucket. The usual credentials are in the environment.
 ENDPOINT = os.environ.get("BLADE_TEST_S3")
 BUCKET = os.environ.get("BLADE_TEST_BUCKET", "test")

@@ -28,12 +28,16 @@ jobs:
           if [[ $GITHUB_REF_NAME != "v$version" ]]; then echo "the source says $version" >&2; exit 1; fi
           if ! git merge-base --is-ancestor HEAD origin/main; then echo "the commit is not on main" >&2; exit 1; fi
 
-  build:
+  test:
     needs: verify
     uses: ./.github/workflows/ci.yml
 
+  build:
+    needs: verify
+    uses: ./.github/workflows/release-build.yml
+
   publish:
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

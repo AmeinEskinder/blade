@@ -1,0 +1,49 @@
+name: blood
+description: Installs Blood and what it needs, and keeps the object files it made between runs.
+inputs:
+  job:
+    description: Whose object files to keep. What gets released is built without any.
+    default: ""
+  llvm:
+    description: '"23" takes the LLVM that Blood writes for, which a release build needs. Ubuntu has 18.'
+    default: ""
+  packages:
+    description: More packages of Ubuntu.
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        LLVM: ${{ inputs.llvm }}
+        PACKAGES: ${{ inputs.packages }}
+      run: |
+        case $(uname -m) in
+          x86_64) arch=x86_64 sha256=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b ;;
+          aarch64) arch=arm64 sha256=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468 ;;
+        esac
+        packages=(clang lld)
+        if [[ -n $LLVM ]]; then
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm.asc >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-$LLVM main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          packages=("clang-$LLVM" "lld-$LLVM" "llvm-$LLVM")
+          echo "/usr/lib/llvm-$LLVM/bin" >>"$GITHUB_PATH"
+        fi
+        sudo apt-get update -qq
+        # shellcheck disable=SC2086 # several names
+        sudo apt-get install -y -qq "${packages[@]}" $PACKAGES
+        archive=blood-0.0.22-linux-$arch.tar.gz
+        curl -fsSL -o "$RUNNER_TEMP/$archive" "https://github.com/anomalyco/blood/releases/download/v0.0.22/$archive"
+        echo "$sha256  $RUNNER_TEMP/$archive" | sha256sum -c -
+        mkdir "$RUNNER_TEMP/blood"
+        tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/blood"
+        echo "$RUNNER_TEMP/blood" >>"$GITHUB_PATH"
+    - if: inputs.job != ''
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/blood/objs
+        key: objects-0.0.22-${{ runner.arch }}-${{ inputs.job }}-${{ github.sha }}
+        restore-keys: objects-0.0.22-${{ runner.arch }}-${{ inputs.job }}-
+    - if: inputs.job != ''
+      shell: bash
+      run: blood cache prune --max-gb 1
