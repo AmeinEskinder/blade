@@ -59,6 +59,7 @@ pub struct Vm {
     /// What it said that the bucket has to know the reasons for first, in order.
     gated: std.VecDeque<Gated>
     used_ms: u64
+    traces: Vec<Trace> = []
 }
 
 /// Ordered by time, then by who set it first within a VM.
@@ -85,6 +86,9 @@ pub struct Cell {
     /// The Worker VMs (`0..c.workers()`), then the open objects (`vms[c.workers() + i]` runs over `Host.stores[i]`).
     vms: Vec<Vm>
     next_serial: u64
+    /// Open producer traces and the cell's serial-zero requests still running on tail Workers.
+    tracing: u64 = 0
+    tailing: Set<u64>
     /// Every Worker's program and the built-in objects' program, once a VM has needed them.
     worker_programs: Vec<Option<Started>>
     system_program: Option<Started>
@@ -183,18 +187,25 @@ priv fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Cl
 }
 
 /// Runs what the VM does for one message, then commits it and sends what it posted.
-priv fn Cell.turn(mut c: Cell, at: u64, export: str, args: str) needs { handover.ThreadTime, CellServices } {
+priv fn Cell.turn(mut c: Cell, at: u64, cause: u64, args: str) needs { handover.ThreadTime, CellServices } {
     if c.vms[at].dead is .Some(_) { return }
     let now = c.activate(at)
     c.lend_program(at)
     let began = begin_turn(now)
-    let out = provide { TurnClock(began) } { ps.rt_session_call(mut c.vms[at].rt, export, args) }
+    let out = provide { TurnClock(began) } { ps.rt_session_call(mut c.vms[at].rt, "deliver", args) }
+    let tracing = !c.vms[at].traces.is_empty()
+    let spent = if tracing { spent_ns(began) } else { 0 }
     c.take_program_back(at)
     let workers = c.workers()
     if at >= workers {
         std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.stores[at - workers].db.set_deadline_ns(0) })
     }
-    c.finish_turn(at, out)
+    let posted = c.take_posted()
+    c.finish_turn(at, out, posted)
+    if tracing {
+        c.vms[at].capture(cause, spent, posted)
+        c.report_traces(at, cause, out)
+    }
 }
 
 /// What the program wants done now that its turn has ended.
@@ -205,8 +216,7 @@ priv fn Cell.take_posted(c: Cell) -> Vec<Posted> {
     })
 }
 
-priv fn Cell.finish_turn(mut c: Cell, at: u64, out: ps.OutcomeData) needs { CellServices } {
-    let posted = c.take_posted()
+priv fn Cell.finish_turn(mut c: Cell, at: u64, out: ps.OutcomeData, posted: [Posted]) needs { CellServices } {
     if is_limit(out) {
         c.stop_vm(at, "The program exceeded a limit: ${out.error.message}")
         return
@@ -262,7 +272,7 @@ priv fn alarm_result(posted: [Posted]) -> Option<bool> {
 }
 
 /// Whether something outside the VM will still run it again.
-priv fn Cell.waits(c: Cell, at: u64) -> bool {
+pub fn Cell.waits(c: Cell, at: u64) -> bool {
     let vm = c.vms[at]
     if !vm.calls.is_empty() || !vm.sending.is_empty() || !vm.imports.is_empty() || !vm.exports.is_empty() || !vm.timers.is_empty() || !vm.gated.is_empty() || vm.holds > 0 { return true }
     for serial in c.receiving.values_view() { if serial == vm.serial { return true } }
@@ -467,12 +477,13 @@ priv fn is_binary(f: wire.Frame) -> bool {
 
 /// Hands a message to the VM as one turn.
 priv fn Cell.deliver(mut c: Cell, at: u64, head: str, payload: str) needs { handover.ThreadTime, CellServices } {
-    c.turn(at, "deliver", "[${head},${std.json.encode<str>(payload)}]")
+    c.turn(at, 0, "[${head},${std.json.encode<str>(payload)}]")
 }
 
 priv fn Cell.deliver_frame(mut c: Cell, at: u64, f: wire.Frame) needs { handover.ThreadTime, CellServices } {
     let payload = if is_binary(f) { std.enc.base64_str(f.payload, .Standard) } else { std.text.from_utf8_lossy(f.payload) }
-    c.deliver(at, f.head.encode(), payload)
+    let cause = c.trace_frame(at, f)
+    c.turn(at, cause, "[${f.head.encode()},${std.json.encode<str>(payload)},${cause != 0}]")
 }
 
 /// Reserve the streams before the first piece can arrive, even while the VM waits to run the call.
@@ -498,6 +509,7 @@ priv fn Cell.handle(mut c: Cell, f: wire.Frame) needs { handover.ThreadTime, Cel
         c.handle_request(f)
     } else if t == "res" {
         let id = f.number("id") ?? 0
+        if serial_of(id) == 0 { c.tailing.remove(id); return c.discard(f) }
         let .Some(at) = c.by_serial(serial_of(id)) else { return c.discard(f) }
         if c.vms[at].dead is .Some(_) || !c.vms[at].calls.contains(own_number(id)) { return c.discard(f) }
         c.vms[at].calls.remove(own_number(id))
@@ -1030,7 +1042,8 @@ priv fn Cell.refresh_alarm(mut c: Cell, at: u64) needs { std.sys.Fs } {
 priv fn Cell.run_due(mut c: Cell, draining: bool) needs { handover.ThreadTime, CellServices } {
     if c.timers.first_cloned() is .Some(t) && t.due_ms <= mono_ms() && c.by_serial(t.serial) is .Some(at) {
         c.clear_timer(at, t.id)
-        c.deliver(at, "{\"t\":\"timer\",\"id\":${t.id}}", "")
+        let cause = c.vms[at].trace_timer(t.id)
+        c.turn(at, cause, "[{\"t\":\"timer\",\"id\":${t.id}},\"\"]")
     }
     if !draining && c.alarm_order.first_cloned() is .Some(alarm) && alarm.due_ms <= wall_ms() { c.fire_alarm(alarm.key) }
 }
@@ -1193,7 +1206,7 @@ priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>
                 let worker_codes: Vec<Option<ps.Program>> = []
                 for _ in 0..num_workers { worker_codes.push(.None) }
                 let c = Cell {
-                    host, app, data: data.clone(), shard, replicated, replicas: Map.new<str, Replica>(), link, inbox, pages, vms: [], next_serial: 0,
+                    host, app, data: data.clone(), shard, replicated, replicas: Map.new<str, Replica>(), link, inbox, pages, vms: [], next_serial: 0, tailing: Set.new<u64>(),
                     worker_programs, system_program: .None, worker_codes, system_code: .None, owed: Map.new<u64, u64>(),
                     receiving: Map.new<u64, u64>(), timers: std.BTreeSet.new<Timer>(),
                     alarms: Map.new<str, i64>(), alarm_order: std.BTreeSet.new<Alarm>(),

@@ -50,7 +50,7 @@ With `--bucket` you can leave out the directory. Give the bucket its app first w
 | `--max-data-bytes N` | 50 GiB | What all objects may keep, each cell an equal part of it |
 | `--allow-fetch HOST` | none | A host that programs may `fetch`, or `*.example.com`, or `*` for all public ones. Repeatable |
 | `--allow-connect HOST:PORT` | none | Where programs may open sockets, or `*.example.com:PORT`, `HOST:*`, or `*:*` for all public ones. Repeatable |
-| `--service DIR` | none | Another Worker. `services` and `script_name` refer to the `name` in its config. Repeatable |
+| `--service DIR` | none | Another Worker. `services`, `script_name` and `tail_consumers` refer to the `name` in its config. Repeatable |
 | `--bucket s3://NAME[/PREFIX]` | none | Keep all data in this bucket, and share it with every other node that uses it |
 | `--endpoint URL` | | Of the S3 server. Needed with `--bucket` |
 | `--region NAME` | `AWS_REGION`, or `auto` | |
@@ -80,6 +80,39 @@ It can ask for one itself with `env.ASSETS.fetch(request)`. For just the files, 
 ```json
 { "assets": { "directory": "./public" } }
 ```
+
+## Tail Workers
+
+The `shop` Worker sends traces to `observer` with this entry in its `wrangler.json`.
+
+```json
+{ "name": "shop", "tail_consumers": [{ "service": "observer" }] }
+```
+
+Put `{ "name": "observer" }` in `observer/wrangler.json` and the handler below in `observer/worker.js`.
+Run `blade serve shop --service observer`. Pass the same `--service observer` to `blade deploy`.
+The directory selects the deployment, so an optional `environment` on a tail consumer is descriptive.
+Every name must resolve, and cycles, including a Worker tailing itself, are refused at startup.
+
+```js
+export default {
+  async tail(events, env, ctx) {
+    for (const trace of events) {
+      console.log(trace.scriptName, trace.outcome, trace.cpuTime, trace.wallTime);
+    }
+  }
+};
+```
+
+A `WorkerEntrypoint` subclass can implement `tail(events)` too. A trace covers a fetch, scheduled event,
+queue batch or RPC call, including work passed to `waitUntil`. It includes event metadata, console arguments,
+uncaught exceptions and messages published on `node:diagnostics_channel`. Times are in milliseconds.
+Sensitive request headers are redacted by default. A tail can call `event.request.getUnredacted()`, so
+give this role only to a Worker you trust.
+
+The response goes back without waiting for the tail. Delivery is best effort. Each cell tracks up to 128
+invocations and 32 outstanding deliveries. Excess traces are dropped. A trace keeps up to 128 observations
+and 64 KiB of their JSON, and sets `truncated` when it omits data.
 
 ## Packages
 
@@ -182,14 +215,14 @@ more per object in memory.
 - **`Intl`**, with the languages, currencies, units and time zones that workerd has. The data is read out of workerd, and
   both are asked the same random questions: rare combinations of options differ.
 - **`node:` modules**, with `nodejs_compat` or a compatibility date from 2026-08-04 on: `assert`, `buffer`, `crypto`
-  (hashes, HMAC, PBKDF2, HKDF, random, secret keys), `events`, `net` and `tls` (clients), `os`, `path`, `process`,
+  (hashes, HMAC, PBKDF2, HKDF, random, secret keys), `diagnostics_channel`, `events`, `net` and `tls` (clients), `os`, `path`, `process`,
   `querystring`, `stream`, `string_decoder`, `timers`, `url`, `util`, `zlib` (gzip, deflate and Brotli) and a few smaller ones,
   with workerd's answers. `AsyncLocalStorage` with `nodejs_als` too. `pg`, `postgres`, `mysql2`, `ioredis` and `redis`
   reach their servers.
 - **Static assets:** `GET` and `HEAD`, also with a range or `If-None-Match`. All four ways of `html_handling`. For a path
   that has no file, `not_found_handling` can give it the nearest `404.html` or, for a single page app, `index.html`.
   `run_worker_first` for all requests or by path, with `*` and exceptions that begin with `!`.
-- **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
+- **Workers:** `fetch`, `queue`, `scheduled` and `tail` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
   `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`. `ctx.props` from the binding or from
   `ctx.exports.Name({ props })`; `waitUntil`, also after the answer;
   streamed bodies both ways, also into buffers of your own (`mode: "byob"`); `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`, `brotli`); WebSockets,

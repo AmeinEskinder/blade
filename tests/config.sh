@@ -65,6 +65,12 @@ service "a service with the app's name" '{ "name": "app" }' 'two Workers have th
 service "a class in two Workers" "{ \"name\": \"other\", $objects }" 'two Workers have the Durable Object class "Room"'
 service "a service blade cannot run" '{ "name": "other", "ai": {} }' '--service number 1: wrangler.json: "ai" is not supported'
 
+echo '{ "name": "app", "tail_consumers": [{ "service": "app" }] }' >"$app/wrangler.json"
+check "a Worker cannot tail itself" 'blade: wrangler.json: cycle in tail_consumers'
+echo '{ "name": "app", "tail_consumers": [{ "service": "other" }] }' >"$app/wrangler.json"
+check "a missing tail consumer" 'blade: wrangler.json: tail consumer "other" is missing: give its directory with --service'
+service "two Workers cannot tail each other" '{ "name": "other", "tail_consumers": [{ "service": "app" }] }' 'wrangler.json: cycle in tail_consumers'
+
 echo '{ "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "Room", "script_name": "other" }] } }' >"$app/wrangler.json"
 check "an object of a missing service" 'blade: wrangler.json binds the service "other": give its directory with --service'
 echo '{ "name": "other", "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }] }' >"$other/wrangler.json"

@@ -1,0 +1,173 @@
+/// Traces belong to the cell, so losing a VM loses neither the event nor the observations it made.
+namespace cell
+
+priv const MAX_TRACES: u64 = 128
+priv const MAX_TRACE_BYTES: u64 = 65_536
+priv const MAX_TAIL_CALLS: u64 = 32
+
+priv struct Trace {
+    id: u64
+    timestamp: i64
+    start_ns: u64
+    cpu_ns: u64 = 0
+    entrypoint: str
+    request: str
+    event: str
+    status: Option<u64> = .None
+    logs: Vec<str> = []
+    channels: Vec<str> = []
+    exceptions: Vec<str> = []
+    bytes: u64 = 0
+    truncated: bool = false
+    failed: bool = false
+    done: bool = false
+    /// Turns resumed by a timer, an answer, or a request or response body count towards this invocation.
+    timers: Set<u64>
+    calls: Set<u64>
+    streams: Set<u64>
+}
+
+/// Only an incoming Worker request opens a trace. In particular neither an object nor a tail delivery does.
+pub fn Cell.trace_frame(mut c: Cell, at: u64, f: wire.Frame) -> u64 needs { std.sys.Clock } {
+    if at >= c.workers() || c.app.programs[at].tail_consumers.is_empty() { return 0 }
+    let id = f.number("id") ?? 0
+    let t = f.text("t") ?? ""
+    if t == "req" {
+        let kind = f.text("kind") ?? ""
+        let method = f.text("method") ?? ""
+        let triggered = kind == "event" && (method == "scheduled" || method == "queue")
+        if !triggered && kind != "http" && kind != "rpc" && kind != "queue" && kind != "scheduled" { return 0 }
+        if c.tracing >= MAX_TRACES { return 0 }
+        let request = ""
+        let event = "null"
+        if kind == "http" {
+            let headers = match f.head.get_view("headers") { .Some(v) => v.encode(), .None => "[]" }
+            request = "{\"url\":${std.json.encode<str>(f.text("url") ?? "")},\"method\":${std.json.encode<str>(method)},\"headers\":${headers}}"
+        } else if kind == "rpc" {
+            event = "{\"rpcMethod\":${std.json.encode<str>(method)}}"
+        }
+        let trace = Trace {
+            id, timestamp: wall_ms(), start_ns: std.sys.Clock.now(), entrypoint: f.text("entrypoint") ?? "", request, event,
+            timers: Set.new<u64>(), calls: Set.new<u64>(), streams: Set.new<u64>(),
+        }
+        trace.receive(f.head)
+        c.vms[at].traces.push(trace)
+        c.tracing += 1
+        return id
+    }
+    for trace in mut c.vms[at].traces {
+        if t == "res" && trace.calls.remove(id) {
+            trace.receive(f.head)
+            return trace.id
+        }
+        let sid = f.number("sid") ?? 0
+        if (t == "data" || t == "end") && trace.streams.contains(sid) {
+            if t == "end" { trace.streams.remove(sid) }
+            return trace.id
+        }
+    }
+    0
+}
+
+priv fn Trace.receive(mut trace: Trace, head: std.json.Value) {
+    if head_number(head, "body") is .Some(sid) { trace.streams.insert(sid) }
+    for sid in wire.attachments(head, "streams") { trace.streams.insert(sid) }
+}
+
+pub fn Vm.trace_timer(mut vm: Vm, id: u64) -> u64 {
+    for trace in mut vm.traces { if trace.timers.remove(id) { return trace.id } }
+    0
+}
+
+/// The same bounds apply even to a program calling the host directly. Only the cell supplies the
+/// producer, the event's identity, the timing, the outcome and the destination.
+priv fn Trace.record(mut trace: Trace, head: std.json.Value, payload: [u8]) {
+    let kind = head_text(head, "kind")
+    if kind == "done" {
+        trace.done = true
+        if head.get_view("failed") is .Some(v) && v.as_bool() == .Some(true) { trace.failed = true }
+        if head.get_view("truncated") is .Some(v) && v.as_bool() == .Some(true) { trace.truncated = true }
+        return
+    }
+    if kind == "exception" { trace.failed = true }
+    if trace.bytes + payload.len() > MAX_TRACE_BYTES || trace.logs.len() + trace.channels.len() + trace.exceptions.len() >= 128 {
+        trace.truncated = true
+        return
+    }
+    let data = std.json.Value.parse_bytes(payload) ?? return
+    if !data.is_object() { return }
+    let text = data.encode()
+    trace.bytes += text.len()
+    if kind == "log" { trace.logs.push(text) }
+    else if kind == "channel" { trace.channels.push(text) }
+    else if kind == "exception" { trace.exceptions.push(text) }
+    else if kind == "event" && trace.event == "null" && trace.request.is_empty() { trace.event = text }
+}
+
+/// Read telemetry even from a turn whose other posts must be discarded.
+pub fn Vm.capture(mut vm: Vm, cause: u64, spent: u64, posted: [Posted]) {
+    for trace in mut vm.traces {
+        if trace.id == cause { trace.cpu_ns += spent }
+        for what in posted {
+            if what is .Send { head, payload } {
+                let t = head_text(head, "t")
+                let id = head_number(head, "id") ?? 0
+                if t == "trace" && trace.id == id { trace.record(head, payload) }
+                if t == "res" && trace.id == id {
+                    trace.status = head_number(head, "status")
+                    if head.get_view("error") is .Some(_) { trace.failed = true }
+                }
+                if t == "req" && trace.id == cause && vm.calls.contains(own_number(id)) { trace.calls.insert(own_number(id)) }
+                if t == "cancel" { trace.streams.remove(head_number(head, "sid") ?? 0) }
+            } else if what is .Timer { id, delay_ms } {
+                if delay_ms is .None { trace.timers.remove(id) }
+                else if trace.id == cause { trace.timers.insert(id) }
+            }
+        }
+    }
+}
+
+priv fn Trace.item(trace: Trace, name: str, outcome: str) -> str needs { std.sys.Clock } {
+    let script = if name.is_empty() { "null" } else { std.json.encode<str>(name) }
+    let entry = if trace.entrypoint.is_empty() { "" } else { ",\"entrypoint\":${std.json.encode<str>(trace.entrypoint)}" }
+    let event = if trace.request.is_empty() { trace.event.clone() } else {
+        let response = match trace.status { .Some(s) => ",\"response\":{\"status\":${s}}", .None => "" }
+        "{\"request\":${trace.request}${response}}"
+    }
+    let cpu = elapsed_ms(trace.cpu_ns)
+    let wall = elapsed_ms(std.sys.Clock.now() - trace.start_ns)
+    "{\"scriptName\":${script}${entry},\"eventTimestamp\":${trace.timestamp},\"event\":${event},\"executionModel\":\"stateless\",\"outcome\":\"${outcome}\",\"truncated\":${trace.truncated},\"cpuTime\":${cpu},\"wallTime\":${wall},\"logs\":[${std.text.join(trace.logs, ",")}],\"exceptions\":[${std.text.join(trace.exceptions, ",")}],\"diagnosticsChannelEvents\":[${std.text.join(trace.channels, ",")}]}"
+}
+
+/// The producer's answer (or refusal) has already left the cell. The VM that hit a limit may have
+/// other suspended invocations: they were canceled, only the one running exceeded the limit.
+pub fn Cell.report_traces(mut c: Cell, at: u64, cause: u64, out: ps.OutcomeData) needs { std.sys.Clock, std.sys.Net } {
+    let dead = c.vms[at].dead is .Some(_)
+    let idle = c.vms[at].sockets.is_empty() && !c.waits(at)
+    let i: u64 = 0
+    while i < c.vms[at].traces.len() {
+        let tr = c.vms[at].traces[i]
+        if !dead && !idle && (!tr.done || c.owed.contains(tr.id)) { i += 1; continue }
+        let .Ok(trace) = try c.vms[at].traces.swap_remove(i) else { return }
+        c.tracing -= 1
+        let outcome = if dead && trace.id == cause && is_limit(out) {
+            let k = out.error.kind
+            if k == 5 || k == 10 || k == 11 { "exceededMemory" } else { "exceededCpu" }
+        } else if dead || !trace.done { "canceled" } else if trace.failed { "exception" } else { "ok" }
+        if c.tailing.len() >= MAX_TAIL_CALLS { continue }
+        let item = trace.item(c.app.programs[at].name, outcome)
+        if item.len() > wire.MAX_PAYLOAD { continue }
+        let destinations = c.app.programs[at].tail_consumers.clone()
+        for dest in destinations {
+            if c.tailing.len() >= MAX_TAIL_CALLS { break }
+            let to = if dest == 0 { "worker" } else { "service:${c.app.programs[dest].name}" }
+            // Serial zero belongs to the cell. 1 wakes the cron object.
+            let id: u64 = 2
+            while c.tailing.contains(id) { id += 1 }
+            let head = "{\"t\":\"req\",\"id\":${id},\"to\":${std.json.encode<str>(to)},\"kind\":\"event\",\"method\":\"tail\"}"
+            if head.len() > wire.MAX_HEAD { continue }
+            c.tailing.insert(id)
+            c.send(head, item)
+        }
+    }
+}

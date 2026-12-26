@@ -17,14 +17,15 @@ pub struct Config {
     json: str
     classes: Vec<str>
     services: Vec<BoundWorker>
+    tail_consumers: Vec<str>
     consumers: Vec<std.json.Value>
     crons: Vec<std.json.Value>
 }
 
 /// What BLADE reads at the top level.
-priv const TOP_LEVEL: [str; 14] = [
+priv const TOP_LEVEL: [str; 15] = [
     "main", "assets", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
-    "services", "compatibility_date", "compatibility_flags", "migrations", "rules",
+    "services", "tail_consumers", "compatibility_date", "compatibility_flags", "migrations", "rules",
 ]
 /// Only about how Wrangler builds, deploys or serves a program: without them it does the same.
 priv const HARMLESS: [str; 25] = [
@@ -437,6 +438,18 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
         val.values.push(props)
         bindings.push(binding_json("service", name, val.finish()))
     }
+    let tails = list_of(config, "", "tail_consumers")?
+    let tail_consumers: Vec<str> = []
+    for i in 0..tails.len() {
+        check_fields(tails[i], "tail_consumers[${i}]", ["service", "environment"])?
+        let service = text_of(tails[i], "service")
+        if service.trim().is_empty() { fail refused("tail_consumers[${i}].service must be a non-empty string") }
+        // A service directory already names one deployment of the Worker.
+        if tails[i].get_view("environment") is .Some(env) && (env.as_str() ?? "").trim().is_empty() {
+            fail refused("tail_consumers[${i}].environment must be a non-empty string")
+        }
+        if !tail_consumers.contains(service) { tail_consumers.push(service) }
+    }
     let consumers = list_of(config, "queues", "consumers")?
     for i in 0..consumers.len() {
         check_fields(consumers[i], "queues.consumers[${i}]", CONSUMER)?
@@ -458,7 +471,7 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
     let date_json = if date_val.is_empty() { "" } else { ",\"date\":${std.json.encode<str>(date_val)}" }
     let assets_json = match config.get_view("assets") { .Some(a) => ",\"assets\":${a.encode()}", .None => "" }
     let json = "{\"bindings\":[${std.text.join(bindings, ",")}]${assets_json}${flags_json}${date_json}${node_json(config)}}"
-    Config { json, classes, services: bound, consumers, crons }
+    Config { json, classes, services: bound, tail_consumers, consumers, crons }
 }
 
 priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
@@ -471,4 +484,31 @@ priv fn is_identifier(s: str) -> bool {
         if !(is_letter(b) || b == '_' || (i > 0 && b >= '0' && b <= '9')) { return false }
     }
     true
+}
+
+/// Resolve tail edges separately from bindings. A producer gets no right to call its consumers.
+pub fn resolve_tails(names: [str], tails: [Vec<str>]) -> Vec<Vec<u64>> fails { AppError } requires names.len() == tails.len() {
+    let targets: Vec<Vec<u64>> = []
+    for owner in 0..names.len() {
+        let edges: Vec<u64> = []
+        for name in tails[owner] {
+            let at = for i in 0..names.len() { if names[i] == name { break i } } else {
+                fail refused("tail consumer \"${name}\" is missing: give its directory with --service")
+            }
+            edges.push(at)
+        }
+        targets.push(edges)
+    }
+    // Remove sinks until the graph is empty. A remaining edge would lead back to a Worker on its path.
+    let done = Set.new<u64>()
+    while done.len() < names.len() {
+        let before = done.len()
+        for i in 0..targets.len() {
+            if done.contains(i) { continue }
+            let ready = for at in targets[i] { if !done.contains(at) { break false } } else { true }
+            if ready { done.insert(i) }
+        }
+        if before == done.len() { fail refused("cycle in tail_consumers") }
+    }
+    targets
 }

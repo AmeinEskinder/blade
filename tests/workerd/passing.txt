@@ -298,6 +298,8 @@ sparse/holes, defineProperty
 sse
 static blocks
 string-chunks
+tail-exception
+tail-fetch
 tee, from
 tee-a-then-b
 tee-basic

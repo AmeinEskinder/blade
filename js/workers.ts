@@ -3,8 +3,6 @@
 // The bindings. One object for as long as the VM lives: a program may import it before they are there.
 const _env: Env = {};
 
-const _waitUntil = (work: unknown): void => { Promise.resolve(work).catch((e) => { console.error("Uncaught in waitUntil", e); }); };
-
 interface WorkerContext {
   readonly props: unknown;
   waitUntil: (work: unknown) => void;
@@ -56,6 +54,7 @@ interface WorkerHandlers {
   fetch?: WorkerHandler;
   scheduled?: WorkerHandler;
   queue?: WorkerHandler;
+  tail?: WorkerHandler;
 }
 
 class WorkerEntrypoint {
@@ -92,5 +91,5 @@ const _workerHandlers = (exported: unknown, ctx: WorkerContext): WorkerHandlers 
   // It has the environment and the context already, so a handler gets its event alone.
   const bound = (name: keyof WorkerHandlers): WorkerHandler | undefined =>
     typeof instance[name] === "function" ? (event) => instance[name]!(event) : undefined;
-  return { fetch: bound("fetch"), scheduled: bound("scheduled"), queue: bound("queue") };
+  return { fetch: bound("fetch"), scheduled: bound("scheduled"), queue: bound("queue"), tail: bound("tail") };
 };

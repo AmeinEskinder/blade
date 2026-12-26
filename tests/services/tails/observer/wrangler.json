@@ -1,0 +1,7 @@
+{
+  "name": "observer",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["service_binding_extra_handlers"],
+  "services": [{ "binding": "PRODUCER", "service": "producer" }],
+  "vars": { "LABEL": "observer" }
+}

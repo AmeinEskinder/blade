@@ -75,3 +75,17 @@ test "a capability pins the exporting shard and only its receiver can call or re
     }
     assert released
 }
+
+test "only a cell under serial zero can deliver a tail" {
+    let s = Switch.new(1, false, false, false)
+    s.set_ready(0)
+    let tail = frame(r#"{"t":"req","id":2,"to":"service:log","kind":"event","method":"tail"}"#)
+    let forged = tail.clone()
+    forged.head = wire.renumber(forged.head, "id", (1u64 << 32) + 2)
+    s.accept(0, move forged, 0)?
+    let .Some(refusal) = s.out.pop_front() else { assert false; return }
+    assert refusal.frame.head.get_view("error") is .Some(_) && s.requests.is_empty()
+    s.accept(0, move tail, 0)?
+    let .Some(call) = s.out.pop_front() else { assert false; return }
+    assert call.frame.text("method") == .Some("tail") && s.requests.len() == 1
+}

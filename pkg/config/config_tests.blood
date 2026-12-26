@@ -116,3 +116,20 @@ test "the program learns its flags, each once" {
     let out = reading("{\"compatibility_flags\": [\"fetch_redirect_error\", \"nodejs_als\", \"fetch_redirect_error\"]}")
     assert out.contains(",\"flags\":[\"fetch_redirect_error\"]")
 }
+
+test "tail consumers are services without a binding" {
+    let cfg = read(std.json.Value.parse(r#"{"tail_consumers":[{"service":"a"},{"service":"b","environment":"prod"}]}"#)?)?
+    assert cfg.tail_consumers == ["a", "b"] && cfg.services.is_empty()
+    for bad in ["null", "7", "[{}]", r#"[{"service":""}]"#, r#"[{"service":"b","environment":1}]"#, r#"[{"service":"b","other":1}]"#] {
+        assert reading("{\"tail_consumers\":${bad}}").contains("tail_consumers")
+    }
+}
+
+test "tail consumers must be loaded and acyclic, even among services" {
+    let names: Vec<str> = ["a", "b", "c"]
+    assert (try resolve_tails(names, [["missing"], [], []])).is_err()
+    assert (try resolve_tails(names, [["a"], [], []])).is_err()
+    assert (try resolve_tails(names, [["b"], ["a"], []])).is_err()
+    assert (try resolve_tails(names, [[], ["c"], ["b"]])).is_err()
+    assert resolve_tails(names, [["b", "c"], ["c"], []])? == [[1u64, 2], [2], []]
+}

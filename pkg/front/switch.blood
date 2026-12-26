@@ -248,6 +248,11 @@ pub fn Switch.accept(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) 
 /// The port a request from `from` is for, or why it cannot go anywhere.
 priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64) -> Result<u64, str> {
     let .Some(to) = f.head.get_view("to") else { return .Err(wire.NO_OBJECT) }
+    // Tail requests are made only by the cell itself, under serial zero. A VM's link
+    // number always includes its nonzero serial, even if it calls the host directly.
+    if f.text("kind") == .Some("event") && f.text("method") == .Some("tail") {
+        if from >= s.cells || (f.number("id") ?? 0) >> 32 != 0 { return .Err(wire.NO_OBJECT) }
+    }
     if f.text("kind") == .Some("cap-rpc") {
         let cap = s.caps.lookup(f.number("cap") ?? 0) ?? return .Err("The RPC target is gone")
         if cap.to != from || (cap.from >= s.cells && !s.is_node(cap.from)) { return .Err("Invalid RPC capability") }

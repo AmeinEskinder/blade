@@ -618,8 +618,25 @@ export default {
     for n in nodes: n.stop()
 
 
+def deployed_tails():
+    fixture = Path(ROOT) / "tests/services/tails"
+    subprocess.run([f"{ROOT}/bin/blade", "deploy", fixture / "observer", "--service", fixture / "producer",
+                    "--bucket", "s3://test/tails", "--endpoint", f"http://127.0.0.1:{S3_PORT}"],
+                   env=dict(os.environ, AWS_ACCESS_KEY_ID="key", AWS_SECRET_ACCESS_KEY="secret"),
+                   check=True, capture_output=True, timeout=30)
+    nodes = [Node(i, app=None, prefix="tails", cells=1) for i in [6, 7]]
+    for node in nodes:
+        check("deployed producer replies", node.get("ok"), "ok")
+        check("deployed observer receives the trace", eventually(lambda: any(
+            t["scriptName"] == "producer" and t["outcome"] == "ok" and t["logs"][-1]["message"] == ["done", "ok"]
+            for t in json.loads(node.get("reports"))["traces"])))
+    for node in nodes: node.stop()
+
+
 def everything():
-    if not ENDPOINT: deployments()
+    if not ENDPOINT:
+        deployments()
+        deployed_tails()
     quorum()
     majority()
     spreading()

@@ -20,10 +20,13 @@ const checkSetInterval: typeof CF.setInterval = setInterval;
 const checkSetTimeout: typeof CF.setTimeout = setTimeout;
 const checkStructuredClone: typeof CF.structuredClone = structuredClone;
 
+declare const trace: TraceItem;
+const checkTrace: CF.TraceItem = trace;
+
 // Reports the checks as one suite: every line above is used here.
 export const conformance: unknown[] = [
   checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkDurableObjectId, checkState, checkContext, checkObjectStub, checkScheduler,
-  checkSetInterval, checkSetTimeout, checkStructuredClone,
+  checkSetInterval, checkSetTimeout, checkStructuredClone, checkTrace,
 ];
 
 // What does not conform yet, sorted: names with what is missing.

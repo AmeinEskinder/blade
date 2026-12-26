@@ -20,6 +20,7 @@ priv struct WorkerProgram {
     allowed_classes: Vec<str>
     /// Indices into `App.programs` this Worker may call: itself, plus its `services` bindings.
     allowed_workers: Vec<u64>
+    tail_consumers: Vec<u64>
     build: str
 }
 
@@ -161,9 +162,9 @@ priv fn resolve_bindings(mut specs: Vec<WorkerSpec>) -> (Vec<Vec<str>>, Vec<Vec<
 priv fn link_worker(spec: WorkerSpec, at: u64, runtime: str, to: str, move allowed_classes: Vec<str>, move allowed_workers: Vec<u64>, mut inputs: Sources) -> WorkerProgram needs { std.sys.Fs } fails { config.AppError } {
     let own: Vec<str> = [cls.clone() for cls in spec.config.classes if !is_system(cls)]
     let (modules, wasms) = link_modules(spec.dir, spec.main, spec.node, at, mut inputs)?
-    let source = "${runtime}return __runtime.start(${modules}, ${std.json.encode<str>(spec.main)}, ${spec.config.json}, ${to}, ${std.json.encode<Vec<str>>(own)});\n"
+    let source = "${runtime}return __runtime.start(${modules}, ${std.json.encode<str>(spec.main)}, ${spec.config.json}, ${to}, ${std.json.encode<Vec<str>>(own)}, ${!spec.config.tail_consumers.is_empty()});\n"
     let assets = if at == 0 { "/assets" } else { "/service-assets/${at - 1}" }
-    WorkerProgram { name: spec.name.clone(), assets, source, wasms, classes: own, allowed_classes, allowed_workers, build: "" }
+    WorkerProgram { name: spec.name.clone(), assets, source, wasms, classes: own, allowed_classes, allowed_workers, tail_consumers: [], build: "" }
 }
 
 /// Reads the app in `dir`, then the Workers in `service_dirs`.
@@ -184,6 +185,7 @@ priv fn load_app(dir: str, service_dirs: [str], mut inputs: Sources) -> App need
         specs.push(spec)
     }
     let (allowed_classes, allowed_workers) = resolve_bindings(mut specs)?
+    let tails = config.resolve_tails([s.name.clone() for s in specs], [s.config.tail_consumers.clone() for s in specs])?
     let programs: Vec<WorkerProgram> = []
     let classes: Vec<str> = []
     let queues: Vec<str> = []
@@ -207,6 +209,7 @@ priv fn load_app(dir: str, service_dirs: [str], mut inputs: Sources) -> App need
             .Ok(program) => program,
             .Err(config.AppError { message }) => fail config.AppError { message: if at == 0 { message } else { "--service number ${at}: ${message}" } },
         }
+        program.tail_consumers = tails[at].clone()
         programs.push(program)
     }
     let system = "${builtin}return _startSystem({consumers:[${std.text.join(consumers, ",")}],crons:[${std.text.join(crons, ",")}]});\n"
