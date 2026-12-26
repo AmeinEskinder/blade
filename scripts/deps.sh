@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-bless_commit=d8422aa37590d16472f9f7f3d9ed64c5bfcc1980
+bless_commit=d7dcde3c6ed79d83b603020a1f4958fe2722dfe8
 blood_commit=0d07ddcf89721ce27cff19f8a346029fc0f28937 # v0.0.22
 
 pin="$bless_commit $blood_commit $(cat patches/* | sha256sum)"
@@ -22,7 +22,7 @@ fetch "${BLESS:-https://github.com/ryuzcorp/bless.git}" "$bless_commit" "$stage/
 fetch https://github.com/anomalyco/blood.git "$blood_commit" "$stage/lang"
 
 rm -rf vendor && mkdir -p vendor/bless
-git -C "$stage/bless" archive "$bless_commit" LICENSE js pkg scripts | tar xf - -C vendor/bless
+git -C "$stage/bless" archive "$bless_commit" LICENSE THIRD-PARTY.md js pkg scripts | tar xf - -C vendor/bless
 # The command `bless` and its WebAssembly library are not part of BLADE.
 rm -r vendor/bless/pkg/{command,guest,embed} vendor/bless/js/{command,guest,names.ts}
 git -C "$stage/lang" archive "$blood_commit" pkg/bsqlite | tar xf - -C vendor --strip-components=1

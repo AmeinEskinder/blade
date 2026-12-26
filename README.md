@@ -229,5 +229,5 @@ directory was inside the app. Service bindings are his too.
 
 ## License
 
-[Apache-2.0](LICENSE). The build fetches Bless, which has parts of PsychoScript, web-streams-polyfill and urlpattern-polyfill
+[Apache-2.0](LICENSE). The build fetches Bless, which has parts of PsychoScript and follows Node, web-streams-polyfill and urlpattern-polyfill
 (all MIT), and Blood packages under their own licenses. It changes `bsqlite` with [these patches](patches).

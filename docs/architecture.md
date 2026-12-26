@@ -126,8 +126,8 @@ throws when it is used: packages import some that they rarely need. They are Jav
 nothing from outside the VM that a program does not have. `AsyncLocalStorage` needs the engine: every promise reaction
 carries the context of the code that made it. An event starts without one.
 
-The web's streams are web-streams-polyfill, which follows the standard's algorithms step by step. Bless's `js/streams.ts` adds what
-only Workers have. `URLPattern` is a library too. The engine's `URL` follows the standard's parser, and the official tests
+The web's streams, `URLPattern`, `structuredClone` and the message ports are in Bless's library, in Blood, which follows the standard's
+algorithms step by step; what only Workers have is there too. The engine's `URL` follows the standard's parser, and the official tests
 of the web (`tests/wpt/`) judge all of it.
 
 `crypto.subtle` is in two halves, both in Bless: `js/keys.ts` and `js/subtle.ts` know keys, formats and which error comes
