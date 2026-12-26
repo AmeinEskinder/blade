@@ -3,7 +3,7 @@ namespace front
 priv fn incoming(head: str) -> wire.Frame { wire.Frame { head: std.json.Value.parse(head) ?? .Null, payload: [] } }
 
 test "a rolling restart keeps requests for objects but sends Worker and service calls elsewhere" {
-    let s = Switch.new(3, false, false, true)
+    let s = Switch.new(3, false, false, true, false)
     for i in 0..3 { s.set_ready(i) }
     s.set_ready(wire.fleet_port(3))
     for shard in 0..3 {
@@ -39,7 +39,7 @@ test "a rolling restart keeps requests for objects but sends Worker and service 
 }
 
 test "one cell holds whole requests including the end of the body while it changes" {
-    let s = Switch.new(1, false, false, true)
+    let s = Switch.new(1, false, false, true, false)
     s.set_ready(0)
     s.drain(0, 0)
     let _ = s.out.pop_front()
@@ -58,7 +58,7 @@ test "one cell holds whole requests including the end of the body while it chang
 }
 
 test "a dead client's held request and stream are dropped when a cell finishes draining" {
-    let s = Switch.new(1, false, false, true)
+    let s = Switch.new(1, false, false, true, false)
     s.set_ready(0)
     s.drain(0, 0)
     let _ = s.out.pop_front()
@@ -73,7 +73,7 @@ test "a dead client's held request and stream are dropped when a cell finishes d
 }
 
 test "held frames are bounded by bytes as well as count" {
-    let s = Switch.new(1, false, false, true)
+    let s = Switch.new(1, false, false, true, false)
     let big: Vec<u8> = []
     big.resize_u8(wire.MAX_PAYLOAD, 1)
     for i in 0..17 {

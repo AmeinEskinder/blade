@@ -96,3 +96,15 @@ test "Brotli can stop in the middle of a copy and rejects unfinished streams" {
     }
     assert decode_in_pieces("br", b";junk", 1) is .None
 }
+
+test "AI model paths cannot escape the run endpoint" {
+    assert ai_endpoint("https://example.com/account/ai/run/") == .Some("https://example.com/account/ai/run")
+    assert ai_endpoint("http://127.0.0.1:8080/v1/chat/completions") is .Some(_)
+    for url in ["file:///tmp/server", "https://token@host/run", "https://host/run?secret", "http://host/#x"] {
+        assert ai_endpoint(url) is .None
+    }
+    assert valid_model("@cf/meta/llama-3.1-8b-instruct")
+    for model in ["", "/run", "a//b", "a/..", "../key", "%2e%2e/key", "a?b", "a\\b", "a#frag", "a\r\nb"] {
+        assert !valid_model(model)
+    }
+}

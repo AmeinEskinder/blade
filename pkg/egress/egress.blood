@@ -1,6 +1,6 @@
 /// The `blade egress` process: every outbound connection a program makes with `fetch` or
 /// `cloudflare:sockets`. It is the only process with both a network and something a program chose,
-/// so it holds neither data nor secrets.
+/// so it holds no app data. Only AI requests use the optional upstream token.
 ///
 /// One thread reads the link, and one serves all sockets, WebSockets too. The rest take requests and names
 /// to look up off a queue.
@@ -31,6 +31,8 @@ pub struct Egress {
     sending: std.sync.Mutex<()>
     pub rules: Vec<str>
     pub connect_rules: Vec<str>
+    ai_endpoint: str
+    ai_token: str
     jobs: std.sync.Channel<Job>
     uploads: std.sync.Mutex<Vec<Upload>>
     ready: Vec<std.sync.Channel<()>>
@@ -142,12 +144,13 @@ priv fn Egress.receive(e: Egress, f: wire.Frame) needs { std.sys.Net, std.sys.Ra
         let id = f.number("id") ?? 0
         let kind = f.text("kind") ?? "http"
         if kind == "tcp" { return e.open_tcp(f, id) }
-        if kind == "ws" || is_ws_upgrade(f) {
+        if kind == "ws" || kind != "ai" && is_ws_upgrade(f) {
             let .Some(dial) = WsDial.parse(f, id) else { return e.ws_refuse(id, "TypeError", "the request is malformed") }
             if f.number("body") is .Some(stream) { e.send("{\"t\":\"cancel\",\"sid\":${stream}}", []) }
             return e.open_ws(move dial)
         }
-        let .Some(fetch) = Fetch.parse(f, id) else {
+        let parsed = if kind == "ai" { ai_fetch(e, f, id) } else { Fetch.parse(f, id) }
+        let .Some(fetch) = parsed else {
             if f.number("body") is .Some(stream) { e.send("{\"t\":\"cancel\",\"sid\":${stream}}", []) }
             return e.refuse(id, "the request is malformed")
         }
@@ -205,7 +208,15 @@ priv fn Egress.work(e: Egress, me: u64) needs { http.HostLookup, std.sys.Clock, 
         loop {
             let job = try { e.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
             match move job {
-                .Http { fetch } => e.fetch(fetch, me),
+                .Http { fetch } => {
+                    if fetch.ai {
+                        // A literal AI address is allowed only for this request, even with --allow-fetch '*'.
+                        let host = match try http.parse_url(fetch.url) { .Ok(at) => at.host, .Err(_) => "" }
+                        let named = std.sync.Shared.new_mutex<Vec<str>>([host])
+                        provide { PublicLookup(named) } { e.fetch(fetch, me) }
+                        std.sync.Shared.release_mutex(move named)
+                    } else { e.fetch(fetch, me) }
+                },
                 .LookUp { id, host, port, hosts } => e.push_tcp(.Resolved { id, addrs: look_up(host, port, hosts) }),
             }
         }
@@ -254,7 +265,7 @@ priv fn Egress.run_worker(e: Egress, me: u64, roots: tls.TrustStore) needs { htt
     }
 }
 
-pub fn run(link_fd: i32, raw_rules: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.TlsRoots, std.sys.Random, std.tasks.Tasks } {
+pub fn run(link_fd: i32, raw_rules: Vec<str>, ai_token: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.TlsRoots, std.sys.Random, std.tasks.Tasks } {
     let poller = (try std.sys.Poll.open()).ok() ?? return 1
     let waker = match (try poller.waker(std.sys.WAKE_TOKEN)) {
         .Ok(w) => move w,
@@ -265,6 +276,9 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>) -> u8 needs { std.sys.Clock, std.s
     }
     let link = std.os.from_raw(link_fd)
     let (fetch_rules, connect_rules) = split_rules(raw_rules)
+    let ai_endpoint = for rule in raw_rules {
+        if rule.starts_with("ai:") { break rule[3..rule.len()].clone() }
+    } else { "" }
     let (override_pem, roots) = load_roots()
     send_frame(link, "{\"t\":\"ready\"}", [])
     let notes: Vec<std.sync.Channel<Note>> = Vec.new_linear<std.sync.Channel<Note>>()
@@ -272,6 +286,7 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>) -> u8 needs { std.sys.Clock, std.s
     let ready = Vec.new_linear<std.sync.Channel<()>>()
     for _ in 0..MAX_UPLOADS { ready.push_linear(std.sync.Channel.new<()>(1)) }
     let e = Egress {
+        ai_endpoint, ai_token: ai_token.clone(),
         uploads: std.sync.Mutex.new<Vec<Upload>>([Upload {} for _ in 0..MAX_UPLOADS]), ready: move ready,
         link: move link, sending: std.sync.Mutex.new<()>(()), rules: fetch_rules.clone(), connect_rules, jobs: std.sync.Channel.new<Job>(MAX_WAITING),
         serving: std.sync.Mutex.new<Map<u64, u64>>(Map.new<u64, u64>()), notes: move notes,
@@ -293,7 +308,7 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>) -> u8 needs { std.sys.Clock, std.s
         }
     }
     // Only for the compiler: `read_link` has ended the process.
-    let Egress { link, sending, rules: _, connect_rules: _, jobs, uploads, ready, serving, notes, tcp_cmds, tcp_waker, tcp_poller, tcp_tx, tcp_rx } = move e
+    let Egress { link, sending, ai_endpoint: _, ai_token: _, rules: _, connect_rules: _, jobs, uploads, ready, serving, notes, tcp_cmds, tcp_waker, tcp_poller, tcp_tx, tcp_rx } = move e
     tcp_waker.release()
     let left_poller = std.sync.Mutex.into_inner(move tcp_poller)
     if move left_poller is .Some(p) { let _ = try std.sys.Poll.close(mut p) }

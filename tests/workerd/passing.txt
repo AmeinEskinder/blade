@@ -39,6 +39,9 @@ WeakRef
 WebAssembly
 abort-defaults
 abort-static
+ai-errors
+ai-responses
+ai-validation
 arguments methods
 async generators
 atob, btoa

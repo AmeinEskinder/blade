@@ -142,8 +142,9 @@ const _defineNodeGlobals = (require: ModuleRequire, node: NonNullable<AppConfig[
   _defineLazily(timers, () => require("node:timers") as Record<string, unknown>);
 };
 
-const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig, to: string, classes: string[]): typeof _exports => {
+const _start = (modules: Record<string, ModuleFactory>, main: string, config: AppConfig, to: string, classes: string[], aiRest: boolean): typeof _exports => {
   _localWorker = to;
+  _BINDINGS.ai = (target: string) => new Ai(target, aiRest);
   for (const flag of config.flags ?? []) _flags.add(flag);
   _compatDate = config.date ?? "";
   for (const flag of _flags) _compatibilityFlags[flag] = true;

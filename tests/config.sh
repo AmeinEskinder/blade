@@ -30,7 +30,12 @@ check "comments and last commas" "hi // there"
 echo '{ "vars": { "WORD": "json" } }' >"$app/wrangler.json"
 check "wrangler.json comes first" "json"
 echo '{ "ai": {} }' >"$app/wrangler.json"
-check "an unknown key" 'blade: wrangler.json: "ai" is not supported'
+check "AI needs a binding" 'blade: wrangler.json: "ai.binding" must be a binding name'
+echo '{ "ai": { "binding": "MODEL", "endpoint": "https://example.com" } }' >"$app/wrangler.json"
+check "AI endpoint belongs to the operator" 'blade: wrangler.json: "ai.endpoint" is not supported'
+echo '{ "ai": { "binding": "MODEL" } }' >"$app/wrangler.json"
+echo 'export default { fetch: (_, env) => new Response(typeof env.MODEL.run) };' >"$app/worker.js"
+check "AI binding without a local endpoint" function
 echo '{ "assets": {} }' >"$app/wrangler.json"
 check "no asset directory" 'blade: wrangler.json: "assets.directory" must be a non-empty relative path inside the app'
 echo '{ "assets": { "directory": "missing" } }' >"$app/wrangler.json"
@@ -63,7 +68,7 @@ service() { # name config want
 service "a service without a name" '{}' '--service number 1 needs a "name" in its wrangler.json'
 service "a service with the app's name" '{ "name": "app" }' 'two Workers have the name "app"'
 service "a class in two Workers" "{ \"name\": \"other\", $objects }" 'two Workers have the Durable Object class "Room"'
-service "a service blade cannot run" '{ "name": "other", "ai": {} }' '--service number 1: wrangler.json: "ai" is not supported'
+service "a service blade cannot run" '{ "name": "other", "ai": {} }' '--service number 1: wrangler.json: "ai.binding" must be a binding name'
 
 echo '{ "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "Room", "script_name": "other" }] } }' >"$app/wrangler.json"
 check "an object of a missing service" 'blade: wrangler.json binds the service "other": give its directory with --service'

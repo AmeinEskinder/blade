@@ -50,6 +50,7 @@ With `--bucket` you can leave out the directory. Give the bucket its app first w
 | `--max-data-bytes N` | 50 GiB | What all objects may keep, each cell an equal part of it |
 | `--allow-fetch HOST` | none | A host that programs may `fetch`, or `*.example.com`, or `*` for all public ones. Repeatable |
 | `--allow-connect HOST:PORT` | none | Where programs may open sockets, or `*.example.com:PORT`, `HOST:*`, or `*:*` for all public ones. Repeatable |
+| `--ai-endpoint URL` | none | Inference endpoint for Workers with an `ai` binding |
 | `--service DIR` | none | Another Worker. `services` and `script_name` refer to the `name` in its config. Repeatable |
 | `--bucket s3://NAME[/PREFIX]` | none | Keep all data in this bucket, and share it with every other node that uses it |
 | `--endpoint URL` | | Of the S3 server. Needed with `--bucket` |
@@ -80,6 +81,29 @@ It can ask for one itself with `env.ASSETS.fetch(request)`. For just the files, 
 ```json
 { "assets": { "directory": "./public" } }
 ```
+
+## Workers AI
+
+Add `"ai": { "binding": "AI" }` to the Worker's `wrangler.json`. Set `BLADE_AI_TOKEN` in the environment of
+`blade serve` on each node. Keep it out of the app and its config. For [Workers AI REST](https://developers.cloudflare.com/workers-ai/get-started/rest-api/), give the URL up to `/ai/run`:
+
+```sh
+blade serve ./app --ai-endpoint "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/ai/run"
+```
+
+```js
+const answer = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", { prompt: "What is a Durable Object?" });
+```
+
+BLADE appends the model to a URL ending in `/ai/run`, posts the inputs and unwraps the JSON `result`. For an
+OpenAI-compatible server, give the full endpoint, such as `http://127.0.0.1:8080/v1/chat/completions`. BLADE posts the
+inputs with a `model` field and returns the server's JSON. Use the inputs that server accepts, such as `messages`.
+The token is optional for a local server. Only use a trusted endpoint and use HTTPS outside localhost.
+
+Binary and event-stream replies are `ReadableStream`s. Pass `{ returnRawResponse: true }` as the third argument
+for the whole response. This binding grants no ordinary `fetch` access. `blade deploy` ships the declaration alone.
+For a Worker implementing workerd's AI fetcher protocol, add `"service": "name"` inside `ai`. That Worker handles
+`run`, `models` and `toMarkdown` locally without the endpoint or token.
 
 ## Packages
 
@@ -225,7 +249,7 @@ more per object in memory.
 - Outbound `fetch`: IPv6. A redirect cannot repeat a body after more than 8 MiB have gone out.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - `_headers`, `_redirects` and `.assetsignore` among the static assets.
-- Config for anything else: AI, `define`, environments, limits, most compatibility flags.
+- Config for anything else: `define`, environments, limits, most compatibility flags.
 - `crypto.subtle`: P-521, and RSA with less than 2048 bits or another public exponent than 65537.
 - `TextDecoder` for Chinese, Japanese and Korean encodings other than Unicode.
 - R2's SHA checksums and `ssecKey`. `ignoreSearch` and `ignoreVary` of `caches`.

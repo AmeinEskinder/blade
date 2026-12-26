@@ -6,6 +6,7 @@ priv const MAX_REDIRECTS: u64 = 20
 /// What a program asked for. Nothing in it can be trusted.
 pub struct Fetch {
     pub id: u64
+    ai: bool = false
     url: str
     method: str
     headers: Vec<(str, str)>
@@ -18,14 +19,19 @@ pub struct Fetch {
 /// Why a request got no response, for the program to read.
 pub struct FetchFailed { why: str }
 
-/// The fetch a `req` frame asks for, or `None` when its fields make no sense. The body is separate.
-pub fn Fetch.parse(f: wire.Frame, id: u64) -> Option<Fetch> {
+priv fn request_headers(f: wire.Frame) -> Option<Vec<(str, str)>> {
     let headers: Vec<(str, str)> = []
     let list = f.head.get_view("headers")?
     for i in 0..list.len() {
         let pair = list.at_view(i)?
         headers.push((pair.at_view(0)?.as_str()?, pair.at_view(1)?.as_str()?))
     }
+    .Some(headers)
+}
+
+/// The fetch a `req` frame asks for, or `None` when its fields make no sense. The body is separate.
+pub fn Fetch.parse(f: wire.Frame, id: u64) -> Option<Fetch> {
+    let headers = request_headers(f)?
     let length = f.number("bodyLength")
     if length is .None && f.number("body") is .Some(_) {
         for (name, value) in headers {
@@ -141,7 +147,7 @@ priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs
     let send_body = !f.body.is_empty()
     for _ in 0..=MAX_REDIRECTS {
         let at = try { http.parse_url(url)? } catch { _ => fail FetchFailed { why: "the URL is invalid" } }
-        if !host_allowed(at.host, e.rules) { fail FetchFailed { why: "${at.host} is not allowed; start blade with --allow-fetch ${at.host}" } }
+        if !f.ai && !host_allowed(at.host, e.rules) { fail FetchFailed { why: "${at.host} is not allowed; start blade with --allow-fetch ${at.host}" } }
         let r = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 0, idle_ms: 60_000 })
         for i in 0..headers.len() {
             if is_connection_header(headers[i].0) { continue }

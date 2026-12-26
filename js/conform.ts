@@ -5,6 +5,8 @@
 
 import type * as CF from "@cloudflare/workers-types";
 
+declare const ai: Ai;
+const checkAi: Pick<CF.Ai, "aiGatewayLogId"> = ai;
 const checkByteLengthQueuingStrategy: typeof CF.ByteLengthQueuingStrategy = ByteLengthQueuingStrategy;
 const checkCountQueuingStrategy: typeof CF.CountQueuingStrategy = CountQueuingStrategy;
 declare const objectId: DurableObjectId;
@@ -22,13 +24,14 @@ const checkStructuredClone: typeof CF.structuredClone = structuredClone;
 
 // Reports the checks as one suite: every line above is used here.
 export const conformance: unknown[] = [
-  checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkDurableObjectId, checkState, checkContext, checkObjectStub, checkScheduler,
+  checkAi, checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkDurableObjectId, checkState, checkContext, checkObjectStub, checkScheduler,
   checkSetInterval, checkSetTimeout, checkStructuredClone,
 ];
 
 // What does not conform yet, sorted: names with what is missing.
 // AbortController: dispatchEvent takes BLADE's Event, which lacks returnValue/srcElement/isTrusted/cancelBubble.
 // AbortSignal: same Event mismatch as AbortController.
+// Ai: run returns model-dependent data as unknown. Search, WebSockets and batch jobs are missing.
 // Blob: stream() lacks [Symbol.asyncIterator] at the type level; bits/options are loosely typed.
 // clearInterval: does not take null.
 // clearTimeout: does not take null.

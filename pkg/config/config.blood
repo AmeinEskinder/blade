@@ -17,13 +17,14 @@ pub struct Config {
     json: str
     classes: Vec<str>
     services: Vec<BoundWorker>
+    ai_egress: bool
     consumers: Vec<std.json.Value>
     crons: Vec<std.json.Value>
 }
 
 /// What BLADE reads at the top level.
-priv const TOP_LEVEL: [str; 14] = [
-    "main", "assets", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
+priv const TOP_LEVEL: [str; 15] = [
+    "main", "assets", "ai", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
     "services", "compatibility_date", "compatibility_flags", "migrations", "rules",
 ]
 /// Only about how Wrangler builds, deploys or serves a program: without them it does the same.
@@ -368,6 +369,18 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
         .Some(.Object { keys, values }) => { for i in 0..keys.len() { bindings.push(binding_json("var", keys[i], values[i])) } },
         .Some(_) => fail refused("vars must be an object"),
     }
+    let ai_egress = false
+    if config.get_view("ai") is .Some(ai) {
+        check_fields(ai, "ai", ["binding", "service"])?
+        let name = text_of(ai, "binding")
+        if !is_identifier(name) { fail refused("\"ai.binding\" must be a binding name") }
+        let target = text_of(ai, "service")
+        if ai.get_view("service") is .Some(_) {
+            if target.is_empty() { fail refused("\"ai.service\" must be a non-empty string") }
+            if target != own_name { bound.push(BoundWorker { name: target.clone(), class_name: "" }) }
+        } else { ai_egress = true }
+        bindings.push(binding_json("ai", name, .Str { value: if target.is_empty() { "net" } else if target == own_name { "" } else { "service:${target}" } }))
+    }
     let objects = list_of(config, "durable_objects", "bindings")?
     for i in 0..objects.len() {
         check_fields(objects[i], "durable_objects.bindings[${i}]", ["name", "class_name", "script_name"])?
@@ -458,7 +471,7 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
     let date_json = if date_val.is_empty() { "" } else { ",\"date\":${std.json.encode<str>(date_val)}" }
     let assets_json = match config.get_view("assets") { .Some(a) => ",\"assets\":${a.encode()}", .None => "" }
     let json = "{\"bindings\":[${std.text.join(bindings, ",")}]${assets_json}${flags_json}${date_json}${node_json(config)}}"
-    Config { json, classes, services: bound, consumers, crons }
+    Config { json, classes, services: bound, ai_egress, consumers, crons }
 }
 
 priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }

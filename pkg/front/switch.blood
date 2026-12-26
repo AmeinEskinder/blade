@@ -78,6 +78,7 @@ pub struct Switch {
     egress: bool
     fetch_ok: bool
     connect_ok: bool
+    ai_ok: bool
     /// Objects can be on other nodes.
     replicated: bool
     /// The port of each object that is found or being looked for, by `class/id`.
@@ -102,9 +103,9 @@ pub struct Switch {
     out: std.VecDeque<Routed>
 }
 
-pub fn Switch.new(cells: u64, fetch_ok: bool, connect_ok: bool, replicated: bool) -> Switch requires cells > 0 && cells <= wire.PARTITIONS {
+pub fn Switch.new(cells: u64, fetch_ok: bool, connect_ok: bool, replicated: bool, ai_ok: bool) -> Switch requires cells > 0 && cells <= wire.PARTITIONS {
     Switch {
-        links: [Link.new(MAX_HELD_MS) for _ in 0..=wire.fleet_port(cells)], cells, egress: fetch_ok || connect_ok, fetch_ok, connect_ok, replicated, routes: Map.new<str, u64>(), turn: 0, draining: .None, waiting: Set.new<u64>(), object_turns: 0, last_number: 0,
+        links: [Link.new(MAX_HELD_MS) for _ in 0..=wire.fleet_port(cells)], cells, egress: fetch_ok || connect_ok || ai_ok, fetch_ok, connect_ok, ai_ok, replicated, routes: Map.new<str, u64>(), turn: 0, draining: .None, waiting: Set.new<u64>(), object_turns: 0, last_number: 0,
         requests: Map.new<u64, Request>(), streams: Map.new<u64, Stream>(), senders: Map.new<Sender, u64>(),
         caps: Map.new<u64, Capability>(), exports: Map.new<Sender, u64>(),
         sockets: Map.new<str, u64>(), out: std.VecDeque.new<Routed>(),
@@ -265,6 +266,9 @@ priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64)
     }
     if f.text("kind") == .Some("event") { return .Err(wire.NO_OBJECT) }
     if target == "net" {
+        if f.text("kind") == .Some("ai") {
+            return if s.ai_ok { .Ok(wire.egress_port(s.cells)) } else { .Err("Workers AI needs --ai-endpoint URL") }
+        }
         if f.text("kind") == .Some("tcp") {
             return if s.connect_ok { .Ok(wire.egress_port(s.cells)) } else { .Err(NO_CONNECT) }
         }

@@ -419,7 +419,7 @@ class Response extends Body {
 _setTag(Response.prototype, "Response");
 
 // Sends `request` and resolves to the Response. `to` is where the frame goes.
-const _fetch = async (to: ObjectAddress | string, request: Request, service?: ServiceOptions): Promise<Response> => {
+const _fetch = async (to: ObjectAddress | string, request: Request, service?: ServiceOptions | { kind: "ai"; model: string }): Promise<Response> => {
   const s = _reqStateOf(request);
   const { url, method, redirect, signal } = s;
   const bs = _bodyStateOf(request);

@@ -31,7 +31,7 @@ test "dates have to exist" {
 
 test "what blade does not do is refused by name" {
     assert reading("[]") == "wrangler.json: the config must be an object"
-    assert reading("{\"ai\": {}}") == "wrangler.json: \"ai\" is not supported"
+    assert reading("{\"define\": {}}") == "wrangler.json: \"define\" is not supported"
     assert reading("{\"main\": 7}") == "wrangler.json: \"main\" must be a string"
     assert reading("{\"queues\": {\"other\": []}}") == "wrangler.json: \"queues.other\" is not supported"
     assert reading("{\"queues\": {\"consumers\": [{\"queue\": \"q\", \"max_concurrency\": 1}]}}") == "wrangler.json: \"queues.consumers[0].max_concurrency\" is not supported"
@@ -115,4 +115,16 @@ test "the flags say which node modules there are, and process.env holds the vars
 test "the program learns its flags, each once" {
     let out = reading("{\"compatibility_flags\": [\"fetch_redirect_error\", \"nodejs_als\", \"fetch_redirect_error\"]}")
     assert out.contains(",\"flags\":[\"fetch_redirect_error\"]")
+}
+
+test "AI takes a binding and optionally a Worker as its fetcher, never credentials" {
+    assert reading("{\"ai\":{\"binding\":\"B\"}}") == binding("ai", "\"net\"")
+    assert reading("{\"name\":\"app\",\"ai\":{\"binding\":\"B\",\"service\":\"app\"}}") == binding("ai", "\"\"")
+    assert reading("{\"ai\":{\"binding\":\"B\",\"service\":\"other\"}}") == binding("ai", "\"service:other\"")
+    assert reading("{\"ai\":null}") == "wrangler.json: ai must be an object"
+    for bad in ["null", "7", "\"\"", "\"bad-name\""] {
+        assert reading("{\"ai\":{\"binding\":${bad}}}") == "wrangler.json: \"ai.binding\" must be a binding name"
+    }
+    assert reading("{\"ai\":{\"binding\":\"B\",\"service\":true}}").contains("ai.service")
+    assert reading("{\"ai\":{\"binding\":\"B\",\"token\":\"secret\"}}") == "wrangler.json: \"ai.token\" is not supported"
 }

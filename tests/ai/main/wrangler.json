@@ -1,0 +1,5 @@
+{
+  "ai": { "binding": "AI" },
+  "compatibility_flags": ["nodejs_compat"],
+  "services": [{ "binding": "UNBOUND", "service": "unbound" }]
+}

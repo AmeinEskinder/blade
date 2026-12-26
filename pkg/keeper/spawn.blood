@@ -33,6 +33,7 @@ pub struct Options {
     allowed: Vec<str>
     /// Where programs may open sockets, each a host and a port.
     connect_allowed: Vec<str>
+    ai_endpoint: str
     /// Certificates to trust instead of the system's.
     ca_file: Option<str>
     bucket: Option<BucketOptions>
@@ -127,6 +128,7 @@ priv fn front_jail(o: Options) -> Jailed {
         if o.allowed.is_empty() { "no-fetch" } else { "fetch" },
         if o.connect_allowed.is_empty() { "no-connect" } else { "connect" },
         if nodes { "replicated" } else { "local" },
+        if o.ai_endpoint.is_empty() { "no-ai" } else { "ai" },
     ]
     Jailed { role: .Front { nodes }, memory: NETWORK_MEMORY_BYTES, max_file: 0, binds, args, env: [] }
 }
@@ -142,7 +144,7 @@ priv fn cell_jail(o: Options, shard: u64) -> Jailed {
     let binds: Vec<str> = []
     o.app.code.bind(mut binds, "/app")
     if o.app.assets is .Some(d) { d.bind(mut binds, "/assets") }
-    let args: Vec<str> = ["/app", "/data", "${shard}", "${o.cells}", if o.bucket is .Some(_) { "replicated" } else { "local" }, "${o.max_object_bytes}", "${o.max_data_bytes}"]
+    let args: Vec<str> = ["/app", "/data", "${shard}", "${o.cells}", if o.bucket is .Some(_) { "replicated" } else { "local" }, "${o.max_object_bytes}", "${o.max_data_bytes}", if o.ai_endpoint.ends_with("/ai/run") { "rest" } else { "openai" }]
     for i in 0..o.services.len() {
         o.services[i].code.bind(mut binds, "/services/${i}")
         if o.services[i].assets is .Some(d) { d.bind(mut binds, "/service-assets/${i}") }
@@ -167,13 +169,18 @@ priv fn network() -> Vec<str> {
 }
 
 /// The only process with both a network and something a program chose. It gets no data.
-priv fn egress_jail(o: Options) -> Jailed {
+priv fn egress_jail(o: Options) -> Jailed needs { std.sys.Env } {
     let binds = network()
     if o.ca_file is .Some(ca) { binds.append_move(["--ro-bind", ca.clone(), "/etc/blade-ca.pem"]) }
     let args: Vec<str> = []
     for r in o.allowed { args.push("fetch:${r}") }
     for r in o.connect_allowed { args.push("connect:${r}") }
-    Jailed { role: .Egress, memory: NETWORK_MEMORY_BYTES, max_file: 0, binds, args, env: [] }
+    let env: Vec<str> = []
+    if !o.ai_endpoint.is_empty() {
+        args.push("ai:${o.ai_endpoint}")
+        if std.sys.Env.var("BLADE_AI_TOKEN") is .Some(token) { env.push("AI_BEARER=${token}") }
+    }
+    Jailed { role: .Egress, memory: NETWORK_MEMORY_BYTES, max_file: 0, binds, args, env }
 }
 
 /// Has the data, the network and the bucket's credentials. It copies programs but runs none.
@@ -187,7 +194,7 @@ priv fn fleet_jail(o: Options, b: BucketOptions) -> Jailed {
 }
 
 /// The jail of the process at `port` of the switch.
-priv fn jail_of(o: Options, port: u64) -> Jailed {
+priv fn jail_of(o: Options, port: u64) -> Jailed needs { std.sys.Env } {
     if port < o.cells { return cell_jail(o, port) }
     match o.bucket { .Some(b) => if port == wire.fleet_port(o.cells) { fleet_jail(o, b) } else { egress_jail(o) }, .None => egress_jail(o) }
 }

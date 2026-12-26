@@ -1,7 +1,7 @@
 namespace front
 
 test "a handoff holds a request and its body together and replies to the original port" {
-    let s = Switch.new(1, false, false, true)
+    let s = Switch.new(1, false, false, true, false)
     s.set_ready(0)
     let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     let obj = "\"cls\":\"Thing\",\"obj\":\"${id}\""
