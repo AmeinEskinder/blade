@@ -14,6 +14,7 @@ server=$!
 for _ in $(seq 100); do curl -s -o /dev/null localhost:8790/length && break; sleep 0.05; done
 fresh tests/fetch --allow-fetch localhost
 check_app fetch ""
+check "a decoded br body can be passed on" "$(curl -s --compressed "localhost:$port/proxy-br")" "information compression international development transformation dictionary example"
 for path in proxy again manual; do
     check "a client can read what was compressed: $path" "$(curl -s --compressed "localhost:$port/$path" || echo "curl: $?")" "$([[ $path = manual ]] && echo by hand || echo compressed text)"
 done

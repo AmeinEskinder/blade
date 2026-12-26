@@ -173,15 +173,15 @@ more per object in memory.
   both are asked the same random questions: rare combinations of options differ.
 - **`node:` modules**, with `nodejs_compat` or a compatibility date from 2026-08-04 on: `assert`, `buffer`, `crypto`
   (hashes, HMAC, PBKDF2, HKDF, random, secret keys), `events`, `net` and `tls` (clients), `os`, `path`, `process`,
-  `querystring`, `stream`, `string_decoder`, `timers`, `url`, `util`, `zlib` (gzip and deflate) and a few smaller ones,
+  `querystring`, `stream`, `string_decoder`, `timers`, `url`, `util`, `zlib` (gzip, deflate and Brotli) and a few smaller ones,
   with workerd's answers. `AsyncLocalStorage` with `nodejs_als` too. `pg`, `postgres`, `mysql2`, `ioredis` and `redis`
   reach their servers.
 - **Workers:** `fetch`, `queue` and `scheduled` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
   `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`. `ctx.props` from the binding or from
   `ctx.exports.Name({ props })`; `waitUntil`, also after the answer;
-  streamed bodies both ways, also into buffers of your own (`mode: "byob"`); `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`); WebSockets,
+  streamed bodies both ways, also into buffers of your own (`mode: "byob"`); `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`, `brotli`); WebSockets,
   incoming, in pairs, and outgoing under the same allowlist as `fetch`; timers; `fetch` and `cloudflare:sockets`, each
-  with an allowlist, and `data:` URLs; all of `crypto.subtle` but P-521, with `DigestStream`; `URL` and `URLPattern`;
+  with an allowlist, gzip and Brotli in the answers to `fetch`, and `data:` URLs; all of `crypto.subtle` but P-521, with `DigestStream`; `URL` and `URLPattern`;
   `TextDecoder` for UTF-8, UTF-16 and the encodings of one byte per character; `FormData` and `Blob`; `structuredClone`;
   `MessageChannel`; `reportError`; the whole `console`; `caches`, in the memory of one VM.
 - **Durable Objects:** also those of another Worker (`script_name`). RPC with everything a structured clone can carry.
@@ -195,8 +195,8 @@ more per object in memory.
 ## Doesn't
 
 - `node:fs`, `http` and the other `node:` modules. A package may import them, and gets an error when it uses one. So do
-  `net.createServer` and `tls.createServer`. `node:zlib` has no Brotli, no Zstandard and no dictionaries, and every
-  `level` gives the same.
+  `net.createServer` and `tls.createServer`. `node:zlib` has no Zstandard or custom dictionaries. Every `level` gives
+  the same, and so do the Brotli compression settings.
 - TLS older than 1.3 for sockets.
 - Top-level `await`, and classes that extend `Function`. A `FinalizationRegistry` never calls back. `eval` and
   `new Function` throw, as they do on Cloudflare, so template engines that make code from text need their precompiled form.
@@ -206,7 +206,7 @@ more per object in memory.
 - WebAssembly: threads, exceptions, `promising` and `Suspending`. Of `rules` only `CompiledWasm`. Compiling from
   bytes throws, as on Cloudflare.
 - SQL: `RIGHT`, `FULL` and `NATURAL JOIN`, and `ORDER BY` inside a `WITH RECURSIVE`.
-- Outbound `fetch`: IPv6, Brotli (it arrives compressed), request bodies over 8 MiB.
+- Outbound `fetch`: IPv6. A redirect cannot repeat a body after more than 8 MiB have gone out.
 - Inbound: TLS and HTTP/2. Put a proxy in front.
 - RPC with functions, stubs or streams as arguments.
 - Config for anything else: assets, AI, `define`, environments, limits, most compatibility flags.
@@ -251,4 +251,4 @@ directory was inside the app. Service bindings are his too.
 ## License
 
 [Apache-2.0](LICENSE). The build fetches Bless, which has parts of PsychoScript and follows Node, web-streams-polyfill and urlpattern-polyfill
-(all MIT), and Blood packages under their own licenses. It changes `bsqlite` with [these patches](patches).
+(all MIT), and Blood packages under their own licenses. It changes Bless, `brotli`, `http` and `bsqlite` with [these patches](patches).

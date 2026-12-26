@@ -782,79 +782,60 @@ WebCryptoAPI/sign_verify/ecdsa.https.any.js	ECDSA P-521 with SHA-512 with altere
 WebCryptoAPI/sign_verify/ecdsa.https.any.js	ECDSA P-521 with SHA-512 with transferred plaintext after call
 WebCryptoAPI/sign_verify/ecdsa.https.any.js	ECDSA P-521 with SHA-512 with transferred plaintext during call
 WebCryptoAPI/sign_verify/eddsa_small_order_points.https.any.js	Ed25519 Verification checks with small-order key of order - Test 3
-compression/compression-including-empty-chunk.any.js	the result of compressing [,Hello,Hello] with brotli should be 'HelloHello'
 compression/compression-including-empty-chunk.any.js	the result of compressing [,Hello,Hello] with deflate should be 'HelloHello'
 compression/compression-including-empty-chunk.any.js	the result of compressing [,Hello,Hello] with deflate-raw should be 'HelloHello'
 compression/compression-including-empty-chunk.any.js	the result of compressing [,Hello,Hello] with gzip should be 'HelloHello'
-compression/compression-including-empty-chunk.any.js	the result of compressing [Hello,,Hello] with brotli should be 'HelloHello'
 compression/compression-including-empty-chunk.any.js	the result of compressing [Hello,,Hello] with deflate should be 'HelloHello'
 compression/compression-including-empty-chunk.any.js	the result of compressing [Hello,,Hello] with deflate-raw should be 'HelloHello'
 compression/compression-including-empty-chunk.any.js	the result of compressing [Hello,,Hello] with gzip should be 'HelloHello'
-compression/compression-including-empty-chunk.any.js	the result of compressing [Hello,Hello,] with brotli should be 'HelloHello'
 compression/compression-including-empty-chunk.any.js	the result of compressing [Hello,Hello,] with deflate should be 'HelloHello'
 compression/compression-including-empty-chunk.any.js	the result of compressing [Hello,Hello,] with deflate-raw should be 'HelloHello'
 compression/compression-including-empty-chunk.any.js	the result of compressing [Hello,Hello,] with gzip should be 'HelloHello'
-compression/compression-large-flush-output.any.js	brotli compression with large flush output
 compression/compression-large-flush-output.any.js	deflate compression with large flush output
 compression/compression-large-flush-output.any.js	deflate-raw compression with large flush output
 compression/compression-large-flush-output.any.js	gzip compression with large flush output
-compression/compression-multiple-chunks.any.js	compressing 10 chunks with brotli should work
 compression/compression-multiple-chunks.any.js	compressing 10 chunks with deflate should work
 compression/compression-multiple-chunks.any.js	compressing 10 chunks with deflate-raw should work
 compression/compression-multiple-chunks.any.js	compressing 10 chunks with gzip should work
-compression/compression-multiple-chunks.any.js	compressing 11 chunks with brotli should work
 compression/compression-multiple-chunks.any.js	compressing 11 chunks with deflate should work
 compression/compression-multiple-chunks.any.js	compressing 11 chunks with deflate-raw should work
 compression/compression-multiple-chunks.any.js	compressing 11 chunks with gzip should work
-compression/compression-multiple-chunks.any.js	compressing 12 chunks with brotli should work
 compression/compression-multiple-chunks.any.js	compressing 12 chunks with deflate should work
 compression/compression-multiple-chunks.any.js	compressing 12 chunks with deflate-raw should work
 compression/compression-multiple-chunks.any.js	compressing 12 chunks with gzip should work
-compression/compression-multiple-chunks.any.js	compressing 13 chunks with brotli should work
 compression/compression-multiple-chunks.any.js	compressing 13 chunks with deflate should work
 compression/compression-multiple-chunks.any.js	compressing 13 chunks with deflate-raw should work
 compression/compression-multiple-chunks.any.js	compressing 13 chunks with gzip should work
-compression/compression-multiple-chunks.any.js	compressing 14 chunks with brotli should work
 compression/compression-multiple-chunks.any.js	compressing 14 chunks with deflate should work
 compression/compression-multiple-chunks.any.js	compressing 14 chunks with deflate-raw should work
 compression/compression-multiple-chunks.any.js	compressing 14 chunks with gzip should work
-compression/compression-multiple-chunks.any.js	compressing 15 chunks with brotli should work
 compression/compression-multiple-chunks.any.js	compressing 15 chunks with deflate should work
 compression/compression-multiple-chunks.any.js	compressing 15 chunks with deflate-raw should work
 compression/compression-multiple-chunks.any.js	compressing 15 chunks with gzip should work
-compression/compression-multiple-chunks.any.js	compressing 16 chunks with brotli should work
 compression/compression-multiple-chunks.any.js	compressing 16 chunks with deflate should work
 compression/compression-multiple-chunks.any.js	compressing 16 chunks with deflate-raw should work
 compression/compression-multiple-chunks.any.js	compressing 16 chunks with gzip should work
-compression/compression-multiple-chunks.any.js	compressing 2 chunks with brotli should work
 compression/compression-multiple-chunks.any.js	compressing 2 chunks with deflate should work
 compression/compression-multiple-chunks.any.js	compressing 2 chunks with deflate-raw should work
 compression/compression-multiple-chunks.any.js	compressing 2 chunks with gzip should work
-compression/compression-multiple-chunks.any.js	compressing 3 chunks with brotli should work
 compression/compression-multiple-chunks.any.js	compressing 3 chunks with deflate should work
 compression/compression-multiple-chunks.any.js	compressing 3 chunks with deflate-raw should work
 compression/compression-multiple-chunks.any.js	compressing 3 chunks with gzip should work
-compression/compression-multiple-chunks.any.js	compressing 4 chunks with brotli should work
 compression/compression-multiple-chunks.any.js	compressing 4 chunks with deflate should work
 compression/compression-multiple-chunks.any.js	compressing 4 chunks with deflate-raw should work
 compression/compression-multiple-chunks.any.js	compressing 4 chunks with gzip should work
-compression/compression-multiple-chunks.any.js	compressing 5 chunks with brotli should work
 compression/compression-multiple-chunks.any.js	compressing 5 chunks with deflate should work
 compression/compression-multiple-chunks.any.js	compressing 5 chunks with deflate-raw should work
 compression/compression-multiple-chunks.any.js	compressing 5 chunks with gzip should work
-compression/compression-multiple-chunks.any.js	compressing 6 chunks with brotli should work
 compression/compression-multiple-chunks.any.js	compressing 6 chunks with deflate should work
 compression/compression-multiple-chunks.any.js	compressing 6 chunks with deflate-raw should work
 compression/compression-multiple-chunks.any.js	compressing 6 chunks with gzip should work
-compression/compression-multiple-chunks.any.js	compressing 7 chunks with brotli should work
 compression/compression-multiple-chunks.any.js	compressing 7 chunks with deflate should work
 compression/compression-multiple-chunks.any.js	compressing 7 chunks with deflate-raw should work
 compression/compression-multiple-chunks.any.js	compressing 7 chunks with gzip should work
-compression/compression-multiple-chunks.any.js	compressing 8 chunks with brotli should work
 compression/compression-multiple-chunks.any.js	compressing 8 chunks with deflate should work
 compression/compression-multiple-chunks.any.js	compressing 8 chunks with deflate-raw should work
 compression/compression-multiple-chunks.any.js	compressing 8 chunks with gzip should work
-compression/compression-multiple-chunks.any.js	compressing 9 chunks with brotli should work
 compression/compression-multiple-chunks.any.js	compressing 9 chunks with deflate should work
 compression/compression-multiple-chunks.any.js	compressing 9 chunks with deflate-raw should work
 compression/compression-multiple-chunks.any.js	compressing 9 chunks with gzip should work
@@ -862,9 +843,6 @@ compression/compression-output-length.any.js	the length of brotli data should be
 compression/compression-output-length.any.js	the length of deflate data should be shorter than that of the original data
 compression/compression-output-length.any.js	the length of deflate-raw data should be shorter than that of the original data
 compression/compression-output-length.any.js	the length of gzip data should be shorter than that of the original data
-compression/compression-stream.any.js	brotli empty data should be reinflated back to its origin
-compression/compression-stream.any.js	brotli large amount data should be reinflated back to its origin
-compression/compression-stream.any.js	brotli small amount data should be reinflated back to its origin
 compression/compression-stream.any.js	deflate empty data should be reinflated back to its origin
 compression/compression-stream.any.js	deflate large amount data should be reinflated back to its origin
 compression/compression-stream.any.js	deflate small amount data should be reinflated back to its origin
@@ -874,43 +852,9 @@ compression/compression-stream.any.js	deflate-raw small amount data should be re
 compression/compression-stream.any.js	gzip empty data should be reinflated back to its origin
 compression/compression-stream.any.js	gzip large amount data should be reinflated back to its origin
 compression/compression-stream.any.js	gzip small amount data should be reinflated back to its origin
-compression/decompression-buffersource.any.js	chunk of type ArrayBuffer should work for brotli
-compression/decompression-buffersource.any.js	chunk of type DataView should work for brotli
-compression/decompression-buffersource.any.js	chunk of type Float16Array should work for brotli
-compression/decompression-buffersource.any.js	chunk of type Float32Array should work for brotli
-compression/decompression-buffersource.any.js	chunk of type Float64Array should work for brotli
-compression/decompression-buffersource.any.js	chunk of type Int16Array should work for brotli
-compression/decompression-buffersource.any.js	chunk of type Int32Array should work for brotli
-compression/decompression-buffersource.any.js	chunk of type Int8Array should work for brotli
-compression/decompression-buffersource.any.js	chunk of type Uint16Array should work for brotli
-compression/decompression-buffersource.any.js	chunk of type Uint32Array should work for brotli
-compression/decompression-buffersource.any.js	chunk of type Uint8Array should work for brotli
-compression/decompression-buffersource.any.js	chunk of type Uint8ClampedArray should work for brotli
-compression/decompression-correct-input.any.js	decompressing brotli input should work
-compression/decompression-corrupt-input.any.js	the unchanged input for 'brotli' should decompress successfully
-compression/decompression-corrupt-input.any.js	trailing junk for 'brotli' should give an error
-compression/decompression-corrupt-input.any.js	truncating the input for 'brotli' should give an error
-compression/decompression-empty-input.any.js	decompressing brotli empty input should work
-compression/decompression-extra-input.any.js	decompressing brotli input with extra pad should still give the output
 compression/decompression-extra-input.any.js	decompressing deflate input with extra pad should still give the output
 compression/decompression-extra-input.any.js	decompressing deflate-raw input with extra pad should still give the output
 compression/decompression-extra-input.any.js	decompressing gzip input with extra pad should still give the output
-compression/decompression-split-chunk.any.js	decompressing splitted chunk into pieces of size 1 should work in brotli
-compression/decompression-split-chunk.any.js	decompressing splitted chunk into pieces of size 10 should work in brotli
-compression/decompression-split-chunk.any.js	decompressing splitted chunk into pieces of size 11 should work in brotli
-compression/decompression-split-chunk.any.js	decompressing splitted chunk into pieces of size 12 should work in brotli
-compression/decompression-split-chunk.any.js	decompressing splitted chunk into pieces of size 13 should work in brotli
-compression/decompression-split-chunk.any.js	decompressing splitted chunk into pieces of size 14 should work in brotli
-compression/decompression-split-chunk.any.js	decompressing splitted chunk into pieces of size 15 should work in brotli
-compression/decompression-split-chunk.any.js	decompressing splitted chunk into pieces of size 2 should work in brotli
-compression/decompression-split-chunk.any.js	decompressing splitted chunk into pieces of size 3 should work in brotli
-compression/decompression-split-chunk.any.js	decompressing splitted chunk into pieces of size 4 should work in brotli
-compression/decompression-split-chunk.any.js	decompressing splitted chunk into pieces of size 5 should work in brotli
-compression/decompression-split-chunk.any.js	decompressing splitted chunk into pieces of size 6 should work in brotli
-compression/decompression-split-chunk.any.js	decompressing splitted chunk into pieces of size 7 should work in brotli
-compression/decompression-split-chunk.any.js	decompressing splitted chunk into pieces of size 8 should work in brotli
-compression/decompression-split-chunk.any.js	decompressing splitted chunk into pieces of size 9 should work in brotli
-compression/decompression-uint8array-output.any.js	decompressing brotli output should give Uint8Array chunks
 compression/idlharness.https.any.js	idl_test setup
 console/console-is-a-namespace.any.js	The prototype chain must be correct
 console/console-namespace-object-class-string.any.js	@@toStringTag exists on the namespace object with the appropriate descriptor

@@ -1,5 +1,6 @@
 // Runs every node check and answers {"group: name": "ok" or what went wrong}.
 // "/meta" answers the values the runner compares across runtimes instead.
+import { brotliCompressSync, brotliDecompressSync } from "node:zlib";
 import { checks as assertChecks, meta as assertMeta } from "./assert.test.js";
 import { checks as bufferChecks, meta as bufferMeta } from "./buffer.test.js";
 import { checks as constantsChecks, meta as constantsMeta } from "./constants.test.js";
@@ -41,6 +42,15 @@ const groups = [
 export default {
   async fetch(request) {
     const path = new URL(request.url).pathname.slice(1);
+    if (path === "web-pack" || path === "web-unpack") {
+      const codec = path === "web-pack" ? new CompressionStream("brotli") : new DecompressionStream("brotli");
+      const body = request.body ?? new Response(new Uint8Array()).body;
+      return new Response(body.pipeThrough(codec));
+    }
+    if (path === "pack" || path === "unpack") {
+      const input = new Uint8Array(await request.arrayBuffer());
+      return new Response(path === "pack" ? brotliCompressSync(input) : brotliDecompressSync(input));
+    }
     if (path === "meta") {
       const meta = {};
       for (const [group, , report] of groups) {

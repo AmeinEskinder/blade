@@ -72,7 +72,7 @@ const traces = {
     g.on("data", (c) => parts.push(c));
     g.write("a", () => log.push("written"));
     g.end("b", () => log.push("ended"));
-    await turn(20);
+    await once(g, "close");
     log.push(zlib.gunzipSync(Buffer.concat(parts)).toString(), g.destroyed, g.bytesWritten);
     const u = zlib.createGunzip();
     u.on("error", (e) => log.push(why(e)));
@@ -144,6 +144,36 @@ const traces = {
 };
 
 export const checks = [
+  ["Brotli through each interface", async () => {
+    const c = zlib.constants;
+    assert(c.BROTLI_OPERATION_FINISH === 2 && c.BROTLI_PARAM_QUALITY === 1 && c.BROTLI_MAX_WINDOW_BITS === 24);
+    assert(zlib.createBrotliCompress() instanceof zlib.BrotliCompress);
+    assert(zlib.createBrotliDecompress() instanceof zlib.BrotliDecompress);
+    const packed = zlib.brotliCompressSync(plain, { params: { [c.BROTLI_PARAM_QUALITY]: 5 } });
+    assert(packed.length < plain.length / 2);
+    assert(zlib.brotliDecompressSync(packed).equals(plain));
+    const later = await promisify(zlib.brotliCompress)(plain);
+    assert((await promisify(zlib.brotliDecompress)(later)).equals(plain));
+    assert(zlib.brotliDecompressSync(zlib.brotliCompressSync("")).length === 0);
+    const words = Buffer.from("G1IAACUAEphChIGNsbPctUIS39VUmxqroMKGAQ==", "base64");
+    assert(zlib.brotliDecompressSync(words).toString() === "information compression international development transformation dictionary example");
+    await throwsCode(() => zlib.brotliDecompressSync(packed, { maxOutputLength: 100 }), "ERR_BUFFER_TOO_LARGE");
+    await throwsCode(() => zlib.createBrotliCompress({ params: { 99: 1 } }), "ERR_BROTLI_INVALID_PARAM");
+    await throwsCode(() => zlib.createBrotliDecompress({ params: { [c.BROTLI_PARAM_LGWIN]: 12 } }), "ERR_ZLIB_INITIALIZATION_FAILED");
+    await throwsCode(() => zlib.createBrotliCompress({ params: { [c.BROTLI_PARAM_QUALITY]: "high" } }), "ERR_INVALID_ARG_TYPE");
+    await throwsCode(() => zlib.createBrotliCompress({ finishFlush: c.Z_FINISH }), "ERR_OUT_OF_RANGE");
+  }],
+  ["Brotli flush leaves the stream open", async () => {
+    const stream = zlib.createBrotliCompress();
+    const chunks = [];
+    stream.on("data", (chunk) => chunks.push(chunk));
+    stream.write("before");
+    await new Promise((resolve) => stream.flush(resolve));
+    assert(chunks.length > 0);
+    stream.end("after");
+    await once(stream, "end");
+    assert(zlib.brotliDecompressSync(Buffer.concat(chunks)).toString() === "beforeafter");
+  }],
   ["what goes in comes out", async () => {
     for (const data of ["", "a", "zażółć", plain, noise(1000), noise(70000), noise(50000, 3), Buffer.alloc(300000), new Uint8Array([1, 2, 3]).buffer, new DataView(new ArrayBuffer(5))]) {
       const want = typeof data === "string" ? Buffer.from(data) : ArrayBuffer.isView(data) ? Buffer.from(data.buffer, data.byteOffset, data.byteLength) : Buffer.from(data);
@@ -160,7 +190,7 @@ export const checks = [
   ["streams of any size of piece", async () => {
     const data = Buffer.concat([noise(30000, 5), plain, noise(40000)]);
     await turn(0);
-    for (const [make, undo] of [["createGzip", "createGunzip"], ["createDeflate", "createUnzip"], ["createDeflateRaw", "createInflateRaw"]]) {
+    for (const [make, undo] of [["createGzip", "createGunzip"], ["createDeflate", "createUnzip"], ["createDeflateRaw", "createInflateRaw"], ["createBrotliCompress", "createBrotliDecompress"]]) {
       const pieces = [];
       for (let at = 0; at < data.length;) { const n = 1 + random(9000); pieces.push(data.subarray(at, at + n)); at += n; }
       const out = [];

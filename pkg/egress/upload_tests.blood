@@ -1,0 +1,24 @@
+namespace egress
+
+test "an upload drains bytes before its end and wakes for errors" {
+    let u = Upload {}
+    assert u.take_chunk() is .Wait
+    u.bytes = Vec.filled(wire.MAX_PIECE + 1, 7u8)
+    u.ended = true
+    assert u.take_chunk() is .Data(first) && first.len() == wire.MAX_PIECE
+    assert u.take_chunk() is .Data(last) && last == [7u8]
+    assert u.take_chunk() is .End
+    u.error = .Some("cancelled")
+    assert u.take_chunk() is .Error(why) && why == "cancelled"
+}
+
+test "only a body that could be repeated stays in memory" {
+    let replay = Replay { keep: true }
+    let piece = Vec.filled(wire.MAX_PIECE, 1u8)
+    for _ in 0..MAX_REPLAY / wire.MAX_PIECE { replay.wrote(piece) }
+    assert replay.bytes.len() == MAX_REPLAY
+    replay.wrote(b"x")
+    assert !replay.keep && replay.bytes.is_empty()
+    replay.wrote(piece)
+    assert replay.bytes.is_empty() && replay.sent == MAX_REPLAY + 1 + wire.MAX_PIECE
+}

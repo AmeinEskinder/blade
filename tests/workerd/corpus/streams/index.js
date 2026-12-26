@@ -689,6 +689,14 @@ const routes = {
     return report(out);
   },
 
+  async "/compression-brotli-roundtrip"() {
+    const chunks = ["", "one byte at a time. ".repeat(12000), "again"];
+    const compressed = byteStream(chunks).pipeThrough(new CompressionStream("brotli"));
+    const bytes = await new Response(compressed).arrayBuffer();
+    const decoded = new Response(bytes).body.pipeThrough(new DecompressionStream("brotli"));
+    return report({ compressed: bytes.byteLength < 120000, same: await readText(decoded) === chunks.join("") });
+  },
+
   async "/compression-string-chunks"() {
  // a string chunk is UTF-8 encoded (and undefined is an
  // empty chunk) instead of failing the byte-stream type check, and the

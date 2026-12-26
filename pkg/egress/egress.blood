@@ -10,17 +10,12 @@ priv const WORKERS: u64 = 64
 /// `std.tasks` starts no more threads than a quarter of what a process may have.
 pub const MAX_THREADS: u64 = 320
 priv const MAX_WAITING: u64 = 256
-/// A request's body is kept whole, because a redirect may ask for it again.
-priv const MAX_UPLOAD: u64 = 8_388_608
-/// How many bodies may be on their way here at a time.
+/// One pipe per streamed request, also while it waits on the job queue.
 priv const MAX_UPLOADS: u64 = WORKERS
 
 /// What the receiver of a response's body has to say about it.
 @derive(Copy)
 priv struct Note { pub id: u64, pub credit: u64, pub cancelled: bool }
-
-/// A request whose body is still coming.
-priv struct Unsent { fetch: Fetch, pieces: Vec<Vec<u8>>, size: u64 }
 
 /// Work for the blocking worker pool.
 priv enum Job {
@@ -37,6 +32,8 @@ pub struct Egress {
     pub rules: Vec<str>
     pub connect_rules: Vec<str>
     jobs: std.sync.Channel<Job>
+    uploads: std.sync.Mutex<Vec<Upload>>
+    ready: Vec<std.sync.Channel<()>>
     /// Which worker is sending the body of a fetch response.
     pub serving: std.sync.Mutex<Map<u64, u64>>
     /// One for each worker.
@@ -80,7 +77,11 @@ pub fn Egress.push_tcp(e: Egress, move cmd: TcpCmd) {
 
 priv fn Egress.enqueue(e: Egress, move fetch: Fetch) needs { std.sys.Net } {
     let id = fetch.id
-    if e.jobs.try_send(.Http { fetch: move fetch }).is_err() { e.refuse(id, "too many requests are waiting") }
+    let body = fetch.upload
+    if e.jobs.try_send(.Http { fetch: move fetch }).is_err() {
+        e.stop_upload(body)
+        e.refuse(id, "too many requests are waiting")
+    }
 }
 
 priv fn Egress.tell(e: Egress, move note: Note) {
@@ -132,7 +133,7 @@ pub fn Egress.look_up(e: Egress, id: u64, host: str, port: u16, move hosts: Vec<
 }
 
 /// Handles a frame. The uploads are by the number of their stream.
-priv fn Egress.receive(e: Egress, f: wire.Frame, mut uploads: Map<u64, Unsent>) needs { std.sys.Net, std.sys.Random } {
+priv fn Egress.receive(e: Egress, f: wire.Frame) needs { std.sys.Net, std.sys.Random } {
     let t = f.text("t") ?? ""
     let sid = f.number("sid") ?? 0
     if t == "ping" {
@@ -146,40 +147,28 @@ priv fn Egress.receive(e: Egress, f: wire.Frame, mut uploads: Map<u64, Unsent>) 
             if f.number("body") is .Some(stream) { e.send("{\"t\":\"cancel\",\"sid\":${stream}}", []) }
             return e.open_ws(move dial)
         }
-        let .Some(fetch) = Fetch.parse(f, id) else { return e.refuse(id, "the request is malformed") }
+        let .Some(fetch) = Fetch.parse(f, id) else {
+            if f.number("body") is .Some(stream) { e.send("{\"t\":\"cancel\",\"sid\":${stream}}", []) }
+            return e.refuse(id, "the request is malformed")
+        }
         if f.number("body") is .Some(stream) {
-            if uploads.len() >= MAX_UPLOADS {
+            let .Some(pipe) = e.start_upload(stream) else {
                 e.send("{\"t\":\"cancel\",\"sid\":${stream}}", [])
                 return e.refuse(id, "too many bodies are being sent")
             }
-            uploads.insert(stream, Unsent { fetch, pieces: [], size: 0 })
+            fetch.upload = .Some(pipe)
         } else {
             fetch.body = f.payload.clone()
-            e.enqueue(move fetch)
         }
+        e.enqueue(move fetch)
     } else if t == "data" {
         if e.is_tcp_tx(sid) { return e.push_tcp(.TxData { tx_sid: sid, bytes: f.payload.clone() }) }
-        let size = match uploads.get_view(sid) { .Some(u) => u.size, .None => return }
-        if size + f.payload.len() > MAX_UPLOAD {
-            e.send("{\"t\":\"cancel\",\"sid\":${sid}}", [])
-            let refused = uploads.remove(sid)
-            if refused is .Some(u) { e.refuse(u.fetch.id, "the body is larger than ${MAX_UPLOAD} bytes") }
-            return
-        }
-        let _ = uploads.modify(sid, |mut u: Unsent| {
-            u.size += f.payload.len()
-            u.pieces.push(f.payload.clone())
-        })
-        e.send("{\"t\":\"credit\",\"sid\":${sid},\"bytes\":${f.payload.len()}}", [])
+        e.feed_upload(sid, f.payload, false, .None)
     } else if t == "starttls" {
         if e.is_tcp_tx(sid) { e.push_tcp(.TxStartTls { tx_sid: sid, server_name: f.text("serverName") ?? "" }) }
     } else if t == "end" {
         if e.is_tcp_tx(sid) { return e.push_tcp(.TxEnd { tx_sid: sid, error: f.text("error") }) }
-        let .Some(Unsent { fetch, pieces, size }) = uploads.remove(sid) else { return }
-        if f.text("error") is .Some(why) { return e.refuse(fetch.id, why) }
-        fetch.body = Vec.with_capacity<u8>(size)
-        for i in 0..pieces.len() { fetch.body.push_bytes(pieces[i]) }
-        e.enqueue(move fetch)
+        e.feed_upload(sid, [], true, f.text("error"))
     } else if t == "credit" {
         if e.is_tcp_rx(sid) { return e.push_tcp(.RxCredit { rx_sid: sid, bytes: f.number("bytes") ?? 0 }) }
         e.tell(Note { id: sid, credit: f.number("bytes") ?? 0, cancelled: false })
@@ -201,13 +190,12 @@ priv fn Egress.read_link(e: Egress) needs { std.sys.Net, std.sys.Process, std.sy
     // Nobody is left to answer, so nothing is waited for.
     defer { std.sys.Process.exit(0) }
     let input = std.bytes.Bytes.new()
-    let uploads: Map<u64, Unsent> = Map.new<u64, Unsent>()
     loop {
         if (std.sys.Net.recv(e.link, mut input) ?? 0) == 0 { return }
         loop {
             let frame = try { wire.next(mut input)? } catch { wire.BadFrame { .. } => return }
             let .Some(f) = frame else { break }
-            e.receive(f, mut uploads)
+            e.receive(f)
         }
     }
 }
@@ -281,7 +269,10 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>) -> u8 needs { std.sys.Clock, std.s
     send_frame(link, "{\"t\":\"ready\"}", [])
     let notes: Vec<std.sync.Channel<Note>> = Vec.new_linear<std.sync.Channel<Note>>()
     for _ in 0..WORKERS { notes.push_linear(std.sync.Channel.unbounded<Note>()) }
+    let ready = Vec.new_linear<std.sync.Channel<()>>()
+    for _ in 0..MAX_UPLOADS { ready.push_linear(std.sync.Channel.new<()>(1)) }
     let e = Egress {
+        uploads: std.sync.Mutex.new<Vec<Upload>>([Upload {} for _ in 0..MAX_UPLOADS]), ready: move ready,
         link: move link, sending: std.sync.Mutex.new<()>(()), rules: fetch_rules.clone(), connect_rules, jobs: std.sync.Channel.new<Job>(MAX_WAITING),
         serving: std.sync.Mutex.new<Map<u64, u64>>(Map.new<u64, u64>()), notes: move notes,
         tcp_cmds: std.sync.Channel.unbounded<TcpCmd>(), tcp_waker: move waker,
@@ -302,7 +293,7 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>) -> u8 needs { std.sys.Clock, std.s
         }
     }
     // Only for the compiler: `read_link` has ended the process.
-    let Egress { link, sending, rules: _, connect_rules: _, jobs, serving, notes, tcp_cmds, tcp_waker, tcp_poller, tcp_tx, tcp_rx } = move e
+    let Egress { link, sending, rules: _, connect_rules: _, jobs, uploads, ready, serving, notes, tcp_cmds, tcp_waker, tcp_poller, tcp_tx, tcp_rx } = move e
     tcp_waker.release()
     let left_poller = std.sync.Mutex.into_inner(move tcp_poller)
     if move left_poller is .Some(p) { let _ = try std.sys.Poll.close(mut p) }
@@ -312,6 +303,8 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>) -> u8 needs { std.sys.Clock, std.s
     let _ = std.sync.Mutex.into_inner(move tcp_rx)
     std.sys.Net.close_quiet(move link)
     jobs.release()
+    let _ = std.sync.Mutex.into_inner(move uploads)
+    Vec.drain_with(move ready) { move n => n.release() }
     tcp_cmds.release()
     Vec.drain_with(move notes) { move n => n.release() }
     std.sync.Shared.release_mutex(move shared)

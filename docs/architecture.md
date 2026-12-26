@@ -147,9 +147,10 @@ timing, and what RSA puts around a message. RSA itself is Blood's, from the insi
 `node:stream` follows Node's own algorithm, because packages count on the order of its events, but `process.nextTick` is
 a microtask, as in workerd. `tests/node/` compares that order on Node, workerd and BLADE.
 
-A `CompressionStream`, and a stream of `node:zlib`, has its state outside the VM, in a table that belongs to it. A call decodes at most 64 KiB and the
-reader sets the pace, so what expands to gigabytes costs no more than what is read. The state does not hibernate: a
-stream that was open then fails.
+A `CompressionStream`, and a stream of `node:zlib`, has its state outside the VM, in a table that belongs to it. A call
+encodes 32 KiB or decodes at most 64 KiB and the reader sets the pace. Even a single copy in Brotli may take many
+calls. What the next copy can refer to stays in a window, 32 KiB for DEFLATE, up to 16 MiB for Brotli, grown as
+bytes come out. The state does not hibernate: a stream that was open then fails.
 
 ## Hibernation
 
@@ -179,6 +180,14 @@ A cell has no network, so `fetch`, `new WebSocket` and `cloudflare:sockets`, wit
 process with neither the app nor its data. It connects only to the hosts that `--allow-fetch` and the hosts and ports that
 `--allow-connect` name, and checks every address it resolved: `*` never covers private, loopback or link-local ones. It
 checks redirects the same way. TLS is always verified, against the system's certificates or those in `SSL_CERT_FILE`.
+
+A request goes out as soon as its head arrives. The thread that writes the body to the socket grants credit for
+what it wrote. A body of known length goes with `Content-Length`, any other in chunks. Only a request that follows
+redirects keeps a second copy, and drops it as soon as it passes 8 MiB. A redirect that still needs that copy then
+fails. One that changes the method to GET cancels the rest of the upload, as does an early answer.
+
+A single `gzip` or `br` in `Content-Encoding` is decoded here, in pieces of at most 64 KiB, under the credit of the
+answer. The program sees both `Content-Encoding` and the length as they came.
 
 A socket is a `req` of the kind `tcp` with a stream to the server, and its answer has the stream from the server. One
 thread of `egress` serves all sockets, at most 128, and each waits for no more than the credits of its streams. The frame

@@ -1045,6 +1045,11 @@ const routes = {
     };
   },
 
+  "/fetch/br": async (_request, _url, env) => {
+    const r = await fetch(env.HELPER + "/br");
+    return { coding: r.headers.get("content-encoding"), length: r.headers.get("content-length"), text: await r.text() };
+  },
+
   "/fetch/gzip": async (_request, _url, env) => {
     const base = env.HELPER;
     const response = await fetch(`${base}/gzip`);
@@ -1526,6 +1531,17 @@ const routes = {
     };
     return out;
   },
+  "/fetch/upload-large": async (_request, _url, env) => {
+    const piece = new Uint8Array(65536);
+    let remaining = 320;
+    const body = new ReadableStream({
+      pull(c) { if (remaining-- > 0) c.enqueue(piece); else c.close(); },
+    });
+    const reply = await fetch(env.HELPER + "/upload-sink", { method: "POST", body });
+    const { received, contentLength, transferEncoding } = await reply.json();
+    return { status: reply.status, received, contentLength, transferEncoding };
+  },
+
  // outbound streaming uploads. The helper's sink waits 2 s before it
  // reads a 32 MiB body whose production the sink observes through the
  // helper's shared source flag, so the transcript records streaming as

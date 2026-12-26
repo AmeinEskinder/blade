@@ -1,0 +1,264 @@
+Split HttpStream.open at the request head so an upload can write one piece
+at a time and notice a reply before its last piece. Both paths use the same
+host lookup, TLS handshake, socket waits and response reader.
+
+--- a/http/h1/stream_client.blood
++++ b/http/h1/stream_client.blood
+@@ -884,6 +884,7 @@
+
+ priv fn stream_exchange_open(
+     move initial_transport: StreamTransport,
++    move received: std.bytes.Bytes,
+     secure: bool,
+     req: ClientRequest,
+     cfg: StreamConfig,
+@@ -900,7 +901,7 @@
+     )
+     let read_chunk: u64 = stream_effective_chunk(cfg)
+     let head_limit: u64 = stream_effective_head_limit(cfg)
+-    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
++    let rx = move received
+     let head_res: Result<(ReplyHead, ClientHeaders), ClientError> = try {
+         stream_check_cancel(cancel, req.method, req.url)?
+         stream_transport_write(mut transport, wire_req, head_deadline, cancel, req.method, req.url)?
+@@ -1044,6 +1045,20 @@
+     default_accept: str,
+     cancel: Option<std.tasks.CancelToken>,
+ ) -> HttpStream from {} needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ClientError } {
++    let parsed = client_fetch_parse_url(req.method, req.url)?
++    let wire_req = stream_format_request(req, parsed, default_accept)?
++    defer wire_req.zeroize()
++    let (transport, total_deadline) = stream_connect(req, cfg, parsed, cancel)?
++    let secure = transport is .Tls { .. }
++    stream_exchange_open(move transport, std.bytes.Bytes.new(), secure, req, cfg, wire_req, total_deadline, cancel)?
++}
++
++priv fn stream_connect(
++    req: ClientRequest,
++    cfg: StreamConfig,
++    move parsed: Url,
++    cancel: Option<std.tasks.CancelToken>,
++) -> (StreamTransport, Option<u64>) from {} needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ClientError } {
+     let started: u64 = std.sys.Clock.now()
+     let total_deadline: Option<u64> = stream_opt_deadline(started, req.timeout.total_ms)
+     let connect_deadline: Option<StreamDeadline> = stream_pick_deadline(
+@@ -1052,14 +1067,11 @@
+         total_deadline,
+     )
+     stream_check_cancel(cancel, req.method, req.url)?
+-    let parsed: Url = client_fetch_parse_url(req.method, req.url)?
+     if parsed.scheme is Scheme.Http && !cfg.allow_http {
+         fail stream_req_err(req.method, req.url, RequestError.Insecure)
+     }
+     let _valid_host: tls.ServerName = fetch_valid_host(parsed.host)
+         ?? fail stream_req_err(req.method, req.url, RequestError.InvalidUrl { detail: "invalid host: ${parsed.host}" })
+-    let wire_req: std.bytes.Bytes = stream_format_request(req, parsed, default_accept)?
+-    defer wire_req.zeroize()
+     stream_check_cancel(cancel, req.method, req.url)?
+     let _ = stream_remaining_ms(connect_deadline, req.method, req.url)?
+     let addrs: Vec<str> = try {
+@@ -1151,7 +1163,7 @@
+                 RequestError.Tls { kind: TlsErrorKind.Protocol, detail: "unexpected ALPN h2 for HTTP/1.1 stream" },
+             )
+         }
+-        stream_exchange_open(StreamTransport.Tls { stream }, true, req, cfg, wire_req, total_deadline, cancel)?
++        (StreamTransport.Tls { stream }, total_deadline)
+     } else {
+         let (sock, poller): (std.os.Fd, std.sys.Poller) = try {
+             prepare_socket(move fd)?
+@@ -1168,7 +1180,7 @@
+             events: [],
+             interest: std.sys.Interest.of(.Readable),
+         }
+-        stream_exchange_open(move transport, false, req, cfg, wire_req, total_deadline, cancel)?
++        (move transport, total_deadline)
+     }
+ }
+
+@@ -1217,7 +1229,7 @@
+         },
+     }
+     defer wire_req.zeroize()
+-    stream_exchange_open(StreamTransport.Tls { stream }, true, req, cfg, wire_req, total_deadline, cancel)?
++    stream_exchange_open(StreamTransport.Tls { stream }, std.bytes.Bytes.new(), true, req, cfg, wire_req, total_deadline, cancel)?
+ }
+
+ priv fn stream_open_fd_inner(
+@@ -1263,7 +1275,7 @@
+         events: [],
+         interest: std.sys.Interest.of(.Readable),
+     }
+-    stream_exchange_open(move transport, false, req, cfg, wire_req, total_deadline, cancel)?
++    stream_exchange_open(move transport, std.bytes.Bytes.new(), false, req, cfg, wire_req, total_deadline, cancel)?
+ }
+
+ /// Resolves, dials, performs TLS via `http.Tls` for `https://` (or cleartext when `config.allow_http`
+--- a/http/h1/upload.blood
++++ b/http/h1/upload.blood
+@@ -0,0 +1,166 @@
++/// The sending half of HttpStream. The same transport, deadlines and response
++/// parser serve an upload that does not fit in a ClientRequest.
++namespace http
++
++pub linear struct HttpUpload {
++    priv transport: StreamTransport
++    priv req: ClientRequest
++    priv cfg: StreamConfig
++    priv total: Option<u64>
++    priv idle: Option<StreamDeadline>
++    priv rx: std.bytes.Bytes
++    priv scan: u64 = 0
++    priv interim: u8 = 0
++    priv continued: bool = false
++    priv remaining: Option<u64>
++}
++
++pub fn HttpUpload.open(move req: ClientRequest, cfg: StreamConfig, length: Option<u64>) -> HttpUpload from {}
++    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { ClientError } {
++    let url = client_fetch_parse_url(req.method, req.url)?
++    let headers = client_fetch_headers_str(req)?
++    defer std.text.zeroize(mut headers)
++    let framing: HeadFraming = match length { .Some(n) => .Length(n), .None => .Chunked }
++    let head = try { request_wire_head(req.method, url, "*/*", headers, framing, false, 0)? }
++        catch { _ => fail stream_req_err(req.method, req.url, .InvalidUrl { detail: "invalid request" }) }
++    defer std.text.zeroize(mut head)
++    let tx = std.bytes.Bytes.new()
++    tx.push_str(head)
++    defer tx.zeroize()
++    provide { std.tasks.Tasks.Deterministic } {
++        let (transport, total) = stream_connect(req, cfg, move url, .None)?
++        let idle = stream_pick_deadline(stream_opt_deadline(std.sys.Clock.now(), req.timeout.idle_ms), .Idle, total)
++        try { stream_transport_write(mut transport, tx, idle, .None, req.method, req.url)? } catch {
++            err => {
++                stream_transport_drop(move transport)
++                fail err
++            },
++        }
++        HttpUpload { transport, req, cfg, total, idle, remaining: length, rx: std.bytes.Bytes.new() }
++    }
++}
++
++/// Look for a final response between writes and while waiting for the producer.
++/// Retain the whole head for stream_read_head, including a partial line.
++pub fn HttpUpload.answered(mut u: HttpUpload) -> bool needs { http.Tls, std.sys.Net, std.sys.Clock } fails { ClientError } {
++    stream_check_deadline(u.idle, u.req.method, u.req.url)?
++    let limit = stream_effective_head_limit(u.cfg)
++    let want = std.num.min(limit + 2 - u.rx.len(), STREAM_READ_CHUNK_BYTES)
++    let buf = std.bytes.Bytes.with_capacity(want)
++    match u.transport {
++        .Closed => fail stream_req_err(u.req.method, u.req.url, .Cancelled),
++        .Clear { fd, .. } => {
++            let _ = try { std.sys.Net.recv_upto(fd, mut buf, want)? } catch {
++                err => {
++                    if fetch_is_errno(err, std.os.EAGAIN) || fetch_is_errno(err, std.os.EINTR) { return false }
++                    fail stream_io_err(u.req.method, u.req.url, err, u.idle)
++                },
++            }
++        },
++        .Tls { stream } => {
++            let .Some(chunk) = http.Tls.read_within(stream, want, .Some(0))? else { return false }
++            buf.push_bytes(chunk)
++        },
++    }
++    if buf.is_empty() { fail stream_req_err(u.req.method, u.req.url, .Transport { detail: "upload connection closed" }) }
++    u.rx.push_bytes(buf.view_of())
++    let parsed = try { take_final_head(mut u.rx, mut u.scan, mut u.interim, mut u.continued, false, limit)? }
++        catch { _ => fail stream_malformed_err(u.req.method, u.req.url, 0, ClientHeaders.new(), "bad reply") }
++    parsed is .Some(_)
++}
++
++/// A peer can stop reading and send a final reply even when the send buffer
++/// is full. Wait for either direction on TCP and bound each TLS wait.
++priv fn upload_send_some(mut transport: StreamTransport, req: ClientRequest, idle: Option<StreamDeadline>, tx: std.bytes.Bytes, at: u64) -> u64
++    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ClientError } {
++    let t = move transport
++    match move t {
++        .Closed => {
++            transport = .Closed
++            fail stream_req_err(req.method, req.url, .Cancelled)
++        },
++        .Clear { fd, poller, events, interest } => {
++            let wrote = try std.sys.Net.send_from(fd, tx, at)
++            let result = try {
++                match wrote {
++                    .Ok(0) => fail stream_req_err(req.method, req.url, .Transport { detail: "upload connection closed" }),
++                    .Ok(n) => n,
++                    .Err(err) => {
++                        if fetch_is_errno(err, std.os.EAGAIN) {
++                            stream_wait_fd(fd, mut poller, mut events, mut interest, std.sys.Interest.of(.Readable).with(.Writable), idle, .None, req.method, req.url)?
++                        } else if !fetch_is_errno(err, std.os.EINTR) {
++                            fail stream_io_err(req.method, req.url, err, idle)
++                        }
++                        0u64
++                    },
++                }
++            } catch { err => {
++                transport = .Clear { fd, poller, events, interest }
++                fail err
++            } }
++            transport = .Clear { fd, poller, events, interest }
++            result
++        },
++        .Tls { stream } => {
++            let wrote = try http.Tls.write_some_within(stream, tx.view_range(at, tx.len()), .Some(20_000_000))
++            transport = .Tls { stream }
++            match move wrote {
++                .Ok(n) => n ?? 0,
++                .Err(err) => fail stream_enrich_tls_err(req.method, req.url, move err, idle),
++            }
++        },
++    }
++}
++
++/// True when a final response cut this write short.
++pub fn HttpUpload.write(mut u: HttpUpload, bytes: [u8]) -> bool
++    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
++    if bytes.is_empty() { return false }
++    let tx = std.bytes.Bytes.with_capacity(bytes.len() + 20)
++    defer tx.zeroize()
++    if u.remaining is .Some(left) {
++        if bytes.len() > left { fail stream_req_err(u.req.method, u.req.url, .BodyRead { detail: "long upload" }) }
++        u.remaining = .Some(left - bytes.len())
++        tx.push_bytes(bytes)
++    } else {
++        tx.push_hex(bytes.len(), 0, .Lower)
++        tx.push_str("\r\n")
++        tx.push_bytes(bytes)
++        tx.push_str("\r\n")
++    }
++    let at: u64 = 0
++    loop {
++        let n = try { provide { std.tasks.Tasks.Deterministic } { upload_send_some(mut u.transport, u.req, u.idle, tx, at)? } } catch {
++            err => {
++                if u.answered()? { return true }
++                fail err
++            },
++        }
++        at += n
++        if n > 0 { u.idle = stream_pick_deadline(stream_opt_deadline(std.sys.Clock.now(), u.req.timeout.idle_ms), .Idle, u.total) }
++        if at == tx.len() { return false }
++        if u.answered()? { return true }
++    }
++}
++
++pub fn HttpUpload.abort(move u: HttpUpload) needs { http.Tls, std.sys.Net, std.sys.Poll } {
++    let HttpUpload { transport, .. } = move u
++    stream_transport_drop(move transport)
++}
++
++pub fn HttpUpload.finish(move u: HttpUpload, early: bool) -> HttpStream from {}
++    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
++    let HttpUpload { transport, req, cfg, total, rx, remaining, .. } = move u
++    let tail = std.bytes.Bytes.new()
++    if !early {
++        if remaining is .Some(left) && left != 0 {
++            stream_transport_drop(move transport)
++            fail stream_req_err(req.method, req.url, .BodyRead { detail: "short upload" })
++        }
++        if remaining is .None { tail.push_str("0\r\n\r\n") }
++    }
++    let secure = transport is .Tls { .. }
++    provide { std.tasks.Tasks.Deterministic } {
++        stream_exchange_open(move transport, move rx, secure, req, cfg, tail, total, .None)?
++    }
++}

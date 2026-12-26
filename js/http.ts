@@ -493,7 +493,7 @@ const fetch = async (input: string | Request, init?: RequestInit): Promise<Respo
   return _fetch("net", request);
 };
 
-const _isGzip = (headers: Headers): boolean => headers.get("content-encoding")?.trim().toLowerCase() === "gzip";
+const _automaticEncoding = (headers: Headers): boolean => /^(gzip|br)$/i.test(headers.get("content-encoding")?.trim() ?? "");
 
 // Answers an `http` request with what `handle` makes of it.
 const _serveHttp = async (head: FrameHead, payload: string, handle: (request: Request) => Promise<Response>): Promise<void> => {
@@ -512,7 +512,7 @@ const _serveHttp = async (head: FrameHead, payload: string, handle: (request: Re
     const bs = _bodyStateOf(response);
     let headers: [string, string][] = [...rs.headers];
     // workerd compresses such a body here. Without the header it is as right, and nothing is compressed.
-    if (_object === null && !rs.encoded && bs.data !== null && _isGzip(rs.headers)) headers = headers.filter(([name]) => name !== "content-encoding");
+    if (_object === null && !rs.encoded && bs.data !== null && _automaticEncoding(rs.headers)) headers = headers.filter(([name]) => name !== "content-encoding");
     const answer: { t: string; id: unknown; status: number; headers: [string, string][]; encoded: boolean; ws?: unknown } = { t: "res", id: head.id, status: rs.status, headers, encoded: rs.encoded };
     if (rs.webSocket !== null) answer.ws = _handOver(rs.webSocket);
     _sendBody(answer, _takeBody(response));
