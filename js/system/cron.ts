@@ -16,8 +16,16 @@ _SYSTEM.$Cron = class $Cron extends DurableObject {
     super(ctx, env);
     // The triggers may have changed since the run was planned.
     ctx.blockConcurrencyWhile(async (): Promise<void> => {
-      const planned = ctx.storage.kv.get("run") as { triggers?: unknown } | null;
-      if (planned?.triggers !== JSON.stringify(_config.crons) || await ctx.storage.getAlarm() === null) await this._plan();
+      const planned = ctx.storage.kv.get("run") as (CronRun & { triggers?: unknown }) | null;
+      const expected = JSON.stringify(_config.crons);
+      // beta.1 planned runs of the app alone, as strings.
+      const before = _config.crons.every(({ to }) => to === "worker") && JSON.stringify(_config.crons.map(({ cron }) => cron));
+      if (planned && planned.triggers === before) {
+        planned.crons = (planned.crons as unknown[] as string[]).map((cron) => ({ to: "worker", cron }));
+        planned.triggers = expected;
+        ctx.storage.kv.put("run", planned);
+      }
+      if (planned?.triggers !== expected || await ctx.storage.getAlarm() === null) await this._plan();
     });
   }
 

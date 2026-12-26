@@ -123,8 +123,8 @@ class _QueueBatch {
 }
 
 // The first decision about a message stands. One with none follows the handler's outcome.
-const _deliverQueue = async (target: WorkerHandlers | null | undefined, ctx: WorkerContext, queue: unknown, sent: QueueMessage[]) => {
-  if (typeof target?.queue !== "function") throw new Error("The main module has no queue handler");
+const _deliverQueue = async (target: WorkerHandlers | null | undefined, ctx: WorkerContext, who: string, queue: unknown, sent: QueueMessage[]) => {
+  if (typeof target?.queue !== "function") throw new Error(who + " has no queue handler");
   const decisions: (QueueDecision | undefined)[] = sent.map(() => undefined);
   let all: QueueDecision | undefined;
   const messages = sent.map((message, i) => new _QueueMessage(message, (outcome) => {
@@ -146,14 +146,14 @@ const _deliverQueue = async (target: WorkerHandlers | null | undefined, ctx: Wor
 
 // The built-in queue needs one delay per message, null when done and -1 for its own delay.
 _WORKER_EVENTS.queue = async (target, ctx, queue, sent) => {
-  const { decisions, all, failed } = await _deliverQueue(target, ctx, queue, sent as QueueMessage[]);
+  const { decisions, all, failed } = await _deliverQueue(target, ctx, "The main module", queue, sent as QueueMessage[]);
   const fallback = all === undefined ? (failed ? -1 : null) : all;
   return decisions.map((decision) => decision === undefined ? fallback : decision);
 };
 
 // A service binding reports the decisions the handler made, including those for the whole batch.
-const _serviceQueue = async (target: WorkerHandlers | null | undefined, ctx: WorkerContext, queue: string, sent: QueueMessage[]) => {
-  const { decisions, all, failed } = await _deliverQueue(target, ctx, queue, sent);
+const _serviceQueue = async (target: WorkerHandlers | null | undefined, ctx: WorkerContext, who: string, queue: string, sent: QueueMessage[]) => {
+  const { decisions, all, failed } = await _deliverQueue(target, ctx, who, queue, sent);
   const delay = (n: number) => n < 0 ? {} : { delaySeconds: n };
   const retryBatch = typeof all === "number" ? { retry: true, ...delay(all) } : { retry: false };
   const explicitAcks = sent.filter((_, i) => decisions[i] === null).map((message) => message.id);

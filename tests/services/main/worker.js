@@ -4,6 +4,12 @@ export class Order extends DurableObject {
   async verifyThroughService(token) {
     return await this.env.ADMIN.verify(token);
   }
+  ping() {
+    this.ctx.storage.kv.put("pings", (this.ctx.storage.kv.get("pings") ?? 0) + 1);
+  }
+  pings() {
+    return this.ctx.storage.kv.get("pings") ?? 0;
+  }
 }
 
 export default class extends WorkerEntrypoint {
@@ -95,6 +101,14 @@ export default class extends WorkerEntrypoint {
       const stub = this.env.ORDER.getByName("ord-1");
       const out = await stub.verifyThroughService("tok-9");
       if (out !== "valid:tok-9:s3cr3t") throw new Error("got " + out);
+    });
+
+    await check("service cannot reach an unbound object", async () => {
+      const stub = this.env.ORDER.getByName("ord-1");
+      const before = await stub.pings();
+      await this.env.AUTH.fetch("http://auth/probe-unbound?id=" + stub.id);
+      await scheduler.wait(100);
+      if (await stub.pings() !== before) throw new Error("auth reached Order without a binding");
     });
 
     await check("shared KV across services", async () => {

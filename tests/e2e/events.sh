@@ -8,6 +8,26 @@ for _ in $(seq 70); do [[ $(get runs | jq length) -ge 2 ]] && break; sleep 1; do
 check "a run that fails is made again" "$(get runs)" '[["* * * * *",0],["* * * * *",0]]'
 check "the same trigger runs on the service too" "$(get service-cron)" '["auth","* * * * *",0,{}]'
 
+# A run that beta.1 planned: triggers were strings, without the Worker they belong to.
+stop
+python3 - "$work/data" <<'PY'
+import glob, json, sqlite3, sys, time
+past = (int(time.time() // 60) * 60 - 300) * 1000
+for path in glob.glob(sys.argv[1] + "/part-*/$Cron/*.sqlite"):
+    con = sqlite3.connect(path)
+    run = {"at": past, "crons": ["* * * * *"], "tries": 1, "triggers": json.dumps(["* * * * *"])}
+    con.execute("UPDATE _blade_kv SET v = ? WHERE k = 'run'", (json.dumps(run),))
+    con.execute("UPDATE _blade_meta SET alarm = ?", (past,))
+    con.commit(); con.close()
+for path in glob.glob(sys.argv[1] + "/part-*/alarms.sqlite"):
+    con = sqlite3.connect(path)
+    con.execute("UPDATE alarms SET due = ? WHERE k LIKE '$Cron/%'", (past,))
+    con.commit(); con.close()
+PY
+start "$work/cron"
+for _ in $(seq 50); do [[ $(get runs | jq length) -ge 3 ]] && break; sleep 0.1; done
+check "an overdue run survives the upgrade from beta.1" "$(get runs | jq '.[-1][1]')" 0
+
 echo "# fetch"
 python3 tests/fetch/server.py 8790 &
 server=$!

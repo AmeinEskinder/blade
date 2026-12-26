@@ -82,6 +82,10 @@ export default {
     if (url.pathname === "/who") {
       return Response.json({ role: env.ROLE, secret: env.SECRET });
     }
+    if (url.pathname === "/probe-unbound") {
+      __blade_send("[]", JSON.stringify({ t: "req", id: 900001, to: { cls: "Order", obj: url.searchParams.get("id") }, kind: "rpc", method: "ping" }));
+      return new Response("sent");
+    }
     if (url.pathname === "/echo-stream") {
       return new Response(request.body, { headers: { "x-from": env.ROLE } });
     }

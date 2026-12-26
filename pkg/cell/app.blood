@@ -15,6 +15,10 @@ priv struct WorkerProgram {
     source: str
     wasms: Vec<WasmAsset>
     classes: Vec<str>
+    /// Durable Object and built-in classes this Worker's config allows it to call.
+    allowed_classes: Vec<str>
+    /// Indices into `App.programs` this Worker may call: itself, plus its `services` bindings.
+    allowed_workers: Vec<u64>
     build: str
 }
 
@@ -127,23 +131,37 @@ priv fn read_worker(dir: str, mut inputs: Sources) -> WorkerSpec needs { std.sys
     }
 }
 
-priv fn resolve_bindings(mut specs: Vec<WorkerSpec>, bound: [config.BoundWorker]) fails { config.AppError } {
-    for b in bound {
-        let at = for i in 0..specs.len() { if specs[i].name == b.name { break i } } else {
-            fail config.AppError { message: "wrangler.json binds the service \"${b.name}\": give its directory with --service" }
-        }
-        if !b.class_name.is_empty() && !specs[at].config.classes.contains(b.class_name) {
-            specs[at].config.classes.push(b.class_name.clone())
+priv fn resolve_bindings(mut specs: Vec<WorkerSpec>) -> (Vec<Vec<str>>, Vec<Vec<u64>>) fails { config.AppError } {
+    let allowed_classes: Vec<Vec<str>> = []
+    let allowed_workers: Vec<Vec<u64>> = []
+    for owner in 0..specs.len() {
+        let classes: Vec<str> = [cls.clone() for cls in specs[owner].config.classes if cls != config.CRON_CLASS]
+        allowed_classes.push(classes)
+        allowed_workers.push([owner])
+    }
+    for owner in 0..specs.len() {
+        let bindings = specs[owner].config.services.clone()
+        for b in bindings {
+            let at = for i in 0..specs.len() { if specs[i].name == b.name { break i } } else {
+                let prefix = if owner == 0 { "" } else { "service \"${specs[owner].name}\": " }
+                fail config.AppError { message: "${prefix}wrangler.json binds the service \"${b.name}\": give its directory with --service" }
+            }
+            if !allowed_workers[owner].contains(at) { allowed_workers[owner].push(at) }
+            if !b.class_name.is_empty() {
+                if !allowed_classes[owner].contains(b.class_name) { allowed_classes[owner].push(b.class_name.clone()) }
+                if !specs[at].config.classes.contains(b.class_name) { specs[at].config.classes.push(b.class_name.clone()) }
+            }
         }
     }
+    (allowed_classes, allowed_workers)
 }
 
 /// Every class is known now, including those named only in another Worker's config.
-priv fn link_worker(spec: WorkerSpec, at: u64, runtime: str, to: str, mut inputs: Sources) -> WorkerProgram needs { std.sys.Fs } fails { config.AppError } {
+priv fn link_worker(spec: WorkerSpec, at: u64, runtime: str, to: str, move allowed_classes: Vec<str>, move allowed_workers: Vec<u64>, mut inputs: Sources) -> WorkerProgram needs { std.sys.Fs } fails { config.AppError } {
     let own: Vec<str> = [cls.clone() for cls in spec.config.classes if !is_system(cls)]
     let (modules, wasms) = link_modules(spec.dir, spec.main, spec.node, at, mut inputs)?
     let source = "${runtime}return __runtime.start(${modules}, ${std.json.encode<str>(spec.main)}, ${spec.config.json}, ${to}, ${std.json.encode<Vec<str>>(own)});\n"
-    WorkerProgram { name: spec.name.clone(), source, wasms, classes: own, build: "" }
+    WorkerProgram { name: spec.name.clone(), source, wasms, classes: own, allowed_classes, allowed_workers, build: "" }
 }
 
 /// Reads the app in `dir`, then the Workers in `service_dirs`.
@@ -151,7 +169,6 @@ priv fn load_app(dir: str, service_dirs: [str], mut inputs: Sources) -> App need
     let runtime = strip_runtime(RUNTIME_JS, "the runtime")?
     let builtin = strip_runtime(SYSTEM_JS, "the built-in objects")?
     let specs: Vec<WorkerSpec> = []
-    let bound: Vec<config.BoundWorker> = []
     for at in 0..service_dirs.len() + 1 {
         let from = if at == 0 { dir } else { service_dirs[at - 1] }
         let spec = match try read_worker(from, mut inputs) {
@@ -162,10 +179,9 @@ priv fn load_app(dir: str, service_dirs: [str], mut inputs: Sources) -> App need
         for other in specs {
             if other.name == spec.name { fail config.AppError { message: "two Workers have the name \"${spec.name}\"" } }
         }
-        for b in spec.config.services { bound.push(b.clone()) }
         specs.push(spec)
     }
-    resolve_bindings(mut specs, bound)?
+    let (allowed_classes, allowed_workers) = resolve_bindings(mut specs)?
     let programs: Vec<WorkerProgram> = []
     let classes: Vec<str> = []
     let queues: Vec<str> = []
@@ -185,7 +201,7 @@ priv fn load_app(dir: str, service_dirs: [str], mut inputs: Sources) -> App need
             if !classes.contains(cls) { classes.push(cls.clone()) }
             else if !is_system(cls) { fail config.AppError { message: "two Workers have the Durable Object class \"${cls}\"" } }
         }
-        let program = match try link_worker(spec, at, runtime, to, mut inputs) {
+        let program = match try link_worker(spec, at, runtime, to, move allowed_classes[at].clone(), move allowed_workers[at].clone(), mut inputs) {
             .Ok(program) => program,
             .Err(config.AppError { message }) => fail config.AppError { message: if at == 0 { message } else { "--service number ${at}: ${message}" } },
         }

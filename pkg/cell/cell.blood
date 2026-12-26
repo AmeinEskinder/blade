@@ -325,6 +325,29 @@ priv fn head_number(head: std.json.Value, key: str) -> Option<u64> {
     match head.get_view(key) { .Some(v) => v.as_u64(), .None => .None }
 }
 
+priv fn Cell.may_send_req(c: Cell, at: u64, head: std.json.Value) -> bool {
+    let cls = c.vms[at].cls
+    if is_system(cls) {
+        if head_text(head, "kind") != "event" { return true }
+        let method = head_text(head, "method")
+        return cls == config.QUEUE_CLASS && method == "queue" || cls == config.CRON_CLASS && method == "scheduled"
+    }
+    if head_text(head, "kind") == "event" { return false }
+    let .Some(owner) = owner_of_class(c.app, cls) else { return false }
+    let .Some(to) = head.get_view("to") else { return false }
+    if to.is_object() { return c.app.programs[owner].allowed_classes.contains(head_text(to, "cls")) }
+    let target = to.as_str() ?? ""
+    if target == "net" { return true }
+    if target == "worker" { return c.app.programs[owner].allowed_workers.contains(0) }
+    if target.starts_with("service:") {
+        let name = target[8..target.len()]
+        for idx in c.app.programs[owner].allowed_workers {
+            if !c.app.programs[idx].name.is_empty() && c.app.programs[idx].name == name { return true }
+        }
+    }
+    false
+}
+
 /// Puts a frame of the VM's on the link, with the link's numbers for its own. A frame about
 /// something the VM does not have (any more) is dropped: a request it was failed for, a stream
 /// whose reader left.
@@ -336,12 +359,7 @@ pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) 
         return
     }
     if t == "req" {
-        // Only the built-in objects deliver events, each its own kind, to any Worker.
-        if head_text(head, "kind") == "event" {
-            let cls = c.vms[at].cls
-            let method = head_text(head, "method")
-            if !(cls == config.QUEUE_CLASS && method == "queue" || cls == config.CRON_CLASS && method == "scheduled") { return }
-        }
+        if !c.may_send_req(at, head) { return }
         let own = own_number(head_number(head, "id") ?? 0)
         c.vms[at].calls.insert(own)
         c.send_with_body(at, head, link_number(serial, own), payload)

@@ -400,7 +400,7 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
     }
     const args = _decode(await _textOf(head, payload)) as unknown[];
     if (head.kind === "event") return _answer(head, await _WORKER_EVENTS[head.method as string](target, ctx, ...args));
-    if (head.kind === "queue") return _answer(head, await _serviceQueue(target, ctx, ...(args as [string, QueueMessage[]])));
+    if (head.kind === "queue") return _answer(head, await _serviceQueue(target, ctx, who, ...(args as [string, QueueMessage[]])));
     if (head.kind !== "scheduled" || typeof target?.scheduled !== "function") throw new Error(who + " has no scheduled handler");
     const [cron, scheduledTime] = args;
     let noRetry = false;

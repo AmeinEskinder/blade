@@ -62,6 +62,9 @@ echo 'export default {};' >"$other/worker.js"
 service "a missing class in the service" '{ "name": "other" }' 'Error: The main module does not export a Durable Object class Room'
 echo '{ "queues": { "consumers": [{ "queue": "jobs" }] } }' >"$app/wrangler.json"
 service "two consumers of one queue" '{ "name": "other", "queues": { "consumers": [{ "queue": "jobs" }] } }' 'two consumers for the queue "jobs"'
+echo 'export default { fetch: () => new Response("ok") };' >"$app/worker.js"
+echo '{ "name": "app" }' >"$app/wrangler.json"
+service "a service missing its own binding" '{ "name": "other", "services": [{ "binding": "X", "service": "missing" }] }' 'service "other": wrangler.json binds the service "missing": give its directory with --service'
 
 cat >"$app/wrangler.json" <<'EOF'
 { "kv_namespaces": [{ "binding": "KV" }], "d1_databases": [{ "binding": "DB", "database_name": "app" }], "r2_buckets": [{ "binding": "R2" }] }
