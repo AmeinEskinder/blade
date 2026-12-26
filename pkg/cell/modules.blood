@@ -160,7 +160,7 @@ priv fn read_wasm_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { confi
 
 /// Every module `main` reaches, as the JavaScript object `js/main.ts` loads them from,
 /// along with the raw bytes of any imported `.wasm` files.
-priv fn link_modules(dir: str, main: str, node: config.Node, at: u64, mut inputs: Sources) -> (str, Vec<WasmAsset>) needs { std.sys.Fs } fails { config.AppError } {
+priv fn link_modules(dir: str, main: str, node: config.Node, defines: Map<str, str>, at: u64, mut inputs: Sources) -> (str, Vec<WasmAsset>) needs { std.sys.Fs } fails { config.AppError } {
     let out = "{"
     let wasms: Vec<WasmAsset> = []
     let queue: Vec<str> = []
@@ -173,6 +173,7 @@ priv fn link_modules(dir: str, main: str, node: config.Node, at: u64, mut inputs
         let file = queue.pop() ?? ""
         if !seen.insert(file.clone()) { continue }
         if inputs.keep && !file.starts_with("node:") {
+            if config.is_config(std.path.file_name(file) ?? "") { fail config.AppError { message: "Cannot deploy ${file} as a module" } }
             config.regular(dir, file, if file.ends_with(".wasm") { MAX_WASM_BYTES } else { MAX_SOURCE_BYTES })?
         }
         if !file.starts_with("node:") && file.ends_with(".wasm") {
@@ -196,7 +197,11 @@ priv fn link_modules(dir: str, main: str, node: config.Node, at: u64, mut inputs
             inputs.add(at, file, source)?
             source
         }
-        let lowered = ps.ps_lower_esm_to_cjs(text, file.ends_with(".ts") || file.starts_with("node:"), MAX_SOURCE_BYTES)
+        let lowered = if file.starts_with("node:") {
+            ps.ps_lower_esm_to_cjs(text, true, MAX_SOURCE_BYTES)
+        } else {
+            ps.ps_lower_with_defines(text, file.ends_with(".ts"), MAX_SOURCE_BYTES, defines)
+        }
         if !lowered.ok { fail config.AppError { message: "${file}: ${lowered.error}" } }
         out.push("${std.json.encode<str>(file)}: (module, exports, __outer) => {\nconst __names = {")
         for dep in lowered.deps {

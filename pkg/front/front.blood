@@ -37,6 +37,7 @@ pub struct StartError { pub message: str }
 
 pub linear struct Front {
     cells: u64
+    max_cpu_ms: u64
     /// To the process that started this one.
     keeper: std.os.Fd
     /// The socket that clients connect to, once it is here.
@@ -329,7 +330,7 @@ priv fn Front.tick(mut f: Front) needs { FrontServices } fails { StartError, std
             } else { "{\"t\":\"ping\"}" }
             wire.push(mut f.processes[i].socket.output, head, [])
         }
-        if f.processes[i].is_stuck(f.now.ms) { stuck.push(f.processes[i].port) }
+        if f.processes[i].is_stuck(f.now.ms, if f.processes[i].port < f.cells { f.max_cpu_ms } else { 1000 }) { stuck.push(f.processes[i].port) }
     }
     if !stuck.is_empty() && !f.serving { fail StartError { message: "The app did not start" } }
     for port in stuck { f.stop_process(port, "is stuck")? }
@@ -394,11 +395,11 @@ priv fn Front.all_ready(f: Front) -> bool {
 
 /// The `blade front` process, over the link `keeper`. `fetch_ok`, `connect_ok` and `replicated`
 /// say whether those capabilities are active.
-pub fn run(keeper: i32, cells: u64, fetch_ok: bool, connect_ok: bool, replicated: bool) -> u8 needs { FrontServices } fails { StartError, std.sys.IoError } requires cells > 0 && cells <= wire.PARTITIONS {
+pub fn run(keeper: i32, cells: u64, fetch_ok: bool, connect_ok: bool, replicated: bool, max_cpu_ms: u64) -> u8 needs { FrontServices } fails { StartError, std.sys.IoError } requires cells > 0 && cells <= wire.PARTITIONS {
     let date = http.DateCache.new()
     let now = date.now()
     let f = Front {
-        cells, keeper: std.os.from_raw(keeper), listener: Vec.new_linear<std.os.Fd>(), switch: Switch.new(cells, fetch_ok, connect_ok, replicated), fleet: Fleet.new(),
+        cells, max_cpu_ms, keeper: std.os.from_raw(keeper), listener: Vec.new_linear<std.os.Fd>(), switch: Switch.new(cells, fetch_ok, connect_ok, replicated), fleet: Fleet.new(),
         poller: move std.sys.Poll.open()?, date, processes: Vec.new_linear<Process>(), peers: Vec.new_linear<Peer>(),
         places: Map.new<u64, u64>(), next_client: FIRST_CLIENT, now, pinged_ms: 0, serving: false, rollout: .Idle,
     }

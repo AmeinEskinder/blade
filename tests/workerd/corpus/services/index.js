@@ -8,6 +8,26 @@ export class Local extends WorkerEntrypoint {
 export default {
   async fetch(request, env, ctx) {
     const path = new URL(request.url).pathname;
+    if (path.startsWith("/redirect-")) {
+      const run = async (target, method = "GET", redirect = "follow", stream = false) => {
+        try {
+          const body = method === "GET" || method === "HEAD" ? null : stream ? new Response("payload").body : "payload";
+          const req = new Request("https://auth/" + target, { redirect, method, body, headers: { "x-test": "present", authorization: "token" } });
+          const res = await env.AUTH.fetch(req);
+          return [res.status, res.url, res.redirected, res.headers.get("location"), await res.text()];
+        } catch (e) { return [e.name, e.message]; }
+      };
+      const kind = path.slice(10);
+      if (kind === "loop") return Response.json([await run("hop/20"), await run("hop/21")]);
+      if (kind === "stream") {
+        const results = [];
+        for (const code of [301, 302, 303, 307, 308]) results.push(await run("go/" + code, "POST", "follow", true));
+        return Response.json(results);
+      }
+      if (kind === "location") return Response.json([await run("cross#initial"), await run("bad"), await run("none"), await run("none", "GET", "error")]);
+      if (kind === "manual" || kind === "error") return Response.json(await run("go/302", "GET", kind));
+      return Response.json([await run("go/" + kind, "POST"), await run("go/" + kind, "PUT")]);
+    }
     if (path.startsWith("/rpc-")) {
       const stub = env.LOG.getByName("rpc");
       const attempt = async (fn) => {

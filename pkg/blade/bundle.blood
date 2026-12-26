@@ -70,13 +70,16 @@ priv fn find_bundler(app: str) -> Option<Bundler> needs { std.sys.Env, std.sys.F
 }
 
 /// Wrangler's options. The script is `/out/worker.js`, beside the `.wasm` files it imports.
-priv fn esbuild_options(main: str) -> Vec<str> {
+priv fn esbuild_options(main: str, defines: Map<str, str>) -> Vec<str> {
     let options: Vec<str> = [
         main.clone(), "--bundle", "--format=esm", "--platform=browser", "--target=es2024", "--conditions=workerd,worker,browser",
         "--log-level=warning", "--color=false", "--outdir=/out", "--entry-names=worker", "--asset-names=[name]-[hash]",
         "--loader:.txt=text", "--loader:.html=text", "--loader:.sql=text", "--loader:.bin=binary",
         "--loader:.wasm=copy", "--loader:.css=empty", "--external:node:*", "--external:cloudflare:*",
     ]
+    for key in defines.keys() {
+        if defines.get_view(key) is .Some(value) { options.push("--define:${key}=${value}") }
+    }
     for name in NODE_MODULES { options.append_move(["--external:${name}", "--external:${name}/*"]) }
     options
 }
@@ -84,7 +87,7 @@ priv fn esbuild_options(main: str) -> Vec<str> {
 /// esbuild and the packages it reads come from the app, and run before any jail of `front` does. So
 /// they get one of their own: the project to read without what is in `hidden`, the empty `stage` to
 /// write to, no network, and none of the environment.
-priv fn jailed(b: Bundler, app: str, hidden: [str], data: str, stage: str, main: str) -> std.sys.Command {
+priv fn jailed(b: Bundler, app: str, hidden: [str], data: str, stage: str, main: str, defines: Map<str, str>, resolved: str, file: str) -> std.sys.Command {
     let argv: Vec<str> = [
         "/usr/bin/prlimit", "--core=0", "--fsize=${MAX_BUNDLE_BYTES}", "--", "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL",
         "--ro-bind", b.project.clone(), b.project.clone(), "--ro-bind", b.esbuild.clone(), "/esbuild",
@@ -92,8 +95,10 @@ priv fn jailed(b: Bundler, app: str, hidden: [str], data: str, stage: str, main:
     for dir in hidden { argv.append_move(["--tmpfs", "${app}/${dir}"]) }
     // The project may be larger than the app.
     if data.starts_with("${b.project}/") { argv.append_move(["--tmpfs", data.clone()]) }
+    // A JSON import of the config must see only the environment being built.
+    argv.append_move(["--ro-bind", resolved.clone(), "${app}/${file}"])
     argv.append_move(["--dir", "/out", "--remount-ro", "/", "--bind", stage.clone(), "/out", "--chdir", app.clone(), "--", "/esbuild"])
-    argv.append_move(esbuild_options(main))
+    argv.append_move(esbuild_options(main, defines))
     let command = std.sys.argv_command(argv)
     command.stdout = .Capture
     command.timeout_ns = MAX_BUNDLE_NS
@@ -125,16 +130,19 @@ priv fn bundle(app: str, options: std.json.Value, hidden: [str], data: str, out:
     if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
     if std.sys.Fs.exists(out)? { std.sys.Fs.remove_tree(out)? }
     std.sys.Fs.make_dir_all(stage)?
-    let made = try { std.sys.Process.run(jailed(bundler, app, hidden, data, stage, config.main_of(options)))? } catch {
+    let checked = config.read(options)?
+    std.sys.Fs.make_dir_all(out)?
+    let resolved = "${out}/wrangler.json"
+    std.sys.Fs.write(resolved, std.bytes.of_str(options.encode()))?
+    let made = try { std.sys.Process.run(jailed(bundler, app, hidden, data, stage, config.main_of(options), checked.defines, resolved, config.config_file(app)))? } catch {
         std.sys.Nonzero { output } => fail config.AppError { message: "esbuild cannot bundle the app\n${std.text.from_utf8_lossy(output.stderr).trim()}" },
         std.sys.IoError { .. } => fail config.AppError { message: "Cannot run ${bundler.esbuild}" },
     }
     let warnings = std.text.from_utf8_lossy(made.stderr).trim()
     if !warnings.is_empty() { std.sys.Stdio.eprintln("[blade] ${warnings}") }
     let files = take_files(stage)?
-    std.sys.Fs.make_dir_all(out)?
     for (name, bytes) in files { std.sys.Fs.write("${out}/${name}", bytes)? }
-    std.sys.Fs.write("${out}/wrangler.json", std.bytes.of_str(config.with_main(options, "worker.js").encode()))?
+    std.sys.Fs.write(resolved, std.bytes.of_str(config.with_main(options, "worker.js").encode()))?
     std.sys.Fs.remove_tree(stage)?
     true
 }

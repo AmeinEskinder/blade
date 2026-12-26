@@ -5,7 +5,7 @@ const config :Workerd.Config = (
     (name = "gateway", worker = (
       modules = [(name = "index.js", esModule = embed "index.js")],
       compatibilityDate = "2026-12-01",
-      compatibilityFlags = ["service_binding_extra_handlers"],
+      compatibilityFlags = ["service_binding_extra_handlers", "fetch_redirect_error"],
       bindings = [
         (name = "AUTH", service = (name = "auth", props = (json = "{\"role\":\"reader\"}"))),
         (name = "ADMIN", service = (name = "auth", entrypoint = "Admin", props = (json = "{\"role\":\"admin\"}"))),

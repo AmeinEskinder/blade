@@ -24,9 +24,17 @@ type AnyFn = (...args: unknown[]) => unknown;
 const _alsStorages = new WeakSet<object>();
 const _alsResources = new WeakSet<object>();
 
+// A bound callback may have been created at module scope or in another request.
+// Capture only the user context. The subrequest budget belongs to the calling event.
+const _userContext = (): AsyncContext => {
+  const ctx = __ps_async_ctx_get() as AsyncContext;
+  return ctx?.[0] === _BUDGET ? ctx.slice(2) : ctx;
+};
+
 // Runs `fn` with the context `ctx` installed, putting back the old one afterwards.
 const _alsIn = (ctx: AsyncContext, fn: AnyFn, thisArg: unknown, args: unknown[]): unknown => {
-  const prev = __ps_async_ctx_swap(ctx);
+  const current = __ps_async_ctx_get() as AsyncContext;
+  const prev = __ps_async_ctx_swap(current?.[0] === _BUDGET ? [_BUDGET, current[1], ...(ctx ?? [])] : ctx);
   try {
     return Reflect.apply(fn, thisArg, args);
   } finally {
@@ -85,7 +93,7 @@ class AsyncLocalStorage {
     if (typeof callback !== "function") {
       throw new TypeError("Failed to execute 'run' on 'AsyncLocalStorage': parameter 2 is not of type 'function'.");
     }
-    const cur = __ps_async_ctx_get() as AsyncContext;
+    const cur = _userContext();
     const next: unknown[] = cur === undefined ? [this._alsId, store] : [...cur, this._alsId, store];
     return _alsIn(next, callback, globalThis, args);
   }
@@ -96,7 +104,7 @@ class AsyncLocalStorage {
     if (typeof callback !== "function") {
       throw new TypeError("Failed to execute 'exit' on 'AsyncLocalStorage': parameter 1 is not of type 'function'.");
     }
-    const cur = __ps_async_ctx_get() as AsyncContext;
+    const cur = _userContext();
     const next: unknown[] = cur === undefined ? [this._alsId, undefined] : [...cur, this._alsId, undefined];
     return _alsIn(next, callback, globalThis, args);
   }
@@ -117,13 +125,13 @@ class AsyncLocalStorage {
     if (typeof fn !== "function") {
       throw new TypeError("Failed to execute 'bind' on 'AsyncLocalStorage': parameter 1 is not of type 'Function'.");
     }
-    const captured = __ps_async_ctx_get() as AsyncContext;
+    const captured = _userContext();
     return function (this: unknown, ...args: unknown[]): unknown {
       return _alsIn(captured, fn, globalThis, args);
     };
   }
   static snapshot(): AnyFn {
-    const captured = __ps_async_ctx_get() as AsyncContext;
+    const captured = _userContext();
     return function (...args: unknown[]): unknown {
       const fn = args[0] as AnyFn;
       if (typeof fn !== "function") {
@@ -155,7 +163,7 @@ class AsyncResource {
     if (options != null && (options as AsyncResourceOptions).triggerAsyncId !== undefined) {
       throw new Error("The 'triggerAsyncId' field on 'Options' is not implemented.");
     }
-    this._alsCaptured = __ps_async_ctx_get() as AsyncContext;
+    this._alsCaptured = _userContext();
     _alsResources.add(this);
   }
   static bind(fn: AnyFn, type?: unknown, thisArg?: unknown): AnyFn {

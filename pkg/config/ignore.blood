@@ -10,7 +10,7 @@ pub struct Ignore {
 }
 
 pub fn private_asset(name: str) -> bool {
-    is_secret(name) || name == ".blade" || name == ".DS_Store" || name == ".assetsignore" || name == "_headers" || name == "_redirects"
+    is_secret(name) || is_config(name) || name == ".blade" || name == ".DS_Store" || name == ".assetsignore" || name == "_headers" || name == "_redirects"
 }
 
 priv fn ignore_rules(text: str) -> Vec<Ignore> fails { AppError } {

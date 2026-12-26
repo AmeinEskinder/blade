@@ -31,7 +31,22 @@ export class Admin extends WorkerEntrypoint {
 }
 
 export default {
-  fetch(_, env, ctx) { return Response.json([env.WHO, ctx.props]); },
+  async fetch(request, env, ctx) {
+    const { pathname } = new URL(request.url);
+    if (pathname === "/cross") return Response.redirect("https://other/end#next");
+    if (pathname === "/bad") return new Response(null, { status: 301, headers: { location: "https://[###" } });
+    if (pathname === "/none") return new Response("no location", { status: 302 });
+    if (pathname.startsWith("/hop/")) {
+      const n = Number(pathname.slice(5));
+      if (n) return new Response("hop", { status: 302, headers: { location: "./" + (n - 1) } });
+    }
+    if (pathname.startsWith("/go/")) {
+      const status = Number(pathname.slice(4));
+      return new Response("redirect", { status, headers: { location: "../end?q=ok" } });
+    }
+    if (pathname === "/end") return Response.json([request.method, await request.text(), request.headers.get("content-type"), request.headers.get("x-test"), request.headers.get("authorization"), ctx.props.role]);
+    return Response.json([env.WHO, ctx.props]);
+  },
   queue(batch, env, ctx) {
     if (env.WHO === batch.queue && ctx.props.role === batch.messages[0].body) batch.ackAll();
   },
