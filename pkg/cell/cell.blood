@@ -205,7 +205,10 @@ priv fn Cell.turn(mut c: Cell, at: u64, cause: u64, args: str) needs { handover.
     c.take_program_back(at)
     let workers = c.workers()
     if at >= workers {
-        std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.stores[at - workers].db.set_deadline_ns(0) })
+        std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
+            h.stores[at - workers].keep_cursors()
+            h.stores[at - workers].db.set_deadline_ns(0)
+        })
     }
     let posted = c.take_posted()
     c.finish_turn(at, out, posted)

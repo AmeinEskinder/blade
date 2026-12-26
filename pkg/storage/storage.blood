@@ -27,6 +27,7 @@ pub linear struct Store {
     facets: Vec<Store>
     is_facet: bool
     cursors: Vec<Cursor>
+    kept: Vec<Kept>
     in_tx: bool
     replicated: bool
     /// Fleet may still write pages of the original file. Only the log is ours.
@@ -39,6 +40,8 @@ pub linear struct Store {
     /// The file holds a snapshot. Every transaction deletes it first until one that did is
     /// committed, so a crash never pairs old memory with newer storage.
     snapshot_stale: bool
+    /// Whether the open transaction deletes it.
+    forgets_snapshot: bool
     /// An alarm is being delivered. Its retry is already on disk, and `getAlarm` hides it.
     firing: bool
     /// Whether the program set or deleted the alarm since it began firing.
@@ -99,7 +102,7 @@ priv fn open_store(path: str, name: Option<str>, replicated: bool, partial: bool
 }
 
 priv fn make_store(move db: bsqlite.Database, path: str, replicated: bool, partial: bool, snapshot_stale: bool, due: Option<i64>, captured: u64) -> Store {
-    Store { path: path.clone(), db, facets: Vec.new_linear<Store>(), is_facet: false, cursors: Vec.new_linear<Cursor>(), in_tx: false, replicated, partial, disk_bytes: 0, max_used: std.u64.MAX, max_size: std.u64.MAX, snapshot_stale, firing: false, alarm_changed: false, due, due_touched: false, captured }
+    Store { path: path.clone(), db, facets: Vec.new_linear<Store>(), is_facet: false, cursors: Vec.new_linear<Cursor>(), kept: [], in_tx: false, replicated, partial, disk_bytes: 0, max_used: std.u64.MAX, max_size: std.u64.MAX, snapshot_stale, forgets_snapshot: false, firing: false, alarm_changed: false, due, due_touched: false, captured }
 }
 
 /// Refuses writes once the object has `max_used` bytes, or its file has grown by `left` and is full.
@@ -153,11 +156,18 @@ pub fn Store.close_measured(move s: Store) -> (u64, u64) needs { std.sys.Fs } {
     (disk_bytes, (match file { .Some(stat) => stat.len, .None => 0 }) + log_size(path))
 }
 
-priv fn begin_store(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+/// For a cursor, whose event may still write. An event that only reads leaves the snapshot alone.
+priv fn begin_read(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
     if s.in_tx { return }
     let _ = s.db.exec("BEGIN IMMEDIATE")?
     s.in_tx = true
-    if s.snapshot_stale && (try s.db.exec_internal("UPDATE _blade_meta SET build = NULL, snapshot = NULL", [])) is .Err(e) {
+}
+
+priv fn begin_store(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    begin_read(mut s)?
+    if !s.snapshot_stale || s.forgets_snapshot { return }
+    s.forgets_snapshot = true
+    if (try s.db.exec_internal("UPDATE _blade_meta SET build = NULL, snapshot = NULL", [])) is .Err(e) {
         // The program may catch this and write again. That must not go into a transaction without it.
         s.rollback()
         fail e
@@ -170,7 +180,7 @@ pub fn Store.commit(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
     let due = if s.due_touched { s.alarm()? } else { s.due }
     let _ = s.db.exec("COMMIT")?
     s.in_tx = false
-    s.snapshot_stale = false
+    if s.forgets_snapshot { s.snapshot_stale = false; s.forgets_snapshot = false }
     s.due = due
     s.due_touched = false
 }
@@ -184,6 +194,7 @@ pub fn Store.rollback(mut s: Store) needs { std.sys.Fs } {
     // What of it went to the disk already would stay in the log.
     if !s.replicated && log_size(s.path) > MIN_SHRINK_BYTES { let _ = try s.db.exec("PRAGMA wal_checkpoint(TRUNCATE)") }
     s.in_tx = false
+    s.forgets_snapshot = false
     s.due_touched = false
     s.firing = false
 }
@@ -541,7 +552,7 @@ priv fn Store.database_size(mut s: Store) -> i64 needs { std.sys.Fs } fails { Er
 
 priv fn Store.run_statement(mut s: Store, statement: SqlStatement, params: [std.json.Value], cursor: Option<u64>) -> (std.bytes.Bytes, bool) needs { std.sys.Fs } fails { Error } {
     let stream = cursor is .Some && statement.scans && !statement.writes
-    if statement.writes || stream { try { begin_store(mut s)? } catch { e => fail store_fail("SQL error", e) } }
+    if statement.writes || stream { try { if statement.writes { begin_store(mut s)? } else { begin_read(mut s)? } } catch { e => fail store_fail("SQL error", e) } }
     if statement.writes && s.is_full() {
         if statement.grows { fail store_fail("SQL error", .Full) }
         // A trigger may write more than the statement deletes, turn after turn.
@@ -738,7 +749,7 @@ pub fn Store.call(mut s: Store, op: Op, args: [std.json.Value]) -> std.bytes.Byt
             out.push_i64(s.database_size()?)
             return out
         }
-        if args.len() == 2 && args[0].as_u64() is .Some(id) { return step_cursor(mut s, id, args[1].as_bool() ?? false)? }
+        if args.len() == 2 && args[0].as_u64() is .Some(id) { return step_cursor(mut s, id, args[1])? }
         if args.len() < 2 || !args[1].is_array() { fail Error { message: "Bad SQL call" } }
         let params: Vec<std.json.Value> = []
         for i in 0..args[1].len() {

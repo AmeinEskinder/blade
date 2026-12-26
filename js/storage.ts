@@ -38,15 +38,17 @@ const _cursorState = (cursor: SqlStorageCursor): CursorState => {
   return s;
 };
 let _cursorId = 0;
-// Bless clears WeakRefs during collection, but does not run JS finalizers.
-// Retire abandoned statements before a subsequent query needs their locks.
+// Bless clears WeakRefs during collection, but does not run JS finalizers. So queries
+// close what was abandoned, each time that there are twice as many.
 const _liveCursors = new Map<number, WeakRef<SqlStorageCursor>>();
+let _collectAt = 16;
 const _collectCursors = (): void => {
   for (const [id, ref] of _liveCursors) {
     if (ref.deref() !== undefined) continue;
     _liveCursors.delete(id);
     __blade_sql(id, false);
   }
+  _collectAt = Math.max(16, _liveCursors.size * 2);
 };
 const _nextCells = (cursor: SqlStorageCursor): unknown[] | undefined => {
   const s = _cursorState(cursor);
@@ -71,6 +73,26 @@ const _nextCells = (cursor: SqlStorageCursor): unknown[] | undefined => {
   }
   return row;
 };
+const _sqlRow = (s: CursorState, row: unknown[]): SqlRow => {
+  const value: SqlRow = {};
+  for (let i = 0; i < row.length; i++) value[s.columns[i]] = _sqlCell(row[i]);
+  return value;
+};
+// Nothing can write in between, so many rows may come at once. After the last one comes null.
+const _restOf = (s: CursorState, id: number): void => {
+  s.cursor = undefined;
+  s.at = 0;
+  s.rows = [];
+  try {
+    const rows = __blade_sql(id, "rest");
+    if (rows.at(-1) === null) rows.pop();
+    else s.cursor = id;
+    s.rows = rows as unknown[][];
+    s.read += rows.length;
+  } finally {
+    if (s.cursor === undefined) _liveCursors.delete(id);
+  }
+};
 class SqlStorageCursor {
   constructor({ c, r, w, d, n, cursor, read }: SqlCursorData) {
     _cursors.set(this, { columns: c, rows: r, written: w, changed: d, statements: n, at: 0, cursor, read: read ?? r.length });
@@ -83,12 +105,18 @@ class SqlStorageCursor {
     const s = _cursorState(this);
     const row = _nextCells(this);
     if (!row) return { done: true, value: undefined };
-    const value: SqlRow = {};
-    for (let i = 0; i < row.length; i++) value[s.columns[i]] = _sqlCell(row[i]);
-    return { done: false, value };
+    return { done: false, value: _sqlRow(s, row) };
   }
   [Symbol.iterator](): SqlStorageCursor { return this; }
-  toArray(): SqlRow[] { return [...this]; }
+  toArray(): SqlRow[] {
+    const s = _cursorState(this);
+    const out: SqlRow[] = [];
+    for (;;) {
+      while (s.at < s.rows.length) out.push(_sqlRow(s, s.rows[s.at++]));
+      if (s.cursor === undefined) return out;
+      _restOf(s, s.cursor);
+    }
+  }
   one(): SqlRow {
     const rows = this.toArray();
     if (rows.length !== 1) {
@@ -311,7 +339,7 @@ const _makeStorage = (facet?: () => string): DurableObjectStorage => {
       exec(query: unknown, ...params: unknown[]): SqlStorageCursor {
         const text = String(query);
         const values = params.map(_sqlParam);
-        if (_liveCursors.size) _collectCursors();
+        if (_liveCursors.size >= _collectAt) _collectCursors();
         return new SqlStorageCursor(facet ? __blade_facet(facet(), "sql", text, values) : __blade_sql(text, values, ++_cursorId));
       },
       get databaseSize(): number { return facet ? __blade_facet(facet(), "sql", "", null) : __blade_sql("", null); },

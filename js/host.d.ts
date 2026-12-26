@@ -21,6 +21,7 @@ declare function __blade_sql(query: "sequence", advance: boolean): number;
 /// Base64 of a standalone SQLite image without object metadata.
 declare function __blade_sql(query: "dump", params: null): string;
 declare function __blade_sql(cursor: number, advance: boolean): unknown[] | null;
+declare function __blade_sql(cursor: number, advance: "rest"): (unknown[] | null)[];
 /// Each facet is a private database stored in the root object's transaction.
 declare function __blade_facet(path: string, op: "delete"): null;
 declare function __blade_facet(path: string, op: "sql", query: string, params: unknown[]): SqlCursorData;

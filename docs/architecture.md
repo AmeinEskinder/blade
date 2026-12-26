@@ -133,8 +133,10 @@ turn, and other events run meanwhile, in the same object too.
 
 For a table scan in the root object, `sql.exec` steps onto the first row and keeps the prepared statement in the store.
 Each `next()` advances it before returning the previous row. Exhaustion, failure, `close()` and disposal
-release the statement. Before the next query, the runtime also releases statements whose JavaScript
-cursors have been collected. A write with `RETURNING` buffers its result and records its own change
+release the statement. A statement that stays open would keep the next event from writing, so at the end of
+the turn the store reads what open cursors have left, up to 8 MiB for all of them, and closes them. A cursor with
+more throws when it goes on. Queries also release what belongs to cursors that have been collected. `toArray()`
+takes rows by the megabyte. A turn that only reads opens a transaction for the cursor, but leaves the snapshot alone. A write with `RETURNING` buffers its result and records its own change
 count before another statement can run. Facets buffer query results because the private database closes
 at the end of the turn. Read counters track the rows stepped, so queries that filter or aggregate many
 rows can differ from workerd's counts of underlying index and table reads.

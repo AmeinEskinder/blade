@@ -74,6 +74,27 @@ export class Probe extends DurableObject {
     ];
   }
 
+  // An event may end before a cursor does. The next one can write, and read on.
+  async cursors() {
+    const { sql } = this.ctx.storage, next = () => new Promise((done) => setTimeout(done, 1));
+    sql.exec("DROP TABLE IF EXISTS c; CREATE TABLE c(i)");
+    for (let i = 0; i < 5; i++) sql.exec("INSERT INTO c VALUES (?)", i);
+    const open = sql.exec("SELECT i FROM c ORDER BY i"), left = sql.exec("SELECT i FROM c");
+    const wide = sql.exec("SELECT hex(zeroblob(9999)) FROM c, c d, c e, c f, c g");
+    for (const _ of left) break;
+    for (const _ of wide) break;
+    const seen = [open.next().value.i];
+    await next();
+    sql.exec("DELETE FROM c WHERE i > 2");
+    seen.push(open.next().value.i);
+    await next();
+    const all = sql.exec("SELECT i FROM c").raw();
+    seen.push(...open.toArray().map((row) => row.i), open.next().done, all.next().value[0]);
+    sql.exec("INSERT INTO c VALUES (9)");
+    return [equal("rows", seen, [0, 1, 2, 3, 4, true, 0]), equal("rows seen while writing", [...all].flat(), [1, 2, 9]),
+      refused("what is too large to keep", () => wide.toArray())];
+  }
+
   kv() {
     const { kv } = this.ctx.storage;
     for (const k of ["a", "b/1", "b/2", "b/3", "c"]) kv.put(k, { k });
@@ -320,7 +341,7 @@ export class Plain {
   async hidden() { return "must not be reachable"; }
 }
 
-const CHECKS = ["sql", "kv", "transactions", "alarms", "escapeSql", "escapeVm", "forgedFrames", "random", "plain", "calls",
+const CHECKS = ["sql", "cursors", "kv", "transactions", "alarms", "escapeSql", "escapeVm", "forgedFrames", "random", "plain", "calls",
   "interleaving", "clocks", "topLevel", "timers", "garbage", "waitUntil", "gates", "hibernation"];
 
 export default {

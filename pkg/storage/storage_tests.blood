@@ -141,6 +141,10 @@ test "a file that is mostly free gets smaller" {
     }
 }
 
+priv fn sql_text(mut s: Store, cursor: u64, move how: std.json.Value) -> str needs { std.sys.Fs } {
+    match try s.call(.Sql, [std.json.Value.from_u64(cursor), move how]) { .Ok(b) => std.text.from_utf8_lossy(b.view_of()), .Err(_) => "failed" }
+}
+
 priv fn has_snapshot(mut s: Store) -> bool needs { std.sys.Fs } { (s.load_snapshot("build") ?? .None) is .Some(_) }
 
 priv fn set_alarm(mut s: Store, ms: i64) -> bool needs { std.sys.Fs } {
@@ -156,6 +160,16 @@ test "no write is committed without the deletion of the snapshot" {
             Store.close(move store)
         } else { assert false }
         if move (try Store.open("${dir}/a.sqlite", .None, false)) is .Ok(store) {
+            // Reading leaves it. What a cursor has left stays without its statement, so that the next event can write.
+            let read = try store.call(.Sql, [.Str { value: "SELECT value FROM json_each('[1,2,3]')" }, std.json.Value.parse("[]") ?? .Null, std.json.Value.from_u64(7)])
+            assert read.is_ok()
+            store.keep_cursors()
+            assert (try store.commit()).is_ok()
+            assert has_snapshot(mut store)
+            assert sql_text(mut store, 7, .Bool { value: true }) == "[2]"
+            assert sql_text(mut store, 7, .Str { value: "rest" }) == "[[3]]"
+            assert sql_text(mut store, 7, .Str { value: "rest" }) == "[null]"
+            assert sql_text(mut store, 7, .Bool { value: true }) == "failed"
             // Dropped with the write that deleted it: it is there again, and the next write must delete it again.
             assert (try put_key(mut store)).is_ok()
             store.rollback()

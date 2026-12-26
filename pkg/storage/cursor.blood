@@ -1,8 +1,16 @@
 /// A SELECT parks on the row the JavaScript cursor will return next. Stepping
 /// that statement preserves SQLite's locks and observes intervening writes.
+/// With one open the next event could not write, so none outlives its event.
 namespace storage
 
+priv const REST_BYTES: u64 = 1_048_576
+/// What a kept row costs besides its bytes.
+priv const ROW_BYTES: u64 = 64
+
 priv linear struct Cursor { id: u64, statement: bsqlite.Statement }
+
+/// The rows that a cursor had left when its event ended, and why there are no more if not all of them are here.
+priv struct Kept { id: u64, rows: Vec<Vec<u8>>, next: u64, failure: str }
 
 priv fn finish_statement(move st: bsqlite.Statement, mut db: bsqlite.Database) -> Option<bsqlite.Error> needs { std.sys.Fs } {
     match bsqlite.Statement.finish(move st, mut db) {
@@ -35,14 +43,54 @@ priv fn close_cursors(mut s: Store) needs { std.sys.Fs } {
     }
 }
 
-priv fn step_cursor(mut s: Store, id: u64, advance: bool) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+/// Reads what open cursors have left, up to as much as one result may have, and closes them.
+pub fn Store.keep_cursors(mut s: Store) needs { std.sys.Fs } {
+    if s.cursors.is_empty_linear() { return }
+    let used: u64 = 0
+    for k in s.kept { for i in k.next..k.rows.len() { used += k.rows[i].len() + ROW_BYTES } }
+    while !s.cursors.is_empty_linear() {
+        let .Ok(c) = move (try s.cursors.swap_remove(0)) else { return }
+        let kept = Kept { id: c.id, rows: [], next: 0, failure: "" }
+        let before = used
+        while true {
+            let row = std.bytes.Bytes.new()
+            match try step_row(mut c, mut s.db, mut row) {
+                .Ok(true) => (),
+                .Ok(false) => break,
+                .Err(e) => { kept.failure = e.message.clone(); break },
+            }
+            used += row.len() + ROW_BYTES
+            if used > MAX_RESULT_BYTES {
+                // Room for the others.
+                kept.rows = []
+                used = before
+                kept.failure = "The rest of the SQL result is too large to keep after the event"
+                break
+            }
+            kept.rows.push(row.view_of().to_vec())
+        }
+        let _ = close_cursor(move c, mut s.db)
+        s.kept.push(move kept)
+    }
+}
+
+/// `how` is `true` for the next row or `null`, `"rest"` for many, with `null` as the last after the end, and `false` to close.
+priv fn step_cursor(mut s: Store, id: u64, how: std.json.Value) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let many = how.as_str() == .Some("rest")
+    let advance = many || how.as_bool() == .Some(true)
     let out = std.bytes.Bytes.new()
+    if many { out.push_byte('[') }
     for i in 0..s.cursors.len() {
         if s.cursors[i].id != id { continue }
         let .Ok(c) = move (try s.cursors.swap_remove(i)) else { break }
         let result: Result<bool, Error> = if advance { try step_row(mut c, mut s.db, mut out) } else { .Ok(false) }
+        while many && result is .Ok(true) && out.len() < REST_BYTES {
+            out.push_byte(',')
+            result = try step_row(mut c, mut s.db, mut out)
+        }
         if result is .Ok(true) {
             s.cursors.push_linear(move c)
+            if many { out.push_byte(']') }
             return out
         }
         let end = close_cursor(move c, mut s.db)
@@ -50,8 +98,30 @@ priv fn step_cursor(mut s: Store, id: u64, advance: bool) -> std.bytes.Bytes nee
             .Err(e) => fail e,
             .Ok(_) => if end is .Some(e) { fail store_fail("SQL error", e) },
         }
-        break
+        out.push_str(if many { "null]" } else { "null" })
+        return out
     }
+    for i in 0..s.kept.len() {
+        if s.kept[i].id != id { continue }
+        let k = s.kept[i]
+        if advance && k.next < k.rows.len() {
+            let next = k.next
+            while next < k.rows.len() && (next == k.next || many && out.len() < REST_BYTES) {
+                if next > k.next { out.push_byte(',') }
+                out.push_bytes(k.rows[next])
+                next += 1
+            }
+            s.kept[i].next = next
+            if many { out.push_byte(']') }
+            return out
+        }
+        let failure = if advance { k.failure.clone() } else { "" }
+        let _ = try s.kept.swap_remove(i)
+        if !failure.is_empty() { fail Error { message: failure } }
+        out.push_str(if many { "null]" } else { "null" })
+        return out
+    }
+    if advance { fail Error { message: "The SQL cursor is gone, with the memory of the object that had it" } }
     out.push_str("null")
     out
 }
