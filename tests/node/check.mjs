@@ -19,6 +19,7 @@ const apps = join(repo, "tests", "apps", "node");
 // Not the one in .bin: that starts this one, which would outlive it.
 const workerdBin = join(repo, "tests", "workerd", "node_modules", "@cloudflare", `workerd-linux-${process.arch === "x64" ? "64" : process.arch}`, "bin", "workerd");
 const bladeBin = join(repo, "bin", "blade");
+const env = { ...process.env, WORKERD_ESBUILD: join(repo, "tests", "npm", "node_modules", ".bin", "esbuild") };
 const bootDeadlineMs = 15_000;
 
 const children = new Set();
@@ -46,7 +47,7 @@ function waitListening(addr) {
 
 async function bootWorkerd(dir) {
   const child = spawn(workerdBin, ["serve", "wrangler.json", "-s", "http=127.0.0.1:0", "--experimental"], {
-    cwd: dir, stdio: ["ignore", "ignore", "pipe"],
+    cwd: dir, env, stdio: ["ignore", "ignore", "pipe"],
   });
   children.add(child);
   let stderr = "";
