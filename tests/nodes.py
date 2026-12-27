@@ -115,6 +115,9 @@ def run(test):
         for node in nodes:
             if node.process.poll() is None: node.crash()
         if server: server.kill()
-        if not ok: print("--- log\n" + open(f"{work}/log").read()[-5000:])
+        if not ok:
+            said = open(f"{work}/log").read()
+            print("--- errors\n" + "\n".join(line for line in said.split("\n") if line.startswith(("[error]", "[blade] stopped", "[blade] cell")))[:8000])
+            print("--- log\n" + said[-5000:])
         shutil.rmtree(work, ignore_errors=True)
     sys.exit(not ok)

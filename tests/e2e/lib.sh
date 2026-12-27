@@ -29,7 +29,8 @@ processes() { # role
 }
 crash() { # everything, at once, without a chance to save
     [[ -n $front ]] || return 0
-    kill -9 "$front" $(processes cell) $(processes egress) 2>/dev/null
+    # The cells first: one that sees the link close still saves its objects.
+    kill -9 $(processes cell) $(processes egress) "$front" 2>/dev/null
     wait "$front" 2>/dev/null
     front=""
 }
