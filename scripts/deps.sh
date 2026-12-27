@@ -15,7 +15,8 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 fetch() { # url commit dir
     git init -q "$3"
-    git -C "$3" fetch -q --depth=1 "$1" "$2"
+    # GitHub sometimes refuses a public repository to a machine of its own.
+    for wait in 5 20 0; do git -C "$3" fetch -q --depth=1 "$1" "$2" && break; sleep $wait; done
     [[ "$(git -C "$3" rev-parse FETCH_HEAD)" == "$2" ]]
 }
 fetch "${BLESS:-https://github.com/ryuzcorp/bless.git}" "$bless_commit" "$stage/bless"

@@ -360,18 +360,19 @@ def together():
         bucket(rewrite={f"127.0.0.1:{port}": f"127.0.0.1:{tap.getsockname()[1]}" for port, tap in taps.items()})
         a.get("add/confidential/plain-secret-value")
         c_tap = Node(5)
-        got = c_tap.get("list/confidential")
+        # Asked by both, it crosses the link wherever it is.
+        ask = lambda: [node.get("list/confidential") for node in (a, c_tap)]
+        got = ask()
         with tap_lock: post_greeting = b"".join(seen)
         check("frames between nodes carry no cleartext heads or bodies",
-              got == "plain-secret-value" and len(post_greeting) > 0
+              got == ["plain-secret-value"] * 2 and len(post_greeting) > 0
               and b"plain-secret-value" not in post_greeting and b"confidential" not in post_greeting and b'"t":' not in post_greeting)
         before = len(ended)
         with tap_lock: tamper[0] = True
-        # The changed frame may be a ping, and then this call already has a fresh link.
-        c_tap.get("list/confidential")
-        recovered = c_tap.get("list/confidential")
+        # The changed frame may be a ping, and then these calls already have a fresh link.
+        ask()
         check("a tampered frame drops the link and a fresh link recovers",
-              [tamper[0], eventually(lambda: len(ended) > before), recovered], [False, True, "plain-secret-value"])
+              [tamper[0], eventually(lambda: len(ended) > before), ask()], [False, True, ["plain-secret-value"] * 2])
         c_tap.stop()
         bucket(rewrite={})
         for tap in taps.values(): tap.close()
