@@ -1,0 +1,28 @@
+---
+title: BLADE
+description: A small runtime for Durable Objects, written in Blood. Your Worker, SQLite on your own disk, and one binary.
+---
+
+BLADE runs Cloudflare Workers with Durable Objects on your own Linux machine. You give it the directory of an app with
+its `wrangler.json`, and it serves it. KV, D1, R2, queues, cron and Workflows are inside.
+
+```sh
+blade serve my-app      # http://127.0.0.1:8787
+```
+
+:::warning
+BLADE is a proof of concept. Programs are jailed and limited, but nobody has audited any of it: run only code that you
+trust, and don't put it on the internet.
+:::
+
+- **Objects keep their memory.** After 10 idle seconds an object is saved to its SQLite file, variables included, and the
+  next request goes on from there. See [How it works](/how-it-works).
+- **Writes are on the disk before you get the answer.** Writes that come together share the wait. See
+  [Performance](/performance).
+- **Every process has a jail of its own**, and an app reaches only the hosts that you name. See [Command line](/cli).
+- **One machine or several**, which then share an S3 bucket. See [More than one machine](/fleet).
+
+There is no V8 in it. Programs run in [Bless](https://ryuzcorp.com/bless), a JavaScript interpreter. Work that keeps the processor
+busy takes several times as long as on Cloudflare, and work with data and connections does not.
+
+Next: the [quick start](/quickstart), or [what works](/compatibility) of the platform.

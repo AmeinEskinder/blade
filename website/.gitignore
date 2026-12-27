@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.blume/
+.astro/
+public/bench.svg
+public/logo.svg
+docs/_architecture.md

@@ -1,0 +1,14 @@
+{
+  "name": "blade-website",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sources": "cp ../docs/bench.svg ../docs/logo.svg public/ && tail -n +3 ../docs/architecture.md >docs/_architecture.md",
+    "dev": "bun run sources && blume dev",
+    "build": "bun run sources && blume build",
+    "check": "bun run sources && blume validate"
+  },
+  "devDependencies": {
+    "blume": "2.3.2"
+  }
+}

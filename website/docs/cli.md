@@ -1,0 +1,58 @@
+---
+title: Command line
+description: Every option of blade serve, HTTPS, and which hosts an app may reach.
+---
+
+```sh
+blade serve [APP] [options]
+blade deploy [APP] [options]
+```
+
+`blade deploy` puts an app into a bucket, for [more than one machine](/fleet).
+
+| Option | Default | |
+|---|---|---|
+| `--env NAME` | top level | Select a named environment for the local app, also on `deploy` |
+| `--max-cpu-ms N` | 1000 | Ceiling for a Worker's processor time per turn, 10 to 30000 ms |
+| `--max-subrequests N` | 10000 | Ceiling for calls per invocation, up to 10 million |
+| `--port N` | 8787 | |
+| `--host ADDR` | 127.0.0.1 | The IPv4 address to serve on |
+| `--tls-cert FILE` | none | PEM certificate chain, server leaf first (CA certificates cannot be leaves). Requires `--tls-key` |
+| `--tls-key FILE` | none | Matching unencrypted PEM private key. Requires `--tls-cert` |
+| `--data DIR` | `APP/.blade` | Without a local app, `.blade` in the current directory |
+| `--cells N` | 4 | Processes that run the app, 1 to 16. May change between runs |
+| `--max-object-bytes N` | 10 GiB | What one object may keep. Then its writes fail with `SQLITE_FULL` |
+| `--max-data-bytes N` | 50 GiB | What all objects may keep, each cell an equal part of it |
+| `--allow-fetch HOST` | none | A host for `fetch` and client WebSockets, or `*.example.com`, or `*` for all public ones. Repeatable |
+| `--allow-connect HOST:PORT` | none | Where programs may open sockets, or `*.example.com:PORT`, `HOST:*`, or `*:*` for all public ones. Repeatable |
+| `--ai-endpoint URL` | none | Inference endpoint for Workers with an `ai` binding |
+| `--service DIR` | none | Another Worker. `services`, `script_name` and `tail_consumers` refer to the `name` in its config. Repeatable |
+| `--bucket s3://NAME[/PREFIX]` | none | Keep all data in this bucket, and share it with every other node that uses it |
+| `--endpoint URL` | | Of the S3 server. Needed with `--bucket` |
+| `--region NAME` | `AWS_REGION`, or `auto` | |
+| `--advertise ADDR:PORT` | 127.0.0.1:8788 | Where the other nodes reach this one |
+
+
+## HTTPS
+
+Without the TLS options, the listener serves plain HTTP/1.1. To serve HTTPS on the same port instead, run
+
+```sh
+blade serve examples/counter --tls-cert /etc/blade/fullchain.pem --tls-key /etc/blade/key.pem
+```
+
+Keep the key outside the app and service projects (including their esbuild workspaces) and the data directory.
+Use a file with no other hard links. Each PEM file may be up to 64 KiB.
+After replacing both files, send `SIGHUP` to `blade serve`. New connections use the new certificate.
+An invalid pair leaves the old one in use. Existing connections stay open in either case.
+Blood's native TLS implementation is unaudited and its authors advise against production use.
+
+
+## Outbound connections
+
+An app reaches nothing unless you name it with `--allow-fetch` or `--allow-connect`.
+
+Outbound connections try both IPv4 and IPv6. Quote bracketed addresses in the shell, for example
+`--allow-fetch '[::1]'` or `--allow-connect '[2001:db8::1]:443'`. To allow a single HTTP or WebSocket port on an
+IPv6 host, use `--allow-fetch '[::1]:8080'`. Only an explicit address or `localhost` can allow a private destination.
+Wildcards check each DNS answer and each redirect, including the IPv4 address inside an IPv4-mapped IPv6 address.
