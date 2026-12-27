@@ -1,4 +1,5 @@
-/// Keeps what an object says back until its changes are safe in the bucket or on other nodes.
+/// Keeps what an object says back until its changes are safe: in the bucket or on other nodes, or without a bucket
+/// on this disk.
 ///
 /// Each change may follow a confirmation or an upload. Limit how far ahead of the bucket
 /// they may get. Whatever commits while they wait goes into the next change together.
@@ -63,15 +64,43 @@ pub fn Cell.complete(mut c: Cell, f: wire.Frame) {
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.stores[at - workers].hydrated() })
 }
 
-/// The change that has to be in the bucket before `vms[at]` may say anything, if one does. Starts
-/// sending what is not on its way yet.
+/// The change that has to be safe before `vms[at]` may say anything, if one does. Starts sending what is not on its
+/// way yet. Without a bucket `Cell.flush` follows, and one number does for all changes.
 pub fn Cell.replicate(mut c: Cell, at: u64) -> Option<u64> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
-    if !c.replicated || at < c.workers() { return .None }
+    let workers = c.workers()
+    if at < workers { return .None }
+    if !c.replicated {
+        if !std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool { h.stores[at - workers].unflushed }) { return .None }
+        let serial = c.vms[at].serial
+        if c.unflushed.is_empty() { c.unflushed_ms = mono_ms() }
+        if !c.unflushed.contains(serial) { c.unflushed.push(serial) }
+        return .Some(0)
+    }
     let key = c.vms[at].name()
     let Replica { captured, stored, durable, .. } = c.replicas.lookup(key) ?? return .None
     if !c.has_changes(at) { return if durable < captured { .Some(captured) } else { .None } }
     if std.num.max(stored, durable) == captured && captured < stored + 16 && !c.vms[at].starting && !c.capture(at) { return .None }
     .Some(captured + 1)
+}
+
+/// Waits until the disk has what the objects wrote, then lets out what they said meanwhile.
+pub fn Cell.flush(mut c: Cell) needs { CellServices } {
+    let workers = c.workers()
+    for serial in std.mem.replace(mut c.unflushed, []) {
+        let at = c.by_serial(serial) ?? continue
+        if c.vms[at].dead is .Some(_) { continue }
+        if std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool { (try h.stores[at - workers].flush()).is_ok() }) {
+            c.let_out(at, 0)
+        } else { c.stop_vm(at, "Storage could not be saved") }
+    }
+}
+
+/// Sends what waited for the changes up to `durable`.
+priv fn Cell.let_out(mut c: Cell, at: u64, durable: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    while c.vms[at].gated.front() is .Some(g) && g.after <= durable {
+        let .Some(Gated { head, payload, .. }) = c.vms[at].gated.pop_front() else { break }
+        c.dispatch(at, head, payload)
+    }
 }
 
 pub fn Cell.has_changes(c: Cell, at: u64) -> bool needs { std.sys.Fs } {
@@ -122,10 +151,7 @@ pub fn Cell.settle(mut c: Cell, f: wire.Frame) needs { CellServices } {
     let stored = if f.text("t") == .Some("stored") { std.num.max(r.stored, number) } else { r.stored }
     c.replicas.insert(key.clone(), Replica { stored, durable, ..r })
     let at = c.place_of(key) ?? return
-    while c.vms[at].gated.front() is .Some(g) && g.after <= durable {
-        let .Some(Gated { head, payload, .. }) = c.vms[at].gated.pop_front() else { break }
-        c.dispatch(at, head, payload)
-    }
+    c.let_out(at, durable)
     let _ = c.replicate(at)
 }
 

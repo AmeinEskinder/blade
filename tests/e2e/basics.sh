@@ -36,3 +36,6 @@ check "one blade per data directory" "$(timeout 20 ./bin/blade serve examples/co
 
 get alarm >/dev/null; crash; sleep 1.2; start examples/counter --cells 2; sleep 0.5
 check "alarm set before a crash fires after it" "$(get stats)" '{"stored":5,"inMemory":0,"alarms":2}'
+
+echo "# flush"
+tests/flush.sh $((port + 3)) || failed=1

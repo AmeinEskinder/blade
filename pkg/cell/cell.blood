@@ -20,6 +20,8 @@ priv const MAX_DELAY_MS: u64 = 2_147_483_647
 priv const MAX_SNAPSHOT_BYTES: u64 = 268_435_456
 /// How long a cell of the last run may take to end: its turn, and then its files.
 priv const MAX_HANDOVER_MS: u64 = 10_000
+/// How long the first write waits for others before the disk gets them.
+priv const MAX_UNFLUSHED_MS: u64 = 5
 /// How long a worker may keep a WebSocket that an object gave it before a client gets it.
 priv const MAX_OFFER_MS: u64 = 5000
 /// How long an object's events may wait for another event of the object, when nothing else is to come.
@@ -63,7 +65,7 @@ pub struct Vm {
     alarm: bool
     /// It is being loaded for an event, whose turn follows at once.
     starting: bool
-    /// What it said that the bucket has to know the reasons for first, in order.
+    /// What it said that the bucket, or the disk, has to know the reasons for first, in order.
     gated: std.VecDeque<Gated>
     used_ms: u64
     traces: Vec<Trace> = []
@@ -87,6 +89,9 @@ pub struct Cell {
     /// The objects this node owns, by `class/id`. Empty without a bucket.
     replicas: Map<str, Replica>
     draining: Option<Draining> = .None
+    /// Without a bucket: the objects with writes that the disk may lack, by serial, and since when.
+    unflushed: Vec<u64> = []
+    unflushed_ms: u64 = 0
     link: view std.os.Fd
     inbox: view std.sync.Shared<std.sync.Mutex<Inbox>>
     pages: view std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>
@@ -1033,11 +1038,12 @@ priv fn Host.commit(mut h: Host, at: u64, key: str) -> (bool, Option<i64>) needs
     if !committed { return (false, .None) }
     h.stores[at].shrink()
     h.count_disk(at)
-    if later { let _ = h.index_alarm(key, due) }
+    // Nor may the machine lose the commit and keep the entry.
+    if later && (try h.stores[at].flush()).is_ok() { let _ = h.index_alarm(key, due) }
     (true, due)
 }
 
-/// Makes an object's writes durable. Runs before anyone outside it can see their effect.
+/// Makes an object's writes one transaction. `Cell.replicate` keeps their effect inside until they are durable.
 priv fn Cell.commit(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
     let key = c.vms[at].name()
     let workers = c.workers()
@@ -1103,7 +1109,11 @@ priv fn Cell.refresh_alarm(mut c: Cell, at: u64) needs { std.sys.Fs } {
     let workers = c.workers()
     let next = std.sync.Shared.with_mutex<Host, Option<i64>>(c.host, |mut h: Host| -> Option<i64> { h.stores[at - workers].alarm() ?? .None })
     c.expect_alarm(key, next)
-    if next is .None { std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { let _ = h.index_alarm(key, .None) }) }
+    if next is .None {
+        std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
+            if (try h.stores[at - workers].flush()).is_ok() { let _ = h.index_alarm(key, .None) }
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1156,12 +1166,14 @@ priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { handover.Threa
     while true {
         events.clear()
         let empty = c.inbox.with_mutex(|mut i: Inbox| -> bool { i.waiting.is_empty() })
-        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if empty { c.sleep_ns() } else { 0 }))?
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if empty && c.unflushed.is_empty() { c.sleep_ns() } else { 0 }))?
         if !events.is_empty() {
             let end = c.inbox.with_mutex(|mut i: Inbox| -> Option<Option<u64>> { try i.read(c.link, "", 0) })
             let .Some(reply) = end else { fail std.sys.io_of(std.os.EIO, "link") }
             if reply is .Some(_) { return }
         }
+        // What has come by now may write as well, and share the wait for the disk.
+        if !c.unflushed.is_empty() && (empty && events.is_empty() || c.unflushed_ms + MAX_UNFLUSHED_MS <= mono_ms()) { c.flush() }
         if c.inbox.with_mutex(|mut i: Inbox| -> Option<wire.Frame> { i.waiting.pop_front() }) is .Some(f) {
             told = false
             if c.replicated && f.text("t") == .Some("drain") { draining = true }

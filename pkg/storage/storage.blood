@@ -29,6 +29,9 @@ pub linear struct Store {
     cursors: Vec<Cursor>
     kept: Vec<Kept>
     in_tx: bool
+    /// Whether the open transaction has written, and whether the disk lacks something that was committed.
+    wrote: bool
+    pub unflushed: bool
     replicated: bool
     /// Fleet may still write pages of the original file. Only the log is ours.
     partial: bool
@@ -73,6 +76,8 @@ pub fn Store.open_partial(path: str, name: Option<str>) -> Store needs { std.sys
 
 priv fn open_store(path: str, name: Option<str>, replicated: bool, partial: bool) -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
     let dir = std.path.parent(path) ?? "."
+    // Of a process that ended between a commit and its flush. Whoever reads that must not know more than the disk.
+    let unflushed = !replicated && log_size(path) > 0
     // A copy of our own WAL database. The usual admission walk would read every page.
     let db = if partial { bsqlite.Database.open_writer_trusted(path, dir)? } else { bsqlite.Database.open_writer(path, dir)? }
     let captured = if partial { log_size(path) } else { 0 }
@@ -81,7 +86,8 @@ priv fn open_store(path: str, name: Option<str>, replicated: bool, partial: bool
         // the first statement that reads makes them.
         let _ = db.exec("PRAGMA cache_size=256")?
         let _ = db.exec("PRAGMA journal_mode=WAL")?
-        if replicated { prepare_capture(mut db, partial)? }
+        // `Store.flush` waits for the disk, once for all that was committed meanwhile.
+        if replicated { prepare_capture(mut db, partial)? } else { let _ = db.exec("PRAGMA synchronous=NORMAL")? }
         // For a column of type INTEGER, `bsqlite` keeps a table of 32 KiB in memory. These hold integers without one.
         let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_meta(id INTEGER PRIMARY KEY, name TEXT, alarm, attempts NOT NULL, build TEXT, snapshot BLOB, sequence NOT NULL DEFAULT 0)")?
         let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_kv(k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID")?
@@ -98,11 +104,13 @@ priv fn open_store(path: str, name: Option<str>, replicated: bool, partial: bool
             fail e
         },
     }
-    make_store(move db, path, replicated, partial, snapshot_stale, due, captured)
+    let store = make_store(move db, path, replicated, partial, snapshot_stale, due, captured)
+    store.unflushed = unflushed
+    store
 }
 
 priv fn make_store(move db: bsqlite.Database, path: str, replicated: bool, partial: bool, snapshot_stale: bool, due: Option<i64>, captured: u64) -> Store {
-    Store { path: path.clone(), db, facets: Vec.new_linear<Store>(), is_facet: false, cursors: Vec.new_linear<Cursor>(), kept: [], in_tx: false, replicated, partial, disk_bytes: 0, max_used: std.u64.MAX, max_size: std.u64.MAX, snapshot_stale, forgets_snapshot: false, firing: false, alarm_changed: false, due, due_touched: false, captured }
+    Store { path: path.clone(), db, facets: Vec.new_linear<Store>(), is_facet: false, cursors: Vec.new_linear<Cursor>(), kept: [], in_tx: false, wrote: false, unflushed: false, replicated, partial, disk_bytes: 0, max_used: std.u64.MAX, max_size: std.u64.MAX, snapshot_stale, forgets_snapshot: false, firing: false, alarm_changed: false, due, due_touched: false, captured }
 }
 
 /// Refuses writes once the object has `max_used` bytes, or its file has grown by `left` and is full.
@@ -165,6 +173,7 @@ priv fn begin_read(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
 
 priv fn begin_store(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
     begin_read(mut s)?
+    s.wrote = true
     if !s.snapshot_stale || s.forgets_snapshot { return }
     s.forgets_snapshot = true
     if (try s.db.exec_internal("UPDATE _blade_meta SET build = NULL, snapshot = NULL", [])) is .Err(e) {
@@ -186,9 +195,21 @@ pub fn Store.commit(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
     let due = if s.due_touched { s.alarm()? } else { s.due }
     let _ = s.db.exec("COMMIT")?
     s.in_tx = false
+    if s.wrote && !s.replicated { s.unflushed = true }
+    s.wrote = false
     if s.forgets_snapshot { s.snapshot_stale = false; s.forgets_snapshot = false }
     s.due = due
     s.due_touched = false
+}
+
+/// Waits until the disk has what was committed. A crash of this process loses none of it, one of the machine could.
+pub fn Store.flush(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !s.unflushed { return }
+    let log = std.sys.Fs.open(log_path(s.path), .Read)?
+    let done = try std.sys.Fs.sync(log, .Ordered)
+    std.sys.Fs.close_quiet(move log)
+    if done is .Err(e) { fail e }
+    s.unflushed = false
 }
 
 /// Drops what the running event wrote since its last commit, and an alarm that was to be delivered.
@@ -200,6 +221,7 @@ pub fn Store.rollback(mut s: Store) needs { std.sys.Fs } {
     // What of it went to the disk already would stay in the log.
     if !s.replicated && log_size(s.path) > MIN_SHRINK_BYTES { let _ = try s.db.exec("PRAGMA wal_checkpoint(TRUNCATE)") }
     s.in_tx = false
+    s.wrote = false
     s.forgets_snapshot = false
     s.due_touched = false
     s.firing = false
