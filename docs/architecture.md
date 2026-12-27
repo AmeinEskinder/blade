@@ -203,7 +203,7 @@ time and lends it both for that turn. Neither ever changes, so a VM holds, colle
 itself. The functions that the top level made and the properties of its objects are shared too. A VM takes its own copy of
 one that it changes.
 
-A VM collects its garbage after its answer is on the way: when nothing else is to be done, or once there is much. Most
+A VM collects its garbage after its answer is on the way: once nothing has come for a millisecond, or once there is much. Most
 collections take for granted what the VM still shares with the program and look only at the rest, in about 0.1 ms. One in 16
 looks at everything, for what a program lets go of that it had from the start.
 

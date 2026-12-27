@@ -21,8 +21,8 @@ ENDLESS = ["SELECT 1 UNION ALL SELECT n + 1 FROM w", "SELECT 1 UNION ALL SELECT 
 
 
 def right_sqlite():
-    """Starts this program again with the pinned SQLite if Python has an older one."""
-    if sqlite3.sqlite_version_info >= (3, 54): return
+    """Starts this program again with the SQLite of workerd if Python has another one: a newer one corrects some answers."""
+    if sqlite3.sqlite_version == "3.54.1": return
     built = pathlib.Path(__file__).parent / ".sqlite"
     if str(built) in os.environ.get("LD_LIBRARY_PATH", ""): sys.exit(f"FAIL  sql: Python keeps to its own SQLite {sqlite3.sqlite_version}")
     if not (built / "libsqlite3.so.0").exists():
