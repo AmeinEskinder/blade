@@ -26,12 +26,17 @@ def eventually(test, seconds=10):
 
 
 def created(node, name):
-    """Writes to a new object. True if it is still on that node: the fleet may give any object to another one."""
-    if ENDPOINT: node.get(f"add/{name}/first"); return True
-    before = bucket()["owners"].keys()
+    """Writes to a new object. Answers which it is in the bucket."""
+    before = set() if ENDPOINT else bucket()["owners"].keys()
     node.get(f"add/{name}/first")
+    return set() if ENDPOINT else bucket()["owners"].keys() - before
+
+
+def holds(node, keys):
+    """The fleet may give any object to another node, also a new one."""
+    if not keys: return True
     now = bucket()["owners"]
-    return all(now[k]["node"] == Path(node.data, "replicas/node").read_text() for k in now.keys() - before)
+    return all(now[k]["node"] == Path(node.data, "replicas/node").read_text() for k in keys)
 
 
 def quorum():
@@ -371,10 +376,10 @@ def together():
         bucket(rewrite={})
         for tap in taps.values(): tap.close()
 
-    # An older object may have moved to the other node by now.
     for i in range(5):
-        if created(a, f"talk{i}"): break
-    near, far = Socket(a.port, f"/fetch/talk{i}"), Socket(b.port, f"/fetch/talk{i}")
+        keys = created(a, f"talk{i}")
+        near, far = Socket(a.port, f"/fetch/talk{i}"), Socket(b.port, f"/fetch/talk{i}")
+        if holds(a, keys): break
     check("WebSockets through another node", [near.echo(b"hi"), far.echo(b"ho"), near.echo(b"hm")], [(1, b"hi 2"), (1, b"ho 3"), (1, b"hm 4")])
     a.crash()
     check("they close when the object's node dies", far.receive(), (8, b"\x03\xf4The app was stopped and will restart"))
@@ -440,9 +445,10 @@ def outages(d):
     e = Node(4)
     for i in range(20):
         split = f"split{i}"
-        here = created(d, split)
+        keys = created(d, split)
         d.signal(signal.SIGSTOP)
-        if here: break
+        time.sleep(.1) # what it had sent to the bucket arrives
+        if holds(d, keys): break
         d.signal(signal.SIGCONT)
     count, seconds = took(lambda: e.get(f"add/{split}/y"))
     check(f"a node that hangs is replaced ({seconds:.1f} s)", count, "2")
@@ -523,6 +529,7 @@ export class Thing extends DurableObject {
         this.memory++;
         return version;
     }
+    async through([next, ...rest]) { return next ? await this.env.THINGS.getByName(next).through(rest) : version; }
     read() {
         return [version, this.memory, this.ctx.storage.sql.exec("SELECT value FROM log").toArray().map(r => r.value)];
     }
@@ -541,6 +548,7 @@ export default {
         if (method === "modules") return new Response(query + ":" + String(new Uint8Array(data)));
         const object = env.THINGS.getByName(name);
         if (method === "ws") return object.fetch(request);
+        if (method === "through") return new Response(await object.through(value.split(",")));
         if (method === "read") return Response.json(await object.read());
         return new Response(version + await object.write(value) + await env.AUTH.version());
     }
@@ -670,7 +678,17 @@ export default class extends WorkerEntrypoint {
         except Exception as e:
             errors.append(str(e))
 
-    threads = [threading.Thread(target=client, args=(i,)) for i in range(4)]
+    def through(i):
+        """Each call needs objects of both cells and both nodes, which are all being replaced."""
+        try:
+            names = [f"through{(i + k) % 7}" for k in range(5)]
+            while not stop.is_set():
+                result = nodes[i % 2].get(f"through/{names[0]}/{','.join(names[1:])}", timeout=15)
+                if result not in ("1", "2"): errors.append(result)
+        except Exception as e:
+            errors.append(str(e))
+
+    threads = [threading.Thread(target=client, args=(i,)) for i in range(4)] + [threading.Thread(target=through, args=(i,)) for i in range(4)]
     for thread in threads: thread.start()
     ws = Socket(nodes[0].port, "/ws/socket")
     check("websocket open before deploy", ws.echo(b"hi"), (1, b"1:hi"))
@@ -681,6 +699,7 @@ export default class extends WorkerEntrypoint {
         while time.monotonic() < end:
             if all(not Path(n.data, "replicas/apps", first).exists() for n in nodes): break
             time.sleep(0.1)
+        check("no cell had to be ended", "did not drain" not in Path(work, "log").read_text())
         check("both nodes finished rolling and retired v1", all(
             not Path(n.data, "replicas/apps", first).exists() and
             Path(n.data, "replicas/apps/current").read_text() == second + " 1" for n in nodes))

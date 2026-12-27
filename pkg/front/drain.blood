@@ -1,10 +1,19 @@
 /// While the old cell still answers, keep new requests and their bodies for its successor.
 /// Answers, credit and the bucket's confirmations still belong to the old one.
+///
+/// So does a request that belongs to older work. The old cell may wait for it: a program there called an object that
+/// calls back, or a cell of another node that is being replaced as well. Every request carries when the client's
+/// request came that led to it. Of two cells being replaced the first gets all it waits for from the other, so they
+/// never wait for each other.
 namespace front
 
 pub fn Switch.drain(mut s: Switch, shard: u64, now: u64) {
     s.say(shard, "{\"t\":\"drain\"}", now)
     s.draining = .Some(shard)
+    // The clocks of two nodes differ. What the cell has already counts as older.
+    let since = now + s.day_ms
+    for r in s.requests.values_view() { if r.to == shard { since = std.num.max(since, r.since) } }
+    s.drain_since = .Some(since)
     s.links[shard].ready = false
     s.links[shard].patience_ms = 65_000
 }
@@ -13,13 +22,23 @@ pub fn Switch.for_next(mut s: Switch, shard: u64, frame: wire.Frame) -> bool {
     let t = frame.text("t") ?? ""
     if t == "req" {
         let id = frame.number("id") ?? return false
-        // A call back to this cell may be what an earlier request is waiting for.
         if s.requests.lookup(id) is .Some(r) && r.from == shard { return false }
+        if s.requests.lookup(id) is .Some(r) && s.drain_since is .Some(since) && r.since <= since { return false }
         s.waiting.insert(id)
         if frame.number("body") is .Some(sid) { s.waiting.insert(sid) }
         return true
     }
     (t == "data" || t == "end" || t == "starttls") && s.waiting.contains(frame.number("sid") ?? 0)
+}
+
+/// The old cell says that it has answered everything. If nothing else is on its way to it, it may end.
+pub fn Switch.finish(mut s: Switch, shard: u64, now: u64) {
+    if s.draining != .Some(shard) { return }
+    for number in s.requests.keys() {
+        if !s.waiting.contains(number) && s.requests.lookup(number) is .Some(r) && r.to == shard { return }
+    }
+    s.drain_since = .None
+    s.say(shard, "{\"t\":\"leave\"}", now)
 }
 
 /// The old cell may have written more than it sent. Take objects over again as after a crash.

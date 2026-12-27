@@ -510,7 +510,9 @@ the tree. It binds just the app and each service into the cell, read-only.
 
 `front` drains one cell at a time in shard order. Worker and service requests go to the others, or wait if there
 is only one. Replies, stream credit and confirmations still reach the old cell. It ends when it has answered and
-its writes count. After ten seconds it is replaced anyway. The objects are taken over again as after a crash, so
+its writes count. What it waits for may be a call back to it, or one from a cell on another node that is being replaced too. So every
+request says since when the client's request that led to it has been there (`since`), and the old cell gets those from before it
+was to end. Of two cells that call each other the one that began first ends first. After ten seconds it is replaced anyway. The objects are taken over again as after a crash, so
 a waiting request gets its `own` first. Only the next cell's `ready` lets the change go on. If it cannot start,
 the cells tried go back to the previous app in reverse order. The fleet process keeps both directories until it
 hears how that ended, then looks for the next change.
@@ -608,7 +610,9 @@ refuses any other nonsense at the expense of that program alone.
 | `ready` | cell, egress, fleet | Requests can come. From `fleet` with the node's name as `node` and the fleet's `secret` |
 | `failed` | cell, fleet | `message`: why the app cannot start. The process then exits |
 | `deployed` | fleet | `sha256` of the app ready on disk |
-| `drain` | front to cell | Finish outstanding work and end |
+| `drain` | front to cell | Finish outstanding work, then say `drained` |
+| `drained` | cell to front | Nothing is outstanding. It is ignored if a request is on its way |
+| `leave` | front to cell | End. Nothing more comes |
 | `applied`, `rejected` | front to fleet | All cells have started, on the new app or back on the last one |
 | `ping`, `pong` | front, then back | |
 
@@ -622,7 +626,8 @@ A process ends when its link closes. Without a bucket a cell first hibernates wh
 | `res` | `id`, then either `error: {name, message}` or per kind below | Body |
 
 The sender of a `req` picks `id`, unique among its own unanswered requests on that link. Each direction of a link has
-its own numbers. `front` gives a request it passes on an id of its own.
+its own numbers. `front` gives a request it passes on an id of its own. In a fleet `since` is the time of day, in ms, at which the
+client's request came that led to this one.
 
 `to` is `"worker"`, `"service:<name>"`, `"net"`, `"cap"` or `{cls, obj, name}`: the class, the hex id, and the name the id was
 made from or `null`. A call through `ctx.exports` goes to the Worker of the calling VM, also from one of its objects.

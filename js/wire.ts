@@ -16,13 +16,18 @@ interface FrameHead {
 }
 
 let _lastId = 0;
-const _send = (head: FrameHead, payload?: Uint8Array | string | null): void => { __blade_send(payload ?? null, JSON.stringify(head)); };
+const _send = (head: FrameHead, payload?: Uint8Array | string | null): void => {
+  if (head.t === "req") head.since = _event()?.since;
+  __blade_send(payload ?? null, JSON.stringify(head));
+};
 
 // What belongs to the event that a program works on. It is the first pair of the async context, so
 // it follows the work across turns, also through an AsyncLocalStorage.
 interface EventState {
   /// The subrequests it may still make.
   remaining: number;
+  /// When the client's request came that led to it, for a cell that is being replaced.
+  since?: unknown;
   /// Its trace, if a tail worker wants one.
   run?: Invocation;
   /// Its `/tmp`, if the program has `node:fs`.

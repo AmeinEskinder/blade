@@ -198,6 +198,10 @@ priv fn Front.take_from_process(mut f: Front, i: u64, port: u64, frame: wire.Fra
         f.switch.send(wire.fleet_port(f.cells), frame.clone(), f.now.ms)
         return true
     }
+    if t == "drained" && port < f.cells {
+        f.switch.finish(port, f.now.ms)
+        return true
+    }
     let routed = try f.switch.accept(port, frame.clone(), f.now.ms)
     if routed.is_err() { f.stop_process(port, "sent a frame that makes no sense")? }
     routed.is_ok()
@@ -351,6 +355,7 @@ priv fn Front.watch_peer(mut f: Front, i: u64, reads: bool, writes: bool) needs 
 
 /// Everything that depends on the time.
 priv fn Front.tick(mut f: Front) needs { FrontServices } fails { StartError, std.sys.IoError } {
+    f.switch.day_ms = std.u64.saturating_sub((std.sys.Clock.wall().ns / 1_000_000).to_u64(), f.now.ms)
     let ping = f.now.ms >= f.pinged_ms + PING_MS
     if ping { f.pinged_ms = f.now.ms }
     let stuck: Vec<u64> = []

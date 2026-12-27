@@ -13,11 +13,11 @@ test "a rolling restart keeps requests for objects but sends Worker and service 
         let .Some(drain) = s.out.pop_front() else { assert false; return }
         assert drain.port == shard && drain.frame.text("t") == .Some("drain")
         for target in ["worker", "service:x"] {
-            s.accept(100, incoming("{\"t\":\"req\",\"id\":1,\"to\":\"${target}\"}"), 1)?
+            s.accept(100, incoming("{\"t\":\"req\",\"since\":9,\"id\":1,\"to\":\"${target}\"}"), 1)?
             let .Some(r) = s.out.pop_front() else { assert false; return }
             assert r.port != shard && r.port < 3
         }
-        let call = "{\"t\":\"req\",\"id\":8,\"to\":{\"cls\":\"Thing\",\"obj\":\"${id}\"}}"
+        let call = "{\"t\":\"req\",\"since\":19,\"id\":8,\"to\":{\"cls\":\"Thing\",\"obj\":\"${id}\"}}"
         s.accept(101, incoming(call), 2)?
         assert s.links[shard].held.len() == 1
         s.say(shard, "{\"t\":\"durable\"}", 2)
@@ -43,7 +43,7 @@ test "one cell holds whole requests including the end of the body while it chang
     s.set_ready(0)
     s.drain(0, 0)
     let _ = s.out.pop_front()
-    s.accept(100, incoming("{\"t\":\"req\",\"id\":7,\"to\":\"worker\",\"body\":4}"), 1)?
+    s.accept(100, incoming("{\"t\":\"req\",\"since\":9,\"id\":7,\"to\":\"worker\",\"body\":4}"), 1)?
     s.accept(100, incoming("{\"t\":\"end\",\"sid\":4}"), 2)?
     s.drained(0, 3)
     assert s.out.is_empty()
@@ -62,7 +62,7 @@ test "a dead client's held request and stream are dropped when a cell finishes d
     s.set_ready(0)
     s.drain(0, 0)
     let _ = s.out.pop_front()
-    s.accept(100, incoming("{\"t\":\"req\",\"id\":7,\"to\":\"worker\",\"body\":4}"), 1)?
+    s.accept(100, incoming("{\"t\":\"req\",\"since\":9,\"id\":7,\"to\":\"worker\",\"body\":4}"), 1)?
     s.accept(100, incoming("{\"t\":\"end\",\"sid\":4}"), 2)?
     assert s.links[0].held.len() == 2
     s.drop_port(100, 3)
@@ -82,4 +82,35 @@ test "held frames are bounded by bytes as well as count" {
     assert s.links[0].held_bytes > MAX_HELD_BYTES
     s.expire(2)
     assert s.links[0].held.is_empty() && s.links[0].held_bytes == 0
+}
+
+test "a cell that is being replaced still gets what belongs to older work, then ends" {
+    let s = Switch.new(2, false, false, true, false)
+    s.day_ms = 1000
+    s.set_ready(0)
+    s.set_ready(1)
+    let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let to = "\"to\":{\"cls\":\"Thing\",\"obj\":\"${id}\"}"
+    s.routes.insert("Thing/${id}", 0)
+    s.accept(FIRST_CLIENT, incoming("{\"t\":\"req\",\"id\":1,\"to\":\"worker\"}"), 5)?
+    assert s.out.pop_front() is .Some(first) && first.frame.number("since") == .Some(1005)
+    s.drain(0, 10)
+    let _ = s.out.pop_front()
+    s.accept(1, incoming("{\"t\":\"req\",\"id\":5,\"since\":1005,${to},\"body\":6}"), 11)?
+    let .Some(old) = s.out.pop_front() else { assert false; return }
+    assert old.port == 0 && old.frame.text("t") == .Some("req")
+    s.accept(1, incoming("{\"t\":\"end\",\"sid\":6}"), 11)?
+    assert s.out.pop_front() is .Some(end) && end.port == 0 && end.frame.text("t") == .Some("end")
+    s.accept(1, incoming("{\"t\":\"req\",\"id\":7,\"since\":1011,${to}}"), 11)?
+    assert s.out.is_empty() && s.links[0].held.len() == 1
+    let number = old.frame.number("id") ?? 0
+    // It said so before the last request reached it.
+    s.finish(0, 12)
+    assert s.out.is_empty()
+    s.accept(0, incoming("{\"t\":\"res\",\"id\":${number}}"), 13)?
+    assert s.out.pop_front() is .Some(answer) && answer.port == 1
+    s.finish(0, 14)
+    assert s.out.pop_front() is .Some(leave) && leave.port == 0 && leave.frame.text("t") == .Some("leave")
+    s.accept(1, incoming("{\"t\":\"req\",\"id\":8,\"since\":1005,${to}}"), 15)?
+    assert s.out.is_empty() && s.links[0].held.len() == 2
 }

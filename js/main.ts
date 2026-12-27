@@ -197,7 +197,7 @@ const _exports = {
     _turn++;
     // A fresh root for each event. Resumed promises and timers restore their own context, and share
     // its state across awaits even when several requests overlap in this VM.
-    const event: EventState = { remaining: _subrequestLimit };
+    const event: EventState = { remaining: _subrequestLimit, since: head.since };
     __ps_async_ctx_swap([_EVENT, event]);
     try {
       if (_fsHost && _HANDLED.has(head.t)) _withFiles(event, () => _handle(event, head, payload, traced));
