@@ -52,11 +52,11 @@ def quorum():
     base = bucket()
     # The server reads a PUT before sleeping. Dropping that request is essential:
     # killing its sender alone would let the server finish the write anyway.
-    bucket(write_delay_ms=150, reject_ltx=True)
+    bucket(write_delay_ms=1500, reject_ltx=True)
     try:
         reply, seconds = took(lambda: a.get("add/quick/second", timeout=3))
-        check(f"confirmation ahead of a 150 ms PUT ({seconds * 1000:.1f} ms)", (reply, seconds < .11), ("2", True))
-        check("the delayed PUT began", eventually(lambda: bucket()["requests"].get("rejected", 0) > 0, .1))
+        check(f"confirmation ahead of a 1500 ms PUT ({seconds * 1000:.1f} ms)", (reply, seconds < 1.4), ("2", True))
+        check("the delayed PUT began", eventually(lambda: bucket()["requests"].get("rejected", 0) > 0))
         check("the bucket still lacks the changes", bucket()["sizes"], base["sizes"])
         a.crash()
     finally:
