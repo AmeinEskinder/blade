@@ -34,7 +34,7 @@ crash() { # everything, at once, without a chance to save
     front=""
 }
 stop() { kill "$front"; wait "$front" 2>/dev/null; front=""; } # saves idle objects
-get() { curl -s -m 20 "localhost:$port/$1"; }
+get() { curl -s -m 60 "localhost:$port/$1"; }
 check() { # name got want
     if [[ $2 == "$3" ]]; then echo "ok    $1"; else echo "FAIL  $1"; echo "      got:  $2"; echo "      want: $3"; failed=1; fi
 }

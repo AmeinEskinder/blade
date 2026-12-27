@@ -11,10 +11,13 @@ priv struct Began {
     wait_ns: u64
 }
 
-priv fn begin_turn(day: std.time.Timestamp, cpu_ms: u64) -> Began needs { std.sys.Clock, handover.ThreadTime } {
+/// The top level of a program has a second, as on Cloudflare, also when its turns have less.
+priv fn start_ms(cpu_ms: u64) -> u64 { std.num.max(cpu_ms, 1000) }
+
+priv fn begin_turn(day: std.time.Timestamp, cpu_ms: u64, processor_ns: u64) -> Began needs { std.sys.Clock } {
     Began {
         day, timeout_ns: cpu_ms * 1_000_000, wait_ns: wire.longest_turn_ms(cpu_ms) * 1_000_000,
-        clock_ns: std.sys.Clock.now(), processor_ns: handover.ThreadTime.spent_ns(),
+        clock_ns: std.sys.Clock.now(), processor_ns,
     }
 }
 
@@ -32,6 +35,25 @@ priv layer TurnClock(began: Began): std.sys.Clock needs { std.sys.Clock, handove
         began.clock_ns + std.num.max(began.timeout_ns - 1_000_000, handover.ThreadTime.spent_ns() - began.processor_ns)
     }
     ..
+}
+
+/// What SQL may still use of a turn. The database ends a statement by the wall clock, which on a busy machine says
+/// nothing about the turn. So a statement gets what is left of the processor time, and the system is asked for that
+/// only when a quarter of the last answer has passed.
+@derive(Copy)
+pub struct SqlTime { budget_ns: u64, processor_ns: u64, look_ns: u64 }
+
+/// When the next statement ends, or `None` if that is as before.
+pub fn SqlTime.deadline(mut t: SqlTime) -> Option<u64> needs { std.sys.Clock, handover.ThreadTime } {
+    let now = std.sys.Clock.now()
+    if now < t.look_ns { return .None }
+    let left = std.u64.saturating_sub(t.budget_ns, handover.ThreadTime.spent_ns() - t.processor_ns)
+    t.look_ns = now + left / 4
+    .Some(now + left)
+}
+
+pub fn Host.give_sql_time(mut h: Host, at: u64) needs { std.sys.Clock, handover.ThreadTime } {
+    if h.sql.deadline() is .Some(ns) { h.stores[at].set_deadline_ns(ns) }
 }
 
 /// Count processor time once per turn, then round the invocation's total up to milliseconds.

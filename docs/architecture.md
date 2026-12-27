@@ -127,7 +127,8 @@ WebSocket hibernation and `facets.clone` are unsupported.
 
 A cell is single-threaded and runs one **turn** at a time: it delivers one message to one VM and lets every microtask
 settle. A turn has a second of processor time by default and up to 1.5 seconds more by the wall clock.
-Each Worker and its objects use the smaller of its `limits.cpu_ms` and the node's `--max-cpu-ms`.
+Each Worker and its objects use the smaller of its `limits.cpu_ms` and the node's `--max-cpu-ms`. The top level of a
+program has at least a second, as on Cloudflare.
 The VM has 64 MB of memory. An `await` on anything outside the VM ends the
 turn, and other events run meanwhile, in the same object too.
 
@@ -142,7 +143,7 @@ at the end of the turn. Read counters track the rows stepped, so queries that fi
 rows can differ from workerd's counts of underlying index and table reads.
 
 Nothing interrupts a call from the VM into Blood, so the long ones limit themselves: an SQL statement ends at 90%
-of the turn’s budget measured from its start, and a regular expression after a number of steps. Both throw. For what is left there is the watchdog.
+of what the turn may use of the processor, and a regular expression after a number of steps. Both throw. For what is left there is the watchdog.
 
 What a turn did leaves the cell only when it succeeded:
 

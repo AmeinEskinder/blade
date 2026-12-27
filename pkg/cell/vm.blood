@@ -67,6 +67,7 @@ pub linear struct Host {
     outbox_bytes: u64
     log_lines: u64
     subrequests_left: u64 = 0
+    sql: SqlTime = SqlTime { budget_ns: 0, processor_ns: 0, look_ns: 0 }
     /// An answer too long for the VM's buffer, until the VM fetches it.
     reply: std.bytes.Bytes
     /// Which objects may have an alarm due, by partition, so a restart need not open every file.
@@ -255,13 +256,15 @@ priv fn store_op(op: u64) -> Option<storage.Op> {
     else if op == FN_SAVEPOINT { .Some(.Savepoint) } else { .None }
 }
 
-priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec<u8>>) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { HostError, storage.Error } {
+priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec<u8>>) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, handover.ThreadTime } fails { HostError, storage.Error } {
     if op == FN_FACET {
         let .Some(at) = h.active else { fail HostError { message: "Only a Durable Object has facets" } }
+        h.give_sql_time(at)
         return h.stores[at].facet(args)?
     }
     if store_op(op) is .Some(kind) {
         let .Some(at) = h.active else { fail HostError { message: "Only a Durable Object has storage" } }
+        h.give_sql_time(at)
         return h.stores[at].call(kind, args)?
     }
     if h.global && (op == FN_SEND || op == FN_UPLOAD || op == FN_TIMER || op == FN_HOLD || op == FN_RANDOM || op == FN_ASSET) { fail HostError { message: GLOBAL_SCOPE } }
@@ -336,7 +339,7 @@ priv enum Answer {
     Failed { message: str },
 }
 
-priv fn Host.answer(mut h: Host, op: u64, args_json: [u8], lent: Option<Vec<u8>>, room: u64) -> Answer needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+priv fn Host.answer(mut h: Host, op: u64, args_json: [u8], lent: Option<Vec<u8>>, room: u64) -> Answer needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, handover.ThreadTime } {
     let parsed = try { std.json.Value.parse_bytes(args_json)? } catch {
         std.json.Bad { .. } => return Answer.Failed { message: "Bad host call" }
     }
@@ -356,7 +359,7 @@ priv fn Host.answer(mut h: Host, op: u64, args_json: [u8], lent: Option<Vec<u8>>
 }
 
 /// The only OS access a VM has. Every operation not listed keeps `ps.NoOs`'s refusal.
-priv layer HostOs(state: std.sync.Shared<std.sync.Mutex<Host>>): ps.OsAbi needs { std.os.Libc, ps.OsAbi, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+priv layer HostOs(state: std.sync.Shared<std.sync.Mutex<Host>>): ps.OsAbi needs { std.os.Libc, ps.OsAbi, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     fn invoke(_fp: u64, user_data: u64, _call_id: u64, _path: [u8], args_json: [u8], lent: [u8], kind: u32, mut out_buf: [u8]) -> i64 {
         let room = out_buf.len()
         let answer = std.sync.Shared.with_mutex<Host, Answer>(state, |mut h: Host| -> Answer {

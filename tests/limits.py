@@ -556,7 +556,9 @@ def test_worker_limits(work):
             "services": [{"binding": "SELF", "service": "limits"}],
         }},
     }))
+    # The top level takes longer than a turn may.
     (app / "worker.js").write_text("""
+for (let i = 0; i < 3e7; i++);
 export default {
   async fetch(req, env) {
     const path = new URL(req.url).pathname;

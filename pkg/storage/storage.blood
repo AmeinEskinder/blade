@@ -174,6 +174,12 @@ priv fn begin_store(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
     }
 }
 
+/// Ends statements at this time by the monotonic clock, those of its facets too. Zero for never.
+pub fn Store.set_deadline_ns(mut s: Store, ns: u64) {
+    s.db.set_deadline_ns(ns)
+    for i in 0..s.facets.len() { s.facets[i].db.set_deadline_ns(ns) }
+}
+
 pub fn Store.commit(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
     if !s.in_tx { return }
     save_facets(mut s)?

@@ -120,6 +120,7 @@ priv fn Front.stop_process(mut f: Front, port: u64, why: str) needs { FrontServi
     let Process { socket, .. } = move p
     Socket.close(move socket)
     if f.rollout is .Draining { shard, revert, .. } && shard == port {
+        if why != "ended" { std.sys.Stdio.eprintln("[blade] cell ${port} ${why}") }
         f.switch.drained(shard, f.now.ms)
         return f.replace_cell(shard, revert)?
     }

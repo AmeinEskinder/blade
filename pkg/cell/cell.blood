@@ -171,7 +171,8 @@ pub fn Cell.refuse(c: Cell, id: u64, why: str) needs { std.sys.Net } {
 // ---------------------------------------------------------------------------
 
 /// Points the host functions at the VM about to run. Returns what time it is for its turn.
-pub fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Clock } {
+/// `processor_ns` is what the thread had used before.
+pub fn Cell.activate(c: Cell, at: u64, processor_ns: u64) -> std.time.Timestamp needs { std.sys.Clock } {
     let now = std.sys.Clock.wall()
     let workers = c.workers()
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
@@ -187,7 +188,7 @@ pub fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Clo
             h.stores[at - workers].db.set_clock_wall_ns(now.ns)
             h.limit_disk(at - workers)
             // End SQL at 90% of the turn so the program can catch the error.
-            h.stores[at - workers].db.set_deadline_ns(std.sys.Clock.now() + c.vms[at].limits.cpu_ms * 900_000)
+            h.sql = SqlTime { budget_ns: c.vms[at].limits.cpu_ms * 900_000, processor_ns, look_ns: 0 }
         }
     })
     now
@@ -196,9 +197,10 @@ pub fn Cell.activate(c: Cell, at: u64) -> std.time.Timestamp needs { std.sys.Clo
 /// Runs what the VM does for one message, then commits it and sends what it posted.
 priv fn Cell.turn(mut c: Cell, at: u64, cause: u64, args: str) needs { handover.ThreadTime, CellServices } {
     if c.vms[at].dead is .Some(_) { return }
-    let now = c.activate(at)
+    let processor_ns = handover.ThreadTime.spent_ns()
+    let now = c.activate(at, processor_ns)
     c.lend_program(at)
-    let began = begin_turn(now, c.vms[at].limits.cpu_ms)
+    let began = begin_turn(now, c.vms[at].limits.cpu_ms, processor_ns)
     let out = provide { TurnClock(began) } { ps.rt_session_call(mut c.vms[at].rt, "deliver", args) }
     let tracing = !c.vms[at].traces.is_empty()
     let spent = if tracing { spent_ns(began) } else { 0 }
@@ -206,8 +208,9 @@ priv fn Cell.turn(mut c: Cell, at: u64, cause: u64, args: str) needs { handover.
     let workers = c.workers()
     if at >= workers {
         std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
+            h.give_sql_time(at - workers)
             h.stores[at - workers].keep_cursors()
-            h.stores[at - workers].db.set_deadline_ns(0)
+            h.stores[at - workers].set_deadline_ns(0)
         })
     }
     let posted = c.take_posted()
@@ -685,8 +688,8 @@ priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { handover.Thr
         .Some(i) => if c.worker_programs[i] is .Some(_) { return },
     }
     let cpu_ms = match owner { .Some(i) => c.app.programs[i].limits.cpu_ms, .None => TURN_TIMEOUT_MS }
-    let rt = new_runtime(cpu_ms)
-    let _ = c.activate(WORKER)
+    let rt = new_runtime(start_ms(cpu_ms))
+    let _ = c.activate(WORKER, 0)
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
         h.global = true
         // Its codecs are nobody's: no VM has this number.
@@ -712,7 +715,7 @@ priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { handover.Thr
         return
     }
     // The same time for everyone, whenever that is. Cloudflare's is zero too.
-    let began = begin_turn(std.time.Timestamp { ns: 0 }, cpu_ms)
+    let began = begin_turn(std.time.Timestamp { ns: 0 }, start_ms(cpu_ms), handover.ThreadTime.spent_ns())
     let out = provide { TurnClock(began) } {
         match owner {
             .Some(i) => ps.rt_session_start_mapped(mut rt, src, c.app.programs[i].spans),
@@ -723,6 +726,7 @@ priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { handover.Thr
         h.global = false
         h.drop_codecs(h.vm_serial)
     })
+    ps.rt_set_timeout_ms(mut rt, cpu_ms)
     // Snapshots of the VMs hold no garbage either.
     let _ = ps.abi_gc_collect(mut rt)
     ps.rt_freeze_strings(mut rt)
