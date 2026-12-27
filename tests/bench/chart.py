@@ -9,7 +9,7 @@ import matplotlib.pyplot as plt
 
 source, target, commit = sys.argv[1:]
 result = json.load(open(source))
-BLADE, CELLS, WORKERD, INK, FAINT = "#fb4a1c", "#ffb199", "#1b4fdb", "#111", "#666"
+BLADE, CELLS, WORKERD, INK, FAINT = "#e5202e", "#f7a8ad", "#f5b700", "#111", "#666"
 
 
 def values(server, keys, field="p99", scale=1):

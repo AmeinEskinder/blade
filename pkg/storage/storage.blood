@@ -231,6 +231,7 @@ pub fn Store.commit(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
     save_facets(mut s)?
     let due = if s.due_touched { s.alarm()? } else { s.due }
     let _ = s.db.exec("COMMIT")?
+    s.db.rest()
     s.in_tx = false
     if s.wrote && !s.replicated { s.unflushed = true }
     s.wrote = false

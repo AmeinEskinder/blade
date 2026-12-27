@@ -1,7 +1,8 @@
 The page pool of a connection starts with 16 KiB of frames instead of 64 and grows by halves, the tables beside it
-grow with it, and no buffer for the log is kept between commits, so that thousands of connections to small databases
-hold little memory.
+grow with it, no buffer for the log is kept between commits, and `Database.rest` gives back those of statements, so that
+thousands of connections to small databases hold little memory.
 
+diff -r a/bsqlite/pager_pool_tests.blood b/bsqlite/pager_pool_tests.blood
 --- a/bsqlite/pager_pool_tests.blood
 +++ b/bsqlite/pager_pool_tests.blood
 @@ -292,8 +292,7 @@
@@ -14,6 +15,7 @@ hold little memory.
              if i == 342 {
                  assert p.bytes_read == 853 * 512 && p.io.read.len() == WINDOW_BYTES
                  assert p.pool.frames.len() == 1024 && p.pool.buckets.len() == 4096
+diff -r a/bsqlite/storage/pager/sidecars.blood b/bsqlite/storage/pager/sidecars.blood
 --- a/bsqlite/storage/pager/sidecars.blood
 +++ b/bsqlite/storage/pager/sidecars.blood
 @@ -748,9 +748,9 @@
@@ -45,9 +47,10 @@ hold little memory.
  }
  
  priv fn memo_note(mut p: Pager, gen: u64, t: Ticket) {
+diff -r a/bsqlite/storage/pager.blood b/bsqlite/storage/pager.blood
 --- a/bsqlite/storage/pager.blood
 +++ b/bsqlite/storage/pager.blood
-@@ -328,9 +328,7 @@
+@@ -329,9 +329,7 @@
      // The sampled and confirming index prefixes of a live pin.
      pub index: std.bytes.Bytes = std.bytes.Bytes.new(),
      pub confirm: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -58,6 +61,7 @@ hold little memory.
      pub frame_pages: Vec<u32> = [],
      pub shm_rw: Option<ShmRw> = .None,
      // Reused bounded DFS stack for count_cells (at most MAX_BTREE_DEPTH frames).
+diff -r a/bsqlite/storage/pool/pages.blood b/bsqlite/storage/pool/pages.blood
 --- a/bsqlite/storage/pool/pages.blood
 +++ b/bsqlite/storage/pool/pages.blood
 @@ -35,7 +35,7 @@
@@ -69,6 +73,21 @@ hold little memory.
      memo_after_resize(mut p, frames < have)
  }
  
+@@ -230,6 +230,13 @@
+     }
+ }
+ 
++/// Gives back the buffers that only a statement needs: a page or more for each connection at rest.
++pub fn Database.rest(mut db: Database) {
++    db.session.pager.io.read = std.bytes.Bytes.new()
++    db.session.pager.io.fork = std.bytes.Bytes.new()
++    db.session.pager.io.proof_run = .None
++}
++
+ priv fn fill_single_into(mut p: Pager, slot: FrameId, tag: Tag, at: Stored, hint: ReadHint) -> Ticket needs { std.sys.Fs } fails { Error } {
+     if at.file is .None && p.pool.memory_dirty_count != 0 { flush_memory(mut p)? }
+     let size = p.pool.geometry.size
+diff -r a/bsqlite/storage/pool.blood b/bsqlite/storage/pool.blood
 --- a/bsqlite/storage/pool.blood
 +++ b/bsqlite/storage/pool.blood
 @@ -120,9 +120,9 @@
@@ -110,6 +129,7 @@ hold little memory.
      for i in first..n {
          pool.slabs.push(std.bytes.Bytes.zeroed(size))
          pool.frames.push(.None)
+diff -r a/bsqlite/storage/wal_write.blood b/bsqlite/storage/wal_write.blood
 --- a/bsqlite/storage/wal_write.blood
 +++ b/bsqlite/storage/wal_write.blood
 @@ -628,11 +628,9 @@

@@ -22,6 +22,8 @@ priv const MAX_SNAPSHOT_BYTES: u64 = 268_435_456
 priv const MAX_HANDOVER_MS: u64 = 10_000
 /// How long the first write waits for others before the disk gets them.
 priv const MAX_UNFLUSHED_MS: u64 = 5
+/// How long nothing has to come before garbage is collected that could wait. A client that asks again at once would wait for it.
+priv const PAUSE_NS: u64 = 1_000_000
 /// How long a worker may keep a WebSocket that an object gave it before a client gets it.
 priv const MAX_OFFER_MS: u64 = 5000
 /// How long an object's events may wait for another event of the object, when nothing else is to come.
@@ -1180,7 +1182,7 @@ priv fn Cell.drained(c: Cell) -> bool {
 
 /// Runs until the link closes.
 /// Where the VM is in `littered` whose garbage to collect now. Its last answer is on its way by then. Unless there is much, it
-/// waits until nothing has come and no request waits for an object.
+/// waits until nothing has come for a while and no request waits for an object.
 priv fn Cell.next_litter(c: Cell, quiet: bool) -> Option<u64> {
     let idle = quiet && !c.littered.is_empty()
     for at in 0..c.workers() { if !c.vms[at].calls.is_empty() { idle = false } }
@@ -1210,7 +1212,9 @@ priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { handover.Threa
     while true {
         events.clear()
         let empty = c.inbox.with_mutex(|mut i: Inbox| -> bool { i.waiting.is_empty() })
-        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if empty && c.unflushed.is_empty() && c.next_litter(true) is .None { c.sleep_ns() } else { 0 }))?
+        let wait = if !empty || !c.unflushed.is_empty() || c.next_litter(false) is .Some(_) { 0 } else { c.sleep_ns() }
+        let pauses = wait > PAUSE_NS && c.next_litter(true) is .Some(_)
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if pauses { PAUSE_NS } else { wait }))?
         if !events.is_empty() {
             let end = c.inbox.with_mutex(|mut i: Inbox| -> Option<Option<u64>> { try i.read(c.link, "", 0) })
             let .Some(reply) = end else { fail std.sys.io_of(std.os.EIO, "link") }
@@ -1218,7 +1222,7 @@ priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { handover.Threa
         }
         // What has come by now may write as well, and share the wait for the disk.
         if !c.unflushed.is_empty() && (empty && events.is_empty() || c.unflushed_ms + MAX_UNFLUSHED_MS <= mono_ms()) { c.flush() }
-        c.tidy(empty && events.is_empty())
+        c.tidy(pauses && events.is_empty())
         if c.inbox.with_mutex(|mut i: Inbox| -> Option<wire.Frame> { i.waiting.pop_front() }) is .Some(f) {
             told = false
             if c.replicated && f.text("t") == .Some("drain") { draining = true }
