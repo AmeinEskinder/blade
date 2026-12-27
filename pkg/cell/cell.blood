@@ -293,14 +293,22 @@ pub fn Cell.waits(c: Cell, at: u64) -> bool {
 }
 
 /// Ends the events of a VM that nothing will wake again.
-pub fn Cell.fail_unsettled(mut c: Cell, at: u64) needs { std.sys.Fs, std.sys.Net } {
+pub fn Cell.fail_unsettled(mut c: Cell, at: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     // A WebSocket message may be what the handler waits for.
     if !c.vms[at].sockets.is_empty() || c.waits(at) { return }
     if c.vms[at].alarm {
         c.finish_alarm(at, false)
         c.refresh_alarm(at)
     }
-    c.fail_owed(c.vms[at].serial, "The event never settled: it waits for something that will not happen")
+    let why = "The event never settled: it waits for something that will not happen"
+    let serial = c.vms[at].serial
+    for owner in c.owed.values_view() {
+        if owner == serial {
+            std.sys.Stdio.eprintln("[blade] ${c.vms[at].name()}: ${why}")
+            break
+        }
+    }
+    c.fail_owed(serial, why)
 }
 
 priv fn Cell.fail_owed(mut c: Cell, serial: u64, why: str) needs { std.sys.Net } {
