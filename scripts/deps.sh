@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-bless_commit=390cdbbeead2f247bf742f31ebf24f580a9f9013
+bless_commit=df15f122c4139c7e41148b85582573233ca469ba
 blood_commit=0d07ddcf89721ce27cff19f8a346029fc0f28937 # v0.0.22
 
 pin="$bless_commit $blood_commit $(cat scripts/deps.sh patches/* | sha256sum)"

@@ -92,6 +92,8 @@ pub struct Cell {
     /// Without a bucket: the objects with writes that the disk may lack, by serial, and since when.
     unflushed: Vec<u64> = []
     unflushed_ms: u64 = 0
+    /// The VMs with garbage worth collecting, by serial, and whether it cannot wait for a quiet moment.
+    littered: Vec<(u64, bool)> = []
     link: view std.os.Fd
     inbox: view std.sync.Shared<std.sync.Mutex<Inbox>>
     pages: view std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>
@@ -213,6 +215,12 @@ priv fn Cell.turn(mut c: Cell, at: u64, cause: u64, args: str) needs { handover.
     let out = provide { TurnClock(began) } { ps.rt_session_call(mut c.vms[at].rt, "deliver", args) }
     let tracing = !c.vms[at].traces.is_empty()
     let spent = if tracing { spent_ns(began) } else { 0 }
+    let litter = ps.rt_litter(c.vms[at].rt)
+    if !(litter is .None) {
+        let serial = c.vms[at].serial
+        c.littered.retain(|l| l.0 != serial)
+        c.littered.push((serial, litter is .Much))
+    }
     c.take_program_back(at)
     // A machine that is too busy looks like a program that computes too much, but for these numbers.
     if is_limit(out) { std.sys.Stdio.eprintln("[blade] ${c.vms[at].name()} had ${(handover.ThreadTime.spent_ns() - processor_ns) / 1_000_000} ms of the processor in ${(std.sys.Clock.now() - began.clock_ns) / 1_000_000} ms") }
@@ -773,7 +781,11 @@ priv fn Cell.copy_program(mut c: Cell, cls: str) -> Result<ps.Runtime, str> need
     let owner: Option<u64> = if is_system(cls) { .None } else { .Some(owner_of_class(c.app, cls) ?? 0) }
     c.start_program(owner)
     match c.program_of(cls) {
-        .Some(Started { rt: .Ok(rt), .. }) => .Ok(ps.rt_fork(rt, std.sys.Clock.now())),
+        .Some(Started { rt: .Ok(rt), .. }) => {
+            let copy = ps.rt_fork(rt, std.sys.Clock.now())
+            ps.rt_leave_litter(mut copy)
+            .Ok(move copy)
+        }
         .Some(Started { rt: .Err(why), .. }) => .Err(why.clone()),
         .None => .Err("The program did not start"),
     }
@@ -1156,6 +1168,27 @@ priv fn Cell.drained(c: Cell) -> bool {
 }
 
 /// Runs until the link closes.
+/// Where the VM is in `littered` whose garbage to collect now. Its last answer is on its way by then. Unless there is much, it
+/// waits until nothing has come and no request waits for an object.
+priv fn Cell.next_litter(c: Cell, quiet: bool) -> Option<u64> {
+    let idle = quiet && !c.littered.is_empty()
+    for at in 0..c.workers() { if !c.vms[at].calls.is_empty() { idle = false } }
+    for i in 0..c.littered.len() { if idle || c.littered[i].1 { return .Some(i) } }
+    .None
+}
+
+priv fn Cell.tidy(mut c: Cell, quiet: bool) needs { handover.ThreadTime, CellServices } {
+    let next = c.next_litter(quiet) ?? return
+    let serial = c.littered[next].0
+    c.littered.retain(|l| l.0 != serial)
+    let at = c.by_serial(serial) ?? return
+    if c.vms[at].dead is .Some(_) { return }
+    c.lend_program(at)
+    let over = ps.rt_collect(mut c.vms[at].rt)
+    c.take_program_back(at)
+    if over is .Some(why) { c.stop_vm(at, "The program exceeded a limit: ${why}") }
+}
+
 priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { handover.ThreadTime, CellServices, std.sys.Poll } fails { std.sys.IoError } {
     std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(c.link), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
     let draining = false
@@ -1166,7 +1199,7 @@ priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { handover.Threa
     while true {
         events.clear()
         let empty = c.inbox.with_mutex(|mut i: Inbox| -> bool { i.waiting.is_empty() })
-        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if empty && c.unflushed.is_empty() { c.sleep_ns() } else { 0 }))?
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if empty && c.unflushed.is_empty() && c.next_litter(true) is .None { c.sleep_ns() } else { 0 }))?
         if !events.is_empty() {
             let end = c.inbox.with_mutex(|mut i: Inbox| -> Option<Option<u64>> { try i.read(c.link, "", 0) })
             let .Some(reply) = end else { fail std.sys.io_of(std.os.EIO, "link") }
@@ -1174,6 +1207,7 @@ priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { handover.Threa
         }
         // What has come by now may write as well, and share the wait for the disk.
         if !c.unflushed.is_empty() && (empty && events.is_empty() || c.unflushed_ms + MAX_UNFLUSHED_MS <= mono_ms()) { c.flush() }
+        c.tidy(empty && events.is_empty())
         if c.inbox.with_mutex(|mut i: Inbox| -> Option<wire.Frame> { i.waiting.pop_front() }) is .Some(f) {
             told = false
             if c.replicated && f.text("t") == .Some("drain") { draining = true }

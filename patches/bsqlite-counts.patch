@@ -1,0 +1,30 @@
+A connection that creates a table or an index counts nothing. The package keeps 32 KiB of counters for each INTEGER column
+from then on, to find out sooner that no row has a value; a connection that opens the same file later does without.
+
+--- a/bsqlite/session/schema_exec.blood
++++ b/bsqlite/session/schema_exec.blood
+@@ -403,23 +403,14 @@
+     fts_flush(mut s)?
+     stamp_sql_clock(mut s.pager)
+     if edit is .Delta(delta) { execute_delta(mut s, delta.clone())?; return }
+-    let keep = !s.trusted && (edit is .CreateTable(_) || edit is .CreateIndex(_))
+     let boundary = begin_statement(mut s)?
+     let floor = s.pager.work.spool_top
+     let changed = try {
+-        // IF NOT EXISTS no-ops arrive as SchemaEdit.NoChange (keep == false), and CreateIndex
+-        // reloads s.catalog mid-edit to build the new tree, so snapshot before apply_schema_edit.
+-        let before: Option<Catalog> = if keep { s.catalog.clone() } else { .None }
+         drop_effects(mut s, edit)?
+         if apply_schema_edit(mut s, edit)? {
+             advance_layout(mut s)?
+             let next = ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
+-            if keep {
+-                match move before {
+-                    .Some(old) => s.facts.current = preserve_classes_with_key(mut s.pager, old, next, s.facts, s.hash_key)?,
+-                    .None => s.facts.current = .Unavailable,
+-                }
+-            } else { s.facts.current = .Unavailable }
++            s.facts.current = .Unavailable
+             s.catalog = .Some(move next)
+             check_session(mut s, .Statement)?
+         }

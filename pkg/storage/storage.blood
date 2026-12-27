@@ -205,6 +205,8 @@ pub fn Store.commit(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
 /// Waits until the disk has what was committed. A crash of this process loses none of it, one of the machine could.
 pub fn Store.flush(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !s.unflushed { return }
+    // Without a log the file itself has it all, and SQLite waited for the disk before it removed the log.
+    if log_size(s.path) == 0 { s.unflushed = false; return }
     let log = std.sys.Fs.open(log_path(s.path), .Read)?
     let done = try std.sys.Fs.sync(log, .Ordered)
     std.sys.Fs.close_quiet(move log)
