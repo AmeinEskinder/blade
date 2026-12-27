@@ -355,9 +355,13 @@ stays closed. Older versions of BLADE cannot use such a bucket any more.
 [docs/architecture.md](docs/architecture.md) has the rest, down to the protocol between the processes.
 
 By default a VM gets 1 second of processor time per turn and 64 MB of memory. An SQL statement that takes 90% of a turn and a regular
-expression that searches too long fail with an error that the program can catch. On a laptop: 0.2 ms for a call to an
-object that writes a row, 2 ms to create an object or to wake one, 60 MB/s into R2. A cell takes 30 MB, and 0.4 MB
-more per object in memory.
+expression that searches too long fail with an error that the program can catch.
+
+On a laptop with an NVMe disk: 0.1 ms for a call to an object that reads 20 rows, 1 ms for one that writes, which is how long
+the disk takes, 9 ms to create an object, 2 ms to wake one, 60 MB/s into R2. A cell takes 24 MB, and 0.3 MB more per object in
+memory. The slowest 1% next to Cloudflare's workerd, whose V8 runs JavaScript faster:
+
+![BLADE and workerd compared: latency, memory and throughput](docs/bench.svg)
 
 ## Works
 
@@ -467,6 +471,7 @@ runs in `tests/training`; it needs clang, lld and llvm 23, and `musl-dev`:
 ./scripts/build.sh [--static]            # makes bin/blade
 ./scripts/check.sh                       # check and lint
 ./tests/e2e.sh                           # a minute and a half; also needs curl, jq and python3; `e2e.sh limits` runs tests/e2e/limits.sh
+./tests/bench/run.py 5 result.json       # against workerd, a quarter of an hour; `chart.py` draws docs/bench.svg from it
 ./tests/chaos.py SEED SECONDS [peers]    # three nodes that fail at random; no confirmed write may get lost
 npm --prefix tests/npm ci --ignore-scripts  # once, for the tests with packages
 npm --prefix tests/workerd ci --ignore-scripts && node tests/workerd/run.mjs    # against workerd; about a minute

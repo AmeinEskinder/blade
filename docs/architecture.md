@@ -149,7 +149,9 @@ What a turn did leaves the cell only when it succeeded:
 
 1. The turn runs. Its storage writes are in one open transaction, its frames wait in an outbox.
 2. The transaction commits.
-3. The outbox is sent.
+3. The disk has it. Before a cell waits for that it runs what else has arrived, for 5 ms at most, so that writes to an object that
+   come together share the wait.
+4. The outbox is sent.
 
 Before a write that may need space, `storage.blood` compares the size of the object with `--max-object-bytes`, and what
 all objects of the cell have on the disk, as of their last commits, with the cell's part of `--max-data-bytes`. The one
@@ -198,7 +200,12 @@ The top level of a program, with the runtime before it, runs once per cell and p
 the VM that ran it, which costs about a millisecond. So the top level cannot do I/O, set timers or get random values:
 its result is everyone's. The compiled program and the strings that exist then are not copied: a cell runs one VM at a
 time and lends it both for that turn. Neither ever changes, so a VM holds, collects and saves only the strings it made
-itself. The functions that the top level made are shared too. A VM takes its own copy of one that it changes.
+itself. The functions that the top level made and the properties of its objects are shared too. A VM takes its own copy of
+one that it changes.
+
+A VM collects its garbage after its answer is on the way: when nothing else is to be done, or once there is much. Most
+collections take for granted what the VM still shares with the program and look only at the rest, in about 0.1 ms. One in 16
+looks at everything, for what a program lets go of that it had from the start.
 
 Before bundling, `config.select` resolves the main app's `--env`, discarding the other environments. It inherits what
 Wrangler does, and takes bindings, queues, vars and defines only from the selected section. Unbundled cells select
