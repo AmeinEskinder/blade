@@ -217,3 +217,33 @@ test "an alarm moves with the commit, not before it" {
         let _ = try std.sys.Fs.remove_tree(dir)
     }
 }
+
+test "the file of a new object starts from a blank one, and never takes over the log of an old one" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let dir = "/tmp/blade-storage-blank-${std.sys.Clock.now()}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "${dir}/a.sqlite"
+        let first = blank("${dir}/new") ?? []
+        assert !first.is_empty() && first == (blank("${dir}/new") ?? [])
+        if move (try Store.open(path, .Some("old"), false)) is .Ok(store) {
+            let _ = run_sql(mut store, "CREATE TABLE kept(x)")
+            assert (try store.commit()).is_ok()
+            // As after a crash that lost the main file.
+            let log = std.sys.Fs.read("${path}-wal") ?? []
+            Store.close(move store)
+            assert !log.is_empty() && (try std.sys.Fs.write("${path}-wal", log)).is_ok()
+        }
+        assert (try std.sys.Fs.remove(path)).is_ok()
+        assert (try place(path, first, "${dir}/new")).is_ok()
+        assert !(std.sys.Fs.exists("${dir}/new") ?? true)
+        for _ in 0..2 {
+            if move (try Store.open(path, .Some("mine"), false)) is .Ok(store) {
+                assert (store.name() ?? .None) == .Some("mine")
+                // Fails if the table is there. Not committed, so both times.
+                assert int_field(run_sql(mut store, "CREATE TABLE kept(x)"), "w") == .Some(0)
+                Store.close(move store)
+            } else { assert false }
+        }
+    }
+}

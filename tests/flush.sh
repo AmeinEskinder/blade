@@ -36,5 +36,7 @@ check() { if [[ $2 == "$3" ]]; then echo "ok    flush: $1"; else echo "FAIL  flu
 check "every write counts" "$stored" 161
 check "none is confirmed before the disk has it" "$(grep -c early "$work/log" || true)" 0
 check "161 writes share $flushes flushes" "$((flushes > 0 && flushes < 100))" 1
+all=$(grep -c "^synced" "$work/log"); curl -s -o /dev/null "localhost:$port/increment/another"
+check "a new object waits for the disk 4 times" "$(($(grep -c "^synced" "$work/log") - all))" 4
 [[ $failed == 0 ]] || tail -20 "$work/log"
 exit $failed

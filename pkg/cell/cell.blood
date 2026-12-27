@@ -89,6 +89,8 @@ pub struct Cell {
     /// The objects this node owns, by `class/id`. Empty without a bucket.
     replicas: Map<str, Replica>
     draining: Option<Draining> = .None
+    /// See `storage.blank`.
+    blank: Vec<u8> = []
     /// Without a bucket: the objects with writes that the disk may lack, by serial, and since when.
     unflushed: Vec<u64> = []
     unflushed_ms: u64 = 0
@@ -850,6 +852,13 @@ priv fn Cell.open_service(mut c: Cell, name: str) -> Result<u64, str> needs { ha
     .Err(wire.NO_OBJECT)
 }
 
+/// Makes the file of a new object.
+priv fn Cell.place(mut c: Cell, path: str, partition: u64) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let tmp = "${wire.part_dir(c.data, partition)}/new"
+    if c.blank.is_empty() { c.blank = storage.blank(tmp)? }
+    storage.place(path, c.blank, tmp)?
+}
+
 /// Where the object is, loading it if needed: from its snapshot when this program wrote one,
 /// else by running its constructor. `Err` says why it cannot be used. What the constructor stored
 /// goes to the bucket with the next turn, or `Cell.replicate`.
@@ -870,6 +879,8 @@ priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u6
     let exists = std.sys.Fs.exists(path) ?? false
     let is_full = std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool { h.disk.used >= h.disk.max_bytes })
     if !exists && is_full { return .Err("Storage could not be opened: ${storage.FULL}") }
+    // If this fails, so does opening it, with a reason.
+    if !exists && !c.replicated { let _: Option<()> = try c.place(path, wire.partition_of(id)) }
     let given: Option<str> = if name.is_empty() { .None } else { .Some(name.clone()) }
     let partial = c.replicas.get_view("${cls}/${id}") is .Some(r) && r.partial
     let opened = try {

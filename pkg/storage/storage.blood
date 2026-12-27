@@ -74,6 +74,40 @@ pub fn Store.open_partial(path: str, name: Option<str>) -> Store needs { std.sys
     open_store(path, name, true, true)?
 }
 
+priv const OWN_ROW: str = "SELECT build IS NOT NULL, alarm FROM _blade_meta"
+
+priv fn make_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // For a column of type INTEGER, `bsqlite` keeps a table of 32 KiB in memory. These hold integers without one.
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_meta(id INTEGER PRIMARY KEY, name TEXT, alarm, attempts NOT NULL, build TEXT, snapshot BLOB, sequence NOT NULL DEFAULT 0)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_kv(k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID")?
+}
+
+/// What the file of every new object starts with. `at` is a path for a file that may be lost.
+pub fn blank(at: str) -> Vec<u8> needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let _ = try std.sys.Fs.remove(at)
+    let db = bsqlite.Database.open_writer(at, std.path.parent(at) ?? ".")?
+    let made = try {
+        let _ = db.exec("PRAGMA synchronous=OFF")?
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        make_tables(mut db)?
+    }
+    bsqlite.Database.close(move db)
+    if made is .Err(e) { fail e }
+    std.sys.Fs.read(at)?
+}
+
+/// Puts `blank` at `path` for an object that has no file yet. SQLite would wait for the disk 8 times to get there. `tmp` is on
+/// the same disk. The directory is flushed when SQLite makes the log, before anything is confirmed.
+pub fn place(path: str, blank: [u8], tmp: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(tmp, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, blank)?
+    std.sys.Fs.sync(fd, .Stable)?
+    // Of an object that was here before. It would be read as part of this one.
+    if log_size(path) > 0 { std.sys.Fs.remove(log_path(path))? }
+    std.sys.Fs.rename(tmp, path)?
+}
+
 priv fn open_store(path: str, name: Option<str>, replicated: bool, partial: bool) -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
     let dir = std.path.parent(path) ?? "."
     // Of a process that ended between a commit and its flush. Whoever reads that must not know more than the disk.
@@ -88,14 +122,17 @@ priv fn open_store(path: str, name: Option<str>, replicated: bool, partial: bool
         let _ = db.exec("PRAGMA journal_mode=WAL")?
         // `Store.flush` waits for the disk, once for all that was committed meanwhile.
         if replicated { prepare_capture(mut db, partial)? } else { let _ = db.exec("PRAGMA synchronous=NORMAL")? }
-        // For a column of type INTEGER, `bsqlite` keeps a table of 32 KiB in memory. These hold integers without one.
-        let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_meta(id INTEGER PRIMARY KEY, name TEXT, alarm, attempts NOT NULL, build TEXT, snapshot BLOB, sequence NOT NULL DEFAULT 0)")?
-        let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_kv(k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID")?
-        let known: bsqlite.OwnedVal = match name { .Some(n) => bsqlite.OwnedVal.text(n), .None => .Null }
-        db.exec_internal("INSERT OR IGNORE INTO _blade_meta(id, name, attempts) VALUES (1, ?, 0)", [known])?
-        let rows = db.query("SELECT build IS NOT NULL, alarm FROM _blade_meta")?
+        let found = match try db.query(OWN_ROW) {
+            .Ok(rows) if rows.len() > 0 => rows,
+            _ => {
+                make_tables(mut db)?
+                let known: bsqlite.OwnedVal = match name { .Some(n) => bsqlite.OwnedVal.text(n), .None => .Null }
+                db.exec_internal("INSERT OR IGNORE INTO _blade_meta(id, name, attempts) VALUES (1, ?, 0)", [known])?
+                db.query(OWN_ROW)?
+            },
+        }
         // Any build's: it could come back into use when that build is deployed again.
-        (cell_int(rows, 0) == .Some(1), cell_int(rows, 1))
+        (cell_int(found, 0) == .Some(1), cell_int(found, 1))
     }
     let (snapshot_stale, due) = match ready {
         .Ok(found) => found,

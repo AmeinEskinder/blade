@@ -1,5 +1,5 @@
 // Loaded into the processes of BLADE by tests/flush.sh. Says "flush" when SQLite's log goes to the disk, which takes 5 ms
-// here, and "early" when an object answers while the disk lacks some of the log.
+// here, and "early" when an object answers while the disk lacks some of the log. Says "synced" for every file.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdarg.h>
@@ -33,6 +33,7 @@ int openat(int dir, const char *path, int flags, ...) {
 }
 
 static int flushed(const char *name, int fd) {
+    fputs("synced\n", stderr);
     if (is_log[fd]) {
         usleep(5000);
         missing = 0;
