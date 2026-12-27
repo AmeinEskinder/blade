@@ -1,0 +1,63 @@
+# Builds website/ and puts it on https://ryuzcorp.com/blade.
+name: docs
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - "website/**"
+      - "docs/**"
+      - ".github/workflows/docs.yml"
+  pull_request:
+    paths: *paths
+  # release.yml starts it too, because the changelog is made of the releases.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # Blume needs Node: its bundler and its parsers are native addons, which Bless does not load.
+      - uses: nubjs/setup-nub@d2c61935b3f915d28be5bf551ba146cac40c1586 # v0.7.1
+        with:
+          node-version-file: website/.node-version
+      - run: nub ci
+      - run: nub run check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: nub run build
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
+        with:
+          path: website/dist
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5

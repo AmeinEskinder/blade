@@ -30,3 +30,13 @@ What a program sees of the language, the web and Node is mostly Bless's: change 
 
 To release, set `VERSION` in `pkg/blade/main.blood`, land it on `main` and push the tag `vVERSION`. CI builds, tests and
 publishes.
+
+## The documentation
+
+It is made with [Blume](https://useblume.dev) and [Nub](https://nubjs.com), and deployed from `main`:
+
+```sh
+cd website
+nub install
+nub run dev
+```

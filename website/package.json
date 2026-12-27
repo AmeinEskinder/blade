@@ -4,11 +4,12 @@
   "type": "module",
   "scripts": {
     "sources": "mkdir -p public && cp ../docs/bench.svg ../docs/logo.svg public/ && tail -n +3 ../docs/architecture.md >docs/_architecture.md",
-    "dev": "bun run sources && blume dev",
-    "build": "bun run sources && blume build",
-    "check": "bun run sources && blume validate"
+    "dev": "nub run sources && blume dev",
+    "build": "nub run sources && blume build",
+    "check": "nub run sources && blume validate"
   },
   "devDependencies": {
     "blume": "2.3.2"
-  }
+  },
+  "packageManager": "nub@0.11.9"
 }
