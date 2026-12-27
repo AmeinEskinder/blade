@@ -95,6 +95,11 @@ export default {
     if (method === "download") return new Response((await env.FILES.get(name)).body);
     const thing = env.THING.getByName(name);
     if (method === "fetch") return thing.fetch(request);
+    if (method === "slowly") {
+      const answer = await thing.fetch(request);
+      await scheduler.wait(100);
+      return answer;
+    }
     if (method === "transform") return new Response(await thing.transform(request.body));
     if (method === "session") {
       let n = 0;

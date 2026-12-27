@@ -25,6 +25,15 @@ def eventually(test, seconds=10):
     return False
 
 
+def created(node, name):
+    """Writes to a new object. True if it is still on that node: the fleet may give any object to another one."""
+    if ENDPOINT: node.get(f"add/{name}/first"); return True
+    before = bucket()["owners"].keys()
+    node.get(f"add/{name}/first")
+    now = bucket()["owners"]
+    return all(now[k]["node"] == Path(node.data, "replicas/node").read_text() for k in now.keys() - before)
+
+
 def quorum():
     if ENDPOINT: return
     a, b, c = Node(1, peers=True), Node(2, peers=True), Node(3, peers=True)
@@ -174,6 +183,46 @@ def spreading():
     b.stop()
 
 
+def connecting():
+    """An object may go to another node, but not from under a client that is about to get its WebSocket."""
+    if ENDPOINT: return
+    a = Node(1)
+    names = [f"connect{i}" for i in range(12)]
+    before = bucket()["owners"].keys()
+    for name in names: a.get(f"add/{name}/start")
+    keys = bucket()["owners"].keys() - before
+    first = Path(a.data, "replicas/node").read_text()
+    b = Node(2)
+    stop = threading.Event()
+    errors, done = [], []
+
+    def drive(name):
+        try:
+            while not stop.is_set():
+                socket = Socket(a.port, f"/slowly/{name}")
+                answer = socket.echo(b"hi")
+                if not answer or not answer[1].startswith(b"hi "): errors.append(answer)
+                socket.s.close()
+                done.append(name)
+                time.sleep(.6)
+        except Exception as e:
+            errors.append(repr(e))
+
+    threads = [threading.Thread(target=drive, args=(name,)) for name in names]
+    bucket(delay_ms=100)
+    for thread in threads: thread.start()
+    try:
+        moved = lambda: sum(o["node"] != first for k, o in bucket()["owners"].items() if k in keys)
+        check("objects move while clients connect to them", eventually(lambda: moved() >= 3, 90))
+    finally:
+        stop.set()
+        for thread in threads: thread.join()
+        bucket(delay_ms=0)
+    check(f"every one of {len(done)} clients got its WebSocket", errors, [])
+    a.stop()
+    b.stop()
+
+
 def hydration():
     if ENDPOINT: return
     a, b, c = Node(1), Node(2), Node(3)
@@ -255,8 +304,6 @@ def together():
     check("a node that does not know the secret is turned away", stranger.recv(1000), b"")
 
     if not ENDPOINT:
-        tap = socket.create_server(("127.0.0.1", 0))
-        tap_port = tap.getsockname()[1]
         tap_lock = threading.Lock()
         seen, tamper, ended = [], [False], []
 
@@ -290,20 +337,22 @@ def together():
                     except OSError: pass
                 src.close()
 
-        def accept_tap():
+        def accept_tap(tap, port):
             while True:
                 try: client, _ = tap.accept()
                 except OSError: return
                 try:
-                    upstream = socket.create_connection(("127.0.0.1", 8901), 5)
+                    upstream = socket.create_connection(("127.0.0.1", port), 5)
                 except OSError:
                     client.close()
                     continue
                 threading.Thread(target=pipe, args=(client, upstream, True), daemon=True).start()
                 threading.Thread(target=pipe, args=(upstream, client, False), daemon=True).start()
 
-        threading.Thread(target=accept_tap, daemon=True).start()
-        bucket(rewrite={"127.0.0.1:8901": f"127.0.0.1:{tap_port}"})
+        # Either node may be the one that connects.
+        taps = {port: socket.create_server(("127.0.0.1", 0)) for port in (8901, 8905)}
+        for port, tap in taps.items(): threading.Thread(target=accept_tap, args=(tap, port), daemon=True).start()
+        bucket(rewrite={f"127.0.0.1:{port}": f"127.0.0.1:{tap.getsockname()[1]}" for port, tap in taps.items()})
         a.get("add/confidential/plain-secret-value")
         c_tap = Node(5)
         got = c_tap.get("list/confidential")
@@ -313,22 +362,19 @@ def together():
               and b"plain-secret-value" not in post_greeting and b"confidential" not in post_greeting and b'"t":' not in post_greeting)
         before = len(ended)
         with tap_lock: tamper[0] = True
-        # The changed frame may be a ping, and then this call already has a fresh link, from either side.
+        # The changed frame may be a ping, and then this call already has a fresh link.
         c_tap.get("list/confidential")
         recovered = c_tap.get("list/confidential")
         check("a tampered frame drops the link and a fresh link recovers",
               [tamper[0], eventually(lambda: len(ended) > before), recovered], [False, True, "plain-secret-value"])
         c_tap.stop()
         bucket(rewrite={})
-        tap.close()
+        for tap in taps.values(): tap.close()
 
     # An older object may have moved to the other node by now.
     for i in range(5):
-        before = {} if ENDPOINT else bucket()["owners"]
-        a.get(f"add/talk{i}/first")
-        near, far = Socket(a.port, f"/fetch/talk{i}"), Socket(b.port, f"/fetch/talk{i}")
-        now = {} if ENDPOINT else bucket()["owners"]
-        if all(now[k]["node"] == Path(a.data, "replicas/node").read_text() for k in now.keys() - before.keys()): break
+        if created(a, f"talk{i}"): break
+    near, far = Socket(a.port, f"/fetch/talk{i}"), Socket(b.port, f"/fetch/talk{i}")
     check("WebSockets through another node", [near.echo(b"hi"), far.echo(b"ho"), near.echo(b"hm")], [(1, b"hi 2"), (1, b"ho 3"), (1, b"hm 4")])
     a.crash()
     check("they close when the object's node dies", far.receive(), (8, b"\x03\xf4The app was stopped and will restart"))
@@ -392,16 +438,20 @@ def outages(d):
     check("the answer comes once it can", out.get("result"), "2")
 
     e = Node(4)
-    d.get("add/split/x")
-    d.signal(signal.SIGSTOP)
-    count, seconds = took(lambda: e.get("add/split/y"))
+    for i in range(20):
+        split = f"split{i}"
+        here = created(d, split)
+        d.signal(signal.SIGSTOP)
+        if here: break
+        d.signal(signal.SIGCONT)
+    count, seconds = took(lambda: e.get(f"add/{split}/y"))
     check(f"a node that hangs is replaced ({seconds:.1f} s)", count, "2")
-    thread, out = in_background(lambda: d.get("add/split/late", timeout=8))
+    thread, out = in_background(lambda: d.get(f"add/{split}/late", timeout=8))
     d.signal(signal.SIGCONT)
     thread.join()
     check("and cannot confirm a write when it wakes up", out["result"] not in ("2", "3"))
     check("it ends instead", d.process.wait(20) != 0)
-    check("what counts is what the new one has", e.get("list/split"), "x,y")
+    check("what counts is what the new one has", e.get(f"list/{split}"), "first,y")
 
     fleet = e.role("fleet")[0]
     root = sorted(os.listdir(f"/proc/{fleet}/root"))
@@ -732,6 +782,7 @@ def everything():
     quorum()
     majority()
     spreading()
+    connecting()
     hydration()
     outages(merging(restarts(together())))
     return not failed

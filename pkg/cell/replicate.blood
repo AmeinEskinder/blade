@@ -161,8 +161,9 @@ pub fn Cell.drain(mut c: Cell) needs { CellServices } {
     if c.replicas.lookup(key) is .Some(r) && r.epoch == epoch {
         if !move_out.closed {
             if c.place_of(key) is .Some(at) {
-                if !c.is_idle(at) || !c.vms[at].sockets.is_empty() {
-                    if mono_ms() < move_out.until && c.vms[at].sockets.is_empty() {
+                let connected = !c.vms[at].sockets.is_empty() || c.vms[at].offered_ms > mono_ms()
+                if connected || !c.is_idle(at) {
+                    if !connected && mono_ms() < move_out.until {
                         c.draining = .Some(move move_out)
                     } else { c.send("{\"t\":\"busy\",${fields}}", []) }
                     return

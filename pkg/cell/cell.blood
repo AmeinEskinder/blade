@@ -20,6 +20,8 @@ priv const MAX_DELAY_MS: u64 = 2_147_483_647
 priv const MAX_SNAPSHOT_BYTES: u64 = 268_435_456
 /// How long a cell of the last run may take to end: its turn, and then its files.
 priv const MAX_HANDOVER_MS: u64 = 10_000
+/// How long a worker may keep a WebSocket that an object gave it before a client gets it.
+priv const MAX_OFFER_MS: u64 = 5000
 /// How long an object's events may wait for another event of the object, when nothing else is to come.
 priv const MAX_WAIT_MS: u64 = 300_000
 /// Where the worker's VM is in `Cell.vms`.
@@ -49,6 +51,8 @@ pub struct Vm {
     imports: Set<u64>
     /// WebSockets it owns, by name.
     sockets: Set<str>
+    /// Until when a WebSocket it gave away may still get a client.
+    offered_ms: u64 = 0
     /// When each of its timers is due, by its own numbers.
     timers: Map<u64, u64>
     /// What it may reach beyond its bindings, because it was given a stub.
@@ -205,6 +209,8 @@ priv fn Cell.turn(mut c: Cell, at: u64, cause: u64, args: str) needs { handover.
     let tracing = !c.vms[at].traces.is_empty()
     let spent = if tracing { spent_ns(began) } else { 0 }
     c.take_program_back(at)
+    // A machine that is too busy looks like a program that computes too much, but for these numbers.
+    if is_limit(out) { std.sys.Stdio.eprintln("[blade] ${c.vms[at].name()} had ${(handover.ThreadTime.spent_ns() - processor_ns) / 1_000_000} ms of the processor in ${(std.sys.Clock.now() - began.clock_ns) / 1_000_000} ms") }
     let workers = c.workers()
     if at >= workers {
         std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
@@ -423,7 +429,7 @@ priv fn grants(head: std.json.Value) -> Vec<str> {
 /// Puts a frame of the VM's on the link, with the link's numbers for its own. A frame about
 /// something the VM does not have (any more) is dropped: a request it was failed for, a stream
 /// whose reader left.
-pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     let t = head_text(head, "t")
     let serial = c.vms[at].serial
     if t == "broken" {
@@ -455,6 +461,7 @@ pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) 
         let id = head_number(head, "id") ?? 0
         if c.owed.lookup(id) != .Some(serial) { return }
         let _ = c.owed.remove(id)
+        if head_text(head, "ws").starts_with("${c.vms[at].name()}/") { c.vms[at].offered_ms = mono_ms() + MAX_OFFER_MS }
         c.send_with_body(at, head, id, payload)
     } else if t == "data" || t == "end" || t == "starttls" {
         let own = own_number(head_number(head, "sid") ?? 0)
@@ -676,6 +683,7 @@ priv fn Cell.handle_socket(mut c: Cell, f: wire.Frame, t: str) needs { handover.
     }
     match opened {
         .Ok(at) => {
+            if t == "ws-open" { c.vms[at].offered_ms = 0 }
             if t == "ws-close" { c.vms[at].sockets.remove(ws) } else { c.vms[at].sockets.insert(ws.clone()) }
             c.deliver_frame(at, f)
         },

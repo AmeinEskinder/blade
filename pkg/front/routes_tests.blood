@@ -23,24 +23,17 @@ test "a handoff holds a request and its body together and replies to the origina
     assert s.out.pop_front() is .Some(res) && res.port == FIRST_CLIENT && res.frame.number("id") == .Some(9)
 }
 
-test "an object stays while a client is about to get its WebSocket" {
+test "an object that is about to leave can still give a client its WebSocket" {
     let s = Switch.new(1, false, false, true, false)
     s.set_ready(0)
-    s.set_ready(wire.fleet_port(1))
     let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     let obj = "\"cls\":\"Thing\",\"obj\":\"${id}\""
     s.routes.insert("Thing/${id}", 0)
-    s.accept(0, move wire.Frame { head: std.json.Value.parse("{\"t\":\"req\",\"id\":9,\"kind\":\"http\",\"to\":{${obj}}}")?, payload: [] }, 10)?
+    s.accept(FIRST_CLIENT, move wire.Frame { head: std.json.Value.parse("{\"t\":\"req\",\"id\":9,\"kind\":\"http\",\"to\":\"worker\"}")?, payload: [] }, 10)?
     assert s.out.pop_front() is .Some(req) && req.port == 0
-    s.accept(0, move wire.Frame { head: std.json.Value.parse("{\"t\":\"res\",\"id\":1,\"status\":101,\"ws\":\"Thing/${id}/1\"}")?, payload: [] }, 11)?
-    assert s.out.pop_front() is .Some(res) && res.port == 0
-    let q = wire.Frame { head: std.json.Value.parse("{\"t\":\"quiesce\",\"port\":0,${obj}}")?, payload: [] }
-    s.quiesce(q, 12)
-    assert s.routes.lookup("Thing/${id}") == .Some(0)
-    assert s.out.pop_front() is .Some(busy) && busy.frame.text("t") == .Some("busy")
-    // The program kept it for itself.
-    s.expire(11 + MAX_OFFER_MS)
-    assert s.offering.is_empty()
-    s.quiesce(q, 12 + MAX_OFFER_MS)
-    assert s.routes.lookup("Thing/${id}") != .Some(0)
+    s.quiesce(wire.Frame { head: std.json.Value.parse("{\"t\":\"quiesce\",\"port\":0,${obj}}")?, payload: [] }, 11)
+    assert s.out.pop_front() is .Some(quiesce) && quiesce.port == 0
+    s.accept(0, move wire.Frame { head: std.json.Value.parse("{\"t\":\"res\",\"id\":1,\"status\":101,\"ws\":\"Thing/${id}/1\"}")?, payload: [] }, 12)?
+    assert s.out.pop_front() is .Some(res) && res.port == FIRST_CLIENT && res.frame.number("status") == .Some(101)
+    assert s.out.pop_front() is .Some(open) && open.port == 0 && open.frame.text("t") == .Some("ws-open")
 }

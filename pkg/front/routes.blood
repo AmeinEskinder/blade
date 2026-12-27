@@ -24,13 +24,13 @@ pub fn Switch.port_of(mut s: Switch, cls: str, id: str, now_ms: u64) -> u64 {
 }
 
 /// The cell sees this after all requests already sent. Later requests and their bodies
-/// use the same waiting port as a locate. An object stays with its WebSockets, also with one that a client is about to get.
+/// use the same waiting port as a locate. Leave connected WebSockets where they are.
 pub fn Switch.quiesce(mut s: Switch, frame: wire.Frame, now: u64) {
     let key = named_key(frame)
     let id = frame.text("obj") ?? return
     let cls = frame.text("cls") ?? return
     let cell = wire.partition_of(id) % s.cells
-    let pinned = s.routes.lookup(key) != .Some(cell) || s.draining == .Some(cell) || (s.offering.lookup(key) ?? 0) > now
+    let pinned = s.routes.lookup(key) != .Some(cell) || s.draining == .Some(cell)
     for ws in s.sockets.keys_view() { if ws.starts_with("${key}/") { pinned = true } }
     if pinned {
         s.say(wire.fleet_port(s.cells), "{\"t\":\"busy\",\"cls\":${std.json.encode<str>(cls)},\"obj\":\"${id}\",\"epoch\":${frame.number("epoch") ?? 0}}", now)
