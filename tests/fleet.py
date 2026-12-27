@@ -258,7 +258,7 @@ def together():
         tap = socket.create_server(("127.0.0.1", 0))
         tap_port = tap.getsockname()[1]
         tap_lock = threading.Lock()
-        seen, tamper, links = [], [False], []
+        seen, tamper, ended = [], [False], []
 
         def pipe(src, dst, outbound):
             greeted = 0
@@ -284,6 +284,7 @@ def together():
             except OSError:
                 pass
             finally:
+                ended.append(src)
                 for s in (src, dst):
                     try: s.shutdown(socket.SHUT_RDWR)
                     except OSError: pass
@@ -293,7 +294,6 @@ def together():
             while True:
                 try: client, _ = tap.accept()
                 except OSError: return
-                links.append(client)
                 try:
                     upstream = socket.create_connection(("127.0.0.1", 8901), 5)
                 except OSError:
@@ -311,13 +311,13 @@ def together():
         check("frames between nodes carry no cleartext heads or bodies",
               got == "plain-secret-value" and len(post_greeting) > 0
               and b"plain-secret-value" not in post_greeting and b"confidential" not in post_greeting and b'"t":' not in post_greeting)
-        before = len(links)
+        before = len(ended)
         with tap_lock: tamper[0] = True
-        # The changed frame may be a ping, and then this call already has the fresh link.
+        # The changed frame may be a ping, and then this call already has a fresh link, from either side.
         c_tap.get("list/confidential")
         recovered = c_tap.get("list/confidential")
         check("a tampered frame drops the link and a fresh link recovers",
-              [tamper[0], len(links) > before, recovered], [False, True, "plain-secret-value"])
+              [tamper[0], eventually(lambda: len(ended) > before), recovered], [False, True, "plain-secret-value"])
         c_tap.stop()
         bucket(rewrite={})
         tap.close()
