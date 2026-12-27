@@ -37,7 +37,7 @@ crash() { # everything, at once, without a chance to save
 stop() { kill "$front"; wait "$front" 2>/dev/null; front=""; } # saves idle objects
 get() { curl -s -m 60 "localhost:$port/$1"; }
 check() { # name got want
-    if [[ $2 == "$3" ]]; then echo "ok    $1"; else echo "FAIL  $1"; echo "      got:  $2"; echo "      want: $3"; failed=1; fi
+    if [[ $2 == "$3" ]]; then echo "ok    $1"; else echo "FAIL  $1"; echo "      got:  $2"; echo "      want: $3"; tail -4 "$work/log" | cut -c1-300 | sed "s/^/      log:  /"; failed=1; fi
 }
 # Checks an app whose answer is `{name: "ok" or what went wrong}`.
 check_app() { # name path
