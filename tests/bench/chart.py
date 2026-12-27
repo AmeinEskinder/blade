@@ -53,7 +53,7 @@ fig.text(0.04, 0.94, "BLADE", color=BLADE, size=21, weight="bold")
 fig.text(0.122, 0.94, "vs workerd: Durable Objects (p99)", color=INK, size=21, weight="bold")
 rounds = len(result["blade"]["boot"]) // 3
 fig.text(0.04, 0.912, f"Same app and SQLite Durable Object on both · AMD Ryzen AI MAX+ 395, Linux, NVMe · no answer before the disk has the write · median of {rounds} rounds", color=FAINT, size=10)
-for x, color, name in ((0.59, BLADE, "BLADE main, 1 cell"), (0.725, CELLS, "BLADE, 4 cells"), (0.837, WORKERD, "workerd 2026-12-11")):
+for x, color, name in ((0.59, BLADE, "BLADE, 1 cell"), (0.725, CELLS, "BLADE, 4 cells"), (0.837, WORKERD, "workerd 2026-12-11")):
     fig.patches.append(plt.Rectangle((x, 0.943), 0.009, 0.014, transform=fig.transFigure, color=color))
     fig.text(x + 0.013, 0.944, name, size=9.5, weight="bold")
 
