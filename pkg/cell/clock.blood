@@ -37,6 +37,9 @@ priv layer TurnClock(began: Began): std.sys.Clock needs { std.sys.Clock, handove
     ..
 }
 
+/// A statement may lose the processor for longer than a small limit leaves.
+priv const LEAST_SQL_NS: u64 = 250_000_000
+
 /// What SQL may still use of a turn. The database ends a statement by the wall clock, which on a busy machine says
 /// nothing about the turn. So a statement gets what is left of the processor time, and the system is asked for that
 /// only when a quarter of the last answer has passed.
@@ -49,7 +52,7 @@ pub fn SqlTime.deadline(mut t: SqlTime) -> Option<u64> needs { std.sys.Clock, ha
     if now < t.look_ns { return .None }
     let left = std.u64.saturating_sub(t.budget_ns, handover.ThreadTime.spent_ns() - t.processor_ns)
     t.look_ns = now + left / 4
-    .Some(now + left)
+    .Some(if left == 0 { now } else { now + std.num.max(left, LEAST_SQL_NS) })
 }
 
 pub fn Host.give_sql_time(mut h: Host, at: u64) needs { std.sys.Clock, handover.ThreadTime } {

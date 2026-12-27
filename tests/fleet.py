@@ -248,7 +248,6 @@ def together():
     check("6 MB transformed over RPC between nodes", b.get("transform/stream", data) == b"*" * len(data))
     check("session, callback and object stub between nodes", json.loads(b.get("session/stream")), [3, 10, ["one", "x,y", 2, 5], 5])
 
-    a.get("add/talk/first")
     stranger = socket.create_connection(("127.0.0.1", 8901), 5)
     stranger.recv(1000)
     head = json.dumps({"t": "join", "node": "someone", "key": "11" * 32, "proof": "00" * 32}).encode()
@@ -320,7 +319,13 @@ def together():
         bucket(rewrite={})
         tap.close()
 
-    near, far = Socket(a.port, "/fetch/talk"), Socket(b.port, "/fetch/talk")
+    # An older object may have moved to the other node by now.
+    for i in range(5):
+        before = {} if ENDPOINT else bucket()["owners"]
+        a.get(f"add/talk{i}/first")
+        near, far = Socket(a.port, f"/fetch/talk{i}"), Socket(b.port, f"/fetch/talk{i}")
+        now = {} if ENDPOINT else bucket()["owners"]
+        if all(now[k]["node"] == Path(a.data, "replicas/node").read_text() for k in now.keys() - before.keys()): break
     check("WebSockets through another node", [near.echo(b"hi"), far.echo(b"ho"), near.echo(b"hm")], [(1, b"hi 2"), (1, b"ho 3"), (1, b"hm 4")])
     a.crash()
     check("they close when the object's node dies", far.receive(), (8, b"\x03\xf4The app was stopped and will restart"))

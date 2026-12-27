@@ -49,13 +49,16 @@ test "SQL gets what is left of the processor time, however late it is" {
     let looks = std.sync.Shared.new_mutex<u64>(0)
     provide { BusyMachine(looks), Share(looks, 1) } {
         // Each look takes 100 ms, of which the turn has one.
-        let time = SqlTime { budget_ns: 45_000_000, processor_ns: 0, look_ns: 0 }
-        for i in 1..=44u64 {
-            assert time.deadline() == .Some(i * 100_000_000 + (45 - i) * 1_000_000)
-        }
-        assert time.deadline() == .Some(4_500_000_000)
+        let time = SqlTime { budget_ns: 300_000_000, processor_ns: 0, look_ns: 0 }
+        assert time.deadline() == .Some(100_000_000 + 299_000_000)
         time.look_ns = 99_000_000_000
         assert time.deadline() == .None
+        time.look_ns = 0
+        assert time.deadline() == .Some(300_000_000 + 297_000_000)
+        // With little left a statement still has time to lose the processor. With nothing left it has none.
+        time.budget_ns = 5_000_000
+        assert time.deadline() == .Some(400_000_000 + LEAST_SQL_NS)
+        assert time.deadline() == .Some(500_000_000)
     }
     std.sync.Shared.release_mutex(move looks)
 }
