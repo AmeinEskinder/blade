@@ -17,10 +17,10 @@ priv const NODE_MODULES: [str; 40] = [
 ]
 
 /// Files that a package manager leaves where the project begins.
-priv const LOCK_FILES: [str; 5] = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"]
+priv const LOCK_FILES: [str; 6] = ["nub.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"]
 
-/// The esbuild to run, and the directory that holds all it may read.
-priv struct Bundler { esbuild: str, project: str }
+/// The esbuild to run, and what it may read: `project`, and the places of its packages outside of it.
+priv struct Bundler { esbuild: str, project: str, stores: Vec<str> }
 
 /// `dir` and the directories around it, the innermost first.
 priv fn upwards(dir: str) -> Vec<str> {
@@ -66,7 +66,52 @@ priv fn find_bundler(app: str) -> Option<Bundler> needs { std.sys.Env, std.sys.F
             break
         }
     }
-    .Some(Bundler { esbuild: found, project })
+    let stores = linked_stores(app, project)
+    .Some(Bundler { esbuild: found, project, stores })
+}
+
+/// Nub and pnpm can keep packages in one store for all projects and link to them, each package in a `node_modules` with
+/// links to those it needs. Answers every such directory outside `project` that the links of `app` lead to, and no more
+/// of the store, which has the packages of other projects too.
+priv fn linked_stores(app: str, project: str) -> Vec<str> needs { std.sys.Fs } {
+    let places: Vec<str> = []
+    for dir in upwards(app) {
+        places.push("${dir}/node_modules")
+        if dir == project { break }
+    }
+    let seen: std.Set<str> = std.Set.new()
+    for place in places { let _ = seen.insert(place.clone()) }
+    let stores: Vec<str> = []
+    let at = 0
+    while at < places.len() {
+        for package in links_in(places[at]) {
+            let place = std.path.parent(package) ?? "/"
+            if (std.path.file_name(place) ?? "").starts_with("@") { place = std.path.parent(place) ?? "/" }
+            let inside = package.starts_with("${project}/")
+            // A package of the same workspace is linked to where it is made, and has its own packages below.
+            if (std.path.file_name(place) ?? "") != "node_modules" {
+                if !inside { continue }
+                place = "${package}/node_modules"
+            }
+            if !seen.insert(place.clone()) { continue }
+            if !inside { stores.push(place.clone()) }
+            places.push(place)
+        }
+        at += 1
+    }
+    stores
+}
+
+/// Where the links in a `node_modules` lead, those of scopes included.
+priv fn links_in(place: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(place) ?? [] {
+        let path = "${place}/${entry.name}"
+        if entry.name.starts_with("@") && entry.kind == .Dir { out.append_move(links_in(path)) }
+        if entry.kind != .Symlink { continue }
+        if (try std.sys.Fs.resolve(path)) is .Ok(real) { out.push(real) }
+    }
+    out
 }
 
 /// Copy non-script modules so the cell creates their exports, including ArrayBuffers.
@@ -101,6 +146,7 @@ priv fn jailed(b: Bundler, app: str, hidden: [str], data: str, stage: str, main:
         "/usr/bin/prlimit", "--core=0", "--fsize=${MAX_BUNDLE_BYTES}", "--", "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL",
         "--ro-bind", b.project.clone(), b.project.clone(), "--ro-bind", b.esbuild.clone(), "/esbuild",
     ]
+    for place in b.stores { argv.append_move(["--ro-bind", place.clone(), place.clone()]) }
     for dir in hidden { argv.append_move(["--tmpfs", "${app}/${dir}"]) }
     // The project may be larger than the app.
     if data.starts_with("${b.project}/") { argv.append_move(["--tmpfs", data.clone()]) }

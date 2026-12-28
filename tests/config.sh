@@ -157,14 +157,30 @@ want='["here",null,"production build",false,43,"MODE","property",true,"MODE 42",
 check "selected bindings and unbundled defines" "$want" --env prod
 check "unknown environment" 'blade: wrangler.json: no environment named "staging"' --env staging
 if [[ -d tests/npm/node_modules ]]; then
+    esbuild=$(realpath "$(realpath tests/npm/node_modules/esbuild)"/../@esbuild/linux-*/bin/esbuild)
     sed -i 's/"no_bundle":true/"no_bundle":false/' "$app/wrangler.json"
     # esbuild can read JSON imports. The raw file would expose the default secret to the bundle.
     echo 'import config from "./wrangler.json"; globalThis.buildConfig = config;' >>"$app/index.ts"
-    BLADE_ESBUILD=$(realpath tests/npm/node_modules/@esbuild/linux-*/bin/esbuild) check "selected bindings and bundled defines" "$want" --env prod
+    BLADE_ESBUILD=$esbuild check "selected bindings and bundled defines" "$want" --env prod
     if [[ ! -f $app/data/.bundle/worker.js ]] || grep -qE 'SECRET|define' "$app/data/.bundle/wrangler.json" || grep -q 'UNSELECTED_SECRET' "$app/data/.bundle/worker.js"; then
         echo "FAIL  config: bundled config retained unused settings or no bundle was made"
         failed=1
     fi
+    # Packages are in a store outside the project, as Nub has them. What is no package stays out of sight.
+    store=$(mktemp -d)
+    mkdir -p "$app/node_modules/@scope" "$store"/{greet@1/node_modules/greet,word@1/node_modules/@scope/word,private}
+    echo 'export { default } from "@scope/word";' >"$store/greet@1/node_modules/greet/index.js"
+    echo 'export default "linked";' | tee "$store/word@1/node_modules/@scope/word/index.js" >"$store/private/index.js"
+    mkdir "$store/greet@1/node_modules/@scope"
+    ln -s ../../../word@1/node_modules/@scope/word "$store/greet@1/node_modules/@scope/word"
+    ln -s "$store/greet@1/node_modules/greet" "$app/node_modules/greet"
+    ln -s "$store/private" "$app/node_modules/private"
+    echo '{"main":"worker.js"}' >"$app/wrangler.json"
+    echo 'import word from "greet"; export default { fetch: () => Response.json(word) };' >"$app/worker.js"
+    BLADE_ESBUILD=$esbuild check "packages in a store" '"linked"'
+    echo 'import word from "private"; export default { fetch: () => Response.json(word) };' >"$app/worker.js"
+    BLADE_ESBUILD=$esbuild check "a link that leads to no package" 'blade: esbuild cannot bundle the app'
+    rm -rf "$store" "$app/node_modules"
 fi
 echo '{"define":{"bad-key":"1"}}' >"$app/wrangler.json"
 check "invalid define" 'blade: wrangler.json: invalid define key "bad-key"'

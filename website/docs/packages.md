@@ -7,14 +7,16 @@ If the app has [esbuild](https://esbuild.github.io), BLADE bundles it on every l
 they do with Wrangler:
 
 ```sh
-npm install hono
-npm install -D esbuild
+nub add hono
+nub add -D esbuild
 ```
+
+npm, pnpm, Yarn and Bun work too.
 
 Hono, Zod, Drizzle ORM, itty-router, GraphQL, jsonwebtoken, Marked and xml2js run as they come and are part of the
 tests. A package that needs `node:` modules wants `"compatibility_flags": ["nodejs_compat"]` or a recent date. `BLADE_ESBUILD` names an
 esbuild that is somewhere else. It runs in a jail of its own: it can only read the project, which is the directory with
-the lock file, and has no network.
+the lock file, and the packages that its links lead to in a store of Nub or pnpm. It has no network.
 
 esbuild is not required. Any bundler will do that makes one ES module, for example
 [rolldown](https://rolldown.rs) with `transform: { target: "es2024" }` and `cloudflare:*` as external. Point `main` at
