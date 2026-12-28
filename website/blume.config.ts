@@ -1,6 +1,9 @@
 import { defineConfig } from "blume";
 import { filesystem, githubReleases } from "blume/sources";
 
+// The renderer of preview images takes its WebAssembly build when it hears that there are no native addons.
+if (process.versions.bless) Object.assign(process.versions, { webcontainer: "bless" });
+
 export default defineConfig({
   title: "BLADE",
   description: "A small runtime for Durable Objects, written in Blood.",

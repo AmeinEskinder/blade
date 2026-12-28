@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "bless": "curl -fsSL https://raw.githubusercontent.com/ryuzcorp/bless/main/scripts/install.sh | BLESS_VERSION=v0.1.0-beta.2 BLESS_INSTALL_DIR=.bless sh",
     "sources": "mkdir -p public && cp ../docs/bench.svg ../docs/logo.svg public/ && tail -n +3 ../docs/architecture.md >docs/_architecture.md",
     "dev": "nub run sources && blume dev",
     "build": "nub run sources && blume build",
@@ -11,5 +12,8 @@
   "devDependencies": {
     "blume": "2.3.2"
   },
-  "packageManager": "nub@0.11.9"
+  "packageManager": "nub@0.11.9",
+  "overrides": {
+    "lightningcss": "npm:lightningcss-wasm@1.33.0"
+  }
 }

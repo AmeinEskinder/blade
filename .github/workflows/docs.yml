@@ -23,7 +23,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: website
@@ -31,11 +31,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      # Blume needs Node: its bundler and its parsers are native addons, which Bless does not load.
       - uses: nubjs/setup-nub@d2c61935b3f915d28be5bf551ba146cac40c1586 # v0.7.1
-        with:
-          node-version-file: website/.node-version
-      - run: nub ci
+      # Bless runs everything after this. It loads no native addons, so the build tools come as WebAssembly.
+      - run: nub run bless
+      - run: nub ci --cpu wasm32 --os linux
       - run: nub run check
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -51,7 +50,7 @@ jobs:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       pages: write
       id-token: write
