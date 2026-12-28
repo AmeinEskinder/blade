@@ -72,3 +72,16 @@ test "page versions do not survive a truncation and the last mention wins" {
     let bad = change_index(1, 6, [2])?
     assert (try page_map([bad])).is_err()
 }
+
+test "fleet keys accept a legacy secret and preserve an overlap on upgrade" {
+    let legacy = bucket.Object { etag: "a", body: std.bytes.of_str("{\"format\":1,\"secret\":\"${ID}\"}") }
+    let (keys, format) = parse_keys(legacy)?
+    assert format == 1 && keys.secret == ID && keys.previous.is_empty()
+    let ring = Keys { etag: "b", secret: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", previous: ID }
+    let (both, upgraded) = parse_keys(bucket.Object { etag: "b", body: std.bytes.of_str("{\"format\":2,${key_fields(ring)}}") })?
+    assert upgraded == 2 && both.secret == ring.secret && both.previous == ID
+    for bad in ["null", "\"\"", "\"short\"", "\"${ID}\""] {
+        let body = std.bytes.of_str("{\"format\":2,\"secret\":\"${ID}\",\"previous_secret\":${bad}}")
+        assert (try parse_keys(bucket.Object { etag: "", body })).is_err()
+    }
+}

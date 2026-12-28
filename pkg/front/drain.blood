@@ -81,3 +81,25 @@ pub fn Switch.drained(mut s: Switch, shard: u64, now: u64) {
         s.send(dest, move frame, now)
     }
 }
+
+/// The keeper closed its link. Stop routing new work, including alarm wakes and moves.
+/// Keep pumping the process links so even a page fault in a snapshot can finish.
+pub fn Front.hibernate(mut f: Front) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    f.switch.stopping = true
+    std.sys.Poll.deregister_fd(mut f.poller, f.keeper.borrow())?
+    if move (try f.listener.pop()) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+    if move (try f.fleet.listener.pop()) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+    while !f.peers.is_empty() { f.drop_client(f.peers[0].port) }
+    while !f.fleet.nodes.is_empty() { f.drop_node(f.fleet.nodes[0].port) }
+    for port in 0..f.switch.links.len() {
+        if f.switch.links[port].finds is .Some(_) { f.switch.drop_port(port, f.now.ms) }
+    }
+    for shard in 0..f.cells { f.switch.say(shard, "{\"t\":\"hibernate\"}", f.now.ms) }
+}
+
+pub fn Front.hibernated(f: Front) -> bool {
+    for i in 0..f.processes.len() {
+        if f.processes[i].port < f.cells && !f.processes[i].hibernated { return false }
+    }
+    true
+}

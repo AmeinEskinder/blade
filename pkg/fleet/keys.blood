@@ -1,0 +1,59 @@
+/// The first node writes the shared secret. A rotation keeps the previous one until every
+/// node has read the new one. The bucket's credentials never leave this process.
+namespace fleet
+
+pub struct Keys { secret: str, previous: str, etag: str }
+
+priv fn key_fields(k: Keys) -> str {
+    let old = if k.previous.is_empty() { "" } else { ",\"previous_secret\":\"${k.previous}\"" }
+    "\"secret\":\"${k.secret}\"${old}"
+}
+
+priv fn parse_keys(o: bucket.Object) -> (Keys, u64) fails { CannotJoin } {
+    let v = std.json.Value.parse_bytes(o.body) ?? .Null
+    let format = match v.get_view("format") { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+    if format != FORMAT && format != PEER_FORMAT { fail CannotJoin { why: "The bucket belongs to another version of blade" } }
+    let secret = match v.get_view("secret") { .Some(x) => x.as_str() ?? "", .None => "" }
+    let previous = match v.get_view("previous_secret") {
+        .Some(x) => {
+            let old = x.as_str() ?? ""
+            if !valid_secret(old) || old == secret { fail CannotJoin { why: "Bad previous_secret in fleet.json" } }
+            old
+        },
+        .None => "",
+    }
+    if !valid_secret(secret) { fail CannotJoin { why: "Bad secret in fleet.json" } }
+    (Keys { secret, previous, etag: o.etag.clone() }, format)
+}
+
+priv fn valid_secret(key: str) -> bool { key.len() == SECRET_BYTES * 2 && std.enc.is_lower_hex(key) }
+
+priv fn fleet_keys(b: bucket.Bucket, peers: bool) -> Keys needs { FleetServices } fails { CannotJoin, bucket.Unavailable } {
+    let made = random_hex(SECRET_BYTES)?
+    let _ = b.put(FLEET_KEY, "{\"format\":${FORMAT},\"secret\":\"${made}\"}", .New)?
+    for _ in 0..MAX_TRIES {
+        let known = b.get(FLEET_KEY)? ?? fail CannotJoin { why: "${FLEET_KEY} is gone from the bucket" }
+        let (keys, format) = parse_keys(known)?
+        if !peers || format == PEER_FORMAT { return keys }
+        // A concurrent rotation or upgrade wins. Read its keys again before joining.
+        let upgraded = "{\"format\":${PEER_FORMAT},${key_fields(keys)}}"
+        if b.put(FLEET_KEY, upgraded, .Matches { etag: known.etag })? is .Stored(etag) { return Keys { etag, ..keys } }
+    }
+    fail CannotJoin { why: "fleet.json keeps changing" }
+}
+
+/// A slow GET must not hold up the lease or discovery. Keep the last valid ring on errors.
+pub fn Fleet.watch_keys(f: Fleet) needs { FleetServices } {
+    let etag = f.keys_etag.clone()
+    while true {
+        pause(POLL_MS)
+        let .Ok(.Some(o)) = try f.bucket.get(FLEET_KEY) else { continue }
+        if o.etag == etag && !etag.is_empty() { continue }
+        let .Ok((keys, _)) = try parse_keys(o) else {
+            std.sys.Stdio.eprintln("[blade] invalid fleet.json, keeping previous keys")
+            continue
+        }
+        f.send("{\"t\":\"keys\",${key_fields(keys)}}")
+        etag = keys.etag
+    }
+}

@@ -2,7 +2,7 @@
 """Runs several nodes on one bucket and takes them away in every way."""
 import hashlib, json, os, signal, socket, sqlite3, struct, subprocess, threading, time, urllib.request
 from pathlib import Path
-from nodes import ENDPOINT, ROOT, S3_PORT, Node, bucket, in_background, run, took, work
+from nodes import BUCKET, ENDPOINT, ROOT, S3_PORT, Node, bucket, in_background, run, took, work
 from websocket import Socket
 
 failed = False
@@ -39,6 +39,113 @@ def holds(node, keys):
     return all(now[k]["node"] == Path(node.data, "replicas/node").read_text() for k in keys)
 
 
+def clean_hibernation():
+    if ENDPOINT: return
+    a, b = Node(1, prefix="sleep", peers=True), Node(2, prefix="sleep", peers=True)
+    name = Path(a.data, "replicas/node").read_text()
+    check("only the JS counter changes", [a.get("increment/awake") for _ in range(3)], ["1", "2", "3"])
+    check("the counter has no corresponding rows", a.get("count/awake"), "0")
+    # Keep the final LTX off the bucket long enough to observe the shutdown barrier.
+    before = bucket()["requests"].get("rejected", 0)
+    bucket(reject_ltx=True)
+    try:
+        a.process.terminate()
+        check("SIGTERM commits the awake VM", eventually(lambda: bucket()["requests"].get("rejected", 0) > before, 3))
+        keys = bucket()["keys"]
+        check("the lease stays until the snapshot is stored", a.process.poll() is None
+              and f"sleep/nodes/{name}.json" in keys and f"sleep/drained/{name}" not in keys)
+    finally:
+        bucket(reject_ltx=False)
+    check("the owner exits cleanly", a.process.wait(12), 0)
+    keys = bucket()["keys"]
+    check("the journal drained and the lease is gone", f"sleep/drained/{name}" in keys and f"sleep/nodes/{name}.json" not in keys)
+    check("the peer wakes the original VM without running its constructor", b.get("increment/awake", timeout=4), "4")
+    b.stop()
+
+
+def frozen_reads():
+    if ENDPOINT: return
+    a, b = Node(1, prefix="fence"), Node(2, prefix="fence")
+    check("the first node owns v=1", a.get("add/frozen/one"), "1")
+    # Hold a read-only turn open across the pause, and queue another on a connected socket.
+    thread, reply = in_background(lambda: a.get("later/frozen", timeout=25))
+    check("a read has captured the old value", eventually(lambda: a.get("pending/frozen") == "true", 1))
+    queued = socket.create_connection(("127.0.0.1", a.port), 3)
+    a.signal(signal.SIGSTOP)
+    try:
+        check("the next owner writes v=2 after expiry", b.get("add/frozen/two", timeout=22), "2")
+        queued.sendall(b"GET /count/frozen HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    finally:
+        a.signal(signal.SIGCONT)
+    try:
+        immediate = a.get("count/frozen", timeout=3)
+    except OSError:
+        immediate = None
+    with queued:
+        try:
+            answer = queued.recv(4096)
+        except ConnectionResetError:
+            answer = b""
+    thread.join(4)
+    check("the thawed owner neither completes nor dispatches a stale read",
+          not thread.is_alive() and reply["result"] != "1" and immediate != "1" and b"200 OK" not in answer)
+    check("the expired owner steps down", a.process.wait(15) != 0)
+    check("only the new value is served", b.get("count/frozen"), "2")
+    b.stop()
+
+
+def bucket_blip():
+    if ENDPOINT: return
+    a, b = Node(1, prefix="blip", peers=True), Node(2, prefix="blip", peers=True)
+    check("first change before a blip", a.get("add/blip/first"), "1")
+    def enrolled():
+        return any(k.startswith("blip/") and len(v["voters"].split(",")) == 2 for k, v in bucket()["owners"].items())
+    check("the peer is enrolled before the outage", eventually(enrolled))
+    bucket(fail=100000)
+    try:
+        time.sleep(3)
+        check("both disks confirm during a bucket-wide 503", a.get("add/blip/second", timeout=1), "2")
+        time.sleep(1)
+    finally:
+        bucket(fail=0)
+    check("both original nodes survived", a.process.poll() is None and b.process.poll() is None)
+    check("the peer can route reads again", b.get("list/blip"), "first,second")
+    a.stop()
+    check("the confirmed change reached the bucket", b.get("list/blip"), "first,second")
+    b.stop()
+
+
+def rotation():
+    if ENDPOINT: return
+    a, b = Node(1, prefix="rotate"), Node(2, prefix="rotate")
+    check("the original link works", [a.get("add/rotate/x"), b.get("list/rotate")], ["1", "x"])
+    url = f"http://127.0.0.1:{S3_PORT}/{BUCKET}/rotate/fleet.json"
+    with urllib.request.urlopen(url) as answer:
+        record = json.load(answer)
+    record["previous_secret"], record["secret"] = record["secret"], os.urandom(32).hex()
+
+    def publish():
+        with urllib.request.urlopen(urllib.request.Request(url, json.dumps(record).encode(), method="PUT")): pass
+
+    def current(port):
+        with socket.create_connection(("127.0.0.1", port), 2) as sock:
+            with sock.makefile("rb") as stream:
+                _, size = struct.unpack(">II", stream.read(8))
+                challenge = json.loads(stream.read(size))
+        return challenge.get("kid") == hashlib.sha256(record["secret"].encode()).hexdigest()
+
+    publish()
+    check("both running listeners pick up the new key", eventually(lambda: current(8901) and current(8902)))
+    check("the existing session still works", b.get("add/rotate/y"), "2")
+    del record["previous_secret"]
+    publish()
+    c = Node(3, prefix="rotate")
+    check("a new node can dial with only the new key", c.get("list/rotate"), "x,y")
+    a.stop()
+    b.stop()
+    c.stop()
+
+
 def quorum():
     if ENDPOINT: return
     a, b, c = Node(1, peers=True), Node(2, peers=True), Node(3, peers=True)
@@ -56,7 +163,7 @@ def quorum():
     try:
         reply, seconds = took(lambda: a.get("add/quick/second", timeout=3))
         check(f"confirmation ahead of a 1500 ms PUT ({seconds * 1000:.1f} ms)", (reply, seconds < 1.4), ("2", True))
-        check("the delayed PUT began", eventually(lambda: bucket()["requests"].get("rejected", 0) > 0))
+        check("the delayed PUT began", eventually(lambda: bucket()["requests"].get("rejected", 0) > base["requests"].get("rejected", 0)))
         check("the bucket still lacks the changes", bucket()["sizes"], base["sizes"])
         a.crash()
     finally:
@@ -75,10 +182,16 @@ def quorum():
         for n in (a, b, c): n.crash()
     finally:
         bucket(write_delay_ms=0, reject_ltx=False)
+    # None of these disks was online when the former key was retired.
+    url = f"http://127.0.0.1:{S3_PORT}/{BUCKET}/some/where/fleet.json"
+    with urllib.request.urlopen(url) as answer:
+        record = json.load(answer)
+    record["secret"] = os.urandom(32).hex()
+    with urllib.request.urlopen(urllib.request.Request(url, json.dumps(record).encode(), method="PUT")): pass
     b = Node(2, b.data, peers=True)
     a = Node(1, a.data, peers=True)
     c = Node(3, c.data, peers=True)
-    check("journals survive a simultaneous restart", b.get("list/power"), "x,0,1,2")
+    check("journals survive a simultaneous restart and key rotation", b.get("list/power"), "x,0,1,2")
     # The next owner has a new disk and was not a voter. Leave only the third
     # voter up, with an alarm as well as a row that the bucket never received.
     before = set(bucket()["owners"])
@@ -799,6 +912,10 @@ def everything():
     if not ENDPOINT:
         deployments()
         deployed_tails()
+    clean_hibernation()
+    frozen_reads()
+    bucket_blip()
+    rotation()
     quorum()
     majority()
     spreading()

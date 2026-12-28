@@ -96,9 +96,10 @@ priv fn Secure.signed(mut s: Secure, signature: [u8]) -> bool {
 }
 
 /// A short write never seals a second copy of the same plaintext.
-priv fn Secure.flush(mut s: Secure, fd: std.os.Fd, mut c: Client, now: u64) -> bool needs { std.sys.Net } {
+priv fn Secure.flush(mut s: Secure, fd: std.os.Fd, mut c: Client, now: u64, lease: Deadline) -> bool needs { std.sys.Clock, std.sys.Net } fails { StartError } {
     while true {
         if !s.tx.is_empty() {
+            check_lease(lease)?
             let n = match (try std.sys.Net.send_from(fd, s.tx, 0)) {
                 .Ok(n) => n,
                 .Err(e) => return e.kind is .WouldBlock,
@@ -160,8 +161,8 @@ pub fn Front.hear_signer(mut f: Front) needs { FrontServices } fails { StartErro
     }
 }
 
-pub fn Peer.flush_tls(mut p: Peer, now: u64) -> bool needs { std.sys.Net } {
-    p.secure[0].flush(p.fd, mut p.client, now)
+pub fn Peer.flush_tls(mut p: Peer, now: u64, lease: Deadline) -> bool needs { std.sys.Clock, std.sys.Net } fails { StartError } {
+    p.secure[0].flush(p.fd, mut p.client, now, lease)?
 }
 
 pub fn Peer.decrypt(mut p: Peer, mut requests: std.bytes.Bytes, now: http.Now) -> bool {

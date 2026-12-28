@@ -14,7 +14,7 @@ priv fn connected_pair() -> (NodeLink, NodeLink) {
     let a_out = std.bytes.Bytes.new()
     let b_out = std.bytes.Bytes.new()
     let dialer = NodeLink.dialer("node-b", .Challenge, [7u8; 32])
-    let listener = NodeLink.listener([19u8; 32], mut b_out)
+    let listener = NodeLink.listener([19u8; 32], mut b_out, "")
     assert dialer.next_frame(mut b_out, mut a_out, a_mem) is .Some(.Ok(_))
     assert dialer.stage is .Welcome
     assert dialer.secret_key == [0u8; 32]
@@ -72,7 +72,7 @@ test "node links refuse wrong secrets, wrong identities, low-order keys, tamperi
     let a_out = std.bytes.Bytes.new()
     let b_out = std.bytes.Bytes.new()
     let d1 = NodeLink.dialer("node-b", .Challenge, [11u8; 32])
-    let l1 = NodeLink.listener([23u8; 32], mut b_out)
+    let l1 = NodeLink.listener([23u8; 32], mut b_out, "")
     assert d1.next_frame(mut b_out, mut a_out, a_mem) is .Some(.Ok(_))
     assert l1.next_frame(mut a_out, mut b_out, wrong_secret) is .Some(.Err(_))
 
@@ -81,7 +81,7 @@ test "node links refuse wrong secrets, wrong identities, low-order keys, tamperi
     let a2_out = std.bytes.Bytes.new()
     let b2_out = std.bytes.Bytes.new()
     let d2 = NodeLink.dialer("node-b", .Challenge, [13u8; 32])
-    let l2 = NodeLink.listener([29u8; 32], mut b2_out)
+    let l2 = NodeLink.listener([29u8; 32], mut b2_out, "")
     assert d2.next_frame(mut b2_out, mut a2_out, a_mem) is .Some(.Ok(_))
     assert l2.next_frame(mut a2_out, mut b2_out, imposter) is .Some(.Err(_))
 
@@ -94,7 +94,7 @@ test "node links refuse wrong secrets, wrong identities, low-order keys, tamperi
     // A stranger's frame that is longer than any greeting is refused before the rest of it arrives.
     let long_in = std.bytes.Bytes.new()
     long_in.push_u32_be(1025)
-    let l_long = NodeLink.listener([17u8; 32], mut zero_out)
+    let l_long = NodeLink.listener([17u8; 32], mut zero_out, "")
     assert l_long.next_frame(mut long_in, mut zero_out, a_mem) is .Some(.Err(_))
 
     // Reflection: feeding a dialer's sealed record back to itself fails because directional keys differ.
@@ -125,4 +125,25 @@ test "node links refuse wrong secrets, wrong identities, low-order keys, tamperi
     assert l5.next_frame(mut tampered, mut scratch, b_mem) is .Some(.Err(_))
     d4.wipe()
     d5.wipe()
+}
+
+priv fn greets(a: Membership, b: Membership) -> bool {
+    let a_out = std.bytes.Bytes.new()
+    let b_out = std.bytes.Bytes.new()
+    let dialer = NodeLink.dialer(b.name, .Challenge, [7u8; 32])
+    let listener = NodeLink.listener([19u8; 32], mut b_out, key_id(b.secret))
+    defer dialer.wipe()
+    defer listener.wipe()
+    if !(dialer.next_frame(mut b_out, mut a_out, a) is .Some(.Ok(_))) { return false }
+    if !(listener.next_frame(mut a_out, mut b_out, b) is .Some(.Ok(_))) { return false }
+    dialer.next_frame(mut b_out, mut a_out, a) is .Some(.Ok(_)) && dialer.stage is .Ready && listener.stage is .Ready
+}
+
+test "during rotation either side can be the first to learn the new key" {
+    let old = Membership { name: "a", secret: std.bytes.of_str("first") }
+    let both = Membership { name: "b", secret: std.bytes.of_str("next"), previous: std.bytes.of_str("first") }
+    let current = Membership { name: "c", secret: std.bytes.of_str("next") }
+    assert greets(old, both) && greets(both, old)
+    assert greets(current, both) && greets(both, current)
+    assert !greets(current, old) && !greets(old, current)
 }

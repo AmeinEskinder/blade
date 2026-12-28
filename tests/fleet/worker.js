@@ -30,6 +30,14 @@ export class Thing extends DurableObject {
   count() { return this.ctx.storage.sql.exec("SELECT count(*) AS n FROM log").one().n; }
   list() { return this.ctx.storage.sql.exec("SELECT what FROM log ORDER BY n").toArray().map((row) => row.what).join(); }
   remember() { return this.memory; }
+  increment() { return ++this.memory; }
+  async later() {
+    const value = this.count();
+    this.waiting = true;
+    await scheduler.wait(1000);
+    return value;
+  }
+  pending() { return this.waiting; }
 
   // Writes and deletes much more than it keeps.
   churn(rounds) {

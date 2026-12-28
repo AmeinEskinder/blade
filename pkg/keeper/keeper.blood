@@ -257,9 +257,14 @@ pub fn serve(move o: Options) -> u8 needs { KeeperServices } fails { StartError,
     let Keeper { link, front, running, signer, .. } = move k
     // Closing the link first lets `front` close its children's links so they can finish cleanly.
     std.sys.Net.close_quiet(move link)
-    for s in move signer { Signer.close(move s) }
-    let ended: Option<std.sys.Exit> = if failure is .None { front.wait_within(MAX_ENDING_MS * 1_000_000) ?? Option<std.sys.Exit>.None } else { .None }
-    std.sys.IoChild.abort(move front)
+    let ended: Option<std.sys.Exit> = .None
+    if stopped is .Signal {
+        // Front relays snapshots and confirmations during the same bounded wait as its children.
+        running.push_linear(Running { port: FRONT_TOKEN, child: move front, started_ms: now_ms() })
+    } else {
+        if failure is .None { ended = front.wait_within(MAX_ENDING_MS * 1_000_000) ?? Option<std.sys.Exit>.None }
+        std.sys.IoChild.abort(move front)
+    }
     if stopped is .Signal || failure is .None {
         // Consume the signal that triggered shutdown so wait_or_abort only cuts short on a second one.
         if !using_tls { let _ = try std.sys.Signals.try_recv(signals) }
@@ -270,6 +275,7 @@ pub fn serve(move o: Options) -> u8 needs { KeeperServices } fails { StartError,
             std.sys.IoChild.abort(move child)
         }
     }
+    for s in move signer { Signer.close(move s) }
     let _ = try std.sys.Signals.close(move signals)
     if failure is .Some(e) { fail e }
     if stopped is .Signal { return 0 }

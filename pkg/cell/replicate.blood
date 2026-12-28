@@ -216,3 +216,18 @@ priv fn Cell.place_of(c: Cell, key: str) -> Option<u64> {
     for at in c.workers()..c.vms.len() { if c.vms[at].name() == key { return .Some(at) } }
     .None
 }
+
+/// Close every idle object while the link can still carry its final commit. A busy one
+/// can finish its outstanding turns while the others upload. Peer votes alone do not
+/// suffice here: the next owner must be able to wake from the bucket immediately.
+pub fn Cell.hibernate(mut c: Cell) -> bool needs { CellServices } {
+    let at = c.workers()
+    while at < c.vms.len() {
+        if c.is_idle(at) { c.close_object(at) } else { at += 1 }
+    }
+    if c.vms.len() > c.workers() { return false }
+    for r in c.replicas.values_view() {
+        if r.stored < r.captured || r.durable < r.captured { return false }
+    }
+    true
+}

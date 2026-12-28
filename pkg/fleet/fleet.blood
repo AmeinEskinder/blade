@@ -1,6 +1,6 @@
 /// The `blade fleet` process. It has the bucket's credentials, which no process with a program has.
 ///
-/// One thread reads the link and counts votes, one keeps the lease, one watches the app, one finds peers, one looks for alarms, some delete
+/// One thread reads the link and counts votes, one keeps the lease, one watches the app, one watches the keys, one finds peers, one looks for alarms, some delete
 /// what the bucket need not keep, and the others do the jobs of objects. The jobs of one object never
 /// run at the same time. Only the check that this node still owns it runs beside them.
 namespace fleet
@@ -25,6 +25,7 @@ pub struct Fleet {
     bucket: bucket.Bucket
     data: str
     journal: str
+    keys_etag: str
     /// Whether enough other nodes can confirm a change before the bucket has it.
     confirming: bool
     peers: std.sync.Mutex<Peers>
@@ -110,15 +111,27 @@ priv fn Fleet.receive(f: Fleet, frame: wire.Frame) needs { FleetServices } {
 priv fn Fleet.stop(f: Fleet) needs { FleetServices } {
     let end = mono_ms() + MAX_FINISHING_MS
     while mono_ms() < end && f.is_busy() { pause(20) }
-    let _: Option<()> = try drain(f.bucket, f.journal, f.node)
-    std.sys.Process.exit(0)
+    let delay: u64 = 100
+    while mono_ms() < end {
+        let drained: Option<()> = try drain(f.bucket, f.journal, f.node)
+        if drained is .Some(_) { std.sys.Process.exit(0) }
+        delay = f.backoff(delay)
+    }
+    std.sys.Stdio.eprintln("[blade] fleet did not finish its uploads before shutdown")
+    std.sys.Process.exit(3)
 }
 
 priv fn Fleet.run_thread(f: Fleet, me: u64) needs { FleetServices } {
     if me == 0 {
         let input = std.bytes.Bytes.new()
         f.read_link(mut input)
-    } else if me == 1 { f.keep_lease() } else if me == 2 { f.watch_alarms() } else if me == 3 { f.watch_app() } else if me == 4 { f.discover() } else if me < 5 + SWEEPERS { f.sweep() } else { f.work() }
+    } else if me == 1 { f.keep_lease() }
+    else if me == 2 { f.watch_alarms() }
+    else if me == 3 { f.watch_app() }
+    else if me == 4 { f.discover() }
+    else if me == 5 { f.watch_keys() }
+    else if me < 6 + SWEEPERS { f.sweep() }
+    else { f.work() }
 }
 
 /// Runs the process over its link to `front`. The journal and local copies go to `data`.
@@ -137,15 +150,15 @@ priv fn serve(link_fd: i32, data: str, cells: u64, settings: Settings) -> u8 nee
             return 1
         },
     }
-    send_frame(link, "{\"t\":\"ready\",\"node\":\"${member.node}\",\"secret\":\"${member.secret}\"}")
-    let Member { bucket, node, address, lease, lock, initial, journal, .. } = move member
+    send_frame(link, "{\"t\":\"ready\",\"node\":\"${member.node}\",${key_fields(member.keys)},${member.lease.fields()}}")
+    let Member { bucket, node, address, lease, lock, initial, journal, keys } = move member
     let f = Fleet {
         initial, applied: std.sync.Channel.unbounded<bool>(),
-        link: move link, sending: std.sync.Mutex.new<()>(()), bucket, data: data.clone(), cells, node, address, journal, confirming: settings.peers, peers: std.sync.Mutex.new<Peers>(Peers.new()),
+        link: move link, sending: std.sync.Mutex.new<()>(()), bucket, data: data.clone(), cells, node, address, journal, keys_etag: keys.etag, confirming: settings.peers, peers: std.sync.Mutex.new<Peers>(Peers.new()),
         lease: std.sync.Mutex.new<Held>(lease), gone: std.sync.Mutex.new<Set<str>>(Set.new<str>()), objects: std.sync.Mutex.new<Map<str, Jobs>>(Map.new<str, Jobs>()),
         errands: std.sync.Channel.unbounded<Errand>(), litter: std.sync.Channel.unbounded<Litter>(), asked: std.sync.Mutex.new<Map<u64, Asked>>(Map.new<u64, Asked>()),
     }
-    let _ = std.tasks.run_workers<()>(5 + SWEEPERS + WORKERS, |me: u64| { f.run_thread(me) })
+    let _ = std.tasks.run_workers<()>(6 + SWEEPERS + WORKERS, |me: u64| { f.run_thread(me) })
     // Only for the compiler: `stop` has ended the process.
     let Fleet { link, sending, lease, gone, peers, objects, errands, litter, asked, applied, .. } = move f
     std.sys.Net.close_quiet(move link)

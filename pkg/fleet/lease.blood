@@ -3,10 +3,10 @@
 namespace fleet
 
 /// Short enough for a dead node's objects to be back soon, long enough for a bucket that stalls.
-priv const LEASE_MS: u64 = 10_000
+priv const LEASE_MS: u64 = 12_000
 /// How long this node itself relies on it: it has ended before others find the lease expired.
-priv const RELY_MS: u64 = 8500
-priv const RENEW_MS: u64 = 3000
+priv const RELY_MS: u64 = LEASE_MS - 1500
+priv const RENEW_MS: u64 = 2000
 priv const RETRY_MS: u64 = 500
 priv const LOCK_RETRY_MS: u64 = 50
 /// How far the clocks of two nodes may be apart without one of them losing objects needlessly.
@@ -27,6 +27,8 @@ pub struct Held {
 /// The lease that is about to be written. The write may take its time, and that counts.
 priv fn Held.starting_now() -> Held needs { std.sys.Clock } { Held { etag: "", until_ms: mono_ms() + RELY_MS, until_wall_ms: wall_ms() + RELY_MS } }
 
+pub fn Held.fields(h: Held) -> str { "\"until_ms\":${h.until_ms},\"until_wall_ms\":${h.until_wall_ms}" }
+
 /// Why this node cannot be part of the fleet.
 pub struct CannotJoin { why: str }
 
@@ -35,7 +37,7 @@ pub linear struct Member {
     bucket: bucket.Bucket
     node: str
     address: str
-    secret: str
+    keys: Keys
     lease: Held
     initial: Option<Deployment>
     journal: str
@@ -63,22 +65,22 @@ pub fn join(s: Settings, data: str) -> Member needs { FleetServices } fails { Ca
         ?? fail CannotJoin { why: "The bucket's address or its credentials make no sense" }
     let node = random_hex(NAME_BYTES)?
     let lock = lock_data(data)?
-    let joined: Result<(str, Held, Option<Deployment>, str), str> = try {
+    let joined: Result<(Keys, Held, Option<Deployment>, str), str> = try {
         probe(b, node)?
-        let secret = fleet_secret(b, s.peers)?
-        let journal = open_journal(b, data, secret, node)?
+        let keys = fleet_keys(b, s.peers)?
+        let journal = open_journal(b, data, keys, node)?
         clear_data(b, data, node)?
         let initial = initial_app(b, data, s.local)?
         let held = Held.starting_now()
-        let .Stored(etag) = b.put(lease_key(node), new_lease(node, s.address), .New)? else { fail CannotJoin { why: "Another node has the same name" } }
-        Result.Ok((secret, Held { etag, ..held }, initial, journal))
+        let .Stored(etag) = b.put(lease_key(node), held.record(node, s.address), .New)? else { fail CannotJoin { why: "Another node has the same name" } }
+        Result.Ok((keys, Held { etag, ..held }, initial, journal))
     } catch {
         CannotJoin { why } => Result.Err(why),
         bucket.Unavailable { why } => Result.Err("Cannot use the bucket: ${why}"),
         std.sys.IoError { path, .. } => Result.Err("I/O error ${path}"),
     }
     match joined {
-        .Ok((secret, lease, initial, journal)) => Member { bucket: b, initial, node, journal, address: s.address.clone(), secret, lease, lock: move lock },
+        .Ok((keys, lease, initial, journal)) => Member { bucket: b, initial, node, journal, address: s.address.clone(), keys, lease, lock: move lock },
         .Err(why) => {
             std.sys.Fs.close_quiet(move lock)
             fail CannotJoin { why }
@@ -116,22 +118,6 @@ priv fn probe(b: bucket.Bucket, node: str) needs { FleetServices } fails { Canno
     if !(second is .Refused) || !(third is .Stored(_)) || !(fourth is .Refused) || now is .None { fail CannotJoin { why: "The bucket does not support conditional writes" } }
 }
 
-/// The secret that the fleet's nodes share. The first node makes it.
-priv fn fleet_secret(b: bucket.Bucket, peers: bool) -> str needs { FleetServices } fails { CannotJoin, bucket.Unavailable } {
-    let made = random_hex(SECRET_BYTES)?
-    let _ = b.put(FLEET_KEY, "{\"format\":${FORMAT},\"secret\":\"${made}\"}", .New)?
-    let known = b.get(FLEET_KEY)? ?? fail CannotJoin { why: "${FLEET_KEY} is gone from the bucket" }
-    let v = std.json.Value.parse_bytes(known.body) ?? .Null
-    let format = match v.get_view("format") { .Some(x) => x.as_u64() ?? 0, .None => 0 }
-    if format != FORMAT && format != PEER_FORMAT { fail CannotJoin { why: "The bucket belongs to another version of blade" } }
-    let secret = match v.get_view("secret") { .Some(x) => x.as_str() ?? "", .None => "" }
-    if peers && format == FORMAT {
-        // If another node was faster, it wrote the same.
-        let _ = b.put(FLEET_KEY, "{\"format\":${PEER_FORMAT},\"secret\":\"${secret}\"}", .Matches { etag: known.etag })?
-    }
-    secret
-}
-
 /// Deletes the copies of the last run, whose process has ended: this one has its lock. With that
 /// its lease has no meaning either, and what it owned need not wait for the lease to end. The
 /// partition directories stay, emptied: cells have them bound into their jails.
@@ -147,15 +133,32 @@ priv fn clear_data(b: bucket.Bucket, data: str, node: str) needs { FleetServices
     std.sys.Fs.write("${data}/node", std.bytes.of_str(node))?
 }
 
-priv fn new_lease(node: str, address: str) -> str needs { std.sys.Clock } {
-    Lease { node: node.clone(), address: address.clone(), expires_ms: wall_ms() + LEASE_MS }.encode()
+priv fn Held.record(h: Held, node: str, address: str) -> str {
+    Lease { node: node.clone(), address: address.clone(), expires_ms: h.until_wall_ms + (LEASE_MS - RELY_MS) }.encode()
+}
+
+/// Back off between batches of S3 retries. No failed attempt extends either deadline.
+pub fn Fleet.backoff(f: Fleet, delay: u64) -> u64 needs { FleetServices } {
+    let (mono, wall) = (mono_ms(), wall_ms())
+    let remaining = f.lease.with(|mut h: Held| -> u64 {
+        let steady = std.u64.saturating_sub(h.until_ms, mono)
+        let clock = std.u64.saturating_sub(h.until_wall_ms, wall)
+        std.num.min(steady, clock)
+    })
+    let jitter: u64 = 255
+    if (try std.sys.Random.bytes(1)) is .Ok(bytes) { jitter = bytes[0].to_u64() }
+    let wait = delay * (128 + jitter / 2) / 256
+    pause(std.num.min(remaining, wait))
+    f.check_lease()
+    if delay < 500 { delay * 2 } else { 1000 }
 }
 
 /// Renews the lease for as long as the process runs.
 pub fn Fleet.keep_lease(f: Fleet) needs { FleetServices } {
     while true {
         pause(RENEW_MS)
-        while !f.renew() { pause(RETRY_MS) }
+        let delay: u64 = 100
+        while !f.renew() { delay = f.backoff(delay) }
     }
 }
 
@@ -164,17 +167,20 @@ priv fn Fleet.renew(f: Fleet) -> bool needs { FleetServices } {
     f.check_lease()
     let etag = f.lease.with(|mut h: Held| -> str { h.etag.clone() })
     let next = Held.starting_now()
-    let body = new_lease(f.node, f.address)
+    let body = next.record(f.node, f.address)
     match (try f.bucket.put(lease_key(f.node), body, .Matches { etag })) {
         .Ok(.Stored(new)) => {
+            // A late answer must never revive a node that missed its previous deadline.
+            f.check_lease()
             f.lease.with(|mut h: Held| { h = Held { etag: new.clone(), ..next } })
+            f.send("{\"t\":\"lease\",${next.fields()}}")
             true
         },
         .Ok(.Refused) => {
             // An attempt that seemed to fail may have been written after all.
             let found = try f.bucket.get(lease_key(f.node))
             match found {
-                .Ok(.Some(o)) => if Lease.parse(o.body) is .Some(l) && l.address == f.address {
+                .Ok(.Some(o)) => if Lease.parse(o.body) is .Some(l) && l.node == f.node && l.address == f.address && l.expires_ms > wall_ms() {
                     f.lease.with(|mut h: Held| { h.etag = o.etag.clone() })
                 } else { f.fence("its lease was overwritten") },
                 .Ok(.None) => f.fence("its lease was deleted"),

@@ -5,6 +5,9 @@ namespace fleet
 priv const MARGIN_MS: u64 = 2000
 priv const ROUND_MS: u64 = 1000
 priv const FRESH_MS: u64 = 3500
+/// Allow a missed listing during a short outage. can_vote also checks every voter's
+/// actual expiry and the owner needs its own independent lease margin.
+priv const VOTERS_MS: u64 = 6500
 
 priv fn node_name(name: str) -> bool { name.len() == NAME_BYTES * 2 && std.enc.is_lower_hex(name) }
 
@@ -86,9 +89,11 @@ pub fn Fleet.discover(f: Fleet) needs { FleetServices } {
     let since = mono_ms()
     let last = ""
     let turn: u64 = 0
+    let delay: u64 = 100
     while true {
         let began = mono_ms()
-        if (try f.members()) is .Ok(others) {
+        let listed = try f.members()
+        if listed is .Ok(others) {
             let names: Vec<str> = [f.node.clone()]
             for l in others { names.push(l.node.clone()) }
             let voters = if others.is_empty() || !f.confirming { "" } else { std.text.join(names, ",") }
@@ -99,15 +104,16 @@ pub fn Fleet.discover(f: Fleet) needs { FleetServices } {
             f.peers.with(|mut p: Peers| {
                 p.others = others.clone()
                 p.voters = voters.clone()
-                p.fresh = began + FRESH_MS
+                p.fresh = began + VOTERS_MS
             })
             f.balance(others, since, turn)
             turn += 1
+            delay = 100
         }
         // A lost prune or a dead owner. Leave ordinary uploads alone for a full round.
         for c in old { let _: Option<()> = try repair(f.bucket, f.journal, c) }
         old = scan(f.journal) ?? []
-        pause(ROUND_MS)
+        if listed.is_ok() { pause(ROUND_MS) } else { delay = f.backoff(delay) }
     }
 }
 
