@@ -1,0 +1,14 @@
+{
+  "name": "rpc-pipelining",
+  "main": "index.js",
+  "compatibility_date": "2026-12-11",
+  "compatibility_flags": ["rpc_dispose_cancels_call"],
+  "no_bundle": true,
+  "services": [
+    { "binding": "SVC", "service": "rpc-pipelining", "entrypoint": "Local" }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "OBJ", "class_name": "Obj" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Obj"] }]
+}

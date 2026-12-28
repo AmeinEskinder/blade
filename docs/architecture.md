@@ -642,7 +642,7 @@ call gets a fresh copy as `ctx.props`, or an empty object without it.
 | `tcp` | `to` is `"net"`, `host`, `port`, `secure`, `allowHalfOpen`, `body` stream | `remoteAddress`, `body` stream |
 | `ws` | `to` is `"net"`, `url`, `headers` | `status`, `headers`, `ws`, `protocol` |
 | `ai` | `to` is `"net"`, `model`, `headers`, `body` | as for `http` |
-| `rpc` | `method`, optional `entrypoint`; payload: the encoded argument list, or `body` when it is over 1 MiB | the encoded value, likewise |
+| `rpc` | `method`, optional `entrypoint`, `get` for a read, `pipeline` for a chain. The payload is the encoded argument list or pipeline, in `body` over 1 MiB | the encoded value or pipeline answers, likewise |
 | `cap-rpc` | `to` is `"cap"`, `cap` the handle, `method` the name or `null` to call the function itself, `get` to read a property | as for `rpc` |
 | `scheduled` | optional `entrypoint`; payload: `[cron, scheduledTime]` | `undefined` |
 | `queue` | optional `entrypoint`, payload `[queue, messages]` from a service binding | the handler's acknowledgements and retries |
@@ -652,6 +652,26 @@ call gets a fresh copy as `ctx.props`, or an empty object without it.
 HTTP field values in a JSON head use one Unicode code point per octet. Both `front` and `egress` map the
 bytes 0x80 through 0xFF to U+0080 through U+00FF, even when two bytes form a valid UTF-8 sequence. They
 reverse the mapping and validate the resulting bytes before writing a field to a socket.
+
+Reading a property on an RPC stub builds a path. Calling it creates a callable promise and schedules
+a send for the next microtask. Awaiting a path asks for its value. Before the send, a call can use
+an earlier result as its receiver or as an argument. For example, `stub.makeCounter(10).add(5).value`
+takes one subrequest. A separate call on the same stub can run independently.
+
+For a chain, `pipeline: true` on an `rpc` or `cap-rpc` request changes the argument list to a list of steps.
+Each step has an `on` index (−1 for the original receiver), ordered `get` and `call` operations, and
+`refs` pairs of argument position and earlier result index. Both kinds of index can only refer back.
+The receiver runs the steps in order, awaiting each result before using it. A failure propagates to
+dependent steps. Other branches still get their answers. A pending argument from another destination
+resolves before that request leaves. The switch and cell route the single request as usual.
+
+The response has one row per step. Each row gives an error, a duplicate of an earlier handle, or the
+encoded value and the ends of its slices of `streams` and `caps`. Each answer can release its own
+attachments. An intermediate data object can stay behind a function handle. A later use of the original
+promise can still read it without running the method twice. Unclaimed handles go back at the end of
+the invocation, including its `waitUntil` work. With `rpc_dispose_cancels_call`, disposing a pending
+promise rejects it with `AbortError`. A canceled call can be omitted before the send, and a late
+answer gives back its attachments.
 
 A stub of an object travels as its address, one of a service as the Worker, entrypoint and copy of its props.
 A Worker can only send to what its config binds, so `grants` says what the stubs in the payload lead to: the Workers, or

@@ -38,11 +38,11 @@ const _releaseCap = ({ cap }: FrameHead): void => {
 
 interface RemoteHandle extends Disposable {
   dup(): RemoteHandle;
-  (...args: unknown[]): Promise<unknown>;
+  (...args: unknown[]): RpcPromise;
 }
 
 interface CapStub {
-  call: (method: string | null, get: boolean, args: unknown[]) => Promise<unknown>;
+  endpoint: RpcEndpoint;
   dup: () => RemoteHandle;
   dispose: () => void;
 }
@@ -68,12 +68,8 @@ const _capStub = (cap: number): RemoteHandle => {
         _send({ t: "cap-release", cap });
       }
     };
-    const call = (method: string | null, get: boolean, args: unknown[]): Promise<unknown> => {
-      if (disposed) return Promise.reject(new Error(_DISPOSED));
-      if (_capImports.get(cap) !== share) return Promise.reject(new TypeError("The RPC target is gone"));
-      return _rpcCall({ t: "req", id: 0, kind: "cap-rpc", to: "cap", cap, method, get }, args);
-    };
-    const handle = Object.assign((...args: unknown[]) => call(null, false, args), { dup, [Symbol.dispose]: dispose });
+    const endpoint: RpcEndpoint = { head: { t: "req", to: "cap", kind: "cap-rpc", cap }, hold: dup };
+    const handle = Object.assign((...args: unknown[]) => _rpcPromise(endpoint, [], args), { dup, [Symbol.dispose]: dispose });
     const stub = new Proxy(handle, {
       get(target, name) {
         if (name === Symbol.dispose) return target[Symbol.dispose];
@@ -81,38 +77,11 @@ const _capStub = (cap: number): RemoteHandle => {
         if (name === Symbol.toStringTag) return "JsRpcStub";
         if (name === "toString") return () => "[object JsRpcStub]";
         if (typeof name !== "string" || name === "then" || name === "toJSON") return undefined;
-        // A property becomes a call when invoked, a read when awaited.
-        const invoke = (...args: unknown[]) => call(name, false, args);
-        return Object.defineProperty(invoke, "then", {
-          value: (resolve: (v: unknown) => void, reject: (e: unknown) => void) => call(name, true, []).then(resolve, reject),
-        });
+        return _rpcProperty(endpoint, [name]);
       },
     });
-    _capStubs.set(stub, { call, dup, dispose });
+    _capStubs.set(stub, { endpoint, dup, dispose });
     return stub;
   };
   return make();
-};
-
-const _invokeCap = (target: object, head: FrameHead, args: unknown[]): unknown => {
-  const name = head.method;
-  if (name !== null && typeof name !== "string") throw new TypeError("Invalid RPC method");
-  const remote = _capStubs.get(target);
-  if (remote) return remote.call(name, head.get === true, args);
-  if (name === null) {
-    if (typeof target !== "function") throw new TypeError("The RPC target is not a function.");
-    return target(...args);
-  }
-  // Look up the descriptor on the prototype itself. An own property must not shadow it.
-  if (target instanceof RpcTarget && name !== "constructor") {
-    for (let p = Object.getPrototypeOf(target); p && p !== RpcTarget.prototype && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
-      const field = Object.getOwnPropertyDescriptor(p, name);
-      if (!field) continue;
-      const value: unknown = field.get ? field.get.call(target) : field.value;
-      if (head.get === true) return typeof value === "function" ? value.bind(target) : value;
-      if (typeof value === "function") return Reflect.apply(value, target, args);
-      break;
-    }
-  }
-  throw new TypeError('The RPC receiver does not implement the method "' + name + '".');
 };

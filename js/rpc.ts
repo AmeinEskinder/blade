@@ -141,13 +141,14 @@ const _rpcWrite = (v: object) => {
   if (v instanceof Headers) return { $: "headers", headers: [...v] };
   return undefined;
 };
-const _rpcEncode = (head: FrameHead, value: unknown): void => {
+const _rpcEncode = (head: FrameHead, value: unknown): void => _rpcSend(head, () => _encode(value, _rpcWrite));
+const _rpcSend = (head: FrameHead, write: () => string): void => {
   // A getter of the value may itself make a call.
   const outer = _swapAttachments(null);
   let mine: Attachments | null = null;
   try {
     let text;
-    try { text = _encode(value, _rpcWrite); } finally { mine = _swapAttachments(outer); }
+    try { text = write(); } finally { mine = _swapAttachments(outer); }
     if (!mine) return _sendText(head, text);
     if (mine.streams.length) head.streams = mine.streams.map((s) => s.sid);
     if (mine.caps.length) head.caps = mine.caps.map((c) => c.id);
@@ -191,7 +192,7 @@ const _rpcRead = (node: { $?: unknown }) => {
   }
   if (node.$ === "objectStub" && "cls" in node && typeof node.cls === "string" && "obj" in node && typeof node.obj === "string") {
     const name = "name" in node && typeof node.name === "string" ? node.name : undefined;
-    return _makeStub(node.cls, new DurableObjectId(node.obj, name), undefined);
+    return _makeStub(node.cls, new DurableObjectId(node.obj, name));
   }
   if (node.$ === "service" && "to" in node && typeof node.to === "string" && "entrypoint" in node && typeof node.entrypoint === "string") {
     if (node.to !== "worker" && !node.to.startsWith("service:")) throw new TypeError("Invalid RPC service");
@@ -229,17 +230,19 @@ const _rpcRevive = (text: string, received: Received): unknown => {
 };
 const _disposesNothing = (): void => {};
 
+const _disposeReceived = (caps: RemoteHandle[], streams: ReadableStream[]): void => {
+  for (const stub of caps) stub[Symbol.dispose]();
+  for (const stream of streams) if (!stream.locked) stream.cancel().catch(() => {});
+};
+
 // Without a promise if everything is here already, as it mostly is.
-const _rpcDecode = (head: FrameHead, payload: string): RpcValue | Promise<RpcValue> => {
-  if (!head.streams && !head.caps && head.body === undefined) return { value: _rpcRevive(payload, _NOTHING_RECEIVED), dispose: _disposesNothing };
+const _rpcDecode = (head: FrameHead, payload: string, revive = _rpcRevive): RpcValue | Promise<RpcValue> => {
+  if (!head.streams && !head.caps && head.body === undefined) return { value: revive(payload, _NOTHING_RECEIVED), dispose: _disposesNothing };
   // Register all readers now, before waiting for a long payload or blockConcurrencyWhile.
   const raw = (head.streams ?? []).map(_receive);
   const received: Received = { raw, streams: raw.slice(), caps: (head.caps ?? []).map(_capStub) };
-  const dispose = (): void => {
-    for (const stub of received.caps) stub[Symbol.dispose]();
-    for (const stream of received.streams) if (!stream.locked) stream.cancel().catch(() => {});
-  };
-  return _textOf(head, payload).then((text) => ({ value: _rpcRevive(text, received), dispose })).catch((e) => {
+  const dispose = () => _disposeReceived(received.caps, received.streams);
+  return _textOf(head, payload).then((text) => ({ value: revive(text, received), dispose })).catch((e) => {
     dispose();
     throw e;
   });
@@ -258,13 +261,12 @@ const _disposeResult = (value: unknown): void => {
   if (typeof dispose === "function") dispose.call(value);
 };
 
-// `fields` belongs to this call.
+const _rpcExchange = async (fields: FrameHead, args: unknown[], revive = _rpcRevive): Promise<unknown> => {
+  const { head, payload } = await _call((id) => _rpcEncode({ ...fields, id }, args));
+  const answer = _rpcDecode(head, payload, revive);
+  return _rpcResult(answer instanceof Promise ? await answer : answer);
+};
+
+const _rpcCanceled = "The RPC call was canceled because its promise was disposed.";
 const _rpcCall = (fields: FrameHead, args: unknown[]): Promise<unknown> =>
-  _disposableCall(async () => {
-    const { head, payload } = await _call((id) => {
-      fields.id = id;
-      _rpcEncode(fields, args);
-    });
-    const answer = _rpcDecode(head, payload);
-    return _rpcResult(answer instanceof Promise ? await answer : answer);
-  }, "The RPC call was canceled because its promise was disposed.");
+  _disposableCall(() => _rpcExchange(fields, args), _rpcCanceled);

@@ -6,6 +6,8 @@ class Session extends RpcTarget {
   constructor(close) { super(); this.close = close; }
   add(n) { return this.#n += n; }
   get count() { return this.#n; }
+  advance(n) { this.add(n); return this; }
+  data() { return { rows: [{ value: this.#n }] }; }
   nested() { return { next: () => this.add(1), other: new Session() }; }
   echo(x) { return x; }
   [Symbol.dispose]() { this.close?.(); }
@@ -14,6 +16,11 @@ class Session extends RpcTarget {
 export class Receiver extends DurableObject {
   released = 0;
   open() { return new Session(() => this.released++); }
+  format(value) { return "answer=" + value; }
+  pair(a, b) { return [a, b]; }
+  step() { return this.steps = (this.steps ?? 0) + 1; }
+  fork(n) { return { rows: [{ value: n }], next: () => n + 1 }; }
+  local(session) { return session instanceof Session; }
   releases() { return this.released; }
   echo(x) { return x; }
   async progress(onProgress) {
@@ -38,6 +45,7 @@ export class Receiver extends DurableObject {
 
 export class Named extends WorkerEntrypoint {
   open() { return new Session(); }
+  format(value) { return "answer=" + value; }
   who() { return this.ctx.props.name; }
   async through(stub, target, fn) { return [stub.name, await stub.echo("ok"), await target.add(3), await fn(5)]; }
 }
@@ -56,9 +64,29 @@ export default {
     const path = new URL(request.url).pathname;
     if (path === "/up") return new Response("up");
     const stub = env.OBJECT.getByName("one");
-    if (path === "/hold") {
+    // Each of these requests gets a budget of one subrequest in services.sh. A
+    // separate get, callback or argument round-trip would exceed that budget.
+    if (path === "/object-chain") return Response.json(await stub.open().advance(10).advance(5).count);
+    if (path === "/service-chain") return Response.json(await ctx.exports.Named.open().advance(3).data().rows[0].value);
+    if (path === "/local-target") return Response.json(await stub.local(stub.open()));
+    if (path === "/local-property") return Response.json(await stub.format(stub.fork(7).rows[0].value));
+    if (path === "/local-call") {
+      const named = ctx.exports.Named;
+      return Response.json(await named.format(named.open().add(4)));
+    }
+    if (path === "/two-calls") {
+      await stub.echo("one");
+      return Response.json(await stub.echo("two").catch((error) => error.message));
+    }
+    if (path === "/cap-chain") {
       using session = await stub.open();
-      await session.add(8);
+      return Response.json(await session.advance(3).advance(4).data().rows[0].value);
+    }
+    if (path === "/hold") {
+      using session = await stub.open().advance(5);
+      const duplicate = session.dup();
+      await duplicate.add(3);
+      duplicate[Symbol.dispose]();
       await scheduler.wait(11500);
       return new Response(String(await session.count));
     }
@@ -147,6 +175,44 @@ export default {
       }
       await rejected(() => saved.add(1), "Error", "disposed");
       equal(await stub.releases(), n + 1);
+    });
+    await test("pipeline branches and late awaits share the call", async () => {
+      const first = stub.step(), second = stub.step();
+      const [a, b] = await stub.pair(first, second);
+      equal(b, a + 1);
+      using pending = stub.open();
+      const plus = pending.add(3);
+      const next = pending.add(4);
+      equal(await Promise.all([plus, next, pending.count]), [3, 7, 7]);
+      equal(await pending.count, 7);
+      using session = await pending;
+      equal(await session.count, 7);
+      using data = stub.fork(2);
+      equal(await data.next(), 3);
+      using result = await data;
+      equal(result.rows[0].value, 2);
+    });
+    await test("duplicating a pending call keeps an independent share", async () => {
+      const session = stub.open();
+      using copy = session.dup();
+      session[Symbol.dispose]();
+      equal(await copy.add(2), 2);
+      let chain = copy;
+      for (let i = 0; i < 36; i++) chain = chain.advance(1);
+      equal(await chain.count, 38);
+    });
+    await test("cross-target arguments resolve before transfer", async () => {
+      const named = ctx.exports.Named;
+      equal(await named.format(stub.fork(3).rows[0].value), "answer=3");
+      equal(await stub.format(named.open().add(5)), "answer=5");
+      equal(await stub.format(env.OBJECT.getByName("other").fork(8).next()), "answer=9");
+    });
+    await test("properties cannot reach private state or prototypes", async () => {
+      await rejected(() => stub.open().own, "TypeError", '"own"');
+      await rejected(() => stub.fork(1).rows.map(() => 0), "TypeError", '"map"');
+      await rejected(() => stub.open().constructor(), "TypeError", '"constructor"');
+      await rejected(() => stub.open()._private(), "TypeError", '"_private"');
+      await rejected(() => stub.open().valueOf(), "TypeError", '"valueOf"');
     });
     await test("callbacks return to the same worker", async () => {
       let sum = 0;

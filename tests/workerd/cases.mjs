@@ -6,6 +6,9 @@
 export const cases = [
   { name: "tail-fetch", fixture: "tails", requests: [{ path: "/send/ok" }, { path: "/read/ok" }] },
   { name: "tail-exception", fixture: "tails", requests: [{ path: "/send/error" }, { path: "/read/error" }] },
+  ...["object", "service", "capability", "functions", "lazy", "arguments", "errors", "dispose"].map(name => ({
+    name: "rpc-pipelining/" + name, fixture: "rpc-pipelining", path: "/" + name,
+  })),
   { name: "rpc-target", fixture: "services", path: "/rpc-target" },
   { name: "rpc-callback", fixture: "services", path: "/rpc-callback" },
   { name: "rpc-streams", fixture: "services", path: "/rpc-streams" },
@@ -182,7 +185,8 @@ export const cases = [
   { name: "codegen-wasm-import", fixture: "codegen", path: "/wasm-import" },
   { name: "kv-get-types", fixture: "kvbindings", path: "/get-types" },
   { name: "kv-keys", fixture: "kvbindings", path: "/keys" },
-  { name: "kv-validation", fixture: "kvbindings", path: "/validation" },
+  // Writing and reading the 25 MiB value at the limit can exceed four seconds.
+  { name: "kv-validation", fixture: "kvbindings", path: "/validation", timeoutMs: 20_000 },
   { name: "kv-list", fixture: "kvbindings", path: "/list" },
   { name: "kv-bulk", fixture: "kvbindings", path: "/bulk" },
   { name: "kv-options", fixture: "kvbindings", path: "/options" },

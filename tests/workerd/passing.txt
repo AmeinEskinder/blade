@@ -285,6 +285,7 @@ kv-keys
 kv-list
 kv-options
 kv-string-chunk
+kv-validation
 kv-view-shadow
 label, comma, exponent, nullish
 localeCompare, normalize
@@ -423,6 +424,14 @@ rpc-dispose/pending
 rpc-dispose/scheduled
 rpc-dispose/scheduled-using
 rpc-dispose/using
+rpc-pipelining/arguments
+rpc-pipelining/capability
+rpc-pipelining/dispose
+rpc-pipelining/errors
+rpc-pipelining/functions
+rpc-pipelining/lazy
+rpc-pipelining/object
+rpc-pipelining/service
 rpc-stream-state
 rpc-streams
 rpc-target
@@ -519,4 +528,3 @@ ws-send-connecting
 ws-standard-urls
 ws-upgrade
 ws-upgrade-close-state
-kv-validation
