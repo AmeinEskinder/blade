@@ -117,10 +117,12 @@ const _defineNodeGlobals = (require: ModuleRequire, node: NonNullable<AppConfig[
   _defineLazily(timers, () => require("node:timers") as Record<string, unknown>);
 };
 
-const _start = (modules: ModuleTable, main: string, config: AppConfig, to: string, classes: string[], subrequests: number, rules: AssetRules | null, workflows: WorkflowDefinition[], tracing: boolean, aiRest: boolean): typeof _exports | Promise<typeof _exports> => {
+const _start = (modules: ModuleTable, main: string, config: AppConfig, to: string, classes: string[], subrequests: number, rules: AssetRules | null, workflows: WorkflowDefinition[], tracing: boolean, aiRest: boolean, emailWebhook = false, version = "", timestamp = 0): typeof _exports | Promise<typeof _exports> => {
   if (tracing) __ps_lib("base/trace", undefined, _observe);
   _localWorker = to;
   _subrequestLimit = subrequests;
+  _BINDINGS.version = (tag: string) => _versionMetadata(version, tag, timestamp);
+  _BINDINGS.email = (options: MailOptions) => _sendEmail(options, emailWebhook);
   _BINDINGS.ai = (target: string) => new Ai(target, aiRest);
   for (const flag of config.flags ?? []) _flags.add(flag);
   _compatDate = config.date ?? "";
@@ -378,11 +380,13 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
   // A release can follow the request before even its last argument has arrived.
   const owner = head.kind === "cap-rpc" && typeof head.cap === "number" ? _capExports.get(head.cap) : undefined;
   if (owner) owner.refs++;
+  const email = head.kind === "email" ? _event() : undefined;
+  if (email) email.emailWork = [];
   let rpc: RpcValue | undefined;
   let socket: Socket | undefined;
   try {
     if (head.kind === "connect") socket = _incomingSocket(head);
-    if (head.kind === "rpc" || head.kind === "cap-rpc") {
+    if (head.kind === "rpc" || head.kind === "cap-rpc" || head.kind === "email") {
       const read = _rpcDecode(head, payload);
       rpc = read instanceof Promise ? await read : read;
     }
@@ -417,6 +421,10 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
       }
     }
     const ctx = _workerContext(typeof head.props === "string" ? _decode(head.props) : {});
+    if (head.kind === "email" && Array.isArray(args)) {
+      await _receiveEmail(_workerHandlers(exported, ctx), ctx, args);
+      return _rpcEncode({ t: "res", id: head.id }, undefined);
+    }
     if (Array.isArray(args)) {
       if (typeof exported !== "function" || !(exported.prototype instanceof WorkerEntrypoint)) {
         throw new TypeError(`The RPC receiver does not implement the method "${head.method as string}".`);
@@ -462,6 +470,9 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
     } else _uncaught("Uncaught", e);
     _send({ t: "res", id: head.id, error: _failure(e) });
   } finally {
+    // The response is already on its way. Background replies can register more work as they settle.
+    while (email?.emailWork?.length) await Promise.allSettled(email.emailWork.splice(0));
+    if (email) delete email.emailWork;
     rpc?.dispose();
     if (owner) _dropRef(owner);
   }

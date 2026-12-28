@@ -1,5 +1,17 @@
 namespace blade
 
+test "only the AI endpoint normalizes a trailing slash on the model path" {
+    provide { std.sys.SystemEnv } {
+        let url = "https://example.com/mail/ai/run/"
+        let .Some(o) = parse_options(["serve", "app", "--email-endpoint", url.clone(), "--ai-endpoint", url.clone()]) else { assert false; return }
+        assert o.email_endpoint == url
+        assert o.ai_endpoint == "https://example.com/mail/ai/run"
+        for bad in ["file:///tmp/mail", "https:///mail", "http://token@host/mail", "https://host/mail?x", "https://host/mail#x"] {
+            assert parse_options(["serve", "app", "--email-endpoint", bad.clone()]) is .None
+        }
+    }
+}
+
 test "serve can take the whole app from the bucket" {
     provide { std.sys.SystemEnv } {
         let .Some(o) = parse_options(["serve", "--bucket", "s3://test", "--endpoint", "http://localhost"]) else { assert false; return }

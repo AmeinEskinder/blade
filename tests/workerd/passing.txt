@@ -372,6 +372,8 @@ r2-options
 r2-ranges
 r2-ssec
 randomUUID
+ratelimit-keys
+ratelimit-window
 raw-bytes-response
 raw-json-response
 raw-mixed-headers

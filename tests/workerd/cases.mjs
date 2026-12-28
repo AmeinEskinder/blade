@@ -4,6 +4,8 @@
 // sequence, `body` an array of chunks sent as a chunked upload.
 
 export const cases = [
+  { name: "ratelimit-window", fixture: "ratelimits", path: "/shared" },
+  { name: "ratelimit-keys", fixture: "ratelimits", path: "/separate" },
   { name: "tail-fetch", fixture: "tails", requests: [{ path: "/send/ok" }, { path: "/read/ok" }] },
   { name: "tail-exception", fixture: "tails", requests: [{ path: "/send/error" }, { path: "/read/error" }] },
   ...["object", "service", "capability", "functions", "lazy", "arguments", "errors", "dispose"].map(name => ({

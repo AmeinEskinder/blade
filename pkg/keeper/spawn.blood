@@ -35,6 +35,8 @@ pub struct Options {
     allowed: Vec<str>
     /// Where programs may open sockets, each a host and a port.
     connect_allowed: Vec<str>
+    email_endpoint: str = ""
+    mtls: Vec<ClientCertificate> = []
     ai_endpoint: str
     /// Certificates to trust instead of the system's.
     ca_file: Option<str>
@@ -133,7 +135,7 @@ priv fn front_jail(o: Options) -> Jailed {
     if nodes { binds.push("--share-net") }
     let args: Vec<str> = [
         "${o.cells}",
-        if o.allowed.is_empty() { "no-fetch" } else { "fetch" },
+        if o.allowed.is_empty() && o.email_endpoint.is_empty() { "no-fetch" } else { "fetch" },
         if o.connect_allowed.is_empty() { "no-connect" } else { "connect" },
         if nodes { "replicated" } else { "local" }, "${o.ceilings.cpu_ms}",
         if o.ai_endpoint.is_empty() { "no-ai" } else { "ai" },
@@ -153,7 +155,8 @@ priv fn cell_jail(o: Options, shard: u64) -> Jailed {
     o.app.code.bind(mut binds, "/app")
     if o.app.assets is .Some(d) { d.bind(mut binds, "/assets") }
     let args: Vec<str> = ["/app", "/data", "${shard}", "${o.cells}", if o.bucket is .Some(_) { "replicated" } else { "local" }, "${o.max_object_bytes}", "${o.max_data_bytes}",
-        "${o.ceilings.cpu_ms}", "${o.ceilings.subrequests}", o.app.environment.clone(), if o.ai_endpoint.ends_with("/ai/run") { "rest" } else { "openai" }]
+        "${o.ceilings.cpu_ms}", "${o.ceilings.subrequests}", o.app.environment.clone(), if o.ai_endpoint.ends_with("/ai/run") { "rest" } else { "openai" },
+        if o.email_endpoint.is_empty() { "local" } else { "webhook" }]
     for i in 0..o.services.len() {
         o.services[i].code.bind(mut binds, "/services/${i}")
         if o.services[i].assets is .Some(d) { d.bind(mut binds, "/service-assets/${i}") }
@@ -182,6 +185,7 @@ priv fn egress_jail(o: Options) -> Jailed needs { std.sys.Env } {
     let binds = network()
     if o.ca_file is .Some(ca) { binds.append_move(["--ro-bind", ca.clone(), "/etc/blade-ca.pem"]) }
     let args: Vec<str> = []
+    if !o.email_endpoint.is_empty() { args.push("mail:${o.email_endpoint}") }
     for r in o.allowed { args.push("fetch:${r}") }
     for r in o.connect_allowed { args.push("connect:${r}") }
     let env: Vec<str> = []

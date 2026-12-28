@@ -1,0 +1,6 @@
+{
+  "name": "inbox",
+  "main": "worker.js",
+  "no_bundle": true,
+  "kv_namespaces": [{ "binding": "KV", "id": "mail" }]
+}

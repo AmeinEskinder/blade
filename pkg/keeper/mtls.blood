@@ -1,0 +1,65 @@
+/// A dedicated socket exists only during egress startup. Its other end never goes to front.
+namespace keeper
+
+pub struct ClientCertificate { id: str, cert: str, key: str }
+
+priv fn Options.client_path(o: Options, file: str) -> str needs { std.sys.Fs } fails { StartError } {
+    let bad = StartError { message: "--mtls-cert needs regular PEM files outside app, service and data directories, without links" }
+    let path = std.sys.Fs.resolve(file) ?? fail bad
+    let cwd = std.sys.Fs.resolve(".") ?? fail bad
+    if path != std.path.normalize(if file.starts_with("/") { file.clone() } else { std.path.join(cwd, file) }) { fail bad }
+    for dir in o.jail_roots { if path_in(dir, path).is_some() { fail bad } }
+    let st = std.sys.Fs.stat(path) ?? fail bad
+    if st.nlink != 1 || st.kind != .File || st.len == 0 || st.len > handover.MAX_PEM { fail bad }
+    path
+}
+
+/// Check the original directories before any bundler or jail sees them.
+pub fn Options.check_client_files(o: Options) needs { std.sys.Fs } fails { StartError } {
+    for cert in o.mtls {
+        let _ = o.client_path(cert.cert)?
+        let _ = o.client_path(cert.key)?
+    }
+}
+
+priv fn Options.client_pem(o: Options, file: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { StartError } {
+    let path = o.client_path(file)?
+    // As for the server key, check the opened inode and its canonical name.
+    try { pem(path, true)? } catch { _ => fail StartError { message: "Cannot read --mtls-cert PEM" } }
+}
+
+priv fn Options.send_identities(o: Options, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net } fails { StartError } {
+    for cert in o.mtls {
+        let chain = o.client_pem(cert.cert)?
+        let key = o.client_pem(cert.key)?
+        defer key.zeroize()
+        match move (try keyless.ClientIdentity.from_pem(chain.view_of(), key.view_of())) {
+            .Ok(id) => id.wipe(),
+            .Err(reason) => fail StartError { message: "Invalid --mtls-cert PEM: ${reason}" },
+        }
+        let sizes = std.bytes.Bytes.new()
+        sizes.push_u32_be(chain.len().to_u32())
+        sizes.push_u32_be(key.len().to_u32())
+        try {
+            std.sys.Net.send(fd, sizes.view_of())?
+            std.sys.Net.send(fd, chain.view_of())?
+            std.sys.Net.send(fd, key.view_of())?
+        } catch { _ => fail StartError { message: "Cannot give --mtls-cert to egress" } }
+    }
+}
+
+priv fn start_egress(o: Options, binary: Binary, move jail: Jailed) -> (std.os.Fd, std.sys.IoChild) needs { KeeperServices } fails { StartError } {
+    let bad = StartError { message: "Cannot open --mtls-cert channel" }
+    let pair = match move (try std.sys.Unix.pair()) { .Ok(pair) => pair, .Err(_) => fail bad }
+    let (writer, reader) = move pair
+    defer std.sys.Net.close_quiet(move writer)
+    defer std.sys.Net.close_quiet(move reader)
+    let fd = handover.inherit(reader) ?? fail bad
+    jail.args.push("mtls-fd:${fd}")
+    for cert in o.mtls { jail.args.push("mtls:${cert.id}") }
+    let (link, child) = start(jail, binary)?
+    errdefer std.sys.Net.close_quiet(move link)
+    errdefer std.sys.IoChild.abort(move child)
+    o.send_identities(writer)?
+    (move link, move child)
+}

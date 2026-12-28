@@ -53,7 +53,16 @@ const _makeServiceStub = (to: string, entrypoint: string, props?: unknown) => {
   return _bindingProxy(_rpcProxy(stub, (name) => _rpcProperty(endpoint, [name])), binding);
 };
 
+const _mtlsFetcher = (certificateId: string) => ({
+  async fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+    const request = _fetchRequest(input, init);
+    if (!request.url.startsWith("https://")) throw new TypeError("mTLS requires HTTPS");
+    return _fetch("net", request, { certificateId });
+  },
+});
+
 const _BINDINGS: Record<string, (value: never) => unknown> = {
+  mtls: _mtlsFetcher,
   loader: _workerLoader,
   var: (value: unknown): unknown => value,
   object({ class_name, script_name }: { class_name: string; script_name: string }): unknown {

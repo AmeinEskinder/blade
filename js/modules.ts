@@ -40,7 +40,7 @@ const _moduleRegistry = (entries: ModuleTable, main: string, config: AppConfig) 
   const v2 = !!config.node && (_ownApp() || !config.legacyNode);
   if (builtins.has("node:internal/fs")) _fsHost = _makeFsHost(entries, config.node?.noBundle === true);
   const builtin = new Map<string, object>([
-    ["cloudflare:workers", _WORKERS_MODULE], ["cloudflare:sockets", _SOCKETS_MODULE],
+    ["cloudflare:email", { EmailMessage }], ["cloudflare:workers", _WORKERS_MODULE], ["cloudflare:sockets", _SOCKETS_MODULE],
     ["cloudflare:workflows", { NonRetryableError }],
     ["node:async_hooks", _ASYNC_HOOKS_MODULE],
   ]);

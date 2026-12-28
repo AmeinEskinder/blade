@@ -45,7 +45,15 @@ order: 2
   `FixedLengthStream` or a stream with `expectedLength` supplies the length. Other streams use chunked
   encoding even if the caller sets `Content-Length`. HTTP header values map each byte to the same code
   point in the range U+0000 to U+00FF. BLADE rejects line breaks and NUL in field values.
-- **Workers:** `fetch`, `queue`, `scheduled` and `tail` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
+- **Client certificates** support HTTPS `fetch` with TLS 1.3, the host allowlist and same-origin redirects.
+  The binding has no TCP or WebSocket client authentication.
+- **Email Workers** support `cloudflare:email`, raw `EmailMessage` sends, local or service events,
+  rejection, forwarding, replies and an optional outbound webhook. Messages are limited to 8 MiB
+  with a header section within 64 KiB. SMTP and structured message builders are unavailable.
+- **Rate limits** use a shared sliding window with bounded history. **Version metadata** uses the
+  local build and config file. **Analytics Engine** writes points to local SQLite with bounded
+  retention. The hosted Analytics SQL API is unavailable.
+- **Workers:** `fetch`, `email`, `queue`, `scheduled` and `tail` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
   `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`. Service fetches follow up to 20 redirects,
   with `manual` to return the redirect or `error` to throw (requires `fetch_redirect_error`). `ctx.props` from the binding or from
   `ctx.exports.Name({ props })`; `waitUntil`, also after the answer;

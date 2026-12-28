@@ -1,0 +1,15 @@
+{
+  "name": "sender",
+  "main": "worker.js",
+  "no_bundle": true,
+  "mtls_certificates": [{ "binding": "CERT", "certificate_id": "client" }, { "binding": "MISSING", "certificate_id": "missing" }],
+  "send_email": [
+    { "name": "MAIL", "service": "inbox", "destination_address": "in@example.org", "allowed_destination_addresses": ["in@example.org"], "allowed_sender_addresses": ["out@example.org"] },
+    { "name": "LOCAL" }
+  ],
+  "kv_namespaces": [{ "binding": "KV", "id": "mail" }],
+  "ratelimits": [{ "name": "RL", "namespace_id": "1001", "simple": { "limit": 2, "period": 10 } }],
+  "unsafe": { "bindings": [{ "type": "ratelimit", "name": "OLD", "namespace_id": "1001", "simple": { "limit": 2, "period": 10 } }] },
+  "version_metadata": { "binding": "VERSION" },
+  "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "events" }]
+}

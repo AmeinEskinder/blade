@@ -14,6 +14,11 @@ know stops the start with its name:
   "main": "worker.js",
   "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*"] },
   "vars": { "GREETING": "hello" },
+  "mtls_certificates": [{ "binding": "MY_CERT", "certificate_id": "cert-1" }],
+  "send_email": [{ "name": "EMAIL", "allowed_destination_addresses": ["in@example.org"] }],
+  "ratelimits": [{ "name": "RL", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } }],
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
+  "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "events" }],
   "durable_objects": { "bindings": [{ "name": "ROOMS", "class_name": "Room" }] },
   "kv_namespaces": [{ "binding": "KV", "id": "kv" }],
   "d1_databases": [{ "binding": "DB", "database_id": "db" }],
@@ -31,6 +36,52 @@ It can ask for one itself with `env.ASSETS.fetch(request)`. For just the files, 
 { "assets": { "directory": "./public" } }
 ```
 
+## Client certificates and mail
+
+Use `env.MY_CERT.fetch(url, init)` for HTTPS. The operator supplies `cert-1` with
+[`--mtls-cert`](cli.md) and allows the host with `--allow-fetch`. A certificate binding alone gives no network access.
+
+Import `EmailMessage` from `cloudflare:email`. The envelope addresses are separate from the MIME headers.
+Give the constructor a string or a byte stream with From and To headers and a blank line before the body.
+
+```js
+import { EmailMessage } from "cloudflare:email";
+
+export default {
+  async fetch(request, env) {
+    const raw = "From: out@example.org\r\nTo: in@example.org\r\nSubject: Hello\r\n\r\nHello";
+    await env.EMAIL.send(new EmailMessage("out@example.org", "in@example.org", raw));
+    return new Response("sent");
+  },
+  async email(message, env, ctx) {
+    if (!message.headers.has("subject")) message.setReject("Missing subject");
+  }
+};
+```
+
+Every configured restriction must match the envelope. Use `destination_address` for one recipient,
+`allowed_destination_addresses` for a list and `allowed_sender_addresses` for permitted senders.
+Set `service` to the name of a `--service` Worker for delivery there. Otherwise delivery uses the
+operator's webhook if present, or the same Worker's `email` handler. A `WorkerEntrypoint` receives
+only the message. It exposes `from`, `to`, `headers`, `raw`, `rawSize`, `setReject(reason)`,
+`forward(address, headers?)` and `reply(message)`. A reply reverses the envelope and returns to
+the sender's Worker. Forwarding invokes the receiving Worker with the new envelope recipient and
+optional extra `X-` headers. A rejection makes `send` reject.
+
+## Rate limits, versions and analytics
+
+`await env.RL.limit({ key: "account-7" })` returns `{ success }`. A positive integer `limit` applies
+over the preceding 10 or 60 seconds. Bindings with the same `namespace_id` share admissions,
+including legacy entries in `unsafe.bindings` with `"type": "ratelimit"` and the same fields.
+
+`env.CF_VERSION_METADATA` holds the build digest as `id`, the configured Worker name as `tag`
+(empty for an unnamed Worker), and the deployed config file's modification time as an ISO `timestamp`.
+
+`env.METRICS.writeDataPoint({ indexes: ["ok"], doubles: [42], blobs: ["east"] })` returns immediately.
+Use at most one string index (96 UTF-8 bytes), 20 finite doubles and 20 blobs totalling at most 16 KiB.
+A blob can be a string, an ArrayBuffer or a view. Invalid input throws synchronously.
+The dataset defaults to the binding name and retains the latest 10,000 points.
+
 ## Environments, constants and limits
 
 Both `blade serve app --env prod` and `blade deploy app --env prod --bucket … --endpoint …` select `env.prod`.
@@ -42,6 +93,11 @@ A missing environment stops the command. Each `--service` directory uses its own
   "env": {
     "prod": {
       "vars": { "GREETING": "hello" },
+  "mtls_certificates": [{ "binding": "MY_CERT", "certificate_id": "cert-1" }],
+  "send_email": [{ "name": "EMAIL", "allowed_destination_addresses": ["in@example.org"] }],
+  "ratelimits": [{ "name": "RL", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } }],
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
+  "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "events" }],
       "define": { "DEBUG": "false", "process.env.MODE": "\"production\"" },
       "limits": { "cpu_ms": 50, "subrequests": 5 }
     }

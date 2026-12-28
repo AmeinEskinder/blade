@@ -211,7 +211,7 @@ priv fn link_modules(mut b: Bundle, spec: WorkerSpec, at: u64, mut inputs: Sourc
         for dep in b.script(file, text, format, file.ends_with(".ts"), spec.config.defines)? {
             let name = module_path(dep.specifier)
             let optional = dep.is_dynamic || dep.is_require
-            if name == "cloudflare:workers" || name == "cloudflare:sockets" || name == "cloudflare:workflows" { continue }
+            if name == "cloudflare:email" || name == "cloudflare:workers" || name == "cloudflare:sockets" || name == "cloudflare:workflows" { continue }
             if node_name(name) is .Some(target) {
                 if !optional && target != "node:process" && spec.node != .All && !(spec.node == .AsyncContext && target == "node:async_hooks") {
                     if target != "node:async_hooks" && node_source(target) is .None {

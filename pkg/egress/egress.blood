@@ -31,6 +31,8 @@ pub struct Egress {
     sending: std.sync.Mutex<()>
     pub rules: Vec<str>
     pub connect_rules: Vec<str>
+    identities: Map<str, keyless.ClientIdentity>
+    email_endpoint: str
     ai_endpoint: str
     ai_token: str
     jobs: std.sync.Channel<Job>
@@ -144,12 +146,17 @@ priv fn Egress.receive(e: Egress, f: wire.Frame) needs { std.sys.Net, std.sys.Ra
         let id = f.number("id") ?? 0
         let kind = f.text("kind") ?? "http"
         if kind == "tcp" { return e.open_tcp(f, id) }
-        if kind == "ws" || kind != "ai" && is_ws_upgrade(f) {
+        if kind == "ws" || kind == "http" && f.text("certificateId").is_none() && is_ws_upgrade(f) {
             let .Some(dial) = WsDial.parse(f, id) else { return e.ws_refuse(id, "TypeError", "the request is malformed") }
             if f.number("body") is .Some(stream) { e.send("{\"t\":\"cancel\",\"sid\":${stream}}", []) }
             return e.open_ws(move dial)
         }
-        let parsed = if kind == "ai" { ai_fetch(e, f, id) } else { Fetch.parse(f, id) }
+        let parsed: Option<Fetch> = if kind == "ai" { ai_fetch(e, f, id) } else if kind == "mail-webhook" {
+            if e.email_endpoint.is_empty() { .None } else {
+                .Some(Fetch { id, operator_endpoint: true, url: e.email_endpoint.clone(), method: "POST",
+                    headers: [("content-type", "application/json")], redirect: "error", length: f.number("bodyLength"), body: [] })
+            }
+        } else { Fetch.parse(f, id) }
         let .Some(fetch) = parsed else {
             if f.number("body") is .Some(stream) { e.send("{\"t\":\"cancel\",\"sid\":${stream}}", []) }
             return e.refuse(id, "the request is malformed")
@@ -204,15 +211,19 @@ priv fn Egress.read_link(e: Egress) needs { std.sys.Net, std.sys.Process, std.sy
 }
 
 priv fn Egress.work(e: Egress, me: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
-    provide { http.tls.Live } {
-        loop {
-            let job = try { e.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-            match move job {
-                .Http { fetch } => {
-                    e.fetch(fetch, me)
-                },
-                .LookUp { id, host, port, hosts } => e.push_tcp(.Resolved { id, addrs: look_up(host, port, hosts) }),
-            }
+    loop {
+        let job = try { e.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        match move job {
+            .Http { fetch } => {
+                let identity = e.identities.lookup(fetch.certificate)
+                if !fetch.certificate.is_empty() && identity.is_none() {
+                    e.stop_upload(fetch.upload)
+                    e.refuse(fetch.id, "no --mtls-cert for this certificate_id")
+                    continue
+                }
+                provide { http.tls.Live(identity) } { e.fetch(fetch, me) }
+            },
+            .LookUp { id, host, port, hosts } => e.push_tcp(.Resolved { id, addrs: look_up(host, port, hosts) }),
         }
     }
 }
@@ -260,6 +271,10 @@ priv fn Egress.run_worker(e: Egress, me: u64, roots: keyless.TrustStore) needs {
 }
 
 pub fn run(link_fd: i32, raw_rules: Vec<str>, ai_token: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.TlsRoots, std.sys.Random, std.tasks.Tasks } {
+    let identities = identities(raw_rules) ?? return 1
+    let email_endpoint = for rule in raw_rules {
+        if rule.starts_with("mail:") { break rule[5..rule.len()].clone() }
+    } else { "" }
     let poller = (try std.sys.Poll.open()).ok() ?? return 1
     let waker = match (try poller.waker(std.sys.WAKE_TOKEN)) {
         .Ok(w) => move w,
@@ -280,7 +295,7 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>, ai_token: str) -> u8 needs { std.s
     let ready = Vec.new_linear<std.sync.Channel<()>>()
     for _ in 0..MAX_UPLOADS { ready.push_linear(std.sync.Channel.new<()>(1)) }
     let e = Egress {
-        ai_endpoint, ai_token: ai_token.clone(),
+        identities, email_endpoint, ai_endpoint, ai_token: ai_token.clone(),
         uploads: std.sync.Mutex.new<Vec<Upload>>([Upload {} for _ in 0..MAX_UPLOADS]), ready: move ready,
         link: move link, sending: std.sync.Mutex.new<()>(()), rules: fetch_rules.clone(), connect_rules, jobs: std.sync.Channel.new<Job>(MAX_WAITING),
         serving: std.sync.Mutex.new<Map<u64, u64>>(Map.new<u64, u64>()), notes: move notes,
@@ -299,7 +314,7 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>, ai_token: str) -> u8 needs { std.s
         },
     }
     // Only for the compiler: `read_link` has ended the process.
-    let Egress { link, sending, ai_endpoint: _, ai_token: _, rules: _, connect_rules: _, jobs, uploads, ready, serving, notes, tcp_cmds, tcp_waker, tcp_poller, tcp_tx, tcp_rx } = move e
+    let Egress { link, sending, identities: _, email_endpoint: _, ai_endpoint: _, ai_token: _, rules: _, connect_rules: _, jobs, uploads, ready, serving, notes, tcp_cmds, tcp_waker, tcp_poller, tcp_tx, tcp_rx } = move e
     tcp_waker.release()
     let left_poller = std.sync.Mutex.into_inner(move tcp_poller)
     if move left_poller is .Some(p) { let _ = try std.sys.Poll.close(mut p) }
