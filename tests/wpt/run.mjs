@@ -1,7 +1,7 @@
 // Runs web-platform-tests, the official tests of the web's interfaces, in BLADE, and compares what fails with
 // failing.txt. That list may only get shorter: a new failure and a stale line both fail the run.
 //
-// Usage: node run.mjs [--update] [--verbose] [path-prefix ...]     (prefixes below the suite, as url/)
+// Usage: run.sh [--update] [--verbose] [path-prefix ...]     (prefixes below the suite, as url/)
 // BLADE names the binary (default: the repo's bin/blade), WPT_JOBS how many run at once.
 
 import { attachWebSocketPeer } from "../ws-peer.mjs";

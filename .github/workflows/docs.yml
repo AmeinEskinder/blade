@@ -32,7 +32,7 @@ jobs:
           persist-credentials: false
       - uses: nubjs/setup-nub@d2c61935b3f915d28be5bf551ba146cac40c1586 # v0.7.1
       # Bless runs everything after this. It loads no native addons, so the build tools come as WebAssembly.
-      - run: nub run bless
+      - run: nub -C .. run bless
       - run: nub ci --cpu wasm32 --os linux
       - run: nub run check
         env:

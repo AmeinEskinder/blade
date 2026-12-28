@@ -9,8 +9,5 @@
   "dependencies": {
     "workerd": "1.20261211.1"
   },
-  "engines": {
-    "node": ">=22.19"
-  },
   "packageManager": "nub@0.11.9"
 }

@@ -3,7 +3,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "bless": "curl -fsSL https://raw.githubusercontent.com/ryuzcorp/bless/main/scripts/install.sh | BLESS_VERSION=v0.1.0-beta.2 BLESS_INSTALL_DIR=.bless sh",
     "dev": "blume dev",
     "build": "blume build",
     "check": "blume validate"

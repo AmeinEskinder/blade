@@ -1,14 +1,13 @@
-#!/usr/bin/env node
 // Asks worker.js the same questions about `Intl` on the pinned workerd and on bin/blade, and counts the answers that differ.
-//   node tests/intl/compare.mjs [KIND [COUNT [SHOWN]]]
+//   .bless/bless tests/intl/compare.mjs [KIND [COUNT [SHOWN]]]
 // Without KIND it asks all, and fails if one has more differences than LIMITS has for it: V8 answers a few rare
 // questions in ways that follow no rule, and its `resolvedOptions` does not always tell what it does.
 import { spawn } from "node:child_process";
-import { realpathSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startWorkerd } from "../../vendor/bless/scripts/intl/workerd.mjs";
+import { workerdBinary } from "../workerd/binary.mjs";
 
 /// In a hundred.
 const LIMITS = {
@@ -20,7 +19,7 @@ const [only, count = "2000", shown = only ? "20" : "0"] = process.argv.slice(2);
 
 const here = new URL(".", import.meta.url);
 const { ask, stop } = await startWorkerd(new URL("worker.js", here), 1, PORT + 1,
-  join(realpathSync(new URL("../workerd/node_modules/workerd", here)), "../@cloudflare/workerd-linux-64/bin/workerd"));
+  workerdBinary);
 const data = await mkdtemp(join(tmpdir(), "intl-"));
 const blade = spawn(new URL("../../bin/blade", here).pathname, ["serve", here.pathname, "--port", `${PORT}`, "--data", data], { stdio: ["ignore", "ignore", "inherit"] });
 const askBlade = async (question) => {

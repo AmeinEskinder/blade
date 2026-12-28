@@ -2,6 +2,7 @@ vendor/
 bin/
 .blood/
 .blade/
+.bless/
 pkg/cell/js.blood
 __pycache__/
 dist/

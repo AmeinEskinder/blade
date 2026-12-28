@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Runs the node test files on three runtimes and compares them: the same checks on real Node,
 // on the pinned workerd, and on the repo's blade binary. Expectations are workerd's where Node
-// and workerd differ. Usage: node tests/node/check.mjs [--update] [blade|workerd|node]
+// and workerd differ. It runs on Node itself: node tests/node/check.mjs [--update] [blade|workerd|node]
 //
 // Exit 0 when every check answers "ok" on all three and every meta value agrees (blade against
 // workerd exactly; Node against workerd except the allowlisted identity values).
@@ -15,6 +15,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 import { strict as assert } from "node:assert";
+import { workerdBinary } from "../workerd/binary.mjs";
 import { client, echo } from "../apps/node/http.test.js";
 import { createConnection } from "node:net";
 
@@ -22,7 +23,6 @@ const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, "..", "..");
 const apps = join(repo, "tests", "apps", "node");
 // Not the one in .bin: that starts this one, which would outlive it.
-const workerdBin = join(repo, "tests", "workerd", "node_modules", "@cloudflare", `workerd-linux-${process.arch === "x64" ? "64" : process.arch}`, "bin", "workerd");
 const bladeBin = join(repo, "bin", "blade");
 const env = { ...process.env, WORKERD_ESBUILD: join(repo, "tests", "npm", "node_modules", ".bin", "esbuild") };
 const bootDeadlineMs = 15_000;
@@ -74,7 +74,7 @@ async function configure(dir, origin) {
 }
 
 async function bootWorkerd(dir) {
-  const child = spawn(workerdBin, ["serve", "workerd.capnp", "-s", "http=127.0.0.1:0", "--control-fd", "3", "--experimental"], {
+  const child = spawn(workerdBinary, ["serve", "workerd.capnp", "-s", "http=127.0.0.1:0", "--control-fd", "3", "--experimental"], {
     cwd: dir, env, stdio: ["ignore", "ignore", "pipe", "pipe"],
   });
   children.add(child);

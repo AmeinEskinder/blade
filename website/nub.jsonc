@@ -1,4 +1,0 @@
-{
-  // `nub run bless` puts it there.
-  "nodeExecutable": "./.bless/bless"
-}

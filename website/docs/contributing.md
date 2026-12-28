@@ -7,18 +7,19 @@ With Blood 0.0.22, clang, git and [Nub](https://nubjs.com). The binary of a rele
 runs in `tests/training`; it needs clang, lld and llvm 23, and `musl-dev`:
 
 ```sh
+nub run bless                            # once: the Bless that runs our own scripts, in .bless/
+nub ci --ignore-scripts                  # once; with `-C tests/npm` for the tests with packages, `-C tests/workerd` for workerd
 ./scripts/build.sh [--static]            # makes bin/blade
 ./scripts/check.sh                       # check and lint
 ./tests/e2e.sh                           # a minute and a half; also needs curl, jq and python3; `e2e.sh limits` runs tests/e2e/limits.sh
 ./tests/bench/run.py 5 result.json       # against workerd, a quarter of an hour; `chart.py` draws website/public/bench.svg from it
 ./tests/chaos.py SEED SECONDS [peers]    # three nodes that fail at random; no confirmed write may get lost
-nub -C tests/npm ci --ignore-scripts     # once, for the tests with packages
-nub -C tests/workerd ci --ignore-scripts && node tests/workerd/run.mjs    # against workerd; about a minute
+.bless/bless tests/workerd/run.mjs       # against workerd; about a minute
 ```
 
 `tests/workerd/` runs the same programs on BLADE and on Cloudflare's workerd. The cases in `passing.txt` must give the
 same answers, and after a fix `run.mjs --update` adds those that now do. `node tests/node/check.mjs` does it for the
-`node:` modules, with Node 24 as the third. It also exchanges Zstandard frames and signatures with Node.
+`node:` modules, with Node 24 as the third, the one script that Node itself runs. It also exchanges Zstandard frames and signatures with Node.
 `tests/sql/run.py PORT SEED SEEDS` compares random queries
 with SQLite, and `tests/wpt/run.sh` runs the official tests of the web platform: what still fails is in its
 `failing.txt`, which may only get shorter. The language, WebAssembly and `Intl` are tested in Bless.
@@ -26,7 +27,7 @@ with SQLite, and `tests/wpt/run.sh` runs the official tests of the web platform:
 What a program sees of the language, the web and Node is mostly Bless's: change it there, then set `bless_commit` in
 `scripts/deps.sh`. `BLESS=../bless ./scripts/build.sh` takes that commit from a checkout before it is pushed.
 
-`js/` is what BLADE adds to that runtime: TypeScript that Bless strips the types from when a cell starts. `nub ci && nub run check` checks them. `js/conform.ts` lists what does not have Cloudflare's types yet.
+`js/` is what BLADE adds to that runtime: TypeScript that Bless strips the types from when a cell starts. `nub run check` checks them. `js/conform.ts` lists what does not have Cloudflare's types yet.
 
 To release, set `VERSION` in `pkg/blade/main.blood`, land it on `main` and push the tag `vVERSION`. CI builds, tests and
 publishes.
