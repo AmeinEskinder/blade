@@ -2,7 +2,7 @@
 """Runs several nodes on one bucket and takes them away in every way."""
 import hashlib, json, os, signal, socket, sqlite3, struct, subprocess, threading, time, urllib.request
 from pathlib import Path
-from nodes import BUCKET, ENDPOINT, FIRST, ROOT, S3_PORT, Node, bucket, in_background, run, took, work
+from nodes import BUCKET, ENDPOINT, FIRST, ROOT, S3_PORT, S3_SECRET, Node, bucket, in_background, run, took, work
 from websocket import Socket
 
 failed = False
@@ -577,7 +577,7 @@ def outages(d):
     root = sorted(os.listdir(f"/proc/{fleet}/root"))
     check("the process with the credentials does not see the app", "app" not in root and "data" in root)
     seen = "".join(open(f"/proc/{pid}/cmdline").read() for pid in e.processes())
-    check("the secret is on no command line", "secret" not in seen)
+    check("the secret is on no command line", S3_SECRET not in seen)
     bucket(down=True)
     check("a node that loses the bucket for long ends", e.process.wait(30) != 0)
     bucket(down=False)

@@ -84,6 +84,7 @@ pub struct Lost {}
 // ---------------------------------------------------------------------------
 
 pub fn Fleet.enqueue(f: Fleet, o: ObjectId, move job: Job) {
+    if job is .Commit { .. } { f.transfers.with(|mut t: Transfers| { t.pending += 1 }) }
     let key = o.key()
     let first = f.objects.with(|mut objects: Map<str, Jobs>| -> bool {
         let jobs = objects.remove(key) ?? Jobs { waiting: std.VecDeque.new<Job>(), busy: false, owned: .None, unchecked: .None, checking: false }
@@ -135,7 +136,9 @@ priv fn Fleet.do_next(f: Fleet, o: ObjectId) needs { FleetServices } {
         match job { .Some(job) => .Some((job, owned)), .None => .None }
     })
     let .Some((job, owned)) = move next else { return }
+    let commit = job is .Commit { .. }
     let after = f.do_job(o, move job, move owned)
+    if commit { f.transfers.with(|mut t: Transfers| { t.pending -= 1 }) }
     let more = f.objects.with(|mut objects: Map<str, Jobs>| -> bool {
         let jobs = objects.remove(key) ?? return false
         let more = !jobs.waiting.is_empty()

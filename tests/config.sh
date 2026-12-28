@@ -3,7 +3,7 @@
 # in pkg/config/config_tests.blood. Usage: config.sh PORT
 set -uo pipefail
 cd "$(dirname "$0")/.."
-port=$1
+port=${1:-8600}
 app=$(mktemp -d)
 trap 'rm -rf "$app"' EXIT
 failed=0
@@ -204,4 +204,25 @@ EOF
 echo '{"limits":{"subrequests":10000000}}' >"$app/wrangler.json"
 check "a Worker cannot raise its own ceiling" '1000:Too many subrequests.' --max-subrequests 1000
 check "and has more by default" '1002'
+echo '{"main":"worker.js","vars":{"WORD":"config"},"env":{"prod":{},"test":{}}}' >"$app/wrangler.json"
+echo 'export default { fetch: (_, env) => Response.json([env.WORD, env.EXTRA, env.MULTI, env.EMPTY]) };' >"$app/worker.js"
+cat >"$app/.dev.vars" <<'DOTENV'
+export WORD="one # two" # outside
+EXTRA=first
+EXTRA = second # last wins
+MULTI="a\nb"
+EMPTY=
+DOTENV
+cat >"$app/.dev.vars.prod" <<'DOTENV'
+WORD: 'prod#only'
+MULTI=`one
+two`
+DOTENV
+check "dotenv quotes, export, comments and last definition" '["one # two","second","a\nb",""]'
+check "a named file replaces the base file" '["prod#only",null,"one\ntwo",null]' --env prod
+check "a missing named file falls back to the base file" '["one # two","second","a\nb",""]' --env test
+if [[ -n ${esbuild:-} ]]; then
+    BLADE_ESBUILD=$esbuild check "dotenv bindings after bundling" '["prod#only",null,"one\ntwo",null]' --env prod
+    if grep -rqF 'prod#only' "$app/data/.bundle"; then echo "FAIL  bundled a development secret"; failed=1; fi
+fi
 exit $failed

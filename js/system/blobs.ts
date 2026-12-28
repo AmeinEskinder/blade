@@ -18,8 +18,12 @@ type BlobBody = Uint8Array | ReadableStream | null | undefined;
 type ChunkTransform = (bytes: Uint8Array, id: unknown, offset: number) => Uint8Array;
 
 class _BlobStore extends DurableObject {
+  // A slow stream may spend the entire grace period waiting for one chunk.
+  declare _writing: Set<unknown>;
+
   constructor(ctx: DurableObjectCtx, env: Env) {
     super(ctx, env);
+    this._writing = new Set();
     this._sql("CREATE TABLE IF NOT EXISTS blobs(id INTEGER PRIMARY KEY, unused INTEGER)");
     this._sql("CREATE INDEX IF NOT EXISTS blobs_unused ON blobs(unused)");
     this._sql("CREATE TABLE IF NOT EXISTS chunks(blob INTEGER NOT NULL, at INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (blob, at))");
@@ -37,7 +41,7 @@ class _BlobStore extends DurableObject {
   // Stores a body and returns `{ id, size }`. The blob is unused until `_use`.
   async _write(body: BlobBody, limit: number = Infinity, onChunk?: (bytes: Uint8Array) => void, seal?: ChunkTransform): Promise<BlobRef> {
     const [{ id }] = this._sql("INSERT INTO blobs(unused) VALUES (?) RETURNING id", Date.now());
-    await this._schedule();
+    this._writing.add(id);
     // Small pieces are kept together, or a slow sender would make a row for every few bytes.
     let held: unknown[] = [];
     let heldSize = 0;
@@ -51,6 +55,7 @@ class _BlobStore extends DurableObject {
       heldSize = 0;
     };
     try {
+      await this._schedule();
       for await (const piece of body ?? []) {
         const bytes = piece as Uint8Array;
         if (onChunk !== undefined) onChunk(bytes);
@@ -65,6 +70,8 @@ class _BlobStore extends DurableObject {
       // Nobody reads it yet. An object that is full needs the room now.
       await this._erase(id);
       throw e;
+    } finally {
+      this._writing.delete(id);
     }
     return { id, size };
   }
@@ -99,13 +106,20 @@ class _BlobStore extends DurableObject {
   async _schedule(): Promise<void> {
     const [{ unused }] = this._sql("SELECT MIN(unused) AS unused FROM blobs");
     const times = [unused === null ? null : (unused as number) + _KEEP_UNUSED_MS, this._nextExpiry()].filter((at): at is number => at !== null);
-    if (times.length > 0) await this.ctx.storage.setAlarm(Math.min(...times));
+    if (times.length > 0) await this.ctx.storage.setAlarm(Math.max(Date.now(), Math.min(...times)));
+    else await this.ctx.storage.deleteAlarm();
   }
 
   async alarm(): Promise<void> {
     this._expire();
-    for (const { id } of this._sql("SELECT id FROM blobs WHERE unused <= ?", Date.now() - _KEEP_UNUSED_MS)) {
-      await this._erase(id);
+    const cutoff = Date.now() - _KEEP_UNUSED_MS;
+    for (const { id } of this._sql("SELECT id FROM blobs WHERE unused <= ? ORDER BY unused LIMIT 128", cutoff)) {
+      // An earlier erase may have yielded. Check the reference again.
+      if (this._writing.has(id)) {
+        this._sql("UPDATE blobs SET unused = ? WHERE id = ? AND unused <= ?", Date.now(), id, cutoff);
+      } else if (this._sql("SELECT 1 FROM blobs WHERE id = ? AND unused <= ?", id, cutoff).length) {
+        await this._erase(id);
+      }
     }
     await this._schedule();
   }

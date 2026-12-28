@@ -5,6 +5,7 @@ namespace handover
 pub const CLIENTS: u8 = 255
 pub const NODES: u8 = 254
 pub const SIGNER: u8 = 253
+pub const ADMIN: u8 = 252
 
 /// Only fixed-size requests reach the signer: port, generation, scheme, digest length, padded digest.
 pub const SIGN_REQUEST: u64 = 8 + 8 + 2 + 1 + 48

@@ -5,6 +5,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The nodes listen from here on, for one another 100 higher; the S3 server 180 higher.
 FIRST = int(os.environ.get("FLEET_PORT", 8800))
 S3_PORT = FIRST + 180
+# A distinct credential so a project path containing "secret" cannot match the probe.
+S3_SECRET = os.environ.get("AWS_SECRET_ACCESS_KEY", "blade-fleet-test-credential-8472")
 # Another S3 server and its bucket. The usual credentials are in the environment.
 ENDPOINT = os.environ.get("BLADE_TEST_S3")
 BUCKET = os.environ.get("BLADE_TEST_BUCKET", "test")
@@ -29,7 +31,7 @@ class Node:
             [f"{ROOT}/bin/blade", "serve", *directory, "--port", str(self.port), "--data", self.data, "--cells", str(cells),
              "--bucket", f"s3://{BUCKET}/{prefix}", "--endpoint", ENDPOINT or f"http://127.0.0.1:{S3_PORT}", "--advertise", f"{advertise}:{FIRST + 100 + number}",
              "--confirm", "peers" if peers else "bucket"],
-            stdout=log, stderr=log, env={"AWS_ACCESS_KEY_ID": "key", "AWS_SECRET_ACCESS_KEY": "secret", **os.environ})
+            stdout=log, stderr=log, env={"AWS_ACCESS_KEY_ID": "key", "AWS_SECRET_ACCESS_KEY": S3_SECRET, **os.environ})
         nodes.append(self)
         self.wait_until_up()
 

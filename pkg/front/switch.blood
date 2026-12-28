@@ -33,6 +33,8 @@ priv struct Violation {}
 priv struct Request {
     from: u64
     from_id: u64
+    started_ms: u64 = 0
+    kind: u64 = 0
     to: u64
     /// When the client's request came that led to this one, by the time of day. 0 if none did.
     since: u64
@@ -77,6 +79,7 @@ priv fn Link.new(patience_ms: u64) -> Link {
 priv fn frame_bytes(f: wire.Frame) -> u64 { f.head.encode().len() + f.payload.len() }
 
 pub struct Switch {
+    metrics: Metrics
     /// By port.
     links: Vec<Link>
     cells: u64
@@ -116,6 +119,7 @@ pub struct Switch {
 
 pub fn Switch.new(cells: u64, fetch_ok: bool, connect_ok: bool, replicated: bool, ai_ok: bool) -> Switch requires cells > 0 && cells <= wire.PARTITIONS {
     Switch {
+        metrics: Metrics.new(),
         links: [Link.new(MAX_HELD_MS) for _ in 0..=wire.fleet_port(cells)], cells, egress: fetch_ok || connect_ok || ai_ok, fetch_ok, connect_ok, ai_ok, replicated, routes: Map.new<str, u64>(), turn: 0, draining: .None, drain_since: .None, day_ms: 0, waiting: Set.new<u64>(), object_turns: 0, last_number: 0,
         requests: Map.new<u64, Request>(), streams: Map.new<u64, Stream>(), senders: Map.new<Sender, u64>(),
         caps: Map.new<u64, Capability>(), exports: Map.new<Sender, u64>(),
@@ -194,6 +198,7 @@ pub fn Switch.drop_port(mut s: Switch, port: u64, now_ms: u64) {
         if replacing && s.waiting.contains(number) { continue }
         if s.requests.lookup(number) is .Some(r) && (r.from == port || r.to == port) {
             let _ = s.requests.remove(number)
+            s.metrics.record(r, if r.from == port { 499 } else { 503 }, now_ms)
             if r.from != port { s.refuse(r.from, r.from_id, "Stopped", STOPPED, now_ms) }
         }
     }
@@ -230,10 +235,11 @@ pub fn Switch.close_socket(mut s: Switch, port: u64, ws: str, code: u64, reason:
 
 /// A reset can precede the answer. Forget just this caller, so a late answer's body
 /// is cancelled by the same path as an answer to a disconnected client.
-priv fn Switch.abandon(mut s: Switch, port: u64, id: u64) {
+priv fn Switch.abandon(mut s: Switch, port: u64, id: u64, now_ms: u64) {
     for number in s.requests.keys() {
         if s.requests.lookup(number) is .Some(r) && r.from == port && r.from_id == id {
             let _ = s.requests.remove(number)
+            s.metrics.record(r, 499, now_ms)
             return
         }
     }
@@ -260,7 +266,7 @@ pub fn Switch.accept(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) 
     }
     else if t == "ws-msg" || t == "ws-close" { s.socket(port, move f, t == "ws-close", now_ms)? }
     else if t == "ws-open" && s.is_node(port) { s.open_remote_socket(port, move f, now_ms)? }
-    else if t == "reset" && port >= FIRST_CLIENT { s.abandon(port, f.number("id") ?? 0) }
+    else if t == "reset" && port >= FIRST_CLIENT { s.abandon(port, f.number("id") ?? 0, now_ms) }
     else if t == "moved" && s.is_node(port) { s.moved(port, f) }
     else { fail Violation {} }
 }
@@ -324,7 +330,7 @@ priv fn Switch.request(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64
         .Ok(to) => {
             s.last_number += 1
             let number = s.last_number
-            s.requests.insert(number, Request { from: port, from_id: id, to, since: f.number("since") ?? 0 })
+            s.requests.insert(number, Request { from: port, from_id: id, to, started_ms: now_ms, kind: request_kind(port, to, s.cells, f), since: f.number("since") ?? 0 })
             s.pass(port, to, number, move f, now_ms)
         },
         .Err(why) => {
@@ -347,6 +353,8 @@ priv fn Switch.answer(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64)
         return
     }
     let _ = s.requests.remove(number)
+    let status = if f.head.get_view("error").is_some() { 500 } else if ws.is_some() { 101 } else { f.number("status") ?? 200 }
+    s.metrics.record(r, status, now_ms)
     // On its way through another VM a socket's name is only text.
     let .Some(name) = ws else { return s.pass(port, r.from, r.from_id, move f, now_ms) }
     if r.from < FIRST_CLIENT {

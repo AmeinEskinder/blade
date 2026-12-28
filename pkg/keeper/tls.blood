@@ -14,18 +14,26 @@ pub linear struct Signer {
 }
 
 pub fn Options.key_path(o: Options) -> str needs { std.sys.Fs } fails { StartError } {
-    let path = std.sys.Fs.resolve(o.tls_key ?? "") ?? fail StartError { message: "Cannot resolve --tls-key" }
+    o.private_path(o.tls_key ?? "", "--tls-key")?
+}
+
+pub fn Options.private_path(o: Options, file: str, flag: str) -> str needs { std.sys.Fs } fails { StartError } {
+    let path = std.sys.Fs.resolve(file) ?? fail StartError { message: "Cannot resolve ${flag}" }
     for dir in o.jail_roots {
-        if path_in(dir, path).is_some() { fail StartError { message: "Keep --tls-key outside app, service and data directories" } }
+        if path_in(dir, path).is_some() { fail StartError { message: "Keep ${flag} outside app, service and data directories" } }
     }
-    let st = std.sys.Fs.stat(path) ?? fail StartError { message: "Cannot read --tls-key" }
-    if st.nlink > 1 { fail StartError { message: "--tls-key must have no other hard links" } }
+    let st = std.sys.Fs.stat(path) ?? fail StartError { message: "Cannot read ${flag}" }
+    if st.nlink > 1 { fail StartError { message: "${flag} must have no other hard links" } }
     path
 }
 
 priv fn pem(path: str, secret: bool) -> std.bytes.Bytes needs { std.sys.Fs } fails { StartError } {
     let flag = if secret { "--tls-key" } else { "--tls-cert" }
-    let bad = StartError { message: "Cannot read ${flag} (expected a regular PEM file up to 64 KiB)" }
+    protected_file(path, flag, secret, "PEM ")?
+}
+
+pub fn protected_file(path: str, flag: str, secret: bool, format: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { StartError } {
+    let bad = StartError { message: "Cannot read ${flag} (expected a regular ${format}file up to 64 KiB)" }
     let fd = match move (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) { .Ok(fd) => fd, .Err(_) => fail bad }
     defer { let _ = try std.sys.Fs.close(move fd) }
     let st = std.sys.Fs.stat_fd(fd) ?? fail bad
@@ -37,7 +45,7 @@ priv fn pem(path: str, secret: bool) -> std.bytes.Bytes needs { std.sys.Fs } fai
         if opened != path { fail bad }
         let current = std.sys.Fs.stat(opened) ?? fail bad
         if current.dev != st.dev || current.inode != st.inode { fail bad }
-        if st.nlink > 1 || current.nlink > 1 { fail StartError { message: "--tls-key must have no other hard links" } }
+        if st.nlink > 1 || current.nlink > 1 { fail StartError { message: "${flag} must have no other hard links" } }
     }
     let bytes = std.bytes.Bytes.with_capacity(st.len)
     errdefer bytes.zeroize()

@@ -40,6 +40,9 @@ pub struct Options {
     ai_endpoint: str
     /// Certificates to trust instead of the system's.
     ca_file: Option<str>
+    admin: Option<std.sys.SocketAddr> = .None
+    secret_key_file: Option<str> = .None
+    bindings: str = "{}"
     tls_cert: Option<str> = .None
     tls_key: Option<str> = .None
     /// Original code and data roots, even if bundling or replication changes the binds.
@@ -166,7 +169,7 @@ priv fn cell_jail(o: Options, shard: u64) -> Jailed {
         if partition % o.cells != shard { continue }
         binds.append_move(["--bind", wire.part_dir(o.data, partition), wire.part_dir("/data", partition)])
     }
-    Jailed { role: .Cell, memory: CELL_MEMORY_BYTES, max_file: o.max_object_bytes + FILE_MARGIN_BYTES, binds, args, env: [] }
+    Jailed { role: .Cell, memory: CELL_MEMORY_BYTES, max_file: o.max_object_bytes + FILE_MARGIN_BYTES, binds, args, env: ["BLADE_BINDINGS=${o.bindings}"] }
 }
 
 /// The network, with what name resolution and certificates need.

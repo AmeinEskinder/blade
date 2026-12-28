@@ -1,0 +1,68 @@
+namespace blade
+
+/// Dotenv permits comments after a quoted value, including a multiline one.
+priv fn dotenv(text: str) -> Map<str, str> {
+    let source = text.replace("\r\n", "\n").replace("\r", "\n")
+    let values = Map.new<str, str>()
+    let i: u64 = 0
+    while i < source.len() {
+        let start = i
+        while i < source.len() && source.byte(i) != '\n' { i += 1 }
+        let end = i
+        if i < source.len() { i += 1 }
+        let line = source[start..end].clone().trim_start()
+        if line.starts_with("export ") || line.starts_with("export\t") { line = line[6..line.len()].clone().trim_start() }
+        let k: u64 = 0
+        while k < line.len() {
+            let b = line.byte(k)
+            if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' && b != '_' { break }
+            k += 1
+        }
+        if k == 0 { continue }
+        let key = line[0..k].clone()
+        let rest = line[k..line.len()].clone().trim_start()
+        if !rest.starts_with("=") && !rest.starts_with(": ") && !rest.starts_with(":\t") { continue }
+        let raw = rest[1..rest.len()].clone().trim_start()
+        let value = raw[0..raw.find("#") ?? raw.len()].clone().trim()
+        if raw.starts_with("\"") || raw.starts_with("'") || raw.starts_with("`") {
+            let quote = raw.byte(0)
+            let first = end - raw.len() + 1
+            let pos = first
+            while pos < source.len() {
+                if source.byte(pos) == quote {
+                    let after = pos + 1
+                    while after < source.len() && (source.byte(after) == ' ' || source.byte(after) == '\t') { after += 1 }
+                    if after == source.len() || source.byte(after) == '#' || source.byte(after) == '\n' {
+                        value = source[first..pos].clone()
+                        if quote == '"' { value = value.replace("\\n", "\n").replace("\\r", "\r") }
+                        while after < source.len() && source.byte(after) != '\n' { after += 1 }
+                        i = after
+                    }
+                    break
+                }
+                if source.byte(pos) == '\\' && pos + 1 < source.len() && source.byte(pos + 1) == quote { pos += 1 }
+                pos += 1
+            }
+        }
+        values.insert(key, value)
+    }
+    values
+}
+
+priv fn startup_bindings(o: keeper.Options, data: str) -> str needs { keeper.KeeperServices, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { keeper.StartError, std.sys.IoError } {
+    let values = secret_store(o, data, .Load)?
+    if o.bucket is .None {
+        let base = "${o.app.code.dir}/.dev.vars"
+        let named = "${base}.${o.app.environment}"
+        let path = if !o.app.environment.is_empty() && std.sys.Fs.exists(named)? { named } else { base }
+        if std.sys.Fs.exists(path)? {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_BINDINGS)?
+            let text = std.text.from_utf8_slice(bytes.view_of()) ?? fail keeper.StartError { message: "Expected UTF-8 in .dev.vars" }
+            let local = dotenv(text)
+            for name in local.keys() {
+                if local.lookup(name) is .Some(value) { values.insert(name.clone(), value) }
+            }
+        }
+    }
+    encode_bindings(values)?
+}

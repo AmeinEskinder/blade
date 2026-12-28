@@ -5,6 +5,8 @@ Package {
     entry: "blade.main"
     ffi: Ffi {}
     deps: [
+        Dep { name: "bucket", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "wire", caps: [] }
         Dep { name: "handover", allow_ffi: true, caps: [] }
         Dep { name: "config", caps: [.Fs] }

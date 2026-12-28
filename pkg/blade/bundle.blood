@@ -141,13 +141,18 @@ priv fn esbuild_options(main: str, defines: Map<str, str>, rules: [config.Module
 /// esbuild and the packages it reads come from the app, and run before any jail of `front` does. So
 /// they get one of their own: the project to read without what is in `hidden`, the empty `stage` to
 /// write to, no network, and none of the environment.
-priv fn jailed(b: Bundler, app: str, hidden: [str], data: str, stage: str, main: str, defines: Map<str, str>, rules: [config.ModuleRule], resolved: str, file: str) -> std.sys.Command {
+priv fn jailed(b: Bundler, app: str, hidden: [str], data: str, stage: str, main: str, defines: Map<str, str>, rules: [config.ModuleRule], resolved: str, file: str) -> std.sys.Command needs { std.sys.Fs } fails { std.sys.IoError } {
     let argv: Vec<str> = [
         "/usr/bin/prlimit", "--core=0", "--fsize=${MAX_BUNDLE_BYTES}", "--", "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL",
         "--ro-bind", b.project.clone(), b.project.clone(), "--ro-bind", b.esbuild.clone(), "/esbuild",
     ]
     for place in b.stores { argv.append_move(["--ro-bind", place.clone(), place.clone()]) }
     for dir in hidden { argv.append_move(["--tmpfs", "${app}/${dir}"]) }
+    for entry in std.sys.Fs.list(app)? {
+        if entry.name.starts_with(".dev.vars") && entry.kind == .File {
+            argv.append_move(["--ro-bind", "/dev/null", "${app}/${entry.name}"])
+        }
+    }
     // The project may be larger than the app.
     if data.starts_with("${b.project}/") { argv.append_move(["--tmpfs", data.clone()]) }
     // A JSON import of the config must see only the environment being built.
@@ -155,6 +160,7 @@ priv fn jailed(b: Bundler, app: str, hidden: [str], data: str, stage: str, main:
     argv.append_move(["--dir", "/out", "--remount-ro", "/", "--bind", stage.clone(), "/out", "--chdir", app.clone(), "--", "/esbuild"])
     argv.append_move(esbuild_options(main, defines, rules))
     let command = std.sys.argv_command(argv)
+    command.env = .Some([])
     command.stdout = .Capture
     command.timeout_ns = MAX_BUNDLE_NS
     command
@@ -184,6 +190,14 @@ priv fn copied_rules(files: [(str, Vec<u8>)], rules: [config.ModuleRule]) -> std
     let metadata = for (name, bytes) in files {
         if name == "meta.json" { break std.json.Value.parse_bytes(bytes) ?? fail bad }
     } else { fail bad }
+    if metadata.get_view("inputs") is .Some(.Object { keys: paths, .. }) {
+        for i in 0..paths.len() {
+            let path = paths[i].clone()
+            for part in path.split("/") {
+                if part.starts_with(".dev.vars") { fail config.AppError { message: "Cannot bundle ${path}" } }
+            }
+        }
+    }
     let .Some(.Object { keys, values }) = metadata.get_view("outputs") else { fail bad }
     let found = std.buf.new<std.json.Value>()
     for (name, _) in files {
@@ -217,7 +231,7 @@ priv fn bundle(app: str, options: std.json.Value, rules: [config.ModuleRule], hi
     std.sys.Fs.make_dir_all(out)?
     let resolved = "${out}/wrangler.json"
     std.sys.Fs.write(resolved, std.bytes.of_str(options.encode()))?
-    let made = try { std.sys.Process.run(jailed(bundler, app, hidden, data, stage, config.main_of(options), checked.defines, rules, resolved, config.config_file(app)))? } catch {
+    let made = try { std.sys.Process.run(jailed(bundler, app, hidden, data, stage, config.main_of(options), checked.defines, rules, resolved, config.config_file(app))?)? } catch {
         std.sys.Nonzero { output } => fail config.AppError { message: "esbuild cannot bundle the app\n${std.text.from_utf8_lossy(output.stderr).trim()}" },
         std.sys.IoError { .. } => fail config.AppError { message: "Cannot run ${bundler.esbuild}" },
     }

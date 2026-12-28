@@ -103,7 +103,26 @@ A missing environment stops the command. Each `--service` directory uses its own
 As in Wrangler, an environment that says nothing else inherits `main`, the compatibility date and flags, `no_bundle`,
 `rules`, assets, triggers and `limits`. It inherits no `vars`, `define`, bindings, queues or tail consumers: give it its own.
 Deploy only sends the selected configuration. Its vars and constants are visible to anyone who can read the bucket.
-Keep secrets out of them.
+Keep secrets out of them. Use [`blade secret`](cli.md) for encrypted bindings.
+
+### Local secrets
+
+For `blade serve app` without a bucket, put development values in `app/.dev.vars`.
+Keep these files out of version control. The format is dotenv, for example
+
+```dotenv
+API_TOKEN="test#token"
+export LABEL='local test'
+MESSAGE="first line\nsecond line"
+```
+
+Unquoted values stop at a comment. Quoted values can span lines. Double quotes expand
+`\n` and `\r`. The last definition wins. With `--env prod`, BLADE reads only
+`.dev.vars.prod` if present and otherwise falls back to `.dev.vars`.
+Development values override encrypted local bindings, which override `vars`. The main
+Worker and its Durable Objects receive strings on `env`. Services do not inherit them.
+Files beginning with `.dev.vars` are excluded from static assets, bundles and deployments.
+A bucket-backed server ignores local dotenv files.
 
 Each `define` value is a string containing JSON or an identifier such as `globalThis.VERSION`. Both esbuild and
 the built-in module loader substitute identifiers and dotted references in code. The example makes `DEBUG` a boolean

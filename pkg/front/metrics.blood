@@ -1,0 +1,93 @@
+namespace front
+
+/// Only fixed labels and bounded status codes can enter the exposition.
+priv const KINDS: [str; 5] = ["http", "egress", "object", "rpc", "event"]
+priv const BOUNDS_MS: [u64; 11] = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000]
+
+priv fn request_kind(from: u64, to: u64, cells: u64, frame: wire.Frame) -> u64 {
+    if from >= FIRST_CLIENT { return 0 }
+    if to == wire.egress_port(cells) { return 1 }
+    if frame.head.get_view("to") is .Some(target) && target.is_object() { return 2 }
+    if frame.text("kind") == .Some("rpc") { 3 } else { 4 }
+}
+
+pub struct Metrics {
+    requests: Map<u64, u64>
+    buckets: Vec<u64>
+    count: u64 = 0
+    sum_ms: u64 = 0
+    restarts: u64 = 0
+    hibernated: u64 = 0
+    ok: u64 = 0
+    failed: u64 = 0
+    limited: u64 = 0
+    cpu_ns: u64 = 0
+    uploads: u64 = 0
+    pending: u64 = 0
+}
+
+pub fn Metrics.new() -> Metrics {
+    Metrics { requests: Map.new<u64, u64>(), buckets: [0u64 for _ in BOUNDS_MS] }
+}
+
+pub fn Metrics.record(mut m: Metrics, req: Request, status: u64, now: u64) {
+    let code = if status >= 100 && status <= 599 { status } else { 500 }
+    let key = req.kind * 1000 + code
+    let count = m.requests.lookup(key) ?? 0
+    m.requests.insert(key, count + 1)
+    let ms = std.u64.saturating_sub(now, req.started_ms)
+    m.count += 1
+    m.sum_ms += ms
+    for i in 0..BOUNDS_MS.len() { if ms <= BOUNDS_MS[i] { m.buckets[i] += 1 } }
+}
+
+/// Pongs carry deltas, so replacing a process never resets its reported counters.
+pub fn Metrics.cell_report(mut m: Metrics, frame: wire.Frame) {
+    m.hibernated = std.u64.saturating_add(m.hibernated, frame.number("hibernated") ?? 0)
+    m.ok = std.u64.saturating_add(m.ok, frame.number("ok") ?? 0)
+    m.failed = std.u64.saturating_add(m.failed, frame.number("failed") ?? 0)
+    m.limited = std.u64.saturating_add(m.limited, frame.number("limited") ?? 0)
+    m.cpu_ns = std.u64.saturating_add(m.cpu_ns, frame.number("cpu") ?? 0)
+}
+
+priv fn seconds(amount: u64, scale: u64) -> str {
+    let result = ""
+    result.push_f64_trimmed(amount.to_f64() / scale.to_f64(), 9)
+    result
+}
+
+pub fn Front.exposition(f: Front) -> str {
+    let m = f.switch.metrics
+    let text = "# TYPE blade_requests_total counter\n"
+    let keys = m.requests.keys()
+    keys.sort()
+    for key in keys {
+        let count = m.requests.lookup(key) ?? 0
+        text.push("blade_requests_total{kind=\"${KINDS[key / 1000]}\",status=\"${key % 1000}\"} ${count}\n")
+    }
+    text.push("# TYPE blade_request_duration_seconds histogram\n")
+    for i in 0..BOUNDS_MS.len() {
+        text.push("blade_request_duration_seconds_bucket{le=\"${seconds(BOUNDS_MS[i], 1000)}\"} ${m.buckets[i]}\n")
+    }
+    text.push("blade_request_duration_seconds_bucket{le=\"+Inf\"} ${m.count}\nblade_request_duration_seconds_count ${m.count}\nblade_request_duration_seconds_sum ${seconds(m.sum_ms, 1000)}\n")
+    let up: u64 = 0
+    let awake: u64 = 0
+    for p in f.processes {
+        if p.port < f.cells && p.ready {
+            up += 1
+            awake = std.u64.saturating_add(awake, p.awake)
+        }
+    }
+    text.push("# TYPE blade_cells_up gauge\nblade_cells_up ${up}\n")
+    text.push("# TYPE blade_cell_restarts_total counter\nblade_cell_restarts_total ${m.restarts}\n")
+    text.push("# TYPE blade_objects_awake gauge\nblade_objects_awake ${awake}\n")
+    text.push("# TYPE blade_objects_hibernated_total counter\nblade_objects_hibernated_total ${m.hibernated}\n")
+    text.push("# TYPE blade_websockets_active gauge\nblade_websockets_active ${f.switch.sockets.len()}\n")
+    text.push("# TYPE blade_turns_total counter\nblade_turns_total{outcome=\"ok\"} ${m.ok}\nblade_turns_total{outcome=\"error\"} ${m.failed}\nblade_turns_total{outcome=\"limit\"} ${m.limited}\n")
+    text.push("# TYPE blade_turn_cpu_seconds_total counter\nblade_turn_cpu_seconds_total ${seconds(m.cpu_ns, 1_000_000_000)}\n")
+    if f.switch.replicated {
+        text.push("# TYPE blade_fleet_uploads_total counter\nblade_fleet_uploads_total ${m.uploads}\n")
+        text.push("# TYPE blade_fleet_pending_ltx gauge\nblade_fleet_pending_ltx ${m.pending}\n")
+    }
+    text
+}

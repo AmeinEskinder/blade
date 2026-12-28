@@ -29,6 +29,24 @@ priv struct Trace {
     streams: Set<u64>
 }
 
+/// Without secret bindings the runtime supplies workerd's normal redacted and
+/// unredacted views. With bindings, strip sensitive values before delivery.
+priv fn trace_headers(head: std.json.Value, secrets: Vec<str>) -> str {
+    let .Some(headers) = head.get_view("headers") else { return "[]" }
+    if secrets.is_empty() { return headers.encode() }
+    let .List { items } = headers else { return "[]" }
+    let safe: Vec<str> = []
+    for i in 0..items.len() {
+        let pair = items[i]
+        let name = match pair.at_view(0) { .Some(n) => n.as_str() ?? continue, .None => continue }
+        let value = match pair.at_view(1) { .Some(v) => v.as_str() ?? continue, .None => continue }
+        let lower = std.text.ascii_lower_str(name)
+        let hide = lower == "authorization" || lower == "cookie" || lower == "set-cookie" || secrets.contains(value.trim())
+        safe.push(std.json.encode<Vec<str>>([name, if hide { "REDACTED" } else { value }]))
+    }
+    "[${std.text.join(safe, ",")}]"
+}
+
 /// Only an incoming Worker request opens a trace. In particular neither an object nor a tail delivery does.
 pub fn Cell.trace_frame(mut c: Cell, at: u64, f: wire.Frame) -> u64 needs { std.sys.Clock } {
     if c.vms[at].tails.is_empty() && (at >= c.app.programs.len() || c.app.programs[at].tail_consumers.is_empty()) { return 0 }
@@ -43,7 +61,7 @@ pub fn Cell.trace_frame(mut c: Cell, at: u64, f: wire.Frame) -> u64 needs { std.
         let request = ""
         let event = "null"
         if kind == "http" {
-            let headers = match f.head.get_view("headers") { .Some(v) => v.encode(), .None => "[]" }
+            let headers = trace_headers(f.head, c.app.secret_values)
             request = "{\"url\":${std.json.encode<str>(f.text("url") ?? "")},\"method\":${std.json.encode<str>(method)},\"headers\":${headers}}"
         } else if kind == "rpc" {
             event = "{\"rpcMethod\":${std.json.encode<str>(method)}}"

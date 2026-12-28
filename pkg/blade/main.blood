@@ -14,10 +14,11 @@ priv const MAX_STORAGE_LIMIT_BYTES: u64 = 1_099_511_627_776
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: blade serve [APP_DIR] [--env NAME] [--port N] [--host ADDR] [--data DIR] [--cells N] [--max-object-bytes N] [--max-data-bytes N]")
-    std.sys.Stdio.eprintln("                   [--tls-cert FILE --tls-key FILE] [--mtls-cert ID=CERT,KEY]... [--email-endpoint URL] [--max-cpu-ms N] [--max-subrequests N]")
+    std.sys.Stdio.eprintln("                   [--admin ADDR:PORT] [--secret-key-file FILE] [--tls-cert FILE --tls-key FILE] [--mtls-cert ID=CERT,KEY]... [--email-endpoint URL] [--max-cpu-ms N] [--max-subrequests N]")
     std.sys.Stdio.eprintln("                   [--service DIR]... [--allow-fetch HOST]... [--allow-connect HOST:PORT]... [--ai-endpoint URL]")
     std.sys.Stdio.eprintln("                   [--bucket s3://NAME --endpoint URL [--region NAME] [--advertise ADDR:PORT] [--confirm bucket|peers]]")
     std.sys.Stdio.eprintln("       blade deploy APP_DIR [--env NAME] [--service DIR]... --bucket s3://NAME[/PREFIX] --endpoint URL [--region NAME]")
+    std.sys.Stdio.eprintln("       blade secret put|delete NAME | list [--env NAME] [--data DIR | --bucket URL --endpoint URL] [--secret-key-file FILE]")
     std.sys.Stdio.eprintln("       blade --version")
     2
 }
@@ -44,9 +45,10 @@ priv fn worker(dir: str) -> keeper.ServiceApp {
 /// The options of serve or deploy, or `None` when they make no sense. The bucket's credentials are in
 /// the environment, under the names every S3 tool uses.
 priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env } {
-    if args.len() < 2 { return .None }
+    if args.is_empty() || (args.len() < 2 && args[0] != "secret") { return .None }
     let deploy = args[0] == "deploy"
-    let local = !args[1].starts_with("--")
+    let secret = args[0] == "secret"
+    let local = !secret && !args[1].starts_with("--")
     if local && args[1].is_empty() { return .None }
     let i: u64 = if local { 2 } else { 1 }
     if (args.len() - i) % 2 != 0 || (deploy && !local) { return .None }
@@ -62,15 +64,18 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
     }
     while i < args.len() {
         let value = args[i + 1]
+        if secret && args[i] != "--env" && args[i] != "--data" && args[i] != "--secret-key-file" && args[i] != "--bucket" && args[i] != "--endpoint" && args[i] != "--region" { return .None }
         if deploy && args[i] != "--env" && args[i] != "--service" && args[i] != "--bucket" && args[i] != "--endpoint" && args[i] != "--region" { return .None }
         if args[i] == "--port" { o.port = (number(value, 0, 65535) ?? return .None).to_u16() }
         else if args[i] == "--env" {
-            if !local || value.trim().is_empty() || value.starts_with("--") || !o.app.environment.is_empty() { return .None }
+            if !valid_label(value) || value.starts_with("--") || !o.app.environment.is_empty() { return .None }
             o.app.environment = value.clone()
         }
         else if args[i] == "--max-cpu-ms" { o.ceilings.cpu_ms = number(value, 10, 30_000) ?? return .None }
         else if args[i] == "--max-subrequests" { o.ceilings.subrequests = number(value, 1, 10_000_000) ?? return .None }
         else if args[i] == "--host" { o.address = serve_address(value) ?? return .None }
+        else if args[i] == "--admin" { o.admin = .Some(std.sys.SocketAddr.parse(value) ?? return .None) }
+        else if args[i] == "--secret-key-file" { o.secret_key_file = .Some(value.clone()) }
         else if args[i] == "--tls-cert" { o.tls_cert = .Some(value.clone()) }
         else if args[i] == "--tls-key" { o.tls_key = .Some(value.clone()) }
         else if args[i] == "--data" { o.data = value.clone() }
@@ -104,7 +109,7 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
         i += 2
     }
     if b.url.is_empty() != b.endpoint.is_empty() { return .None }
-    if (deploy || !local) && b.url.is_empty() { return .None }
+    if (deploy || (!secret && !local)) && b.url.is_empty() { return .None }
     if !local && !o.services.is_empty() { return .None }
     if !b.url.is_empty() { o.bucket = .Some(b) }
     .Some(o)
@@ -120,7 +125,7 @@ priv fn run_jailed(role: str, link: i32, args: Vec<str>) -> u8 needs { std.os.Li
         let max_object_bytes = std.num.parse_u64(args[5]) ?? DEFAULT_MAX_OBJECT_BYTES
         let max_data_bytes = std.num.parse_u64(args[6]) ?? DEFAULT_MAX_DATA_BYTES
         let ceilings = config.Limits { cpu_ms: std.num.parse_u64(args[7]) ?? 1000, subrequests: std.num.parse_u64(args[8]) ?? 10_000 }
-        return provide { PartitionFs } { cell.run(link, args[0], args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 1, args[4] == "replicated", max_object_bytes, max_data_bytes, ceilings, args[9], args[10] == "rest", args[11] == "webhook", args[12..args.len()].to_vec()) }
+        return provide { PartitionFs } { cell.run(link, args[0], args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 1, args[4] == "replicated", max_object_bytes, max_data_bytes, ceilings, args[9], args[10] == "rest", args[11] == "webhook", std.sys.Env.var("BLADE_BINDINGS") ?? "{}", args[12..args.len()].to_vec()) }
     }
     if role == "egress" {
         if (try handover.limit_threads(egress.MAX_THREADS)) is .Err(_) { fail front.StartError { message: "Cannot limit threads" } }
@@ -145,6 +150,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, handover.Partitions, hand
         std.sys.Stdio.write_out(std.bytes.of_str("blade ${VERSION}\n"))?
         return 0
     }
+    if args.len() >= 2 && args[0] == "secret" { return secret_command(args)? }
     if args.is_empty() || (args[0] != "serve" && args[0] != "deploy") { return usage() }
     let .Some(o) = parse_options(args) else { return usage() }
     if o.tls_key.is_some() != o.tls_cert.is_some() {
@@ -153,7 +159,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, handover.Partitions, hand
     // One that the user names may be a link. This one may have come with the app.
     if o.data == default_data(o.app.code.dir) { keeper.own_dir(o.data)? } else { std.sys.Fs.make_dir_all(o.data)? }
     let data = std.sys.Fs.resolve(o.data)?
-    if o.tls_key.is_some() || !o.mtls.is_empty() {
+    if o.tls_key.is_some() || !o.mtls.is_empty() || o.secret_key_file.is_some() {
         o.jail_roots.push(data.clone())
         let dirs: Vec<str> = [o.app.code.dir.clone()]
         for service in o.services { dirs.push(service.code.dir.clone()) }
@@ -166,9 +172,11 @@ priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, handover.Partitions, hand
         }
         if o.tls_key.is_some() { let _ = o.key_path()? }
         o.check_client_files()?
+        if o.secret_key_file is .Some(file) { let _ = o.private_path(file, "--secret-key-file")? }
     }
     keeper.check_tools()?
     if args[0] == "deploy" { return deploy(o, data)? }
+    o.bindings = startup_bindings(o, data)?
     let app = o.app.clone()
     let services: Vec<keeper.ServiceApp> = []
     if !app.code.dir.is_empty() {
