@@ -5,7 +5,6 @@ Package {
     deps: [
         Dep { name: "wire", caps: [] }
         Dep { name: "config", caps: [.Fs] }
-        Dep { name: "delta", caps: [] }
         Dep { name: "handover", allow_ffi: true, caps: [] }
         Dep { name: "compress", caps: [] }
         Dep { name: "html", caps: [] }

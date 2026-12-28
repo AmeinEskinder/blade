@@ -128,8 +128,6 @@ pub struct Cell {
 /// longer and give the same. `Err` says why it cannot run.
 priv struct Started {
     rt: Result<ps.Runtime, str>
-    /// `rt` as a snapshot. Those of the VMs are saved as differences from it.
-    base: Vec<u8>
 }
 
 bundle VmServices = { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock }
@@ -740,7 +738,7 @@ priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { handover.Thr
     }
     if wasm_err is .Some(why) {
         let code = ps.rt_take_program(mut rt)
-        let program = Started { rt: .Err(why), base: [] }
+        let program = Started { rt: .Err(why) }
         match owner {
             .None => { c.system_program = .Some(program); c.system_code = .Some(move code) },
             .Some(i) => { c.worker_programs[i] = .Some(program); c.worker_codes[i] = .Some(move code) },
@@ -763,11 +761,9 @@ priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { handover.Thr
     // Snapshots of the VMs hold no garbage either.
     let _ = ps.abi_gc_collect(mut rt)
     ps.rt_freeze_strings(mut rt)
-    // Another process has to come to the same bytes, so without anything random.
-    let base: Vec<u8> = match ps.rt_snapshot_base_bytes(mut rt) { .Ok(bytes) => bytes, .Err(_) => [] }
     let code = ps.rt_take_program(mut rt)
     let started: Result<ps.Runtime, str> = if is_limit(out) { .Err("The program exceeded a limit: ${out.error.message}") } else if !out.ok { .Err(out.error.message.clone()) } else { .Ok(rt) }
-    let program = Started { rt: started, base }
+    let program = Started { rt: started }
     match owner {
         .None => {
             c.system_program = .Some(program)
@@ -989,8 +985,7 @@ priv fn Cell.save_vm(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
     let saved = ps.rt_snapshot_fork_bytes(c.vms[at].rt)
     c.take_program_back(at)
     let .Ok(bytes) = saved else { return false }
-    let .Some(program) = c.program_of(c.vms[at].cls) else { return false }
-    bytes = with_grants(c.vms[at].granted, delta.encode(program.base, bytes))
+    bytes = with_grants(c.vms[at].granted, std.compress.zstd.compress(bytes))
     let build = build_of_class(c.app, c.vms[at].cls)
     std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool {
         h.limit_disk(at - workers)
@@ -1002,10 +997,9 @@ priv fn Cell.save_vm(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
 
 /// Puts back what `save_vm` saved. `Some` says why it cannot.
 priv fn Cell.restore_vm(mut c: Cell, at: u64, saved: [u8]) -> Option<str> needs { std.sys.Clock } {
-    let .Some(program) = c.program_of(c.vms[at].cls) else { return .Some("its program did not start") }
     let granted = Set.new<str>()
     let .Some(start) = take_grants(saved, mut granted) else { return .Some("it is damaged") }
-    let .Ok(bytes) = try delta.apply(program.base, saved[start..saved.len()], MAX_SNAPSHOT_BYTES) else { return .Some("it is damaged") }
+    let .Ok(bytes) = try std.compress.zstd.decompress(saved[start..saved.len()], MAX_SNAPSHOT_BYTES) else { return .Some("it is damaged") }
     c.vms[at].granted = granted
     c.lend_program(at)
     let refused = ps.rt_snapshot_into_fork(mut c.vms[at].rt, bytes)
