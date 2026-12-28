@@ -104,7 +104,7 @@ const _tailRequest = ({ url, method, headers: pairs }: TraceRequestData): TraceR
   return { ...original, headers: safe };
 };
 
-const _tail = async (payload: string): Promise<void> => {
+const _tail = async (head: FrameHead, payload: string): Promise<void> => {
   const raw: TraceItem<TraceRequestData, string> = JSON.parse(payload);
   const event = raw.event;
   const item: TraceItem = {
@@ -112,15 +112,16 @@ const _tail = async (payload: string): Promise<void> => {
     event: event && "request" in event ? { ...event, request: _tailRequest(event.request) } : event,
     diagnosticsChannelEvents: raw.diagnosticsChannelEvents.map(entry => ({ ...entry, message: _decode(entry.message) })),
   };
-  const ctx = _workerContext({});
-  const target = _workerHandlers(_app?.default, ctx);
+  const ctx = _workerContext(typeof head.props === "string" && head.props ? _decode(head.props) : {});
+  const name = typeof head.entrypoint === "string" && head.entrypoint ? head.entrypoint : "default";
+  const target = _workerHandlers(_app?.[name], ctx);
   if (typeof target?.tail !== "function") throw new Error("The main module has no tail handler");
   await target.tail([item], _env, ctx);
 };
 
 const _invokeWorker = async (run: Invocation, head: FrameHead, payload: string): Promise<void> => {
   try {
-    if (run.tail) await _tail(payload);
+    if (run.tail) await _tail(head, payload);
     else await _serve(head, payload);
   } catch (e) {
     _uncaught("Uncaught in tail", e);

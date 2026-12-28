@@ -84,12 +84,15 @@ order: 2
   BLADE also lets you dispose of a pending property read and duplicate a promise before awaiting it.
 - **Binding sockets** connect a Worker to a Durable Object or service. `stub.connect("echo:1234")` returns a
   `Socket` and calls the bound object's or Worker's `connect(socket)` handler. The address identifies the
-  connection to the handler. No external TCP connection is made. Binding sockets do not support TLS.
+  connection to the handler. The local stream supports `secureTransport: "on"` and `"starttls"`.
+  An upgrade changes the state at both ends. There is no network handshake, certificate check or encryption
+  of the local stream. The pinned standalone workerd rejects TLS on these bindings.
 - **Durable Objects:** also those of another Worker (`script_name`).
   `sql.exec`, `kv` and async storage, `transaction` and `transactionSync`; alarms; hibernating WebSockets with tags,
   attachments and automatic answers. SQL cursors support early `close()` and `using`.
   `ctx.facets.get(name, () => ({ class: ctx.exports.Child }))` opens a child with its own SQL and KV storage.
   `abort(name, error)` resets it and keeps its data. `delete(name)` removes its data and descendants.
+  `clone(source, target)` copies a subtree. Exported facet classes can set independent storage alarms.
   `env.NS.jurisdiction("eu")` scopes object ids. BLADE preserves the jurisdiction on the id and does
   not enforce geographic placement or compliance requirements.
 - **KV:** metadata, expiry, listing by prefix. **R2:** ranges, conditions, multipart uploads, MD5,
@@ -98,7 +101,9 @@ order: 2
   without BLADE's bookkeeping tables.
 - **SQL** supports `RIGHT`, `FULL` and `NATURAL JOIN`, and priority traversal with `ORDER BY` in a recursive CTE.
 - **Workflows:** durable steps, retries with constant, linear or exponential backoff, timeouts, sleep and event waits.
-  No subscriptions, rollback handlers or partial restarts.
+  Steps can register rollback handlers. Instances support partial restarts, status subscriptions and `waitForStatus`.
+- **Worker Loaders:** each child has its own CPU and subrequest ceilings. A parent can delegate tail consumers
+  and use `getDurableObjectClass` to start a class as a facet in the child's VM.
 - **Queues:** batches, delays, retries, dead letter queues. At least once. A bound service may consume a queue too.
 - **Cron triggers:** on the app and its services. A run that was due while BLADE was down happens once, at the next start.
 
@@ -116,7 +121,7 @@ order: 2
   words in Thai, Chinese and Japanese, only characters.
 - WebAssembly: threads, exceptions, `promising` and `Suspending`. Compiling from
   bytes throws, as on Cloudflare.
-- Of Workers AI: search, WebSockets and batch jobs. Of Worker Loaders: Durable Object classes, tails and limits per Worker.
+- Of Workers AI: search, WebSockets and batch jobs. Of Worker Loaders: streaming tails and per-entrypoint limits.
 - RSA key generation outside 2048 through 4096 bits in steps of 128, or with another exponent than 65537.
   `node:crypto` has no encrypted private keys, JWK for RSA-PSS or separate digest for MGF1.
 - A `fetch` redirect cannot repeat a body after more than 8 MiB have gone out.

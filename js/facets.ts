@@ -1,5 +1,7 @@
 // Named sub-actors live in their parent's VM. A handle keeps the particular
 // incarnation it was issued for, even after a later get() starts another.
+const _deliverFacetAlarm = Symbol();
+interface FacetRoute { name: string; id?: string | { hex: string; name?: string } }
 type FacetId = DurableObjectId | string;
 interface FacetStartupOptions {
   class: unknown;
@@ -23,10 +25,13 @@ class FacetActor {
   #start: FacetStartup;
   #id: FacetId;
   #path: string;
-  #ready: Promise<DurableObject> | undefined;
+  #route: FacetRoute[];
+  #props: unknown;
+  #ready: Promise<DurableObject | LoadedFacet> | undefined;
   #methods = new Set<string>();
   #pending = new Set<(reason: unknown) => void>();
-  constructor(parent: ObjectGate, id: FacetId, path: string, start: FacetStartup, remove: () => void) {
+  constructor(parent: ObjectGate, id: FacetId, path: string, route: FacetRoute[], start: FacetStartup, remove: () => void, props?: unknown) {
+    this.#props = props;
     this.#gate = new ObjectGate((reason) => {
       remove();
       for (const reject of this.#pending) reject(reason);
@@ -35,6 +40,7 @@ class FacetActor {
     this.#id = id;
     this.#path = path;
     this.#start = start;
+    this.#route = route;
   }
   abort(reason: unknown): void { this.#gate.break(reason instanceof Error ? reason : new Error(String(reason))); }
   call<T>(run: () => Promise<T>): Promise<T> {
@@ -43,27 +49,47 @@ class FacetActor {
       run().then(resolve, reject).finally(() => { this.#pending.delete(reject); });
     });
   }
-  async #boot(): Promise<DurableObject> {
+  async #boot(): Promise<DurableObject | LoadedFacet> {
     const start = this.#start;
     const options = await start();
     this.#gate.check();
     if (options == null) throw new TypeError("Cannot initialize StartupOptions with required members from an undefined or null value.");
-    const Class = _facetClass(options.class);
     const id = options.id ?? this.#id;
-    const ctx = new DurableObjectState(id instanceof DurableObjectId ? id : String(id), this.#gate, this.#path);
+    const loaded = options.class && typeof options.class === "object" ? _loadedClasses.get(options.class) : undefined;
+    if (loaded) return new LoadedFacet(loaded, this.#path, id instanceof DurableObjectId ? id : String(id));
+    const Class = _facetClass(options.class);
+    const name = Object.keys(_app ?? {}).find((key) => _app?.[key] === Class) ?? "";
+    const ownId = options.id === undefined ? undefined :
+      id instanceof DurableObjectId ? { hex: id.toString(), name: id.name } : String(id);
+    const route = [...this.#route, { name, id: ownId }];
+    const ctx = new DurableObjectState(id instanceof DurableObjectId ? id : String(id), this.#gate, this.#path, route, () => {
+      if (typeof Reflect.get(Class.prototype, "alarm") !== "function") throw new TypeError("Your Durable Object class must have an alarm() handler in order to call setAlarm()");
+      if (route.some(entry => !entry.name)) throw new TypeError("A facet alarm requires exported Durable Object classes");
+      return JSON.stringify(route);
+    });
+    if (this.#props && typeof this.#props === "object") ctx.props = { ...this.#props };
     this.#methods = new Set(_rpcNames(Class));
     return new Class(ctx, _env);
   }
-  async #instance(): Promise<DurableObject> {
+  async #instance(): Promise<DurableObject | LoadedFacet> {
     this.#gate.check();
     const actor = await (this.#ready ??= this.#boot());
     while (this.#gate.blocked) await this.#gate.blocked;
     this.#gate.check();
     return actor;
   }
+  async deliverAlarm(path: string, rest: FacetRoute[]): Promise<void> {
+    const actor = await this.#instance();
+    if (actor instanceof LoadedFacet) throw new Error("Cannot recover an ephemeral class");
+    if (rest.length) return actor.ctx.facets[_deliverFacetAlarm](path, rest);
+    if (!("alarm" in actor) || typeof actor.alarm !== "function") throw new Error("The facet has no alarm handler");
+    await actor.alarm();
+    this.#gate.check();
+  }
   async rpc(method: string, args: unknown[]): Promise<unknown> {
     const copy = structuredClone(args);
     const actor = await this.#instance();
+    if (actor instanceof LoadedFacet) return actor.rpc(method, copy);
     if (!this.#methods.has(method)) throw new TypeError(`The RPC receiver does not implement the method "${method}".`);
     const value = await Reflect.apply(Reflect.get(actor, method), actor, copy);
     this.#gate.check();
@@ -91,8 +117,10 @@ class DurableObjectFacets {
   #gate: ObjectGate;
   #path: string;
   #id: FacetId;
+  #route: FacetRoute[];
   #actors = new Map<string, FacetActor>();
-  constructor(id: FacetId, path: string, gate: ObjectGate) {
+  constructor(id: FacetId, path: string, gate: ObjectGate, route: FacetRoute[]) {
+    this.#route = route;
     this.#id = id;
     this.#path = path;
     this.#gate = gate;
@@ -103,6 +131,20 @@ class DurableObjectFacets {
     if (args.length === 0) throw new TypeError(`Failed to execute '${method}' on 'DurableObjectFacets': parameter 1 is not of type 'string'.`);
     return `${args[0]}`;
   }
+  #actor(path: string, start: FacetStartup): FacetActor {
+    let actor = this.#actors.get(path);
+    if (!actor) {
+      actor = new FacetActor(this.#gate, this.#id, path, this.#route, start, () => { this.#actors.delete(path); });
+      this.#actors.set(path, actor);
+    }
+    return actor;
+  }
+  async [_deliverFacetAlarm](path: string, [first, ...rest]: FacetRoute[]): Promise<void> {
+    const child = path.slice(0, this.#path.length + 64);
+    const id = typeof first.id === "object" ? new DurableObjectId(first.id.hex, first.id.name) : first.id;
+    const actor = this.#actor(child, () => ({ class: _exportedClass(first.name), id }));
+    await actor.call(() => actor.deliverAlarm(path, rest));
+  }
   get(...args: [string, FacetStartup]) {
     const key = this.#key("get", args);
     const start = args[1];
@@ -112,12 +154,7 @@ class DurableObjectFacets {
     let bound: FacetActor | undefined;
     const bind = (): FacetActor => {
       if (bound) return bound;
-      let actor = this.#actors.get(key);
-      if (!actor) {
-        actor = new FacetActor(this.#gate, this.#id, this.#child(key), start, () => { this.#actors.delete(key); });
-        this.#actors.set(key, actor);
-      }
-      return bound = actor;
+      return bound = this.#actor(this.#child(key), start);
     };
     return _rpcProxy({
       fetch: (input: string | Request, init?: RequestInit) => {
@@ -132,11 +169,23 @@ class DurableObjectFacets {
   abort(...args: [string, unknown]): void {
     const key = this.#key("abort", args);
     if (args.length < 2) throw new TypeError("Failed to execute 'abort' on 'DurableObjectFacets': parameter 2 is not of type 'Value'.");
-    this.#actors.get(key)?.abort(args[1]);
+    this.#reset(this.#child(key), args[1]);
+  }
+  #reset(path: string, reason: unknown): void {
+    __blade_facet(path, "revoke");
+    this.#actors.get(path)?.abort(reason);
+  }
+  clone(...args: [string, string]): void {
+    const src = this.#key("clone", args);
+    if (args.length < 2) throw new TypeError("Failed to execute 'clone' on 'DurableObjectFacets': parameter 2 is not of type 'string'.");
+    const dst = this.#child(String(args[1]));
+    __blade_facet(this.#child(src), "clone", dst);
+    this.#reset(dst, new Error("Facet was replaced."));
   }
   delete(...args: [string]): void {
     const key = this.#key("delete", args);
-    __blade_facet(this.#child(key), "delete");
-    this.#actors.get(key)?.abort(new Error("Facet was deleted."));
+    const path = this.#child(key);
+    __blade_facet(path, "delete");
+    this.#reset(path, new Error("Facet was deleted."));
   }
 }

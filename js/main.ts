@@ -298,11 +298,11 @@ class DurableObjectState<Id extends DurableObjectId | string = DurableObjectId> 
   declare id: Id;
   declare props: Record<string, unknown>;
   declare exports: Record<string, unknown>;
-  constructor(id: Id, gate = _rootGate, path = "") {
+  constructor(id: Id, gate = _rootGate, path = "", route: FacetRoute[] = [], startup?: () => string) {
     this.#gate = gate;
-    this.facets = new DurableObjectFacets(id, path, gate);
+    this.facets = new DurableObjectFacets(id, path, gate, route);
     this.container = undefined;
-    this.storage = _makeStorage(path ? () => { gate.check(); return path; } : undefined);
+    this.storage = _makeStorage(path ? () => { gate.check(); return path; } : undefined, startup);
     this.id = id;
     this.props = {};
     this.exports = _buildExports();
@@ -363,12 +363,16 @@ const _objectEvent = async (method: string, ...args: unknown[]): Promise<void> =
   }
 };
 
-const _alarm = async (): Promise<void> => {
+const _alarm = async (head: FrameHead): Promise<void> => {
   let error: { name: string; message: string } | null = null;
   try {
     while (_rootGate.blocked) await _rootGate.blocked;
-    if (typeof (_object as unknown as { alarm?: unknown }).alarm !== "function") throw new Error("The Durable Object has no alarm handler");
-    await (_object as unknown as { alarm: () => unknown }).alarm();
+    if (_object && typeof head.facet === "string" && typeof head.startup === "string") {
+      await _object.ctx.facets[_deliverFacetAlarm](head.facet, JSON.parse(head.startup));
+    } else {
+      if (!_object || !("alarm" in _object) || typeof _object.alarm !== "function") throw new Error("The Durable Object has no alarm handler");
+      await _object.alarm();
+    }
   } catch (e) {
     console.error("Uncaught in alarm", e);
     error = _failure(e);
@@ -412,6 +416,12 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
       return await _serveRpc(_object, head, args);
     }
 
+    if (head.facet && _localWorker.startsWith("dynamic:")) {
+      const actor = _loadedActor(head);
+      if (head.kind === "http") return await _serveHttp(head, payload, request => actor.call(() => actor.fetch(request)));
+      if (!Array.isArray(args)) throw new TypeError("Invalid facet RPC");
+      return _rpcEncode({ t: "res", id: head.id }, await actor.call(() => actor.rpc(String(head.method), args)));
+    }
     const name = typeof head.entrypoint === "string" ? head.entrypoint : "";
     const exported = _app?.[name || "default"];
     if (name) {

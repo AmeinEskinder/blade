@@ -26,6 +26,10 @@ pub linear struct Store {
     /// Open only for this turn. Paths name rows in the root's reserved table.
     facets: Vec<Store>
     is_facet: bool
+    facet_tables: bool = false
+    /// The root alone can lend a loaded Worker one incarnation's storage.
+    facet_grants: Map<str, str> = Map.new<str, str>()
+    firing_path: str = ""
     cursors: Vec<Cursor>
     kept: Vec<Kept>
     in_tx: bool
@@ -115,7 +119,7 @@ priv fn open_store(path: str, name: Option<str>, replicated: bool, partial: bool
     // A copy of our own WAL database. The usual admission walk would read every page.
     let db = if partial { bsqlite.Database.open_writer_trusted(path, dir)? } else { bsqlite.Database.open_writer(path, dir)? }
     let captured = if partial { log_size(path) } else { 0 }
-    let ready: Result<(bool, Option<i64>), bsqlite.Error> = try {
+    let ready: Result<(bool, Option<i64>, bool), bsqlite.Error> = try {
         // One MiB. By default it is 16, with tables for that many pages from the start, for each object. First, because
         // the first statement that reads makes them.
         let _ = db.exec("PRAGMA cache_size=256")?
@@ -132,9 +136,12 @@ priv fn open_store(path: str, name: Option<str>, replicated: bool, partial: bool
             },
         }
         // Any build's: it could come back into use when that build is deployed again.
-        (cell_int(found, 0) == .Some(1), cell_int(found, 1))
+        let tables = db.query("SELECT name FROM sqlite_schema WHERE name='_blade_facet_meta'")?.len() != 0
+        let due = cell_int(found, 1)
+        if tables && next_facet(mut db)? is .Some((ms, _, _, _)) { due = .Some(std.num.min(ms, due ?? ms)) }
+        (cell_int(found, 0) == .Some(1), due, tables)
     }
-    let (snapshot_stale, due) = match ready {
+    let (snapshot_stale, due, tables) = match ready {
         .Ok(found) => found,
         .Err(e) => {
             close_db(move db, partial)
@@ -143,6 +150,7 @@ priv fn open_store(path: str, name: Option<str>, replicated: bool, partial: bool
     }
     let store = make_store(move db, path, replicated, partial, snapshot_stale, due, captured)
     store.unflushed = unflushed
+    store.facet_tables = tables
     store
 }
 
@@ -265,6 +273,7 @@ pub fn Store.rollback(mut s: Store) needs { std.sys.Fs } {
     s.forgets_snapshot = false
     s.due_touched = false
     s.firing = false
+    s.facet_tables = (try s.db.query("SELECT name FROM sqlite_schema WHERE name='_blade_facet_meta'")) is .Ok(rows) && rows.len() != 0
 }
 
 /// The alarm as last committed and as `commit` would leave it, if they differ.
@@ -284,46 +293,68 @@ pub fn Store.name(mut s: Store) -> Option<str> needs { std.sys.Fs } fails { bsql
     s.scalar("SELECT name FROM _blade_meta")?.as_str()
 }
 
-/// The alarm in the file, with what this transaction wrote, whether or not it is firing.
+priv fn next_facet(mut db: bsqlite.Database) -> Option<(i64, str, i64, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT alarm_ms,facet,attempts,startup FROM _blade_facet_meta WHERE alarm_ms IS NOT NULL ORDER BY alarm_ms LIMIT 1")?
+    let .Some(ms) = cell_int(rows, 0) else { return .None }
+    let path = rows.cell(0, 1) ?? fail bsqlite.Error.Corrupt
+    let startup = rows.cell(0, 3) ?? fail bsqlite.Error.Corrupt
+    .Some((ms, path.as_str() ?? fail bsqlite.Error.Corrupt, cell_int(rows, 2) ?? 0, startup.as_str() ?? fail bsqlite.Error.Corrupt))
+}
+
+/// Only the root's earliest wakeup crosses the partition and fleet boundaries.
 pub fn Store.alarm(mut s: Store) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
-    s.scalar("SELECT alarm FROM _blade_meta")?.as_i64()
+    let root = s.scalar("SELECT alarm FROM _blade_meta")?.as_i64()
+    if s.facet_tables && next_facet(mut s.db)? is .Some((ms, _, _, _)) { return .Some(std.num.min(ms, root ?? ms)) }
+    root
 }
 
 priv fn Store.set_alarm(mut s: Store, at: Option<i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
     begin_store(mut s)?
     let v: bsqlite.OwnedVal = match at { .Some(ms) => .Int(ms), .None => .Null }
     let _ = s.db.exec_params("UPDATE _blade_meta SET alarm = ?, attempts = 0", [v])?
-    s.alarm_changed = true
+    if s.firing_path.is_empty() { s.alarm_changed = true }
     s.due_touched = true
 }
 
-/// Starts delivering the alarm, or returns `false` when none is due by `now_ms`. The retry is
-/// scheduled first: a handler that takes the whole process down is still retried with backoff,
-/// and dropped after six retries. Commit before running the handler.
-pub fn Store.begin_alarm(mut s: Store, now_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let .Some(due) = s.alarm()? else { return false }
-    if due > now_ms { return false }
-    let tries = s.scalar("SELECT attempts FROM _blade_meta")?.as_i64() ?? 0
+/// Keep the retry on the same actor even when a sibling is due sooner.
+priv fn Store.delivery_time(mut s: Store, ms: Option<i64>, attempts: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     begin_store(mut s)?
     s.due_touched = true
-    if tries > 6 {
-        let _ = s.db.exec("UPDATE _blade_meta SET alarm = NULL, attempts = 0")?
-        return false
+    let due: bsqlite.OwnedVal = match ms { .Some(n) => .Int(n), .None => .Null }
+    if s.firing_path.is_empty() {
+        s.db.exec_internal("UPDATE _blade_meta SET alarm=?, attempts=?", [due, .Int(attempts)])?
+    } else {
+        s.db.exec_internal("UPDATE _blade_facet_meta SET alarm_ms=?, attempts=? WHERE facet=?", [due, .Int(attempts), bsqlite.OwnedVal.text(s.firing_path)])?
     }
-    let retry: i64 = now_ms + (2000 << tries)
-    let _ = s.db.exec_params("UPDATE _blade_meta SET alarm = ?, attempts = ?", [.Int(retry), .Int(tries + 1)])?
+}
+
+/// Return the delivery frame after scheduling the retry. Commit before calling the handler.
+pub fn Store.begin_alarm(mut s: Store, now_ms: i64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let root = s.scalar("SELECT alarm FROM _blade_meta")?.as_i64() ?? std.i64.MAX
+    let tries = 0i64
+    let head = r#"{"t":"alarm"}"#
+    s.firing_path = ""
+    if s.facet_tables && next_facet(mut s.db)? is .Some((ms, path, attempts, startup)) && ms < root {
+        if ms > now_ms { return .None }
+        s.firing_path = path.clone()
+        tries = attempts
+        head = "{\"t\":\"alarm\",\"facet\":${std.json.encode<str>(path)},\"startup\":${std.json.encode<str>(startup)}}"
+    } else {
+        if root > now_ms { return .None }
+        tries = s.scalar("SELECT attempts FROM _blade_meta")?.as_i64() ?? 0
+    }
+    if tries > 6 { s.delivery_time(.None, 0)?; return .None }
+    s.delivery_time(.Some(now_ms + (2000 << tries)), tries + 1)?
     s.firing = true
     s.alarm_changed = false
-    true
+    .Some(head)
 }
 
-/// Ends a delivery: a success clears the retry unless the handler set an alarm of its own.
+/// A successful delivery clears only its own retry.
 pub fn Store.finish_alarm(mut s: Store, ok: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
     s.firing = false
-    if !ok || s.alarm_changed { return }
-    begin_store(mut s)?
-    s.due_touched = true
-    let _ = s.db.exec("UPDATE _blade_meta SET alarm = NULL, attempts = 0")?
+    if ok && !s.alarm_changed { s.delivery_time(.None, 0)? }
+    s.firing_path = ""
 }
 
 /// Saves the VM beside the storage it matches. If it cannot, the store may only be closed.
@@ -732,8 +763,8 @@ priv fn Store.kv(mut s: Store, args: [std.json.Value]) -> str needs { std.sys.Fs
 priv fn Store.alarm_op(mut s: Store, args: [std.json.Value]) -> str needs { std.sys.Fs } fails { bsqlite.Error, Error } {
     let op = if args.len() > 0 { args[0].as_str() ?? "" } else { "" }
     if op == "get" {
-        if s.firing && !s.alarm_changed { return "null" }
-        return match s.alarm()? { .Some(ms) => "${ms}", .None => "null" }
+        if s.firing && s.firing_path.is_empty() && !s.alarm_changed { return "null" }
+        return match s.scalar("SELECT alarm FROM _blade_meta")?.as_i64() { .Some(ms) => "${ms}", .None => "null" }
     }
     if op == "delete" { s.set_alarm(.None)?; return "null" }
     if op == "set" && args.len() > 1 && args[1].as_f64() is .Some(ms) {

@@ -12,8 +12,11 @@ interface WorkflowStepContext {
   config: WorkflowStepConfig;
 }
 type WorkflowCallback = (ctx: WorkflowStepContext) => Promise<unknown>;
+interface WorkflowRollback {
+  rollback(options: { ctx: WorkflowStepContext; error: Error; output: unknown; stepName: string }): Promise<void>;
+}
 interface WorkflowStep {
-  do(name: string, config: WorkflowCallback | WorkflowStepConfig, callback?: WorkflowCallback): Promise<unknown>;
+  do(name: string, config: WorkflowCallback | WorkflowStepConfig, callback?: WorkflowCallback | WorkflowRollback, options?: WorkflowRollback): Promise<unknown>;
   sleep(name: string, duration: string | number): Promise<void>;
   sleepUntil(name: string, timestamp: Date | number): Promise<void>;
   waitForEvent(name: string, options: { type: string; timeout?: string | number }): Promise<unknown>;
@@ -34,7 +37,7 @@ const _workflowDuration = (value: string | number): number => {
 };
 const _workflowTimeout = (ms: number): Error => new Error("WorkflowTimeoutError: Execution timed out after " + ms + "ms");
 const _workflowSave = (key: string, phase: string, attempt: number, due: number, result?: unknown): void => {
-  _workflowSql("INSERT OR REPLACE INTO steps(k,phase,attempt,due,result) VALUES(?,?,?,?,?)", key, phase, attempt, due, _storeValue(result));
+  _workflowSql("INSERT INTO steps(k,phase,attempt,due,result) VALUES(?,?,?,?,?) ON CONFLICT(k) DO UPDATE SET phase=excluded.phase,attempt=excluded.attempt,due=excluded.due,result=excluded.result", key, phase, attempt, due, _storeValue(result));
 };
 const _workflowReplay = (row: SqlRow): unknown => {
   if (typeof row.result !== "string") throw new Error("Invalid workflow result");
@@ -55,19 +58,43 @@ class WorkflowRun {
   #due = Infinity;
   #waiting = new Set<string>();
 
-  constructor() {
+  #undo = new Map<string, (error: Error) => Promise<void>>();
+  #recovering: boolean;
+
+  constructor(recovering = false) {
+    this.#recovering = recovering;
     this.pausing = false;
     this.suspended = Promise.withResolvers<object>();
     this.step = {
-      do: async (name, config, callback) => {
-        if (typeof config === "function") return this.#do(name, {}, config);
+      do: async (name, config, callback, options) => {
+        if (typeof config === "function") return this.#do(name, {}, config, typeof callback === "object" ? callback : undefined);
         if (typeof callback !== "function") throw new TypeError("step.do needs a callback");
-        return this.#do(name, config, callback);
+        return this.#do(name, config, callback, options);
       },
       sleep: async (name, duration) => this.#sleep("sleep", name, Date.now() + _workflowDuration(duration)),
       sleepUntil: async (name, timestamp) => this.#sleep("sleepUntil", name, timestamp instanceof Date ? timestamp.getTime() : timestamp),
       waitForEvent: async (name, { type, timeout = "24 hours" }) => this.#event(name, type, _workflowDuration(timeout)),
     };
+  }
+
+  // Closures stay in the VM. The durable stack contains completed keys in
+  // completion order, so cold recovery can rebuild closures by replay alone.
+  #remember(key: string, ctx: WorkflowStepContext, output: unknown, options?: WorkflowRollback): void {
+    if (!options) return;
+    const saved = _storeValue(output);
+    this.#undo.set(key, error => options.rollback({ ctx, error, output: _decode(saved), stepName: ctx.step.name }));
+  }
+
+  async compensate(error: Error): Promise<void> {
+    for (const { k } of _workflowSql("SELECT k FROM compensations ORDER BY n DESC")) {
+      if (this.#stopped || typeof k !== "string") return;
+      const undo = this.#undo.get(k);
+      if (!undo) throw new Error("Missing workflow rollback handler for " + k);
+      try { await undo(error); }
+      catch (e) { console.error("Workflow rollback failed", k, e); }
+      if (this.#stopped) return;
+      _workflowSql("DELETE FROM compensations WHERE k=?", k);
+    }
   }
 
   stop(): void {
@@ -106,6 +133,7 @@ class WorkflowRun {
     if (this.#stopped || this.pausing) return this.#block(Infinity);
     const { key, row } = this.#checkpoint(kind, name);
     if (row?.phase === "done") return;
+    if (this.#recovering) return this.#block(0);
     const due = typeof row?.due === "number" ? row.due : target;
     if (!Number.isSafeInteger(due)) throw new RangeError("Invalid workflow wake time");
     if (due > Date.now()) {
@@ -119,6 +147,7 @@ class WorkflowRun {
     if (this.#stopped || this.pausing) return this.#block(Infinity);
     const { key, row } = this.#checkpoint("event", name);
     if (row?.phase === "done" || row?.phase === "failed") return _workflowReplay(row);
+    if (this.#recovering) return this.#block(0);
     const due = typeof row?.due === "number" ? row.due : Date.now() + timeout;
     const [event] = _workflowSql("SELECT * FROM events WHERE type=? AND sent<=? ORDER BY n LIMIT 1", type, due);
     if (event && typeof event.sent === "number" && typeof event.payload === "string") {
@@ -137,10 +166,16 @@ class WorkflowRun {
     return this.#block(due);
   }
 
-  async #do(name: string, config: WorkflowStepConfig, callback: WorkflowCallback): Promise<unknown> {
+  async #do(name: string, config: WorkflowStepConfig, callback: WorkflowCallback, options?: WorkflowRollback): Promise<unknown> {
     if (this.#stopped || this.pausing) return this.#block(Infinity);
     const { key, count, row } = this.#checkpoint("do", name);
-    if (row?.phase === "done" || row?.phase === "failed") return _workflowReplay(row);
+    if (options && typeof options.rollback !== "function") throw new TypeError("step.do needs a rollback function");
+    if (row?.phase === "done" || row?.phase === "failed") {
+      const result = _workflowReplay(row);
+      this.#remember(key, { step: { name, count }, attempt: Number(row.attempt), config }, result, options);
+      return result;
+    }
+    if (this.#recovering) return this.#block(0);
     if (row?.phase === "retry" && typeof row.due === "number" && row.due > Date.now()) return this.#block(row.due);
     const { retries = { limit: 5, delay: 10000, backoff: "exponential" }, timeout = "10 minutes" } = config;
     const { limit, delay, backoff = "constant" } = retries;
@@ -164,6 +199,10 @@ class WorkflowRun {
       const result = await Promise.race([callback(ctx), timed.promise]);
       if (this.#stopped) return _workflowPending();
       _workflowSave(key, "done", attempt, 0, result);
+      if (options) {
+        this.#remember(key, ctx, result, options);
+        _workflowSql("INSERT INTO compensations(k) VALUES(?)", key);
+      }
       return result;
     } catch (e) {
       if (this.#stopped) return _workflowPending();

@@ -38,7 +38,21 @@ interface WorkflowDeleteResult {
   deleted: { id: string }[];
   errors: { id: string; code: number; message: string }[];
 }
-type WorkflowAction = "create" | "exists" | "delete" | "status" | "pause" | "resume" | "restart" | "terminate" | "sendEvent";
+interface WorkflowRestart {
+  fromStep?: string;
+  from?: { name: string; count?: number; type?: "do" | "sleep" | "waitForEvent" };
+}
+const _workflowEvents = {
+  queued: "workflow_queued", running: "workflow_running", waiting: "workflow_waiting",
+  paused: "workflow_paused", waitingForPause: "workflow_waiting_for_pause", errored: "workflow_errored",
+  terminated: "workflow_terminated", complete: "workflow_completed", unknown: "workflow_unknown",
+} as const;
+interface WorkflowChange { eventId: number; timestamp: number; value: WorkflowStatus }
+const _isChange = (v: unknown): v is WorkflowChange => typeof v === "object" && v !== null &&
+  "eventId" in v && typeof v.eventId === "number" && "timestamp" in v && typeof v.timestamp === "number" &&
+  "value" in v && _isWorkflowStatus(v.value);
+
+type WorkflowAction = "next" | "cancelWatch" | "watch" | "create" | "exists" | "delete" | "status" | "pause" | "resume" | "restart" | "terminate" | "sendEvent";
 const _workflowCall = (cls: string, id: string, action: WorkflowAction, ...args: unknown[]): Promise<unknown> =>
   _rpc({ cls, obj: __blade_id(cls, id), name: id }, "invoke", [action, ...args]);
 const _workflowId = (id: string): boolean => typeof id === "string" && /^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,99}$/.test(id);
@@ -109,8 +123,61 @@ class WorkflowInstance {
   }
   async pause(): Promise<void> { await _workflowCall(this.#cls, this.id, "pause"); }
   async resume(): Promise<void> { await _workflowCall(this.#cls, this.id, "resume"); }
-  async restart(): Promise<void> { await _workflowCall(this.#cls, this.id, "restart"); }
-  async terminate(): Promise<void> { await _workflowCall(this.#cls, this.id, "terminate"); }
+  async restart(options: WorkflowRestart = {}): Promise<void> {
+    const from = options.from ?? (options.fromStep === undefined ? undefined : { name: options.fromStep });
+    await _workflowCall(this.#cls, this.id, "restart", from && JSON.stringify(from));
+  }
+  async terminate({ rollback = true }: { rollback?: boolean } = {}): Promise<void> {
+    await _workflowCall(this.#cls, this.id, "terminate", rollback ? "rollback" : "skip");
+  }
+  async waitForStatus(status: WorkflowState, { timeout = "1 minute" }: { timeout?: string | number } = {}): Promise<WorkflowStatus> {
+    if (!_isWorkflowState(status)) throw _workflowError("Invalid workflow status");
+    const value = await _workflowCall(this.#cls, this.id, "watch", status, String(_workflowDuration(timeout)));
+    if (!_isWorkflowStatus(value)) throw _missingInstance();
+    return value;
+  }
+  async subscribe({ cursor = 0, filter }: { cursor?: number; filter?: string[] } = {}) {
+    if (!Number.isSafeInteger(cursor) || cursor < 0) throw _workflowError("Invalid subscription cursor");
+    const id = this.id;
+    const cls = this.#cls;
+    const ticket = crypto.randomUUID();
+    const end = Promise.withResolvers<null>();
+    let done = false;
+    let reading = false;
+    const close = () => {
+      if (done) return;
+      done = true;
+      end.resolve(null);
+      if (reading) _workflowCall(cls, id, "cancelWatch", ticket).catch(() => {});
+    };
+    return {
+      [Symbol.dispose]: close,
+      [Symbol.asyncIterator]() { return this; },
+      async return() { close(); return { done: true, value: undefined } as const; },
+      async next() {
+        while (!done) {
+          if (reading) throw new TypeError("A subscription read is already pending");
+          reading = true;
+          const change = await Promise.race([_workflowCall(cls, id, "next", String(cursor), ticket), end.promise])
+            .finally(() => { reading = false; });
+          if (done || change === null) { done = true; break; }
+          if (!_isChange(change)) throw _missingInstance();
+          const { eventId, timestamp, value } = change;
+          cursor = eventId;
+          const type = _workflowEvents[value.status];
+          if (type === "workflow_unknown" || (filter && !filter.includes(type))) continue;
+          const base = { instanceId: id, eventId, timestamp };
+          if (type === "workflow_errored") {
+            if (!value.error) throw _workflowError("Missing failure details");
+            return { done: false, value: { ...base, type, error: value.error } } as const;
+          }
+          if (type === "workflow_completed") return { done: false, value: { ...base, type, output: value.output } } as const;
+          return { done: false, value: { ...base, type } } as const;
+        }
+        return { done: true, value: undefined } as const;
+      },
+    };
+  }
   async delete(): Promise<void> { if (!await _workflowCall(this.#cls, this.id, "delete")) throw _missingInstance(); }
   async sendEvent({ type, payload }: { type: string; payload: unknown }): Promise<void> {
     if (typeof type !== "string" || !type) throw _workflowError("Workflow event has invalid type");
@@ -126,8 +193,39 @@ _BINDINGS.workflow = _workflowBinding;
 // That of the one actor in this VM.
 let _workflowStore: DurableObjectStorage;
 const _workflowSql = (query: string, ...args: unknown[]): SqlRow[] => _workflowStore.sql.exec(query, ...args).toArray();
+const _workflowObservers = new Map<string, (value?: WorkflowStatus) => void>();
 const _workflowSet = (status: WorkflowState, output: unknown = null, error?: WorkflowStatus["error"]): void => {
-  _workflowStore.kv.put("status", { status, error, output });
+  const value = { status, error, output };
+  _workflowStore.kv.put("status", value);
+  _workflowSql("INSERT INTO changes(stamp,value) VALUES(?,?)", Date.now(), _storeValue(value));
+  for (const notify of _workflowObservers.values()) notify(value);
+};
+const _workflowWatch = (status: string, timeout: number, ticket: string = crypto.randomUUID()): Promise<WorkflowStatus> =>
+  new Promise((resolve, reject) => {
+    const notify = (value?: WorkflowStatus) => {
+      if (value && status && value.status !== status) return;
+      clearTimeout(timer);
+      _workflowObservers.delete(ticket);
+      if (value) resolve(value);
+      else reject(_missingInstance());
+    };
+    const timer = setTimeout(() => {
+      _workflowObservers.delete(ticket);
+      reject(_workflowTimeout(timeout));
+    }, timeout);
+    _workflowObservers.set(ticket, notify);
+  });
+
+const _restartAt = (encoded: string): number => {
+  const { name, count = 1, type } = JSON.parse(encoded);
+  if (typeof name !== "string" || !Number.isSafeInteger(count) || count < 1 ||
+      (type !== undefined && !["do", "sleep", "waitForEvent"].includes(type))) throw _workflowError("Invalid restart step");
+  const kinds = type === "do" ? ["do"] : type === "waitForEvent" ? ["event"] : type === "sleep" ? ["sleep", "sleepUntil"] :
+    ["do", "sleep", "sleepUntil", "event"];
+  const keys = kinds.map(kind => kind + ":" + name + ":" + count);
+  const [row] = _workflowSql("SELECT rowid AS n FROM steps WHERE k IN (" + keys.map(() => "?").join(",") + ") ORDER BY rowid LIMIT 1", ...keys);
+  if (typeof row?.n !== "number") throw _workflowError("Restart step not found");
+  return row.n;
 };
 
 // All state changes, including the next alarm, commit together at the turn boundary.
@@ -140,6 +238,8 @@ class WorkflowActor extends DurableObject {
     _workflowStore = ctx.storage;
     this.#flow = flow;
     _workflowSql("CREATE TABLE IF NOT EXISTS steps(k TEXT PRIMARY KEY, phase TEXT, attempt INTEGER, due INTEGER, result TEXT)");
+    _workflowSql("CREATE TABLE IF NOT EXISTS compensations(n INTEGER PRIMARY KEY, k TEXT UNIQUE)");
+    _workflowSql("CREATE TABLE IF NOT EXISTS changes(n INTEGER PRIMARY KEY, stamp INTEGER, value TEXT)");
     _workflowSql("CREATE TABLE IF NOT EXISTS events(n INTEGER PRIMARY KEY, type TEXT, sent INTEGER, payload TEXT)");
     _workflowSql("CREATE INDEX IF NOT EXISTS by_type ON events(type,n)");
   }
@@ -171,14 +271,31 @@ class WorkflowActor extends DurableObject {
     const terminal = status === "complete" || status === "errored" || status === "terminated";
     switch (action) {
       case "status": return old;
+      case "cancelWatch": _workflowObservers.get(arg)?.(); return;
+      case "watch": return status === arg ? old : _workflowWatch(arg, Number(payload));
+      case "next": {
+        const [row] = _workflowSql("SELECT * FROM changes WHERE n>? ORDER BY n LIMIT 1", Number(arg));
+        if (row && typeof row.value === "string") return { eventId: row.n, timestamp: row.stamp, value: _decode(row.value) };
+        if (terminal) return null;
+        return _workflowWatch("", 300000, payload).then(() => this.invoke("next", arg, payload));
+      }
       case "delete":
-      case "restart":
+      case "restart": {
+        const at = action === "restart" && arg ? _restartAt(arg) : 0;
         this.#stop();
-        _workflowSql("DELETE FROM steps");
+        _workflowStore.kv.delete("unwind");
+        _workflowSql("DELETE FROM compensations WHERE k IN (SELECT k FROM steps WHERE rowid>=?)", at);
+        _workflowSql("DELETE FROM steps WHERE rowid>=?", at);
         _workflowSql("DELETE FROM events");
         if (action === "restart") this.#queue();
-        else { _workflowStore.kv.delete("event"); _workflowStore.kv.delete("status"); }
+        else {
+          _workflowSql("DELETE FROM changes");
+          _workflowStore.kv.delete("event");
+          _workflowStore.kv.delete("status");
+          for (const notify of _workflowObservers.values()) notify();
+        }
         return true;
+      }
       case "pause":
         if (terminal || status === "paused") return;
         if (this.#run) {
@@ -196,6 +313,10 @@ class WorkflowActor extends DurableObject {
       case "terminate":
         if (terminal) throw _workflowError("(instance.cannot_terminate) Cannot terminate instance since its on a finite state");
         this.#stop();
+        if (arg === "rollback" && _workflowSql("SELECT k FROM compensations LIMIT 1").length) {
+          _workflowStore.kv.put("unwind", { status: "terminated", output: null, error: undefined });
+          return this.alarm();
+        }
         _workflowSet("terminated");
         return;
       case "sendEvent":
@@ -206,12 +327,23 @@ class WorkflowActor extends DurableObject {
     }
   }
 
+  async #compensate(run: WorkflowRun, end: WorkflowStatus): Promise<void> {
+    const error = end.error ? _makeError(end.error.name, end.error.message) : new Error("Workflow terminated");
+    await run.compensate(error);
+    if (this.#run !== run) return;
+    _workflowStore.kv.delete("unwind");
+    _workflowSet(end.status, null, end.error);
+    __blade_alarm("delete");
+  }
+
   async alarm(): Promise<void> {
     const old = _workflowStore.kv.get("status");
     if (!_isWorkflowStatus(old)) return;
-    if (old.status === "waitingForPause") { _workflowSet("paused"); return; }
-    if (old.status !== "queued" && old.status !== "waiting" && old.status !== "running") return;
-    const run = new WorkflowRun();
+    const pending = _workflowStore.kv.get("unwind");
+    const unwind = _isWorkflowStatus(pending) ? pending : undefined;
+    if (!unwind && old.status === "waitingForPause") { _workflowSet("paused"); return; }
+    if (!unwind && old.status !== "queued" && old.status !== "waiting" && old.status !== "running") return;
+    const run = new WorkflowRun(!!unwind);
     this.#run = run;
     _workflowSet("running");
     // A cold restart during an external call must replay even if the VM vanished.
@@ -222,9 +354,17 @@ class WorkflowActor extends DurableObject {
           !("instanceId" in event) || typeof event.instanceId !== "string" || !("payload" in event)) throw new Error("Missing workflow event");
       const Class = _workflowClass(this.#flow);
       const handler = new Class(_workerContext({}), _env);
-      const output = await Promise.race([handler.run({
+      const execution = Promise.race([handler.run({
         instanceId: event.instanceId, timestamp: event.timestamp, workflowName: this.#flow.name, payload: event.payload,
       }, run.step), run.suspended.promise]);
+      if (unwind) {
+        // Replay reconstructs closures up to the interrupted step. A recorded
+        // failure may end the replay just as it ended the original execution.
+        await execution.catch(() => {});
+        await this.#compensate(run, unwind);
+        return;
+      }
+      const output = await execution;
       if (this.#run !== run) return;
       if (run.pausing) _workflowSet("paused");
       else if (output === run.suspended) {
@@ -235,8 +375,10 @@ class WorkflowActor extends DurableObject {
       __blade_alarm("delete");
     } catch (e) {
       if (this.#run !== run) return;
-      _workflowSet("errored", null, _failure(e));
-      __blade_alarm("delete");
+      if (unwind) throw e;
+      const failure: WorkflowStatus = { status: "errored", output: null, error: _failure(e) };
+      _workflowStore.kv.put("unwind", failure);
+      await this.#compensate(run, failure);
     } finally {
       if (this.#run === run) { run.stop(); this.#run = null; }
     }

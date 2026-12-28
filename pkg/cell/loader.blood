@@ -73,7 +73,31 @@ priv fn Cell.resources(c: Cell, parent: u64, supplied: std.json.Value, mut allow
     }
 }
 
-priv fn Cell.dynamic_bundle(c: Cell, parent: u64, code: std.json.Value, move_to: str, mut allowed: Set<str>) -> Bundle fails { config.AppError } {
+priv fn loaded_limits(code: std.json.Value, parent: config.Limits) -> config.Limits fails { config.AppError } {
+    let limits = code.get_view("limits") ?? return parent
+    if !limits.is_object() { fail invalid_loader() }
+    let cpu_ms = match limits.get_view("cpuMs") { .Some(n) => n.as_u64() ?? fail invalid_loader(), .None => parent.cpu_ms }
+    let subrequests = match limits.get_view("subrequests") { .Some(n) => n.as_u64() ?? fail invalid_loader(), .None => parent.subrequests }
+    if cpu_ms == 0 { fail invalid_loader() }
+    config.Limits { cpu_ms, subrequests }.capped(parent)
+}
+
+/// A trace destination is not a grant for the child to call that service.
+priv fn Cell.loaded_tails(c: Cell, parent: u64, code: std.json.Value) -> Vec<TailTarget> fails { config.AppError } {
+    let targets: Vec<TailTarget> = []
+    let .Some(.List { items }) = code.get_view("tails") else { fail invalid_loader() }
+    if items.len() > MAX_TAIL_CALLS { fail invalid_loader() }
+    for i in 0..items.len() {
+        let to = head_text(items[i], "to")
+        if head_text(items[i], "$$") != "service" || !(to == "worker" || to.starts_with("service:")) || !c.may_send_req(parent, items[i]) {
+            fail config.AppError { message: "The parent cannot delegate this tail consumer" }
+        }
+        targets.push(TailTarget { to, entrypoint: head_text(items[i], "entrypoint"), props: head_text(items[i], "props") })
+    }
+    targets
+}
+
+priv fn Cell.dynamic_bundle(c: Cell, parent: u64, code: std.json.Value, move_to: str, limits: config.Limits, traced: bool, mut allowed: Set<str>) -> Bundle fails { config.AppError } {
     let options = code.get_view("options") ?? fail invalid_loader()
     let date = options.get_view("compatibility_date") ?? fail invalid_loader()
     let flags = options.get_view("compatibility_flags") ?? fail invalid_loader()
@@ -127,7 +151,7 @@ priv fn Cell.dynamic_bundle(c: Cell, parent: u64, code: std.json.Value, move_to:
         .None => "null",
     }
     let json = "${cfg.json[0..cfg.json.len() - 1]},\"resources\":${resources.encode()},\"capabilities\":${capabilities.encode()},\"outbound\":${outbound}}"
-    bundle.finish(main, json, std.json.encode<str>(move_to), [], "${c.vms[parent].limits.subrequests}, null, [], false, false")?
+    bundle.finish(main, json, std.json.encode<str>(move_to), [], "${limits.subrequests}, null, [], ${traced}, false")?
     bundle
 }
 
@@ -137,14 +161,15 @@ priv fn Cell.instantiate(mut c: Cell, f: wire.Frame) -> str needs { handover.Thr
     if c.vms[parent].dead is .Some(_) || !c.may_send_req(parent, f.head) { fail invalid_loader() }
     let at = c.dynamic_slot() ?? fail config.AppError { message: "Too many active loaded Workers" }
     let code = std.json.Value.parse_bytes(f.payload) ?? fail invalid_loader()
-    // It has the limits of who loads it.
-    let limits = c.vms[parent].limits
+    let limits = loaded_limits(code, c.vms[parent].limits)?
+    let tails = c.loaded_tails(parent, code)?
     let child = c.add_vm("@dynamic", "", move new_runtime(start_ms(limits.cpu_ms)))
     child.limits = limits
     child.parent = serial
     child.obj = "${child.serial}"
     let address = "dynamic:${child.serial}"
-    let bundle = c.dynamic_bundle(parent, code, address, mut child.granted)?
+    let bundle = c.dynamic_bundle(parent, code, address, limits, !tails.is_empty(), mut child.granted)?
+    child.tails = move tails
     for wasm in bundle.wasms {
         if bless.rt_add_named_wasm(mut child.rt, wasm.bytes, wasm.name) is .Err(why) { fail config.AppError { message: "${wasm.name}: ${why}" } }
     }

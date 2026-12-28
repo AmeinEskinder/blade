@@ -23,7 +23,12 @@ declare function __blade_sql(query: "dump", params: null): string;
 declare function __blade_sql(cursor: number, advance: boolean): unknown[] | null;
 declare function __blade_sql(cursor: number, advance: "rest"): (unknown[] | null)[];
 /// Each facet is a private database stored in the root object's transaction.
-declare function __blade_facet(path: string, op: "delete"): null;
+declare function __blade_facet(path: string, op: "delete" | "revoke"): null;
+declare function __blade_facet(path: string, op: "grant", token: string): null;
+declare function __blade_facet(path: string, op: "clone", target: string): null;
+declare function __blade_facet(path: string, op: "alarm", action: "set", time: number, startup: string): null;
+declare function __blade_facet(path: string, op: "alarm", action: "get"): number | null;
+declare function __blade_facet(path: string, op: "alarm", action: "delete"): null;
 declare function __blade_facet(path: string, op: "sql", query: string, params: unknown[]): SqlCursorData;
 declare function __blade_facet(path: string, op: "sql", query: "", params: null): number;
 declare function __blade_facet(path: string, op: "kv", action: "get", key: string): string | null;

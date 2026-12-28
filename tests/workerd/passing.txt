@@ -140,6 +140,8 @@ do/alarms
 do/block-concurrency
 do/block-refusals
 do/facets
+do/facets-alarm
+do/facets-clone
 do/ids
 do/jurisdiction
 do/nested-block-drain
@@ -301,6 +303,7 @@ module-registry-forged-marker
 module-registry-internals
 module-registry-legacy
 module-registry-legacy-dot-module
+module-registry-loader-class
 module-registry-loader-names
 module-registry-new
 module-registry-node-compat
@@ -487,6 +490,7 @@ url-relative
 websocket-send-copy
 workflow-exports
 workflow-exports-do
+workflow-restart
 workflow-status/binding
 workflow-status/lifecycle-a
 workflow-status/lifecycle-b

@@ -21,6 +21,7 @@ export const cases = [
   })),
   ...["attributes", "edits", "selectors", "operators", "document", "split", "rawtext", "async", "errors", "invalid", "headers"]
     .map(name => ({ name: "htmlrewriter-" + name, fixture: "htmlrewriter", path: "/" + name })),
+  { name: "services-connect-tls", fixture: "services", path: "/connect-tls" },
   { name: "services-connect", fixture: "services", path: "/connect" },
   { name: "services-object", fixture: "services", requests: [{ path: "/object" }, { path: "/object" }] },
   { name: "services-props", fixture: "services", path: "/props" },
@@ -187,7 +188,8 @@ export const cases = [
   { name: "codegen-wasm-import", fixture: "codegen", path: "/wasm-import" },
   { name: "kv-get-types", fixture: "kvbindings", path: "/get-types" },
   { name: "kv-keys", fixture: "kvbindings", path: "/keys" },
-  { name: "kv-validation", fixture: "kvbindings", path: "/validation" },
+  // The size boundary check writes and reads back a 25 MiB value.
+  { name: "kv-validation", fixture: "kvbindings", path: "/validation", timeoutMs: 20_000 },
   { name: "kv-list", fixture: "kvbindings", path: "/list" },
   { name: "kv-bulk", fixture: "kvbindings", path: "/bulk" },
   { name: "kv-options", fixture: "kvbindings", path: "/options" },
@@ -297,6 +299,8 @@ export const cases = [
     path,
   })),
   { name: "do/nested-siblings-fail", fixture: "do", path: "/nested-siblings-fail" },
+  { name: "do/facets-clone", fixture: "do-facets", path: "/clone" },
+  { name: "do/facets-alarm", fixture: "do-facets", path: "/alarm" },
   { name: "do/facets", fixture: "do-facets", path: "/facets" },
   { name: "do/jurisdiction", fixture: "do-facets", path: "/jurisdiction" },
   { name: "do/storage-arguments", fixture: "do-facets", path: "/storage-arguments" },
@@ -328,6 +332,7 @@ export const cases = [
   { name: "do/transaction-nested", fixture: "do", path: "/transaction-nested" },
 
   { name: "do-workflow/exports-surface", fixture: "do-workflow", path: "/exports-surface" },
+  { name: "workflow-restart", fixture: "workflow", path: "/restart" },
   { name: "workflow-exports", fixture: "workflow", path: "/exports" },
   { name: "workflow-exports-do", fixture: "workflow", path: "/do" },
   { name: "workflow-status/shape-terminal", fixture: "workflow-status", path: "/shape-terminal" },
@@ -532,6 +537,7 @@ export const cases = [
   { name: "module-registry-wasm-query", fixture: "module-registry-review", path: "/wasm-query" },
   { name: "module-registry-builtins", fixture: "module-registry-review", path: "/builtins" },
   { name: "module-registry-internals", fixture: "module-registry-review", path: "/internals" },
+  { name: "module-registry-loader-class", fixture: "module-registry-review", path: "/loader-class" },
   { name: "module-registry-loader-names", fixture: "module-registry-review", path: "/loader-names" },
   { name: "module-registry-explicit-new", fixture: "module-registry-explicit-kinds", path: "/new" },
   { name: "module-registry-explicit-legacy", fixture: "module-registry-explicit-kinds", path: "/legacy" },

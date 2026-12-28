@@ -58,6 +58,7 @@ pub linear struct Host {
     stores: Vec<storage.Store>
     /// The object whose VM is running; `None` while the worker's is.
     active: Option<u64>
+    facet_owner: Option<u64> = .None
     /// Of the Worker whose program is running, also inside its objects.
     assets: Option<u64>
     mounts: Vec<AssetMount>
@@ -258,6 +259,10 @@ priv fn store_op(op: u64) -> Option<storage.Op> {
 
 priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec<u8>>) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, handover.ThreadTime } fails { HostError, storage.Error } {
     if op == FN_FACET {
+        if h.facet_owner is .Some(parent) {
+            h.give_sql_time(parent)
+            return h.stores[parent].delegated_facet(args)?
+        }
         let .Some(at) = h.active else { fail HostError { message: "Only a Durable Object has facets" } }
         h.give_sql_time(at)
         return h.stores[at].facet(args)?
