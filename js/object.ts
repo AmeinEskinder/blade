@@ -72,11 +72,25 @@ const _rpcNames = (Class: ObjectClass): string[] | null => {
 const _compatibilityFlags: Record<string, boolean> = {};
 const _Cloudflare = { compatibilityFlags: _compatibilityFlags };
 const _globalEvents = new EventTarget();
+// The global object is the receiver even though dispatch uses a private target.
+// Reuse each wrapper so duplicate registration and removal keep their identity.
+const _fetchCallbacks = new WeakMap<object, (event: Event) => unknown>();
+const _globalCallback = (type: string, callback: unknown): unknown => {
+  if (type !== "fetch" || typeof callback !== "function") return callback;
+  let listener = _fetchCallbacks.get(callback);
+  if (!listener) {
+    listener = (event) => Reflect.apply(callback, _globalThis, [event]);
+    _fetchCallbacks.set(callback, listener);
+  }
+  return listener;
+};
+let _hasFetchListener = false;
 const _addEventListener = (type: string, callback: unknown, options?: boolean | AddEventListenerOptions): void => {
-  _globalEvents.addEventListener(type, callback, options);
+  _globalEvents.addEventListener(type, _globalCallback(type, callback), options);
+  if (type === "fetch" && callback != null) _hasFetchListener = true;
 };
 const _removeEventListener = (type: string, callback: unknown, options?: boolean | { capture?: boolean }): void => {
-  _globalEvents.removeEventListener(type, callback, options);
+  _globalEvents.removeEventListener(type, _globalCallback(type, callback), options);
 };
 
 const _rpcDisposeCancels = (): boolean =>

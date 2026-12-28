@@ -43,33 +43,30 @@ order: 2
   content type and drops the old content length. [Parser limits](architecture.md#htmlrewriter) bound unfinished markup.
 - **HTTP** supports streamed uploads to the network, services and Durable Objects. A buffer, a
   `FixedLengthStream` or a stream with `expectedLength` supplies the length. Other streams use chunked
-  encoding even if the caller sets `Content-Length`. HTTP header values map each byte to the same code
-  point in the range U+0000 to U+00FF. BLADE rejects line breaks and NUL in field values.
-- **Client certificates** support HTTPS `fetch` with TLS 1.3, the host allowlist and same-origin redirects.
-  The binding has no TCP or WebSocket client authentication.
-- **Email Workers** support `cloudflare:email`, raw `EmailMessage` sends, local or service events,
-  rejection, forwarding, replies and an optional outbound webhook. Messages are limited to 8 MiB
-  with a header section within 64 KiB. SMTP and structured message builders are unavailable.
-- **Rate limits** share one in-memory sliding window per `namespace_id`, including legacy
-  `unsafe.bindings` entries. Each key counts the current and previous 10- or 60-second buckets,
-  weighted by overlap: approximate under memory pressure, the way Cloudflare's is. At most 65,536
-  keys are tracked; the expired ones go first, then the least recently used. A full map evicts,
-  never refuses for want of room, and a key under its limit is always admitted. Counts reset when
-  blade restarts. **Version metadata** uses the local build and config file. **Analytics Engine**
-  writes each point as one JSON row to local SQLite and retains the latest 10,000. The hosted
-  Analytics SQL API is unavailable.
-- **Workers:** `fetch`, `email`, `queue`, `scheduled` and `tail` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
+  encoding even if the caller sets `Content-Length`. Forwarding a request or copying its headers preserves
+  the original header bytes. By default, header values use the Web IDL `ByteString` mapping from each octet to
+  U+0000 through U+00FF. Use `blade serve APP_DIR --header-encoding utf8` for workerd's Unicode header API.
+  JavaScript then writes UTF-8 and reads invalid sequences as U+FFFD. Both modes reject line breaks and NUL
+  in field values. Header encoding is independent of the storage mode.
+- **Workers:** `fetch`, `queue`, `scheduled` and `tail` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
   `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`. Service fetches follow up to 20 redirects,
   with `manual` to return the redirect or `error` to throw (requires `fetch_redirect_error`). `ctx.props` from the binding or from
   `ctx.exports.Name({ props })`; `waitUntil`, also after the answer;
   streamed bodies both ways, also into buffers of your own (`mode: "byob"`); `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`, `brotli`); WebSockets,
   incoming, in pairs, and outgoing with `new WebSocket(url, protocols?)` under the same allowlist as `fetch`; timers; `fetch` and `cloudflare:sockets`, each
   with an allowlist, gzip, deflate, Brotli and Zstandard in the answers to `fetch`, and `data:` URLs;
-  `crypto.subtle` with `DigestStream`; `URL` and `URLPattern`;
+  `crypto.subtle`, `URL` and `URLPattern`;
   `TextDecoder` for UTF-8, UTF-16 and the encodings of one byte per character; `FormData` and `Blob`; `structuredClone`;
   `MessageChannel`; `reportError`; the whole `console`.
+- A script with no default export can use `addEventListener("fetch", handler)`. Call
+  `event.respondWith(responseOrPromise)` during dispatch. The event also supports `waitUntil()` and
+  `passThroughOnException()`. Outbound requests still require `--allow-fetch`.
+- Import `env` and `withEnv` from `cloudflare:workers`. `withEnv(bindings, fn)` replaces the bindings visible
+  through the imported `env` inside `fn` and its async continuations. Concurrent calls have separate scopes.
+- `new crypto.DigestStream(algorithm)` accepts SHA-1, SHA-256, SHA-384, SHA-512 and MD5. Close the writable
+  stream before awaiting its `digest` promise for the result as an `ArrayBuffer`.
 - **Caches:** `caches.default` and `caches.open(name)`, shared by the cells and Workers of the app. Streamed bodies,
-  expiry, `Vary`, ranges and conditional requests. Also `HEAD`, `ignoreSearch` and `ignoreVary`. Each cache keeps up to
+  expiry, `Vary`, ranges and conditional requests. Also `HEAD`, `ignoreMethod`, `ignoreSearch` and `ignoreVary`. Each cache keeps up to
   1 GiB in 50,000 responses. After that, or when its storage is full, the oldest make room.
 - **RPC** to objects and Workers, with everything a structured clone can carry, and also `ReadableStream`, `Request`,
   `Response`, stubs of objects and services, functions and instances of `RpcTarget`. Arguments and answers alike.
@@ -104,6 +101,28 @@ order: 2
   and use `getDurableObjectClass` to start a class as a facet in the child's VM.
 - **Queues:** batches, delays, retries, dead letter queues. At least once. A bound service may consume a queue too.
 - **Cron triggers:** on the app and its services. A run that was due while BLADE was down happens once, at the next start.
+
+## Compatibility dates
+
+`global_navigator` enables `Navigator` and `navigator` from 2022-03-21. The user agent is
+`Cloudflare-Workers`. `enable_navigator_language` adds `language` and `languages` from 2025-05-19.
+Use `no_global_navigator` or `disable_navigator_language` to opt out.
+
+From 2026-12-01, `temporal` enables the Temporal polyfill and `wasm_source_url_support` gives imported
+WebAssembly modules source names in stack traces. The new module registry uses a `file:///bundle/` URL.
+The legacy registry uses the module path. Without source URL support, traps use a `wasm://wasm/` identifier.
+
+## Testing with local workerd storage behavior
+
+`blade serve APP_DIR --storage workerd-local` reproduces the experimental local services used by the
+workerd comparison suite. **R2 stores plaintext in this mode, even with an SSE-C key. Use test data only.**
+The mode uses a separate `workerd-local` subdirectory of the data directory and cannot use a replication bucket.
+The default `--storage blade` retains the encryption, D1 exports and cache variants described above.
+
+- R2 checks SSE-C key format on reads, writes and multipart uploads. Any valid key or no key can read the object.
+- D1 treats bookmarks as opaque strings. `dump()` rejects with `D1_DUMP_ERROR: Status + 404`.
+- The cache keeps the last response for each URL and rejects `Vary: *`. Use `ignoreMethod` for non-GET
+  requests, including HEAD. Specifying `ignoreSearch` or `ignoreVary` raises an error, even when set to false.
 
 ## What does not work
 

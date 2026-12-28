@@ -1,0 +1,11 @@
+namespace cell
+
+test "Wasm trap URLs follow source URL support and the module registry" {
+    let bytes = std.enc.hex_decode_vec("0061736d010000000104016000000302010007080104626f6f6d00000a05010300000b")?
+    assert wasm_url("trap.wasm", bytes, true, false) == "wasm://wasm/9ce30032"
+    let extended = std.enc.hex_decode_vec("0061736d010000000104016000000302010007080104626f6f6d00000a05010300000b001603666f6f787878787878787878787878787878787878")?
+    assert wasm_url("trap.wasm", extended, false, false) == "wasm://wasm/36952096"
+    assert wasm_url("lib/with space.wasm", bytes, false, true) == "lib/with space.wasm"
+    assert wasm_url("lib/with space.wasm", bytes, true, true) == "file:///bundle/lib/with%20space.wasm"
+    assert wasm_url("lib/é#1.wasm", bytes, true, true) == "file:///bundle/lib/%C3%A9%231.wasm"
+}

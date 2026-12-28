@@ -9,6 +9,12 @@ const codes = (value) =>
 export default {
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === "/forward") {
+      const headers = new Headers(request.headers);
+      for (const name of [...headers.keys()]) if (name !== "x-raw") headers.delete(name);
+      headers.set("x-written", "café");
+      return new Response(codes(headers.get("x-raw")), { headers });
+    }
     if (url.pathname === "/headers") {
       return new Response(
         JSON.stringify({

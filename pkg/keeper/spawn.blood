@@ -38,6 +38,8 @@ pub struct Options {
     email_endpoint: str = ""
     mtls: Vec<ClientCertificate> = []
     ai_endpoint: str
+    workerd_storage: bool = false
+    utf8_headers: bool = false
     /// Certificates to trust instead of the system's.
     ca_file: Option<str>
     tls_cert: Option<str> = .None
@@ -156,7 +158,7 @@ priv fn cell_jail(o: Options, shard: u64) -> Jailed {
     if o.app.assets is .Some(d) { d.bind(mut binds, "/assets") }
     let args: Vec<str> = ["/app", "/data", "${shard}", "${o.cells}", if o.bucket is .Some(_) { "replicated" } else { "local" }, "${o.max_object_bytes}", "${o.max_data_bytes}",
         "${o.ceilings.cpu_ms}", "${o.ceilings.subrequests}", o.app.environment.clone(), if o.ai_endpoint.ends_with("/ai/run") { "rest" } else { "openai" },
-        if o.email_endpoint.is_empty() { "local" } else { "webhook" }]
+        if o.workerd_storage { "workerd-local" } else { "blade" }, if o.utf8_headers { "utf8" } else { "latin1" }]
     for i in 0..o.services.len() {
         o.services[i].code.bind(mut binds, "/services/${i}")
         if o.services[i].assets is .Some(d) { d.bind(mut binds, "/service-assets/${i}") }

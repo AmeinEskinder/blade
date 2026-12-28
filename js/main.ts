@@ -7,6 +7,7 @@ const { moduleAt: _moduleAt } = __ps_lib("wasm") as { moduleAt(index: number): o
 let _self: string | null = null;
 let _app: Record<string, unknown> | null = null;
 let _object: DurableObject | null = null;
+let _workerdStorage = false;
 
 /// A binding from `wrangler.json`: its `type` picks how the worker sees `value`.
 interface ConfigBinding {
@@ -37,6 +38,26 @@ interface AppConfig {
   node?: { noBundle?: boolean; date: string; env: Record<string, string> };
 }
 
+class Navigator {
+  constructor() { throw new TypeError("Illegal constructor"); }
+  sendBeacon(...[url, body]: [string, unknown?]): boolean {
+    if (!arguments.length) throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': parameter 1 is not of type 'string'.");
+    _waitUntil(fetch(url, { method: "POST", body }));
+    return true;
+  }
+}
+const _installNavigator = (language: boolean): void => {
+  const navigator = Object.create(Navigator.prototype);
+  const fields = language ? ["languages", "language", "platform", "hardwareConcurrency", "userAgent"]
+    : ["platform", "hardwareConcurrency", "userAgent"];
+  for (const key of fields) {
+    Object.defineProperty(navigator, key, { value: Reflect.get(_navigator, key), enumerable: true, configurable: true });
+  }
+  Object.defineProperty(Navigator.prototype, "sendBeacon", { enumerable: true });
+  if (_compatibilityFlags.set_tostring_tag) _setTag(Navigator.prototype, "Navigator");
+  _defineGlobals({ Navigator, navigator });
+};
+
 // Workerd's Buffers have no pool. Its inspect method is also usable as
 // a formatter on other receivers, which need not have native Buffer slots.
 interface NodeBufferModule {
@@ -57,7 +78,7 @@ const _nodeBuffer = ({ Buffer }: NodeBufferModule): void => {
 };
 
 interface NodeProcessModule extends Record<string, unknown> {
-  default: { env: Record<string, string> };
+  default: { env: Record<string, string>; versions: Record<string, string> };
 }
 
 // The modules of Node that BLADE does not have. Packages import some that they need for a few of their functions, or on
@@ -117,9 +138,14 @@ const _defineNodeGlobals = (require: ModuleRequire, node: NonNullable<AppConfig[
   _defineLazily(timers, () => require("node:timers") as Record<string, unknown>);
 };
 
-const _start = (modules: ModuleTable, main: string, config: AppConfig, to: string, classes: string[], subrequests: number, rules: AssetRules | null, workflows: WorkflowDefinition[], tracing: boolean, aiRest: boolean, emailWebhook = false, version = "", timestamp = 0): typeof _exports | Promise<typeof _exports> => {
+const _start = (installTemporal: () => void, modules: ModuleTable, main: string, config: AppConfig, to: string, classes: string[], subrequests: number, rules: AssetRules | null, workflows: WorkflowDefinition[], tracing: boolean, aiRest: boolean, workerdStorage: boolean, utf8Headers: boolean): typeof _exports | Promise<typeof _exports> => {
   if (tracing) __ps_lib("base/trace", undefined, _observe);
   _localWorker = to;
+  _workerdStorage = workerdStorage;
+  if (utf8Headers) {
+    _defineGlobals({ Headers: _WorkerHeaders });
+    Object.setPrototypeOf(_frozenHeaders, _WorkerHeaders.prototype);
+  }
   _subrequestLimit = subrequests;
   _BINDINGS.version = (tag: string) => _versionMetadata(version, tag, timestamp);
   _BINDINGS.email = (options: MailOptions) => _sendEmail(options, emailWebhook);
@@ -128,13 +154,31 @@ const _start = (modules: ModuleTable, main: string, config: AppConfig, to: strin
   _compatDate = config.date ?? "";
   for (const flag of _flags) _compatibilityFlags[flag] = true;
   _compatibilityFlags.rpc_dispose_cancels_call = _rpcDisposeCancels();
-  const streamFlag = (name: string, since: string): boolean =>
-    _compatibilityFlags[name] = _flags.has(name) || (_compatDate >= since && !_flags.has(`no_${name}`));
-  const writer = streamFlag("writable_stream_spec_compliant_writer", "2026-03-24");
+  const flag = (name: string, since: string, off = `no_${name}`): boolean =>
+    _compatibilityFlags[name] = _flags.has(name) || (_compatDate >= since && !_flags.has(off));
+  _compatibilityFlags.new_module_registry = !!config.modern;
+  flag("wasm_source_url_support", "2026-12-01");
+  flag("nodejs_process_version_24", "2026-11-24");
+  flag("web_socket_auto_reply_to_close", "2026-04-07", "web_socket_manual_reply_to_close");
+  const temporal = flag("temporal", "2026-12-01");
+  flag("set_tostring_tag", "2024-09-26", "do_not_set_tostring_tag");
+  const globalNavigator = flag("global_navigator", "2022-03-21");
+  const language = flag("enable_navigator_language", "2025-05-19", "disable_navigator_language");
+  if (globalNavigator || (!_compatDate && !_flags.has("no_global_navigator"))) {
+    _installNavigator(language || (!_compatDate && !_flags.has("disable_navigator_language")));
+  } else {
+    // Bless also stores built-ins in slots for bare names. Clear the slots
+    // before removing the corresponding properties from the global object.
+    for (const name of ["navigator", "Navigator"]) {
+      _globalThis[name] = undefined;
+      delete _globalThis[name];
+    }
+  }
+  const writer = flag("writable_stream_spec_compliant_writer", "2026-03-24");
   _configureStreams(
     writer,
-    streamFlag("encoder_stream_spec_compliant_backpressure", "2026-03-24"),
-    streamFlag("pipe_to_backward_propagation", "2026-11-17"),
+    flag("encoder_stream_spec_compliant_backpressure", "2026-03-24"),
+    flag("pipe_to_backward_propagation", "2026-11-17"),
     writer || !_compatDate, // Undated apps have always allowed each tee branch to cancel independently.
   );
   const bind = (name: string, value: unknown) => Object.defineProperty(_env, name, { value, writable: true, enumerable: true, configurable: true });
@@ -161,8 +205,12 @@ const _start = (modules: ModuleTable, main: string, config: AppConfig, to: strin
     _assets = _configureAssets(config.assets, rules);
     if (_assets.binding) Object.defineProperty(_env, _assets.binding, { value: _assetBinding(_assets), enumerable: true, writable: true, configurable: true });
   }
+  // Undated apps have always received the same object they import as env.
+  // Choose it once at startup, never by swapping the argument between calls.
+  if (!_compatDate) _env = _importedEnv;
   const registry = _moduleRegistry(modules, main, config);
   _defineIntl();
+  if (temporal) installTemporal();
   if (config.node && (_ownApp() || !config.legacyNode)) _defineNodeGlobals(registry.node, config.node);
   const root = main ? registry.main() : null;
   _app = root?.namespace ?? {};
@@ -446,9 +494,10 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
     if (head.kind === "http") {
       return await _serveHttp(head, payload, (request) => {
         if (!name && _assets) {
-          const answer = _routeAsset(_assets, request, exported !== undefined);
+          const answer = _routeAsset(_assets, request, exported !== undefined || _hasFetchListener);
           if (answer) return answer;
         }
+        if (!name && exported === undefined && _hasFetchListener) return _serviceWorkerFetch(request);
         const target = _workerHandlers(exported, ctx);
         if (typeof target?.fetch !== "function") throw new Error(who + " has no fetch handler");
         return target.fetch(request, _env, ctx) as Promise<Response>;

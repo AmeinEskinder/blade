@@ -10,7 +10,7 @@ _defineGlobals({
   TransformStream, TransformStreamDefaultController, CountQueuingStrategy, ByteLengthQueuingStrategy,
   TextEncoderStream, TextDecoderStream, FixedLengthStream, IdentityTransformStream,
   CompressionStream, DecompressionStream, URLPattern, MessageChannel, MessagePort,
-  navigator: _navigator, Cloudflare: _Cloudflare,
+  ExtendableEvent, FetchEvent, Cloudflare: _Cloudflare,
   addEventListener: _addEventListener, removeEventListener: _removeEventListener,
   self: _globalThis,
 });

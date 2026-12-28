@@ -1,0 +1,69 @@
+/// Source names used for a trap in an imported WebAssembly module.
+namespace cell
+
+priv fn wasm_url(name: str, bytes: [u8], modern: bool, named: bool) -> str {
+    if !named {
+        let hash: [u8; 4] = [0; 4]
+        std.bytes.store_u32_be_slice(mut hash, 0, wasm_script_id(bytes))
+        return "wasm://wasm/${std.enc.hex_str(hash)}"
+    }
+    if !modern { return name.clone() }
+    let hex = "0123456789ABCDEF"
+    let url = "file:///bundle/"
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 33 || c >= 127 || "\"#%<>?`{}".contains(name[i..i+1]) {
+            let hi = (c >> 4u8).to_u64()
+            let lo = (c & 15u8).to_u64()
+            url.push("%${hex[hi..hi+1]}${hex[lo..lo+1]}")
+        } else { url.push(name[i..i+1]) }
+    }
+    url
+}
+
+// V8's GetWireBytesHash uses its string hash field with the default seed.
+// A module has at least an eight-byte preamble. Invalid modules are rejected
+// by the compiler, after this name has been chosen.
+priv fn wasm_script_id(bytes: [u8]) -> u32 {
+    let n = bytes.len()
+    let h = if n < 8 || n > 16383 { n } else { wasm_rapid_hash(bytes) & 0x3fffffffu64 }
+    ((if h == 0 { 27u32 } else { h.to_u32() }) << 2u32) | 2u32
+}
+
+priv fn wasm_mix(a: u64, b: u64) -> u64 {
+    let product = a.mul_wide(b)
+    product.lo ^ product.hi
+}
+
+// rapidhash v1, specialized to V8's unseeded one-byte strings.
+priv fn wasm_rapid_hash(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    let secrets = [0x2d358dccaa6c78a5u64, 0x8bb84b93962eacc9u64, 0x4b33a62ed433d4a3u64]
+    let seed = wasm_mix(secrets[0], secrets[1]) ^ n
+    let (a, b) = if n <= 16 {
+        let a = (std.bytes.load_u32_le(bytes, 0).to_u64() << 32u64) | std.bytes.load_u32_le(bytes, n - 4).to_u64()
+        let b = (std.bytes.load_u32_le(bytes, 4).to_u64() << 32u64) | std.bytes.load_u32_le(bytes, n - 8).to_u64()
+        (a, b)
+    } else {
+        let at = 0u64
+        if n > 48 {
+            let lanes = [seed, seed, seed]
+            while n - at >= 48 {
+                for lane in 0..3 {
+                    lanes[lane] = wasm_mix(std.bytes.load_u64_le(bytes, at) ^ secrets[lane], std.bytes.load_u64_le(bytes, at + 8) ^ lanes[lane])
+                    at += 16
+                }
+            }
+            seed = lanes[0] ^ lanes[1] ^ lanes[2]
+        }
+        if n - at > 16 {
+            seed = wasm_mix(std.bytes.load_u64_le(bytes, at) ^ secrets[2], std.bytes.load_u64_le(bytes, at + 8) ^ seed ^ secrets[1])
+            if n - at > 32 {
+                seed = wasm_mix(std.bytes.load_u64_le(bytes, at + 16) ^ secrets[2], std.bytes.load_u64_le(bytes, at + 24) ^ seed)
+            }
+        }
+        (std.bytes.load_u64_le(bytes, n - 16), std.bytes.load_u64_le(bytes, n - 8))
+    }
+    let product = (a ^ secrets[1]).mul_wide(b ^ seed)
+    wasm_mix(product.lo ^ secrets[0] ^ n, product.hi ^ secrets[1])
+}

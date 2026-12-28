@@ -2,6 +2,7 @@
 const _SYSTEM: Record<string, unknown> = {};
 interface CronTrigger { to: string; cron: string }
 interface SystemConfig {
+  workerdStorage: boolean;
   consumers: { to: string; consumer: ConsumerConfig }[];
   crons: CronTrigger[];
 }

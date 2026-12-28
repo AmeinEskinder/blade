@@ -1,14 +1,17 @@
 namespace blade
 
-test "only the AI endpoint normalizes a trailing slash on the model path" {
+test "workerd local storage is opt-in and cannot be replicated or deployed" {
     provide { std.sys.SystemEnv } {
-        let url = "https://example.com/mail/ai/run/"
-        let .Some(o) = parse_options(["serve", "app", "--email-endpoint", url.clone(), "--ai-endpoint", url.clone()]) else { assert false; return }
-        assert o.email_endpoint == url
-        assert o.ai_endpoint == "https://example.com/mail/ai/run"
-        for bad in ["file:///tmp/mail", "https:///mail", "http://token@host/mail", "https://host/mail?x", "https://host/mail#x"] {
-            assert parse_options(["serve", "app", "--email-endpoint", bad.clone()]) is .None
-        }
+        let .Some(defaults) = parse_options(["serve", "app"]) else { assert false; return }
+        assert !defaults.workerd_storage && !defaults.utf8_headers
+        let .Some(utf8) = parse_options(["serve", "app", "--header-encoding", "utf8"]) else { assert false; return }
+        assert utf8.utf8_headers && !utf8.workerd_storage
+        assert parse_options(["serve", "app", "--header-encoding", "other"]) is .None
+        let .Some(local) = parse_options(["serve", "app", "--storage", "workerd-local"]) else { assert false; return }
+        assert local.workerd_storage
+        assert parse_options(["serve", "app", "--storage", "other"]) is .None
+        assert parse_options(["serve", "app", "--storage", "workerd-local", "--bucket", "s3://test", "--endpoint", "http://localhost"]) is .None
+        assert parse_options(["deploy", "app", "--storage", "workerd-local", "--bucket", "s3://test", "--endpoint", "http://localhost"]) is .None
     }
 }
 

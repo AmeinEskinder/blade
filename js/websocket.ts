@@ -52,6 +52,25 @@ const _sockets = new Map<number, WebSocket>();
 const _remoteSockets = new Map<string, WebSocket>();
 const _wsStates = new WeakMap<WebSocket, SocketState>();
 
+// Keep the native listener record and its position, but invoke IDL handlers
+// with the global receiver used by Workers. Reads expose the assigned value.
+const _assignedHandlers = new WeakMap<object, unknown>();
+const _readHandler = (target: EventTarget, type: string): unknown => {
+  const listener = _getHandler(target, type);
+  return typeof listener === "function" ? _assignedHandlers.get(listener) ?? listener : listener;
+};
+const _writeHandler = (target: EventTarget, type: string, value: unknown): void => {
+  if (typeof value !== "function") return _setHandler(target, type, value);
+  const listener = (event: Event) => Reflect.apply(value, _globalThis, [event]);
+  _assignedHandlers.set(listener, value);
+  _setHandler(target, type, listener);
+};
+Object.defineProperty(AbortSignal.prototype, "onabort", {
+  get(this: AbortSignal) { return _readHandler(this, "abort"); },
+  set(this: AbortSignal, value: unknown) { _writeHandler(this, "abort", value); },
+  enumerable: true, configurable: true,
+});
+
 const _defaultBinaryType = (): WsBinaryType => (_compatDate !== "" && _compatDate < "2026-03-17") ? "arraybuffer" : "blob";
 
 const _wsState = (ws: WebSocket): SocketState => {
@@ -384,14 +403,18 @@ class WebSocket extends EventTarget {
   get extensions(): string | null { return _wsState(this).extensions; }
   get protocol(): string | null { return _wsState(this).protocol; }
   get url(): string { return _wsState(this).url; }
-  get onopen(): unknown { return _getHandler(this, "open"); }
-  set onopen(fn: unknown) { _setHandler(this, "open", fn); }
-  get onmessage(): unknown { return _getHandler(this, "message"); }
-  set onmessage(fn: unknown) { _setHandler(this, "message", fn); }
-  get onclose(): unknown { return _getHandler(this, "close"); }
-  set onclose(fn: unknown) { _setHandler(this, "close", fn); }
-  get onerror(): unknown { return _getHandler(this, "error"); }
-  set onerror(fn: unknown) { _setHandler(this, "error", fn); }
+  get onopen(): unknown { return _readHandler(this, "open"); }
+  set onopen(fn: unknown) { _writeHandler(this, "open", fn); }
+  get onmessage(): unknown { return _readHandler(this, "message"); }
+  set onmessage(fn: unknown) { _writeHandler(this, "message", fn); }
+  get onclose(): unknown { return _readHandler(this, "close"); }
+  set onclose(fn: unknown) { _writeHandler(this, "close", fn); }
+  get onerror(): unknown { return _readHandler(this, "error"); }
+  set onerror(fn: unknown) { _writeHandler(this, "error", fn); }
+  [Symbol.for("nodejs.util.inspect.custom")](_depth: number, options: object, inspect: (value: unknown, options: object) => string): string {
+    const { readyState, bufferedAmount, url, protocol, extensions, binaryType, onopen, onmessage, onclose, onerror } = this;
+    return "WebSocket " + inspect({ readyState, bufferedAmount, url, protocol, extensions, binaryType, onopen, onmessage, onclose, onerror }, options);
+  }
   accept(options?: { allowHalfOpen?: unknown }): void {
     const s = _wsState(this);
     if (s.constructed) {
