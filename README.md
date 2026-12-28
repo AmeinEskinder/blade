@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/logo.svg" alt="A winged sword with a drop of blood below its tip" height="280"></p>
+<p align="center"><img src="website/public/logo.svg" alt="A winged sword with a drop of blood below its tip" height="280"></p>
 <h1 align="center">BLADE</h1>
 <p align="center"><b>B</b>lood <b>L</b>ang <b>A</b>ctor <b>D</b>urable <b>E</b>xecution</p>
 
@@ -50,12 +50,12 @@ On a laptop with an NVMe disk: 0.1 ms for a call to an object that reads 20 rows
 the disk takes, 4 ms to create an object, 2 ms to wake one, 60 MB/s into R2. A cell takes 27 MB, and 0.3 MB more per object in
 memory. The slowest 1% next to Cloudflare's workerd, whose V8 runs JavaScript faster:
 
-![BLADE and workerd compared: latency, memory and throughput](docs/bench.svg)
+![BLADE and workerd compared: latency, memory and throughput](website/public/bench.svg)
 
 ## Working on it
 
 With Blood 0.0.22, clang and git: `./scripts/build.sh` makes `bin/blade`, and `./tests/e2e.sh` tests it.
-[Contributing](https://ryuzcorp.com/blade/contributing) has the rest, and [docs/architecture.md](docs/architecture.md) how it is
+[Contributing](https://ryuzcorp.com/blade/contributing) has the rest, and [Architecture](https://ryuzcorp.com/blade/architecture) how it is
 made. The documentation is in `website/docs`.
 
 ## Contributors

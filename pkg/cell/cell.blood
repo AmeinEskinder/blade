@@ -1,5 +1,5 @@
 /// The cell process: every VM and every open object of one shard. It runs one turn at a time;
-/// `docs/architecture.md` describes turns and the frames on its link. `replicate.blood` has what
+/// `website/docs/architecture.mdx` describes turns and the frames on its link. `replicate.blood` has what
 /// is different with a bucket.
 namespace cell
 

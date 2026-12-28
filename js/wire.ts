@@ -1,4 +1,4 @@
-// Frames to and from the cell process; docs/architecture.md has their meaning. A frame leaves
+// Frames to and from the cell process; website/docs/architecture.mdx has their meaning. A frame leaves
 // only after the turn that sent it has committed.
 
 const { makeError: _makeError } = __ps_lib("clone") as { makeError(name: string, message: string): Error };
