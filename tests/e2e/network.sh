@@ -39,6 +39,7 @@ else
         --allow-connect "[::1]:$tcp" --allow-connect "localhost:$tcp"
     check_app "IPv6" "allowed?ports=$query"
 fi
+kill "$server"
 
 echo "# Workers AI"
 ai_port=$((port + 1))
