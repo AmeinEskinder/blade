@@ -43,7 +43,7 @@ pub struct Vm {
     cls: str
     /// The object's hex id, or the shard for the worker.
     obj: str
-    rt: ps.Runtime
+    rt: bless.Runtime
     /// Why it was stopped. It never runs again and is dropped after the current message.
     dead: Option<str>
     /// Requests it sent that have no answer yet, by its own numbers.
@@ -112,8 +112,8 @@ pub struct Cell {
     worker_programs: Vec<Option<Started>>
     system_program: Option<Started>
     /// What the VMs of each run. One VM runs at a time, and has it for that long.
-    worker_codes: Vec<Option<ps.Program>>
-    system_code: Option<ps.Program>
+    worker_codes: Vec<Option<bless.Program>>
+    system_code: Option<bless.Program>
     /// The VM that answers a request and the VM that reads a stream, by the link's numbers.
     owed: Map<u64, u64>
     receiving: Map<u64, u64>
@@ -127,10 +127,10 @@ pub struct Cell {
 /// A program whose top level has run. Every VM begins as a copy of `rt`: running it again would take
 /// longer and give the same. `Err` says why it cannot run.
 priv struct Started {
-    rt: Result<ps.Runtime, str>
+    rt: Result<bless.Runtime, str>
 }
 
-bundle VmServices = { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock }
+bundle VmServices = { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock }
 bundle CellServices = { VmServices, std.sys.Fs, std.sys.Net, std.sys.Stdio }
 
 priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
@@ -144,7 +144,7 @@ priv fn link_number(serial: u64, own: u64) -> u64 { serial << 32 | (own & 0xffff
 priv fn serial_of(number: u64) -> u64 { number >> 32 }
 priv fn own_number(number: u64) -> u64 { number & 0xffff_ffff }
 
-pub fn Cell.add_vm(mut c: Cell, cls: str, obj: str, move rt: ps.Runtime) -> Vm needs { std.sys.Clock } {
+pub fn Cell.add_vm(mut c: Cell, cls: str, obj: str, move rt: bless.Runtime) -> Vm needs { std.sys.Clock } {
     // Wrapping takes two million loads, by when the first ones are long gone or few.
     while true {
         c.next_serial = if c.next_serial + 1 < SERIALS { c.next_serial + 1 } else { 1 }
@@ -214,10 +214,10 @@ priv fn Cell.turn(mut c: Cell, at: u64, cause: u64, args: str) needs { handover.
     let now = c.activate(at, processor_ns)
     c.lend_program(at)
     let began = begin_turn(now, c.vms[at].limits.cpu_ms, processor_ns)
-    let out = provide { TurnClock(began) } { ps.rt_session_call(mut c.vms[at].rt, "deliver", args) }
+    let out = provide { TurnClock(began) } { bless.rt_session_call(mut c.vms[at].rt, "deliver", args) }
     let tracing = !c.vms[at].traces.is_empty()
     let spent = if tracing { spent_ns(began) } else { 0 }
-    let litter = ps.rt_litter(c.vms[at].rt)
+    let litter = bless.rt_litter(c.vms[at].rt)
     if !(litter is .None) {
         let serial = c.vms[at].serial
         c.littered.retain(|l| l.0 != serial)
@@ -250,7 +250,7 @@ priv fn Cell.take_posted(c: Cell) -> Vec<Posted> {
     })
 }
 
-priv fn Cell.finish_turn(mut c: Cell, at: u64, out: ps.OutcomeData, posted: [Posted]) needs { CellServices } {
+priv fn Cell.finish_turn(mut c: Cell, at: u64, out: bless.OutcomeData, posted: [Posted]) needs { CellServices } {
     if is_limit(out) {
         c.stop_vm(at, "The program exceeded a limit: ${out.error.message}")
         return
@@ -730,14 +730,14 @@ priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { handover.Thr
     let wasm_err: Option<str> = .None
     if owner is .Some(i) {
         for w in c.app.programs[i].wasms {
-            if ps.rt_add_named_wasm(mut rt, w.bytes, w.name) is .Err(why) {
+            if bless.rt_add_named_wasm(mut rt, w.bytes, w.name) is .Err(why) {
                 wasm_err = .Some("${w.name}: ${why}")
                 break
             }
         }
     }
     if wasm_err is .Some(why) {
-        let code = ps.rt_take_program(mut rt)
+        let code = bless.rt_take_program(mut rt)
         let program = Started { rt: .Err(why) }
         match owner {
             .None => { c.system_program = .Some(program); c.system_code = .Some(move code) },
@@ -749,20 +749,20 @@ priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { handover.Thr
     let began = begin_turn(std.time.Timestamp { ns: 0 }, start_ms(cpu_ms), handover.ThreadTime.spent_ns())
     let out = provide { TurnClock(began) } {
         match owner {
-            .Some(i) => ps.rt_session_start_mapped(mut rt, src, c.app.programs[i].spans),
-            .None => ps.rt_session_start(mut rt, src),
+            .Some(i) => bless.rt_session_start_mapped(mut rt, src, c.app.programs[i].spans),
+            .None => bless.rt_session_start(mut rt, src),
         }
     }
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
         h.global = false
         h.drop_codecs(h.vm_serial)
     })
-    ps.rt_set_timeout_ms(mut rt, cpu_ms)
+    bless.rt_set_timeout_ms(mut rt, cpu_ms)
     // Snapshots of the VMs hold no garbage either.
-    let _ = ps.abi_gc_collect(mut rt)
-    ps.rt_freeze_strings(mut rt)
-    let code = ps.rt_take_program(mut rt)
-    let started: Result<ps.Runtime, str> = if is_limit(out) { .Err("The program exceeded a limit: ${out.error.message}") } else if !out.ok { .Err(out.error.message.clone()) } else { .Ok(rt) }
+    let _ = bless.abi_gc_collect(mut rt)
+    bless.rt_freeze_strings(mut rt)
+    let code = bless.rt_take_program(mut rt)
+    let started: Result<bless.Runtime, str> = if is_limit(out) { .Err("The program exceeded a limit: ${out.error.message}") } else if !out.ok { .Err(out.error.message.clone()) } else { .Ok(rt) }
     let program = Started { rt: started }
     match owner {
         .None => {
@@ -777,13 +777,13 @@ priv fn Cell.start_program(mut c: Cell, owner: Option<u64>) needs { handover.Thr
 }
 
 /// A copy of the program that VMs of `cls` run.
-priv fn Cell.copy_program(mut c: Cell, cls: str) -> Result<ps.Runtime, str> needs { handover.ThreadTime, CellServices } {
+priv fn Cell.copy_program(mut c: Cell, cls: str) -> Result<bless.Runtime, str> needs { handover.ThreadTime, CellServices } {
     let owner: Option<u64> = if is_system(cls) { .None } else { .Some(owner_of_class(c.app, cls) ?? 0) }
     c.start_program(owner)
     match c.program_of(cls) {
         .Some(Started { rt: .Ok(rt), .. }) => {
-            let copy = ps.rt_fork(rt, std.sys.Clock.now())
-            ps.rt_leave_litter(mut copy)
+            let copy = bless.rt_fork(rt, std.sys.Clock.now())
+            bless.rt_leave_litter(mut copy)
             .Ok(move copy)
         }
         .Some(Started { rt: .Err(why), .. }) => .Err(why.clone()),
@@ -805,13 +805,13 @@ priv fn Cell.lend_program(mut c: Cell, at: u64) {
         let i = owner_of_class(c.app, cls) ?? 0
         std.mem.replace(mut c.worker_codes[i], .None)
     }
-    if move code is .Some(p) { ps.rt_give_program(mut c.vms[at].rt, move p) }
+    if move code is .Some(p) { bless.rt_give_program(mut c.vms[at].rt, move p) }
 }
 
 priv fn Cell.take_program_back(mut c: Cell, at: u64) {
     if c.vms[at].parent != 0 { return }
     let cls = c.vms[at].cls.clone()
-    let code = ps.rt_take_program(mut c.vms[at].rt)
+    let code = bless.rt_take_program(mut c.vms[at].rt)
     if is_system(cls) {
         c.system_code = .Some(move code)
     } else {
@@ -981,8 +981,8 @@ priv fn Cell.save_vm(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
     let workers = c.workers()
     c.lend_program(at)
     // Garbage would be saved too, and more of it every time.
-    let _ = ps.abi_gc_collect(mut c.vms[at].rt)
-    let saved = ps.rt_snapshot_fork_bytes(c.vms[at].rt)
+    let _ = bless.abi_gc_collect(mut c.vms[at].rt)
+    let saved = bless.rt_snapshot_fork_bytes(c.vms[at].rt)
     c.take_program_back(at)
     let .Ok(bytes) = saved else { return false }
     bytes = with_grants(c.vms[at].granted, std.compress.zstd.compress(bytes))
@@ -1002,7 +1002,7 @@ priv fn Cell.restore_vm(mut c: Cell, at: u64, saved: [u8]) -> Option<str> needs 
     let .Ok(bytes) = try std.compress.zstd.decompress(saved[start..saved.len()], MAX_SNAPSHOT_BYTES) else { return .Some("it is damaged") }
     c.vms[at].granted = granted
     c.lend_program(at)
-    let refused = ps.rt_snapshot_into_fork(mut c.vms[at].rt, bytes)
+    let refused = bless.rt_snapshot_into_fork(mut c.vms[at].rt, bytes)
     c.take_program_back(at)
     refused
 }
@@ -1191,7 +1191,7 @@ priv fn Cell.tidy(mut c: Cell, quiet: bool) needs { handover.ThreadTime, CellSer
     let at = c.by_serial(serial) ?? return
     if c.vms[at].dead is .Some(_) { return }
     c.lend_program(at)
-    let over = ps.rt_collect(mut c.vms[at].rt)
+    let over = bless.rt_collect(mut c.vms[at].rt)
     c.take_program_back(at)
     if over is .Some(why) { c.stop_vm(at, "The program exceeded a limit: ${why}") }
 }
@@ -1339,10 +1339,10 @@ priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>
     let host = std.sync.Shared.new_mutex<Host>(Host.new(move index, cells, disk, inputs.mounts))
     let ran = try {
         opened?
-        provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+        provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs } {
             provide { HostOs(host) } {
                 let worker_programs: Vec<Option<Started>> = [.None for _ in 0..num_workers]
-                let worker_codes: Vec<Option<ps.Program>> = []
+                let worker_codes: Vec<Option<bless.Program>> = []
                 for _ in 0..num_workers { worker_codes.push(.None) }
                 let dynamic_slots: u64 = if app.programs.any(|p: WorkerProgram| -> bool { !p.loaders.is_empty() }) { MAX_DYNAMIC_VMS } else { 0 }
                 let c = Cell {
@@ -1361,7 +1361,7 @@ priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>
                     if c.vms[i].dead is .Some(why) { fail config.AppError { message: why.clone() } }
                 }
                 for _ in 0..dynamic_slots {
-                    let slot = c.add_vm("@dynamic", "", move ps.rt_new())
+                    let slot = c.add_vm("@dynamic", "", move bless.rt_new())
                     slot.dead = .Some("Empty loader slot")
                     c.vms.push(move slot)
                 }

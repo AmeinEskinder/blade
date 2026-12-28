@@ -358,8 +358,8 @@ priv fn Host.answer(mut h: Host, op: u64, args_json: [u8], lent: Option<Vec<u8>>
     Answer.Json { text: move answer }
 }
 
-/// The only OS access a VM has. Every operation not listed keeps `ps.NoOs`'s refusal.
-priv layer HostOs(state: std.sync.Shared<std.sync.Mutex<Host>>): ps.OsAbi needs { std.os.Libc, ps.OsAbi, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+/// The only OS access a VM has. Every operation not listed keeps `bless.NoOs`'s refusal.
+priv layer HostOs(state: std.sync.Shared<std.sync.Mutex<Host>>): bless.OsAbi needs { std.os.Libc, bless.OsAbi, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     fn invoke(_fp: u64, user_data: u64, _call_id: u64, _path: [u8], args_json: [u8], lent: [u8], kind: u32, mut out_buf: [u8]) -> i64 {
         let room = out_buf.len()
         let answer = std.sync.Shared.with_mutex<Host, Answer>(state, |mut h: Host| -> Answer {
@@ -389,9 +389,9 @@ priv layer HostOs(state: std.sync.Shared<std.sync.Mutex<Host>>): ps.OsAbi needs 
     ..
 }
 
-priv fn new_runtime(cpu_ms: u64) -> ps.Runtime needs { std.sys.Clock } {
-    let rt = ps.rt_new()
-    let limits = ps.diag_limits_default()
+priv fn new_runtime(cpu_ms: u64) -> bless.Runtime needs { std.sys.Clock } {
+    let rt = bless.rt_new()
+    let limits = bless.diag_limits_default()
     limits.has_timeout_ms = true
     limits.timeout_ms = cpu_ms
     limits.has_max_heap_bytes = true
@@ -402,30 +402,30 @@ priv fn new_runtime(cpu_ms: u64) -> ps.Runtime needs { std.sys.Clock } {
     limits.max_source_bytes = MAX_SOURCE_BYTES
     // The console is replaced, so nothing legitimate fills the VM's own log.
     limits.has_max_output_bytes = false
-    let _ = ps.rt_set_limits(mut rt, limits)
-    let sync = ps.HOST_FLAG_SYNC
-    ps.rt_register_host_fn(mut rt, "__blade_asset", 4, sync, HOST_CB, FN_ASSET)
-    ps.rt_register_host_fn(mut rt, "__blade_html", 3, sync, HOST_CB, FN_HTML)
-    ps.rt_register_host_fn(mut rt, "__blade_facet", 9, sync, HOST_CB, FN_FACET)
-    ps.rt_register_host_fn(mut rt, "__blade_sql", 3, sync, HOST_CB, FN_SQL)
-    ps.rt_register_host_fn(mut rt, "__blade_kv", 7, sync, HOST_CB, FN_KV)
-    ps.rt_register_host_fn(mut rt, "__blade_alarm", 2, sync, HOST_CB, FN_ALARM)
-    ps.rt_register_host_fn(mut rt, "__blade_savepoint", 1, sync, HOST_CB, FN_SAVEPOINT)
-    ps.rt_register_host_fn(mut rt, "__blade_id", 2, sync, HOST_CB, FN_ID)
-    ps.rt_register_host_fn(mut rt, "__bless_random", 1, sync, HOST_CB, FN_RANDOM)
-    ps.rt_register_host_fn(mut rt, "__bless_log", 2, sync, HOST_CB, FN_LOG)
-    ps.rt_register_host_fn(mut rt, "__blade_send", 2, sync, HOST_CB, FN_SEND)
-    ps.rt_register_host_fn(mut rt, "__bless_timer", 2, sync, HOST_CB, FN_TIMER)
-    ps.rt_register_host_fn(mut rt, "__bless_hold", 1, sync, HOST_CB, FN_HOLD)
-    ps.rt_register_host_fn(mut rt, "__bless_crypto", 7, sync, HOST_CB, FN_CRYPTO)
-    ps.rt_register_host_fn(mut rt, "__bless_compress", 4, sync, HOST_CB, FN_COMPRESS)
-    ps.rt_register_host_fn(mut rt, "__bless_intl", 3, sync, HOST_CB, FN_INTL)
-    ps.rt_register_host_fn(mut rt, "__blade_upload", 3, sync, HOST_CB, FN_UPLOAD)
+    let _ = bless.rt_set_limits(mut rt, limits)
+    let sync = bless.HOST_FLAG_SYNC
+    bless.rt_register_host_fn(mut rt, "__blade_asset", 4, sync, HOST_CB, FN_ASSET)
+    bless.rt_register_host_fn(mut rt, "__blade_html", 3, sync, HOST_CB, FN_HTML)
+    bless.rt_register_host_fn(mut rt, "__blade_facet", 9, sync, HOST_CB, FN_FACET)
+    bless.rt_register_host_fn(mut rt, "__blade_sql", 3, sync, HOST_CB, FN_SQL)
+    bless.rt_register_host_fn(mut rt, "__blade_kv", 7, sync, HOST_CB, FN_KV)
+    bless.rt_register_host_fn(mut rt, "__blade_alarm", 2, sync, HOST_CB, FN_ALARM)
+    bless.rt_register_host_fn(mut rt, "__blade_savepoint", 1, sync, HOST_CB, FN_SAVEPOINT)
+    bless.rt_register_host_fn(mut rt, "__blade_id", 2, sync, HOST_CB, FN_ID)
+    bless.rt_register_host_fn(mut rt, "__bless_random", 1, sync, HOST_CB, FN_RANDOM)
+    bless.rt_register_host_fn(mut rt, "__bless_log", 2, sync, HOST_CB, FN_LOG)
+    bless.rt_register_host_fn(mut rt, "__blade_send", 2, sync, HOST_CB, FN_SEND)
+    bless.rt_register_host_fn(mut rt, "__bless_timer", 2, sync, HOST_CB, FN_TIMER)
+    bless.rt_register_host_fn(mut rt, "__bless_hold", 1, sync, HOST_CB, FN_HOLD)
+    bless.rt_register_host_fn(mut rt, "__bless_crypto", 7, sync, HOST_CB, FN_CRYPTO)
+    bless.rt_register_host_fn(mut rt, "__bless_compress", 4, sync, HOST_CB, FN_COMPRESS)
+    bless.rt_register_host_fn(mut rt, "__bless_intl", 3, sync, HOST_CB, FN_INTL)
+    bless.rt_register_host_fn(mut rt, "__blade_upload", 3, sync, HOST_CB, FN_UPLOAD)
     rt
 }
 
 /// Whether a failed outcome is a limit, after which the VM is unusable.
-priv fn is_limit(out: ps.OutcomeData) -> bool {
+priv fn is_limit(out: bless.OutcomeData) -> bool {
     // TimeoutExceeded, SliceExceeded, MemoryLimitExceeded, StepExceeded, ObjectLimitExceeded, StringLimitExceeded.
     let k = out.error.kind
     !out.ok && ((k >= 3 && k <= 6) || k == 10 || k == 11)

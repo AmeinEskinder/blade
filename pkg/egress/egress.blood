@@ -236,17 +236,17 @@ priv layer OverrideRoots(pem: std.bytes.Bytes): std.sys.TlsRoots {
     }
 }
 
-priv fn load_roots() -> (Option<std.bytes.Bytes>, tls.TrustStore) needs { std.sys.Fs, std.sys.TlsRoots } {
+priv fn load_roots() -> (Option<std.bytes.Bytes>, keyless.TrustStore) needs { std.sys.Fs, std.sys.TlsRoots } {
     let pem = std.bytes.Bytes.new()
     if (try std.sys.Fs.read_into("/etc/blade-ca.pem", mut pem)).is_ok() && !pem.is_empty() {
-        let store = (try tls.TrustStore.from_pem(pem.view_of())).ok() ?? tls.TrustStore.new()
+        let store = (try keyless.TrustStore.from_pem(pem.view_of())).ok() ?? keyless.TrustStore.new()
         return (.Some(pem), store)
     }
-    let store = (try tls.TrustStore.system()).ok() ?? tls.TrustStore.new()
+    let store = (try keyless.TrustStore.system()).ok() ?? keyless.TrustStore.new()
     (.None, store)
 }
 
-priv fn Egress.run_worker(e: Egress, me: u64, roots: tls.TrustStore) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots } {
+priv fn Egress.run_worker(e: Egress, me: u64, roots: keyless.TrustStore) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots } {
     if me == 0 {
         e.read_link()
     } else if me == 1 {

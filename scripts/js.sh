@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Embeds js/ and the runtime of Bless in the binary: Blood has no way to include a file, so this writes js.blood.
-# After scripts/deps.sh.
+# scripts/prepare.sh does it when Bless is there.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -31,7 +31,7 @@ constant() {
     shift
     echo "priv const $name: str = r####\""
     for file in "$@"; do
-        if [[ -e js/$file.ts ]]; then cat "js/$file.ts"; else cat "vendor/bless/js/$file.ts"; fi
+        if [[ -e js/$file.ts ]]; then cat "js/$file.ts"; else cat "node_modules/bless/js/$file.ts"; fi
     done
     echo '"####'
 }
@@ -40,7 +40,7 @@ constant() {
     echo 'namespace cell'
     echo
     echo '/// Which engine this is.'
-    echo "priv const ENGINE_PIN: str = \"$(sha256sum <vendor/.pin | cut -c1-16)\""
+    echo "priv const ENGINE_PIN: str = \"$(cat package.lock vendor/.pin | sha256sum | cut -c1-16)\""
     echo
     echo '/// What every VM of an app starts with, before the modules of the program.'
     constant RUNTIME_JS open "${runtime[@]}" global close
@@ -54,5 +54,3 @@ constant() {
 } >"$new"
 # An unchanged file keeps its time stamp and its place in the compiler's cache.
 cmp -s "$new" "$out" || cp "$new" "$out"
-
-./vendor/bless/scripts/intl/data.sh

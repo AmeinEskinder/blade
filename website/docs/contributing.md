@@ -7,8 +7,8 @@ With Blood 0.0.22, clang, git and [Nub](https://nubjs.com). The binary of a rele
 runs in `tests/training`; it needs clang, lld and llvm 23, and `musl-dev`:
 
 ```sh
-nub run bless                            # once: the Bless that runs our own scripts, in .bless/
 nub ci --ignore-scripts                  # once; with `-C tests/npm` for the tests with packages, `-C tests/workerd` for workerd
+nub run bless                            # once: the Bless that runs our own scripts, in .bless/
 ./scripts/build.sh [--static]            # makes bin/blade
 ./scripts/check.sh                       # check and lint
 ./tests/e2e.sh                           # a minute and a half; also needs curl, jq and python3; `e2e.sh limits` runs tests/e2e/limits.sh
@@ -24,8 +24,10 @@ same answers, and after a fix `run.mjs --update` adds those that now do. `node t
 with SQLite, and `tests/wpt/run.sh` runs the official tests of the web platform: what still fails is in its
 `failing.txt`, which may only get shorter. The language, WebAssembly and `Intl` are tested in Bless.
 
-What a program sees of the language, the web and Node is mostly Bless's: change it there, then set `bless_commit` in
-`scripts/deps.sh`. `BLESS=../bless ./scripts/build.sh` takes that commit from a checkout before it is pushed.
+What a program sees of the language, the web and Node is mostly [Bless](https://ryuzcorp.com/bless)'s, a dependency like
+others: Blood takes its packages from a release, Nub its TypeScript. Change it there, and `scripts/use-bless.sh 0.1.0-beta.3`
+sets the release everywhere here. To try a change before its release, give the tag to a commit of your checkout and name that
+in `BLESS`: `BLESS=../bless scripts/use-bless.sh 0.1.0-beta.3`, then `BLESS=../bless ./scripts/build.sh`.
 
 `js/` is what BLADE adds to that runtime: TypeScript that Bless strips the types from when a cell starts. `nub run check` checks them. `js/conform.ts` lists what does not have Cloudflare's types yet.
 
@@ -34,11 +36,10 @@ publishes.
 
 ## The documentation
 
-It is made with [Blume](https://useblume.dev) and [Nub](https://nubjs.com), and deployed from `main`:
+It is made with [Blume](https://useblume.dev) and [Nub](https://nubjs.com), and deployed from `main`. With the Bless from above:
 
 ```sh
 cd website
-nub run bless                            # the Bless that makes the site
 nub install --cpu wasm32 --os linux
 nub run dev
 ```

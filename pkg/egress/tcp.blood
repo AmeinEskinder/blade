@@ -79,7 +79,7 @@ priv fn clear_seed(mut seed: [u8; 32]) {
     for i in 0..32 { seed[i] = 0 }
 }
 
-priv fn tls_error_text(err: tls.Error) -> str {
+priv fn tls_error_text(err: keyless.Error) -> str {
     match err {
         .Cert { fault, .. } => match fault {
             .UnknownIssuer => "TLS certificate verification failed: unknown issuer",
@@ -93,14 +93,14 @@ priv fn tls_error_text(err: tls.Error) -> str {
     }
 }
 
-priv fn make_tls_handshake(server_host: str, move roots: tls.TrustStore, move fd: std.os.Fd, timeout_ms: u64) -> Result<tls.io.Handshake, (std.os.Fd, str)> needs { std.sys.Clock, std.sys.Net, std.sys.Random } {
-    let parsed_name = match (try tls.ServerName.parse(server_host)) {
+priv fn make_tls_handshake(server_host: str, move roots: keyless.TrustStore, move fd: std.os.Fd, timeout_ms: u64) -> Result<keyless.io.Handshake, (std.os.Fd, str)> needs { std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let parsed_name = match (try keyless.ServerName.parse(server_host)) {
         .Ok(n) => n,
         .Err(_) => return .Err((move fd, "invalid TLS server hostname")),
     }
     let .Some(seed) = draw_seed() else { return .Err((move fd, "random source unavailable")) }
-    let cfg = tls.ClientConfig { server_name: parsed_name, roots, alpn: [], sig_schemes: [] }
-    let hs = tls.io.Handshake.client(move cfg, move fd, seed, std.sys.Clock.wall(), now_ms(), timeout_ms)
+    let cfg = keyless.ClientConfig { server_name: parsed_name, roots, alpn: [], sig_schemes: [] }
+    let hs = keyless.io.Handshake.client(move cfg, move fd, seed, std.sys.Clock.wall(), now_ms(), timeout_ms)
     clear_seed(mut seed)
     .Ok(hs)
 }
@@ -110,9 +110,9 @@ pub enum TcpState {
     WaitingDns,
     Connecting { fd: std.os.Fd, addrs: Vec<std.sys.SocketAddr>, next_addr: u64, connect_by_ms: u64, deadline_ms: u64 },
     Plain { fd: std.os.Fd },
-    Handshaking { hs: tls.io.Handshake, deadline_ms: u64, is_starttls: bool },
-    Tls { stream: tls.io.Stream },
-    TlsClosing { closing: tls.io.Closing },
+    Handshaking { hs: keyless.io.Handshake, deadline_ms: u64, is_starttls: bool },
+    Tls { stream: keyless.io.Stream },
+    TlsClosing { closing: keyless.io.Closing },
     Closed,
 }
 
@@ -232,7 +232,7 @@ pub struct Reactor {
     by_tx: Map<u64, u64>
     by_rx: Map<u64, u64>
     next_token: u64
-    roots: tls.TrustStore
+    roots: keyless.TrustStore
 }
 
 priv fn Reactor.find_by_token(r: Reactor, token: u64) -> Option<u64> { r.by_token.lookup(token) }
@@ -903,7 +903,7 @@ priv fn Reactor.check_deadlines(mut r: Reactor, e: Egress) needs { std.sys.Clock
     }
 }
 
-pub fn Egress.run_tcp_reactor(e: Egress, move poller: std.sys.Poller, move roots: tls.TrustStore) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn Egress.run_tcp_reactor(e: Egress, move poller: std.sys.Poller, move roots: keyless.TrustStore) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let r = Reactor {
         poller: move poller, conns: Vec.new_linear<TcpConn>(), by_token: Map.new<u64, u64>(),
         by_id: Map.new<u64, u64>(), by_tx: Map.new<u64, u64>(), by_rx: Map.new<u64, u64>(),

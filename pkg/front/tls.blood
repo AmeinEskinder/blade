@@ -10,22 +10,22 @@ pub linear struct Secure {
     until_ms: u64
     waiting: bool
     peer_closed: bool = false
-    handshake: Vec<tls.ServerHandshake>
-    session: Vec<tls.Session>
+    handshake: Vec<keyless.ServerHandshake>
+    session: Vec<keyless.Session>
     rx: std.bytes.Bytes
     tx: std.bytes.Bytes
     /// Keep these bytes charged against wire credit until the ciphertext leaves.
     sealed: u64
 }
 
-pub fn Secure.new(server: view tls.TlsServer, generation: u64, now: u64, bytes: [u8]) -> Secure requires bytes.len() == 32 {
+pub fn Secure.new(server: view keyless.TlsServer, generation: u64, now: u64, bytes: [u8]) -> Secure requires bytes.len() == 32 {
     let seed: [u8; 32] = [0; 32]
     defer std.crypto.Wipe.wipe_in_place(mut seed)
     for i in 0..32 { seed[i] = bytes[i] }
-    let handshake = Vec.new_linear<tls.ServerHandshake>()
+    let handshake = Vec.new_linear<keyless.ServerHandshake>()
     handshake.push_linear(server.handshake(seed))
     Secure {
-        generation, until_ms: now + HEAD_MS, waiting: false, handshake, session: Vec.new_linear<tls.Session>(),
+        generation, until_ms: now + HEAD_MS, waiting: false, handshake, session: Vec.new_linear<keyless.Session>(),
         rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sealed: 0,
     }
 }
@@ -124,7 +124,7 @@ priv fn Secure.flush(mut s: Secure, fd: std.os.Fd, mut c: Client, now: u64) -> b
             if move (try s.session.pop()) is .Ok(session) { session.close_notify(mut s.tx) }
         } else {
             s.sealed = std.num.min(c.output.len(), TLS_BATCH)
-            s.tx.reserve(tls.sealed_len(s.sealed))
+            s.tx.reserve(keyless.sealed_len(s.sealed))
             if s.session[0].seal(c.output.view_of()[0..s.sealed], mut s.tx).is_err() { return false }
         }
     }
@@ -146,7 +146,7 @@ pub fn Front.hear_signer(mut f: Front) needs { FrontServices } fails { StartErro
         if bytes.len() < 12 + len { return }
         let payload = bytes[12..12 + len]
         if port == 0 {
-            let server = match move (try tls.TlsServer.keyless(payload, ["h2", "http/1.1"])) {
+            let server = match move (try keyless.TlsServer.keyless(payload, ["h2", "http/1.1"])) {
                 .Ok(server) => server,
                 .Err(_) => fail StartError { message: "Invalid certificate from keeper" },
             }

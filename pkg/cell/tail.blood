@@ -141,7 +141,7 @@ priv fn Trace.item(trace: Trace, name: str, outcome: str) -> str needs { std.sys
 
 /// The producer's answer (or refusal) has already left the cell. The VM that hit a limit may have
 /// other suspended invocations: they were canceled, only the one running exceeded the limit.
-pub fn Cell.report_traces(mut c: Cell, at: u64, cause: u64, out: ps.OutcomeData) needs { std.sys.Clock, std.sys.Net } {
+pub fn Cell.report_traces(mut c: Cell, at: u64, cause: u64, out: bless.OutcomeData) needs { std.sys.Clock, std.sys.Net } {
     let dead = c.vms[at].dead is .Some(_)
     let idle = c.vms[at].sockets.is_empty() && !c.waits(at)
     let i: u64 = 0

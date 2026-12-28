@@ -146,20 +146,20 @@ priv fn Cell.instantiate(mut c: Cell, f: wire.Frame) -> str needs { handover.Thr
     let address = "dynamic:${child.serial}"
     let bundle = c.dynamic_bundle(parent, code, address, mut child.granted)?
     for wasm in bundle.wasms {
-        if ps.rt_add_named_wasm(mut child.rt, wasm.bytes, wasm.name) is .Err(why) { fail config.AppError { message: "${wasm.name}: ${why}" } }
+        if bless.rt_add_named_wasm(mut child.rt, wasm.bytes, wasm.name) is .Err(why) { fail config.AppError { message: "${wasm.name}: ${why}" } }
     }
     let _ = c.activate(at, 0)
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.global = true; h.vm_serial = 0 })
     let began = begin_turn(std.time.Timestamp { ns: 0 }, start_ms(limits.cpu_ms), handover.ThreadTime.spent_ns())
-    let result = provide { TurnClock(began) } { ps.rt_session_start_mapped(mut child.rt, bundle.source, bundle.spans) }
+    let result = provide { TurnClock(began) } { bless.rt_session_start_mapped(mut child.rt, bundle.source, bundle.spans) }
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
         h.global = false
         h.drop_codecs(0)
         h.drop_codecs(c.vms[at].serial)
     })
     if !result.ok { fail config.AppError { message: result.error.message.clone() } }
-    ps.rt_set_timeout_ms(mut child.rt, limits.cpu_ms)
-    let _ = ps.abi_gc_collect(mut child.rt)
+    bless.rt_set_timeout_ms(mut child.rt, limits.cpu_ms)
+    let _ = bless.abi_gc_collect(mut child.rt)
     c.vms[at] = move child
     c.start_vm(at, .None)
     if c.vms[at].dead is .Some(message) { fail config.AppError { message: message.clone() } }

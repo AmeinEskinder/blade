@@ -1,5 +1,5 @@
 name: blood
-description: Installs Blood and what it needs, and keeps the object files it made between runs.
+description: Installs Blood, Nub and what they need, and keeps the object files it made between runs.
 inputs:
   job:
     description: Whose object files to keep. What gets released is built without any.
@@ -13,6 +13,7 @@ inputs:
 runs:
   using: composite
   steps:
+    - uses: nubjs/setup-nub@d2c61935b3f915d28be5bf551ba146cac40c1586 # v0.7.1
     - shell: bash
       env:
         LLVM: ${{ inputs.llvm }}

@@ -1,40 +1,32 @@
 #!/usr/bin/env bash
-# Stages the pinned sources that Blood cannot fetch as packages: Bless is a workspace of its own, and `bsqlite`, `http` and `tls` are
-# here to be patched. To try a change of Bless before it is pushed: BLESS=PATH, with its commit as `bless_commit`.
+# Stages `bsqlite`, `http` and `tls` of Blood, which we patch. Bless is a dependency like others: scripts/use-bless.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-bless_commit=22eba487876b0d543c34352d813de1847a53a2ed
-blood_commit=0d07ddcf89721ce27cff19f8a346029fc0f28937 # v0.0.22
+commit=0d07ddcf89721ce27cff19f8a346029fc0f28937 # v0.0.22
 
-pin="$bless_commit $blood_commit $(cat scripts/deps.sh patches/* | sha256sum)"
+pin="$commit $(cat scripts/deps.sh patches/* | sha256sum)"
 
 if [[ -f vendor/.pin && "$(cat vendor/.pin)" == "$pin" ]]; then exit 0; fi
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-fetch() { # url commit dir
-    git init -q "$3"
-    # GitHub sometimes refuses a public repository to a machine of its own.
-    for wait in 5 20 0; do git -C "$3" fetch -q --depth=1 "$1" "$2" && break; sleep $wait; done
-    [[ "$(git -C "$3" rev-parse FETCH_HEAD)" == "$2" ]]
-}
-fetch "${BLESS:-https://github.com/ryuzcorp/bless.git}" "$bless_commit" "$stage/bless"
-fetch https://github.com/anomalyco/blood.git "$blood_commit" "$stage/lang"
+git init -q "$stage"
+# GitHub sometimes refuses a public repository to a machine of its own.
+for wait in 5 20 0; do git -C "$stage" fetch -q --depth=1 https://github.com/anomalyco/blood.git "$commit" && break; sleep $wait; done
+[[ "$(git -C "$stage" rev-parse FETCH_HEAD)" == "$commit" ]]
 
-rm -rf vendor && mkdir -p vendor/bless
-git -C "$stage/bless" archive "$bless_commit" LICENSE THIRD-PARTY.md js pkg scripts | tar xf - -C vendor/bless
-# The command `bless` and its WebAssembly library are not part of BLADE.
-rm -r vendor/bless/pkg/{command,guest,embed} vendor/bless/js/{command,guest,names.ts}
-git -C "$stage/lang" archive "$blood_commit" pkg/bsqlite pkg/http pkg/tls | tar xf - -C vendor --strip-components=1
+rm -rf vendor && mkdir vendor
+git -C "$stage" archive "$commit" pkg/bsqlite pkg/http pkg/tls | tar xf - -C vendor --strip-components=1
 # Its C interface.
 rm -rf vendor/bsqlite/cabi
 # What only its tests need is a package that Blood can fetch.
 sed -i 's|Dep { name: "verify" }|Dep { name: "verify", source: .Blood }|' vendor/{bsqlite,tls}/package.blood
 sed -i 's|"pkg/|"vendor/|g' vendor/{http,tls,tls/io}/package.blood
 sed -i -E 's/Dep \{ name: "(schedule|verify)"/&, source: .Blood/' vendor/http/{,tls/}package.blood
-sed -i 's/name: "tls", source: .Blood/name: "tls"/' vendor/bless/pkg/crypto/package.blood
-# Their batches name files from the root of the workspace.
-sed -i 's|"pkg/|"vendor/bless/pkg/|g' vendor/bless/pkg/{regex,brotli}/package.blood
 for patch in patches/*.patch; do patch -s -F0 --no-backup-if-mismatch -d vendor -p1 <"$patch"; done
+# Bless brings the `tls` that everyone has, so ours is `keyless`. The names in the first list belong to variables called `tls`.
+sed -i -E 's/name: "tls(\.io)?"/name: "keyless\1"/' vendor/{tls,tls/io,http,http/tls}/package.blood
+find vendor/tls vendor/http -name '*.blood' ! -name package.blood -print0 | xargs -0 sed -i -E \
+    's/^namespace tls\b/namespace keyless/; s/(^|[^A-Za-z0-9_."\/-])tls\.(state|scheme|host|port|target|listener|now_ms|server|write_ms|handshake_timeout_ms)\b/\1TLS.\2/g; s/(^|[^A-Za-z0-9_."\/-])tls\.([A-Za-z_])/\1keyless.\2/g; s/\bTLS\.(state|scheme|host|port|target|listener|now_ms|server|write_ms|handshake_timeout_ms)\b/tls.\1/g'
 echo "$pin" > vendor/.pin

@@ -14,7 +14,7 @@ priv struct WorkerProgram {
     limits: config.Limits
     name: str
     source: str
-    spans: Vec<ps.SourceSpan>
+    spans: Vec<bless.SourceSpan>
     loaders: Vec<str>
     binding_config: str
     wasms: Vec<WasmAsset>
@@ -51,7 +51,7 @@ priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { config.AppError
 /// `text` without its types. Bless has no function for only that, but modules that import and
 /// export nothing stay as they are otherwise.
 priv fn strip_runtime(text: str, what: str) -> str fails { config.AppError } {
-    let lowered = ps.ps_lower_esm_to_cjs(text, true, MAX_SOURCE_BYTES)
+    let lowered = bless.ps_lower_esm_to_cjs(text, true, MAX_SOURCE_BYTES)
     if !lowered.ok { fail config.AppError { message: "${what}: ${lowered.error}" } }
     lowered.code
 }
@@ -108,9 +108,9 @@ pub fn sources(dir: str, services: [str], asset_dirs: [str], environment: str) -
     let app = load_app(dir, services, asset_dirs, environment, config.Limits {}, false, mut inputs)?
     for program in app.programs {
         if program.source.len() > MAX_SOURCE_BYTES { fail config.AppError { message: "The program is too large" } }
-        let rt = ps.rt_new()
+        let rt = bless.rt_new()
         for w in program.wasms {
-            if ps.rt_add_wasm_bytes(mut rt, w.bytes) is .Err(why) { fail config.AppError { message: "${w.name}: ${why}" } }
+            if bless.rt_add_wasm_bytes(mut rt, w.bytes) is .Err(why) { fail config.AppError { message: "${w.name}: ${why}" } }
         }
     }
     (inputs.workers, inputs.mounts)

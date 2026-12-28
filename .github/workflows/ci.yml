@@ -26,9 +26,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/blood
       - run: ./scripts/check.sh
-      - uses: nubjs/setup-nub@d2c61935b3f915d28be5bf551ba146cac40c1586 # v0.7.1
       - run: nub run bless
-      - run: nub ci --ignore-scripts
       - run: nub run check
 
   units:
@@ -127,11 +125,11 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
       # Ubuntu forbids the namespaces that bubblewrap makes jails of.
       - run: sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+      - run: nub ci --ignore-scripts
       - run: nub run bless
       - run: nub -C tests/workerd ci --ignore-scripts
       # `esbuild`, and the script of Bless that starts workerd.
       - run: nub -C tests/npm ci --ignore-scripts
-      - run: ./scripts/deps.sh
       - run: ./tests/wpt/run.sh
       - run: .bless/bless tests/workerd/run.mjs
       - run: node tests/node/check.mjs

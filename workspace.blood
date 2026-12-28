@@ -1,3 +1,5 @@
 Workspace {
-    members: ["pkg/*", "vendor/bsqlite", "vendor/tls", "vendor/tls/io", "vendor/http", "vendor/http/tls", "vendor/bless/pkg/*"]
+    members: ["pkg/*", "vendor/bsqlite", "vendor/tls", "vendor/tls/io", "vendor/http", "vendor/http/tls"]
+    // The root certificates of the system.
+    grants: [Grant { via: ["crypto", "tls"], caps: [.Fs] }]
 }

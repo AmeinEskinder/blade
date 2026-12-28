@@ -1,6 +1,64 @@
 Lock {
   deps: [
     LockedDep {
+      name: "bless"
+      url: "https://github.com/ryuzcorp/bless.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0-beta.3"
+      commit: "bd969a07b9ceb0e4f1e9092f708f9149da92a70a"
+      hash: "blake3:17028ad183be70bbec6a965eca07931e2fb5a3e0642791f2f87dc5044b756656"
+      path: "pkg/bless"
+      deps: ["regex", "wasm"]
+      caps: [.Clock]
+    }
+    LockedDep {
+      name: "brotli"
+      url: "https://github.com/ryuzcorp/bless.git"
+      version: "0.1.0"
+      commit: "bd969a07b9ceb0e4f1e9092f708f9149da92a70a"
+      hash: "blake3:1f176b5017450fd0b44398cb446bc0a488c916c62bd7d216bb976b282c193db4"
+      path: "pkg/brotli"
+      deps: ["codecs"]
+    }
+    LockedDep {
+      name: "codecs"
+      url: "https://github.com/ryuzcorp/bless.git"
+      version: "0.1.0"
+      commit: "bd969a07b9ceb0e4f1e9092f708f9149da92a70a"
+      hash: "blake3:936d9f2673e144af860712f30355d4837dd09afdf3ab4cc928a664119c6fcc10"
+      path: "pkg/codecs"
+    }
+    LockedDep {
+      name: "compress"
+      url: "https://github.com/ryuzcorp/bless.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0-beta.3"
+      commit: "bd969a07b9ceb0e4f1e9092f708f9149da92a70a"
+      hash: "blake3:db10d597fcd2772c8985ff2b9e3d975842936c10173f9fb6f371ce483439ea1a"
+      path: "pkg/compress"
+      deps: ["brotli", "codecs"]
+    }
+    LockedDep {
+      name: "crypto"
+      url: "https://github.com/ryuzcorp/bless.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0-beta.3"
+      commit: "bd969a07b9ceb0e4f1e9092f708f9149da92a70a"
+      hash: "blake3:1eb913e12eac11cb1cf6861dee6819f8334ccf0b8e5c7faa78a04cada504db76"
+      path: "pkg/crypto"
+      deps: ["p521", "rsa", "tls"]
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "intl"
+      url: "https://github.com/ryuzcorp/bless.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0-beta.3"
+      commit: "bd969a07b9ceb0e4f1e9092f708f9149da92a70a"
+      hash: "blake3:e61ddc285d5e6ac0ad5d06c32213b038e73a6a07769719c3670fff592ee9174b"
+      path: "pkg/intl"
+    }
+    LockedDep {
       name: "lz4"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -8,6 +66,30 @@ Lock {
       commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
       hash: "blake3:3a221a7492a7c1dd34033d8d79e77a5314e2f8723004ad27e2c1980862a25b53"
       path: "pkg/lz4"
+    }
+    LockedDep {
+      name: "p521"
+      url: "https://github.com/ryuzcorp/bless.git"
+      version: "0.1.0"
+      commit: "bd969a07b9ceb0e4f1e9092f708f9149da92a70a"
+      hash: "blake3:348e840f391ecd78a22074f36ea3474ad12e0548a28097ad47a00d2c72710e3b"
+      path: "pkg/p521"
+    }
+    LockedDep {
+      name: "regex"
+      url: "https://github.com/ryuzcorp/bless.git"
+      version: "0.1.0"
+      commit: "bd969a07b9ceb0e4f1e9092f708f9149da92a70a"
+      hash: "blake3:35a3f2a5ed5e7c1a16c0b4e108dbfe4e15425a0357eed3ccc77c93872b7c6225"
+      path: "pkg/regex"
+    }
+    LockedDep {
+      name: "rsa"
+      url: "https://github.com/ryuzcorp/bless.git"
+      version: "0.1.0"
+      commit: "bd969a07b9ceb0e4f1e9092f708f9149da92a70a"
+      hash: "blake3:80500d5065004839d3bafaf34b24a69623e1390ec39a25ad02c1f941996aacae"
+      path: "pkg/rsa"
     }
     LockedDep {
       name: "schedule"
@@ -20,6 +102,16 @@ Lock {
       caps: [.Clock]
     }
     LockedDep {
+      name: "tls"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:db457f8da8459849adaf68b9cf0b01a1ccba421094795c0dd6b8e22b614e0be9"
+      path: "pkg/tls"
+      caps: [.Fs]
+    }
+    LockedDep {
       name: "verify"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -28,6 +120,14 @@ Lock {
       hash: "blake3:dc40d281d9ab28f910596b38fd177a0c8042bfa2a74fbcf88ef51d1455dc1e67"
       path: "pkg/verify"
       test_only: true
+    }
+    LockedDep {
+      name: "wasm"
+      url: "https://github.com/ryuzcorp/bless.git"
+      version: "0.1.0"
+      commit: "bd969a07b9ceb0e4f1e9092f708f9149da92a70a"
+      hash: "blake3:7722057431417db575e31a8714b2d0aea8ffd772bb80ca0121acb381e2c44a32"
+      path: "pkg/wasm"
     }
   ]
 }

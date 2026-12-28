@@ -116,7 +116,7 @@ priv fn node_source(name: str) -> Option<str> {
 /// so a user module can shadow a public name without becoming a trusted internal module.
 pub struct Bundle {
     source: str
-    spans: Vec<ps.SourceSpan> = []
+    spans: Vec<bless.SourceSpan> = []
     wasms: Vec<WasmAsset> = []
     builtins: Vec<str> = []
     modern: bool
@@ -139,8 +139,8 @@ pub fn Bundle.wasm(mut b: Bundle, name: str, move bytes: Vec<u8>) fails { config
     b.wasms.push(WasmAsset { name: if b.modern { "file:///bundle/${name}" } else { name.clone() }, bytes })
 }
 
-pub fn Bundle.script(mut b: Bundle, name: str, text: str, kind: str, ts: bool, defines: Map<str, str>) -> Vec<ps.EsmDep> fails { config.AppError } {
-    let lowered = ps.ps_lower_with_defines(text, ts, MAX_SOURCE_BYTES, defines)
+pub fn Bundle.script(mut b: Bundle, name: str, text: str, kind: str, ts: bool, defines: Map<str, str>) -> Vec<bless.EsmDep> fails { config.AppError } {
+    let lowered = bless.ps_lower_with_defines(text, ts, MAX_SOURCE_BYTES, defines)
     if !lowered.ok { fail config.AppError { message: "${name}: ${lowered.error}" } }
     let deps: Vec<str> = []
     for dep in lowered.deps {
@@ -161,7 +161,7 @@ pub fn Bundle.script(mut b: Bundle, name: str, text: str, kind: str, ts: bool, d
     b.source.push(lowered.code)
     if kind != "node" {
         let display = if b.modern { "file:///bundle/${name}" } else { name.clone() }
-        b.spans.push(ps.SourceSpan { name: display, start, end: b.source.len(), source: text.clone(), offsets: lowered.offsets })
+        b.spans.push(bless.SourceSpan { name: display, start, end: b.source.len(), source: text.clone(), offsets: lowered.offsets })
     }
     b.source.push("\n}}],\n")
     if b.source.len() > MAX_SOURCE_BYTES { fail config.AppError { message: "The program is too large" } }

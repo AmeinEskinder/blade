@@ -10,7 +10,7 @@ pub linear struct Signer {
     input: std.bytes.Bytes
     output: std.bytes.Bytes
     generation: u64
-    keys: Vec<tls.ServerKey>
+    keys: Vec<keyless.ServerKey>
 }
 
 pub fn Options.key_path(o: Options) -> str needs { std.sys.Fs } fails { StartError } {
@@ -53,11 +53,11 @@ pub fn Signer.reload(mut s: Signer, o: Options) needs { std.sys.Fs } fails { Sta
     let chain = pem(cert, false)?
     let secret = pem(o.key_path()?, true)?
     defer secret.zeroize()
-    let identity = match move (try tls.ServerIdentity.from_pem(chain.view_of(), secret.view_of(), [])) {
+    let identity = match move (try keyless.ServerIdentity.from_pem(chain.view_of(), secret.view_of(), [])) {
         .Ok(id) => id,
         .Err(reason) => fail StartError { message: "Invalid --tls-cert or --tls-key PEM: ${reason}" },
     }
-    let tls.ServerIdentity { key, .. } = move identity
+    let keyless.ServerIdentity { key, .. } = move identity
     if s.keys.len() == 2 {
         if move (try s.keys.swap_remove(0)) is .Ok(old) { old.wipe() }
     }
@@ -76,7 +76,7 @@ pub fn Keeper.start_signer(mut k: Keeper, mut poller: std.sys.Poller) needs { Ke
     let (fd, other) = std.sys.Unix.pair()?
     defer std.sys.Net.close_quiet(move other)
     k.signer.push_linear(Signer { fd: move fd, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(),
-        keys: Vec.new_linear<tls.ServerKey>(), generation: 0 })
+        keys: Vec.new_linear<keyless.ServerKey>(), generation: 0 })
     k.signer[0].reload(k.options)?
     std.sys.Net.set_nonblocking(k.signer[0].fd, true)?
     std.sys.Net.set_nonblocking(other, true)?
@@ -87,7 +87,7 @@ pub fn Keeper.start_signer(mut k: Keeper, mut poller: std.sys.Poller) needs { Ke
 priv fn Signer.sign(s: Signer, packet: [u8]) -> Vec<u8> needs { std.sys.Random } requires packet.len() == handover.SIGN_REQUEST {
     let generation = std.bytes.load_u64_be(packet, 8)
     if generation == 0 || generation > s.generation || s.generation - generation >= s.keys.len() { return [] }
-    let scheme = tls.SigScheme.from_code(std.bytes.load_u16_be(packet, 16)) ?? return []
+    let scheme = keyless.SigScheme.from_code(std.bytes.load_u16_be(packet, 16)) ?? return []
     let n = packet[18].to_u64()
     if n != 32 && n != 48 { return [] }
     let random = std.sys.Random.bytes(32) ?? return []
