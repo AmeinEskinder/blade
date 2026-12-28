@@ -17,7 +17,7 @@ pub fn Inbox.read(mut inbox: Inbox, link: std.os.Fd, key: str, page: u64) -> Opt
     let reply: Option<u64> = .None
     while wire.next(mut inbox.input)? is .Some(f) {
         let t = f.text("t") ?? ""
-        if t == "ping" {
+        if t == "ping" && page != 0 {
             send_frame(link, "{\"t\":\"pong\"}", [])
         } else if t == "hydrated" {
             if page != 0 && f.number("page") == .Some(page) && page_key(f) == key { reply = f.number("last") }

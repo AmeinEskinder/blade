@@ -81,6 +81,11 @@ priv struct Timer { due_ms: u64, serial: u64, id: u64 }
 priv struct Alarm { due_ms: i64, key: str }
 
 pub struct Cell {
+    turns_ok: u64 = 0
+    turns_failed: u64 = 0
+    turns_limited: u64 = 0
+    turn_ns: u64 = 0
+    hibernated: u64 = 0
     /// Shared with the `HostOs` layer.
     host: view std.sync.Shared<std.sync.Mutex<Host>>
     app: App
@@ -216,7 +221,11 @@ priv fn Cell.turn(mut c: Cell, at: u64, cause: u64, args: str) needs { handover.
     let began = begin_turn(now, c.vms[at].limits.cpu_ms, processor_ns)
     let out = provide { TurnClock(began) } { bless.rt_session_call(mut c.vms[at].rt, "deliver", args) }
     let tracing = !c.vms[at].traces.is_empty()
-    let spent = if tracing { spent_ns(began) } else { 0 }
+    let spent = spent_ns(began)
+    c.turn_ns += spent
+    if is_limit(out) { c.turns_limited += 1 }
+    else if out.ok { c.turns_ok += 1 }
+    else { c.turns_failed += 1 }
     let litter = bless.rt_litter(c.vms[at].rt)
     if !(litter is .None) {
         let serial = c.vms[at].serial
@@ -937,10 +946,12 @@ priv fn Cell.make_room(mut c: Cell) -> bool needs { std.sys.Clock, std.sys.Fs, s
 pub fn Cell.close_object(mut c: Cell, at: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     let workers = c.workers()
     if at < workers { return }
-    let saved = c.vms[at].dead is .None && c.is_idle(at) && c.save_vm(at)
+    // A snapshot includes the binding values in the VM heap.
+    let sensitive = !c.app.secret_values.is_empty() && owner_of_class(c.app, c.vms[at].cls) == .Some(0)
+    let saved = !sensitive && c.vms[at].dead is .None && c.is_idle(at) && c.save_vm(at)
     // Also what a VM committed before it was stopped.
     if c.replicated && c.file_of(c.vms[at].cls, c.vms[at].obj) is .Some(_) && c.has_changes(at) { let _ = c.capture(at) }
-    if saved { std.sys.Stdio.eprintln("[blade] hibernated ${c.vms[at].name()}") }
+    if saved { c.hibernated += 1; std.sys.Stdio.eprintln("[blade] hibernated ${c.vms[at].name()}") }
     // Hibernation keeps no codec state: the snapshot never holds it, so an old handle that a
     // woken VM still has fails as a closed stream instead of reading fresh state.
     let closed_serial = c.vms[at].serial
@@ -1219,7 +1230,15 @@ priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { handover.Threa
         c.tidy(pauses && events.is_empty())
         if c.inbox.with_mutex(|mut i: Inbox| -> Option<wire.Frame> { i.waiting.pop_front() }) is .Some(f) {
             told = false
-            if c.replicated && f.text("t") == .Some("drain") { draining = true }
+            if f.text("t") == .Some("ping") {
+                let awake = std.u64.saturating_sub(c.vms.len(), c.workers())
+                c.send("{\"t\":\"pong\",\"awake\":${awake},\"hibernated\":${c.hibernated},\"ok\":${c.turns_ok},\"failed\":${c.turns_failed},\"limited\":${c.turns_limited},\"cpu\":${c.turn_ns}}", [])
+                c.turns_ok = 0
+                c.turns_failed = 0
+                c.turns_limited = 0
+                c.turn_ns = 0
+                c.hibernated = 0
+            } else if c.replicated && f.text("t") == .Some("drain") { draining = true }
             else if c.replicated && f.text("t") == .Some("leave") { leaving = true }
             else { c.handle(f) }
         }
@@ -1300,13 +1319,13 @@ priv fn bytes_below(dir: str) -> u64 needs { std.sys.Fs } {
 
 /// The `blade cell` process: shard `shard` of `cells`, over its link to `front`.
 /// `replicated` ones own only the objects that `front` gives them.
-pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, ceilings: config.Limits, environment: str, ai_rest: bool, service_dirs: Vec<str>) -> u8 needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, ceilings: config.Limits, environment: str, ai_rest: bool, bindings: str, service_dirs: Vec<str>) -> u8 needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
     let link = std.os.from_raw(link_fd)
     let inbox = std.sync.Shared.new_mutex<Inbox>(Inbox { input: std.bytes.Bytes.new(), waiting: std.VecDeque.new<wire.Frame>() })
     let pages = std.sync.Shared.new_mutex<bsqlite.PagedFiles>(bsqlite.PagedFiles.new())
     // Also where no page is ever missing: with a second set of files, all of Bless and SQLite would be compiled twice.
     let done = provide { PageProvider.Link(link, inbox), bsqlite.PagedFs(pages) } {
-        try run_shard(link, inbox, pages, dir, data, shard, cells, replicated, max_object_bytes, max_data_bytes, ceilings, environment, ai_rest, service_dirs)
+        try run_shard(link, inbox, pages, dir, data, shard, cells, replicated, max_object_bytes, max_data_bytes, ceilings, environment, ai_rest, bindings, service_dirs)
     }
     std.sync.Shared.release_mutex(move inbox)
     std.sync.Shared.release_mutex(move pages)
@@ -1315,9 +1334,9 @@ pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated
     if done.is_ok() { 0 } else { 1 }
 }
 
-priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, pages: std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, ceilings: config.Limits, environment: str, ai_rest: bool, service_dirs: [str]) needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
+priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, pages: std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, ceilings: config.Limits, environment: str, ai_rest: bool, bindings: str, service_dirs: [str]) needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
     let inputs = Sources.new(false)
-    let app = load_app(dir, service_dirs, [], environment, ceilings, ai_rest, mut inputs)?
+    let app = load_app(dir, service_dirs, [], environment, ceilings, ai_rest, bindings, mut inputs)?
     let num_workers = app.programs.len()
     let index: Vec<bsqlite.Database> = Vec.new_linear<bsqlite.Database>()
     let alarms: Map<str, i64> = Map.new<str, i64>()

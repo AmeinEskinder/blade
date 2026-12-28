@@ -238,6 +238,7 @@ pub fn Fleet.commit(f: Fleet, o: ObjectId, mine: Owned, number: u64, alarm: Opti
     let path = f.change_path(o, epoch, kept)
     let hint = f.write_hint(o, mine, number, alarm)?
     f.bucket.put_file(change_key(o, epoch, kept), path)?
+    f.transfers.with(|mut t: Transfers| { t.uploads += 1 })
     // One that stays is deleted when it is due.
     let hints: Vec<str> = match mine.hint { .Some(old) => if hint is .Some(new) && new.key == old.key { [] } else { [old.key.clone()] }, .None => [] }
     f.uploaded(Change { object: o.clone(), epoch, number, alarm })

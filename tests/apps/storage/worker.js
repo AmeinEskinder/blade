@@ -369,6 +369,35 @@ export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     if (path === "/up") return new Response("up");
+    if (path === "/staging") {
+      const bucket = env.R2;
+      for (const name of ["aborted", "abandoned", "active", "completed"]) {
+        const upload = await bucket.createMultipartUpload(name, {
+          httpMetadata: { contentType: "text/plain", cacheExpiry: new Date(1700000000000) },
+          customMetadata: { name },
+        });
+        await upload.uploadPart(1, "replaced");
+        const part = await upload.uploadPart(1, name);
+        if (name === "aborted") await upload.abort();
+        if (name === "completed") {
+          await upload.uploadPart(2, "not selected");
+          await upload.complete([part]);
+        }
+      }
+      return new Response("staged");
+    }
+    if (path === "/inspect") {
+      const head = await env.R2.head("completed");
+      const got = await env.R2.get("completed");
+      const fields = o => [o.key, o.version, o.size, o.etag, o.httpEtag, o.uploaded.getTime(),
+        o.httpMetadata.contentType, o.httpMetadata.cacheExpiry.getTime(), o.customMetadata.name, o.checksums.toJSON()];
+      return Response.json({
+        "same multipart metadata": equal(fields(got), fields(head)),
+        "multipart shape": equal([head.size, head.httpMetadata.contentType, head.httpMetadata.cacheExpiry.getTime(),
+          head.customMetadata.name, head.checksums.toJSON(), head.body === undefined, await got.text()],
+          [9, "text/plain", 1700000000000, "completed", {}, true, "completed"]),
+      });
+    }
     if (path.startsWith("/cache-")) return cacheTest(path, env.R2);
     if (path === "/bookmark") {
       const session = env.DB.withSession();

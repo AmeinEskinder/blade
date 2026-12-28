@@ -11,7 +11,7 @@ Five kinds of process, all the same binary. They talk only through **links**: Un
 
 | Process | Runs | Can reach |
 |---|---|---|
-| `blade serve` | Starts and ends the others. Holds the TLS signing key | Everything the user can |
+| `blade serve` | Starts and ends the others. Holds the TLS signing key and unwraps secret bindings | Everything the user can |
 | `front` | No program code. Serves HTTP, HTTPS and WebSockets, routes frames, watches the others | Its sockets. With a bucket, the network too, for the other nodes |
 | `cell` | Every VM of its shard | Its link, the app and its assets (read-only), its partitions' directories |
 | `egress` | Outbound `fetch`, sockets and Workers AI, when enabled | Its link, the network and the optional AI token |
@@ -44,6 +44,28 @@ directories should be is refused: it may have come with the app. The jails write
 
 Trust runs one way. `blade serve` does not trust `front`, `front` treats every frame as hostile input, `cell` treats every host call as hostile input, and
 nothing in JavaScript is a security boundary.
+
+## Secrets and operator sockets
+
+At startup the privileged process reads the selected secret store from disk or S3. HKDF-SHA256
+derives a 256-bit wrapping key from the operator key. Each put generates a random 256-bit data
+key and two fresh 96-bit nonces. AES-256-GCM protects the data key and value separately with
+their purpose, environment, name and timestamp as associated data. A cell gets only decrypted
+bindings through its private startup environment. The main Worker receives them when linking,
+after bundling. Its objects skip VM snapshots because the heap includes the bindings.
+Tail requests redact authorization, cookie and set-cookie headers by default. When secrets
+are configured, the cell removes those headers' values and any header value matching a
+secret before delivery. Even `getUnredacted()` cannot recover these values. Without secret
+bindings, the explicit unredacted view retains workerd's behavior.
+Worker logs, URLs and application data may still contain anything the Worker puts there.
+
+Keeper passes the optional admin descriptor to front. The poller handles a bounded set of
+single-request connections outside the Worker switch. Readiness follows the existing startup
+and rollout states. Fleet obtains the lease before reporting ready and fences itself on loss.
+The switch counts answered requests, including egress, using bounded labels. Once per second
+cell pongs report turn and hibernation deltas and current awake objects. Fleet pongs report
+uploads and the LTX backlog. Counters last for the lifetime of front. A crash can lose the last
+interval of a cell's measurements.
 
 ## Inbound connections
 
@@ -378,6 +400,11 @@ Conditional requests and ranges are answered there, so only the bytes the caller
 A cached response body, a KV value or an R2 object part is a **blob**: its bytes in rows, written as they arrive. The name points to a
 blob only once it is whole, in the turn that finishes it, so a crash or a broken upload never shows half a value. Blobs
 that nothing names, old ones and unfinished ones, are deleted ten minutes later.
+
+R2 expires multipart staging after seven days without a successful part upload. The alarm
+removes expired uploads and orphaned part rows. Replaced, omitted and aborted parts are
+eligible for immediate collection. Completion claims the selected blobs before yielding.
+Alarm sweeps remove chunks in batches, retaining active writes and published objects.
 
 R2 hashes the plaintext as it arrives, in slots of the VM that owns the bucket. A multipart upload with a checksum
 reads the parts in order at completion. A mismatch leaves the old object in place. With `ssecKey`, each chunk is

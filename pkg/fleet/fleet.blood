@@ -15,8 +15,12 @@ priv const LINK_READ_BYTES: u64 = 1_048_576
 /// How long a stop waits for uploads that have begun.
 priv const MAX_FINISHING_MS: u64 = 10_000
 
+@derive(Copy)
+priv struct Transfers { uploads: u64 = 0, pending: u64 = 0 }
+
 /// What the threads share.
 pub struct Fleet {
+    transfers: std.sync.Mutex<Transfers>
     link: std.os.Fd
     /// Held while a frame goes out.
     sending: std.sync.Mutex<()>
@@ -74,7 +78,8 @@ priv fn Fleet.receive(f: Fleet, frame: wire.Frame) needs { FleetServices } {
         // Every second: often enough to notice that the lease is gone before anyone may take over.
         f.check_lease()
         f.peers.with(|mut p: Peers| { p.turns += frame.number("turns") ?? 0 })
-        f.send("{\"t\":\"pong\"}")
+        let counts = f.transfers.with(|mut t: Transfers| -> (u64, u64) { (t.uploads, t.pending) })
+        f.send("{\"t\":\"pong\",\"uploads\":${counts.0},\"pending\":${counts.1}}")
     } else if t == "applied" || t == "rejected" {
         let _ = f.applied.try_send(t == "applied")
     } else if t.starts_with("peer-") {
@@ -140,6 +145,7 @@ priv fn serve(link_fd: i32, data: str, cells: u64, settings: Settings) -> u8 nee
     send_frame(link, "{\"t\":\"ready\",\"node\":\"${member.node}\",\"secret\":\"${member.secret}\"}")
     let Member { bucket, node, address, lease, lock, initial, journal, .. } = move member
     let f = Fleet {
+        transfers: std.sync.Mutex.new<Transfers>(Transfers {}),
         initial, applied: std.sync.Channel.unbounded<bool>(),
         link: move link, sending: std.sync.Mutex.new<()>(()), bucket, data: data.clone(), cells, node, address, journal, confirming: settings.peers, peers: std.sync.Mutex.new<Peers>(Peers.new()),
         lease: std.sync.Mutex.new<Held>(lease), gone: std.sync.Mutex.new<Set<str>>(Set.new<str>()), objects: std.sync.Mutex.new<Map<str, Jobs>>(Map.new<str, Jobs>()),
@@ -147,8 +153,9 @@ priv fn serve(link_fd: i32, data: str, cells: u64, settings: Settings) -> u8 nee
     }
     let _ = std.tasks.run_workers<()>(5 + SWEEPERS + WORKERS, |me: u64| { f.run_thread(me) })
     // Only for the compiler: `stop` has ended the process.
-    let Fleet { link, sending, lease, gone, peers, objects, errands, litter, asked, applied, .. } = move f
+    let Fleet { link, sending, transfers, lease, gone, peers, objects, errands, litter, asked, applied, .. } = move f
     std.sys.Net.close_quiet(move link)
+    let _ = std.sync.Mutex.into_inner(move transfers)
     std.sync.Mutex.into_inner(move sending)
     let _ = std.sync.Mutex.into_inner(move lease)
     let _ = std.sync.Mutex.into_inner(move gone)

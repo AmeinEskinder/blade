@@ -108,6 +108,7 @@ _SYSTEM.$R2 = class $R2 extends _BlobStore {
     this._sql("CREATE TABLE IF NOT EXISTS objects(key TEXT PRIMARY KEY, version TEXT NOT NULL, blobs TEXT NOT NULL, size INTEGER NOT NULL, etag TEXT NOT NULL, uploaded INTEGER NOT NULL, http TEXT NOT NULL, custom TEXT NOT NULL) WITHOUT ROWID");
     this._sql("CREATE TABLE IF NOT EXISTS uploads(id TEXT PRIMARY KEY, key TEXT NOT NULL, http TEXT NOT NULL, custom TEXT NOT NULL, begun INTEGER NOT NULL)");
     this._sql("CREATE TABLE IF NOT EXISTS parts(upload TEXT NOT NULL, number INTEGER NOT NULL, blob INTEGER NOT NULL, size INTEGER NOT NULL, etag TEXT NOT NULL, PRIMARY KEY (upload, number))");
+    this._sql("CREATE INDEX IF NOT EXISTS uploads_activity ON uploads(begun)");
     // Buckets made before SHA and SSE-C have neither field.
     for (const table of ["objects", "uploads"]) {
       if (!this._sql("PRAGMA table_info(" + table + ")").some((column) => column.name === "integrity")) {
@@ -230,13 +231,20 @@ _SYSTEM.$R2 = class $R2 extends _BlobStore {
     _checkSecret(this._upload(key, id), secret, "uploadPart");
     const { blob, etag } = await this._writePart(key, body, null, secret);
     this._upload(key, id);
+    // Keep the existing column for buckets created before expiry tracked activity.
+    this._sql("UPDATE uploads SET begun = ? WHERE id = ?", Date.now(), id);
     this._dropParts("upload = ? AND number = ?", id, number);
     this._sql("INSERT INTO parts VALUES (?, ?, ?, ?, ?)", id, number, blob.id, blob.size, etag);
     this._use(blob);
     await this._schedule();
     return { result: { partNumber: number, etag } };
   }
-  _dropParts(which: string, ...params: unknown[]): void { for (const blob of this._sql("DELETE FROM parts WHERE " + which + " RETURNING blob AS id", ...params)) this._release(blob as unknown as BlobRef); }
+  _dropParts(which: string, ...params: unknown[]): void {
+    // Staging blobs have no public readers. Completion claims its selected
+    // parts synchronously in _put before the alarm can collect the rest.
+    this._sql("UPDATE blobs SET unused = 0 WHERE id IN (SELECT blob FROM parts WHERE " + which + ")", ...params);
+    this._sql("DELETE FROM parts WHERE " + which, ...params);
+  }
 
   async complete(key: string, id: unknown, uploaded: { partNumber: number; etag: string }[], supplied: R2Checksum | null, secret: string | null): Promise<R2ObjectData> {
     const upload = this._upload(key, id);
@@ -296,5 +304,8 @@ _SYSTEM.$R2 = class $R2 extends _BlobStore {
     const [{ begun }] = this._sql("SELECT MIN(begun) AS begun FROM uploads");
     return begun === null ? null : (begun as number) + _UPLOAD_MS;
   }
-  _expire(): void { for (const { id } of this._sql("SELECT id FROM uploads WHERE begun <= ?", Date.now() - _UPLOAD_MS)) this._dropUpload(id); }
+  _expire(): void {
+    this._sql("DELETE FROM uploads WHERE begun <= ?", Date.now() - _UPLOAD_MS);
+    this._dropParts("upload NOT IN (SELECT id FROM uploads)");
+  }
 };

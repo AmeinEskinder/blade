@@ -190,6 +190,9 @@ priv fn link_modules(mut b: Bundle, spec: WorkerSpec, at: u64, mut inputs: Sourc
     while !queue.is_empty() {
         let file = queue.pop() ?? ""
         if !seen.insert(file.clone()) { continue }
+        for part in file.split("/") {
+            if part.starts_with(".dev.vars") { fail config.AppError { message: "Cannot import ${file} as a module" } }
+        }
         let kind = config.module_kind(spec.config.rules, file)
         let limit = if kind == .CompiledWasm { MAX_WASM_BYTES } else { MAX_SOURCE_BYTES }
         if inputs.keep && config.is_config(std.path.file_name(file) ?? "") { fail config.AppError { message: "Cannot deploy ${file} as a module" } }

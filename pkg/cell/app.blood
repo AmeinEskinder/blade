@@ -30,6 +30,7 @@ priv struct WorkerProgram {
 
 /// What the VMs need to start.
 priv struct App {
+    secret_values: Vec<str> = []
     /// Every Worker program: the main app first, then any `--service` Workers.
     programs: Vec<WorkerProgram>
     runtime: str
@@ -105,7 +106,7 @@ pub fn Sources.add(mut s: Sources, at: u64, file: str, bytes: [u8]) fails { conf
 /// Link exactly as a cell would, without running any of the program.
 pub fn sources(dir: str, services: [str], asset_dirs: [str], environment: str) -> (Vec<config.Source>, Vec<AssetMount>) needs { std.sys.Clock, std.sys.Fs } fails { config.AppError } {
     let inputs = Sources.new(true)
-    let app = load_app(dir, services, asset_dirs, environment, config.Limits {}, false, mut inputs)?
+    let app = load_app(dir, services, asset_dirs, environment, config.Limits {}, false, "{}", mut inputs)?
     for program in app.programs {
         if program.source.len() > MAX_SOURCE_BYTES { fail config.AppError { message: "The program is too large" } }
         let rt = bless.rt_new()
@@ -128,13 +129,32 @@ priv struct WorkerSpec {
     workflows: Vec<config.Workflow>
 }
 
-priv fn read_worker(dir: str, assets: str, environment: str, mut inputs: Sources) -> WorkerSpec needs { std.sys.Fs } fails { config.AppError } {
+priv fn with_secrets(options: std.json.Value, secrets: std.json.Value) -> std.json.Value fails { config.AppError } {
+    let .Object { keys, values } = options else { fail config.AppError { message: "Expected a Worker configuration" } }
+    let out = std.json.object()
+    let vars = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] != "vars" { out.push(keys[i].clone(), values[i].clone()); continue }
+        let .Object { keys: names, values: fields } = values[i] else { fail config.AppError { message: "vars must be an object" } }
+        for j in 0..names.len() {
+            if secrets.get_view(names[j]) is .None { vars.push(names[j].clone(), fields[j].clone()) }
+        }
+    }
+    if secrets is .Object { keys: names, values: fields } {
+        for j in 0..names.len() { vars.push(names[j].clone(), fields[j].clone()) }
+    }
+    out.push("vars", vars.finish())
+    out.finish()
+}
+
+priv fn read_worker(dir: str, assets: str, environment: str, main: bool, secrets: std.json.Value, mut inputs: Sources) -> WorkerSpec needs { std.sys.Fs } fails { config.AppError } {
     let options = config.select(config.read_file(dir)?, environment)?
     if inputs.keep {
         let file = config.config_file(dir)
         inputs.workers.push(config.Source { name: config.text_of(options, "name"), files: Map.new<str, Vec<u8>>() })
         inputs.add(inputs.workers.len() - 1, file, options.encode())?
     }
+    if main && secrets is .Object { keys, .. } && keys.len() > 0 { options = with_secrets(options, secrets)? }
     let rules = "null"
     let ignore: Vec<config.Ignore> = []
     if config.assets_of(options)? is .Some(relative) {
@@ -215,14 +235,19 @@ priv fn link_worker(spec: WorkerSpec, at: u64, runtime: str, to: str, ai_rest: b
 }
 
 /// Reads the app in `dir`, then the Workers in `service_dirs`.
-priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], environment: str, ceilings: config.Limits, ai_rest: bool, mut inputs: Sources) -> App needs { std.sys.Fs } fails { config.AppError } {
+priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], environment: str, ceilings: config.Limits, ai_rest: bool, bindings: str, mut inputs: Sources) -> App needs { std.sys.Fs } fails { config.AppError } {
+    let secrets = std.json.Value.parse(bindings) ?? fail config.AppError { message: "Invalid secret bindings" }
+    let secret_values: Vec<str> = []
+    if secrets is .Object { values, .. } {
+        for i in 0..values.len() { if values[i].as_str() is .Some(text) { secret_values.push(text) } }
+    }
     let runtime = strip_runtime(RUNTIME_JS, "the runtime")?
     let builtin = strip_runtime(SYSTEM_JS, "the built-in objects")?
     let specs: Vec<WorkerSpec> = []
     for at in 0..service_dirs.len() + 1 {
         let from = if at == 0 { dir } else { service_dirs[at - 1] }
         let assets = if inputs.keep { asset_dirs[at].clone() } else if at == 0 { "/assets" } else { "/service-assets/${at - 1}" }
-        let spec = match try read_worker(from, assets, if at == 0 { environment } else { "" }, mut inputs) {
+        let spec = match try read_worker(from, assets, if at == 0 { environment } else { "" }, at == 0, secrets, mut inputs) {
             .Ok(spec) => spec,
             .Err(config.AppError { message }) => fail config.AppError { message: if at == 0 { message } else { "--service number ${at}: ${message}" } },
         }
@@ -274,5 +299,5 @@ priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], environment: 
         programs[i].build = std.enc.hex_32(h.finish())
     }
     let system_build = std.enc.hex_32(std.crypto.sha256("${HOST_BUILD}\n${ENGINE_PIN}\n${intl.DATA_PIN}\n${system}"))
-    App { programs, runtime, system, classes, system_build }
+    App { programs, runtime, system, classes, system_build, secret_values }
 }
