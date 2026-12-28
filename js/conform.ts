@@ -40,6 +40,13 @@ declare const context: WorkerContext;
 const checkContext: Pick<CF.ExecutionContext, "props" | "exports" | "waitUntil" | "passThroughOnException"> = context;
 declare const objectStub: ReturnType<typeof _makeStub>;
 const checkObjectStub: Pick<CF.DurableObjectStub, "id" | "name"> = objectStub;
+// A provider rewrites methods and getters to promise-like results, including the
+// callable result of invoking a remote function. The target's nominal brand stays private.
+type RpcSurface = Pick<Promise<unknown>, "then" | "catch" | "finally"> & Disposable;
+declare const remoteHandle: RemoteHandle;
+const checkRpcPromise: RpcSurface = remoteHandle();
+const checkRpcProperty: RpcSurface = _rpcProperty({ head: { t: "req" } }, ["value"]);
+const checkRpcHandle: Disposable = remoteHandle.dup();
 declare const r2Object: R2Object;
 const checkR2Checksums: CF.R2Checksums = r2Object.checksums;
 const checkR2Object: CF.R2Object = r2Object;
@@ -91,7 +98,7 @@ export const conformance: unknown[] = [
   checkHeaders, checkRequest, checkResponse, checkSetInterval, checkSetTimeout, checkStructuredClone, checkTrace,
   checkHTMLTokens, checkStubConnect, checkServiceConnect, checkWebSocket, checkWorkflowDelete, checkWorkflowInstance,
   checkWorkflowCreate, checkWorkflowBatch, checkWorkflowGet, checkWorkflowSleep, checkAi, checkNamespace,
-  checkCursor, checkFacetGet, checkLoaderCode,
+  checkCursor, checkFacetGet, checkLoaderCode, checkRpcPromise, checkRpcProperty, checkRpcHandle,
 ];
 
 // What does not conform yet, sorted: names with what is missing.

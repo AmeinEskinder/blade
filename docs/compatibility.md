@@ -60,7 +60,15 @@ order: 2
   1 GiB in 50,000 responses. After that, or when its storage is full, the oldest make room.
 - **RPC** to objects and Workers, with everything a structured clone can carry, and also `ReadableStream`, `Request`,
   `Response`, stubs of objects and services, functions and instances of `RpcTarget`. Arguments and answers alike.
-  `using session = await stub.open()` gives a handle back when it goes out of scope.
+  `using session = await stub.open()` gives a handle back when it goes out of scope. Use `dup()` for an
+  independent share. Calls and property reads can be chained before awaiting, for example
+  `await stub.open().profile.email()`. A chain built before the send takes one subrequest.
+  On classes, RPC exposes prototype methods and getters. On plain objects and arrays it reads own keys.
+  Names starting with `_` and members of `Object.prototype` are unavailable over RPC.
+  BLADE also supports indexed array paths and passing pending RPC calls or properties as arguments.
+  A same-target argument is evaluated on the receiver. Other destinations receive its resolved value.
+  The pinned workerd rejects pending arguments with `DataCloneError` and does not resolve array indices.
+  BLADE also lets you dispose of a pending property read and duplicate a promise before awaiting it.
 - **Binding sockets** connect a Worker to a Durable Object or service. `stub.connect("echo:1234")` returns a
   `Socket` and calls the bound object's or Worker's `connect(socket)` handler. The address identifies the
   connection to the handler. No external TCP connection is made. Binding sockets do not support TLS.

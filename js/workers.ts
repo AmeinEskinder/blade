@@ -32,7 +32,7 @@ const _buildExports = (): Record<string, unknown> => {
   if (_app !== null) {
     for (const [name, value] of Object.entries(_app)) {
       if (typeof value === "function" && value.prototype instanceof DurableObject) {
-        const namespace = new DurableObjectNamespace(name, () => _rpcNames(_exportedClass(name)));
+        const namespace = new DurableObjectNamespace(name);
         _facetClasses.set(namespace, _exportedClass(name));
         out[name] = namespace;
       } else if (typeof value === "function" ? value.prototype instanceof WorkerEntrypoint : value !== null && typeof value === "object") {
@@ -81,19 +81,6 @@ class RpcTarget {}
 const _WORKERS_MODULE = { DurableObject, WorkerEntrypoint, WorkflowEntrypoint, RpcTarget, env: _env, waitUntil: _waitUntil };
 
 const _ENTRYPOINT_HANDLERS = ["constructor", "fetch", "connect", "scheduled", "queue", "tail", "trace", "email", "test"];
-
-const _entrypointRpcNames = (Class: unknown): string[] => {
-  if (typeof Class !== "function" || !(Class.prototype instanceof WorkerEntrypoint)) return [];
-  const names = new Set<string>();
-  for (let p = Class.prototype; p && p !== WorkerEntrypoint.prototype && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
-    for (const name of Object.getOwnPropertyNames(p)) {
-      if (typeof (Object.getOwnPropertyDescriptor(p, name) as { value?: unknown })?.value === "function" && !_ENTRYPOINT_HANDLERS.includes(name)) {
-        names.add(name);
-      }
-    }
-  }
-  return [...names];
-};
 
 // The worker's handlers, from its default export: an object, or a class that every event gets a new
 // instance of.

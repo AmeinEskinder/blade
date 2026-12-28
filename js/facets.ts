@@ -124,7 +124,7 @@ class DurableObjectFacets {
         const actor = bind();
         return actor.call(() => actor.fetch(input, init));
       },
-    }, (method, args) => {
+    }, (method) => (...args: unknown[]) => {
       const actor = bind();
       return actor.call(() => actor.rpc(method, args));
     });

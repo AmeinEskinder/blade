@@ -57,8 +57,7 @@ class DurableObjectId {
 // Handlers the runtime calls, which a stub must not.
 const _HANDLERS = ["constructor", "fetch", "connect", "alarm", "webSocketMessage", "webSocketClose", "webSocketError"];
 
-// The methods a caller may use: those of the program's classes, not of Object or DurableObject.
-// A class that does not extend DurableObject answers null so stubs report RPC is unsupported.
+// Facets only expose methods, and are invoked in this VM.
 const _rpcNames = (Class: ObjectClass): string[] | null => {
   if (!(Class.prototype instanceof DurableObject)) return null;
   const names = new Set<string>();
@@ -123,29 +122,32 @@ const _NO_DO_RPC =
   "The receiving Durable Object does not support RPC, because its class was not declared with `extends DurableObject`. " +
   "In order to enable RPC, make sure your class extends the special class `DurableObject`, which can be imported from the module \"cloudflare:workers\".";
 
-// For a class whose methods only the other Worker knows.
-const _rpcProxy = <T extends object>(stub: T, call: (method: string, args: unknown[]) => Promise<unknown>): T =>
+const _rpcProxy = <T extends object>(stub: T, property: (name: string) => unknown): T =>
   new Proxy(stub, {
     get(target, prop, receiver) {
       if (prop === "connect" && target instanceof Fetcher) return (...args: Parameters<Fetcher["connect"]>) => target.connect(...args);
       if (typeof prop === "symbol" || prop === "dup" || Object.hasOwn(target, prop)) return Reflect.get(target, prop, receiver);
       if (prop === "then" || prop === "toJSON") return undefined;
-      return (...args: unknown[]): Promise<unknown> => call(prop, args);
+      return property(prop);
     },
   });
 
-const _makeStub = (cls: string, id: DurableObjectId, names: string[] | null | undefined): RpcStub => {
+const _objectFetcher = (to: ObjectAddress, id: DurableObjectId) => Object.assign(new Fetcher(to), {
+  id, name: id.name,
+  fetch: async (input: string | Request, init?: RequestInit): Promise<Response> => _fetch(to, _fetchRequest(input, init)),
+});
+
+const _makeStub = (cls: string, id: DurableObjectId, supported = true): RpcStub => {
   const to: ObjectAddress = { cls, obj: id.toString(), name: id.name ?? null };
-  const stub = new Fetcher(to) as Fetcher & RpcStub;
-  stub.id = id;
-  stub.name = id.name;
-  stub.fetch = async (input: string | Request, init?: RequestInit): Promise<Response> =>
-    _fetch(to, _fetchRequest(input, init));
-  if (names === undefined) return _bindingProxy(_rpcProxy(stub, (method, args) => _rpc(to, method, args)), to);
-  if (names === null) return _bindingProxy(_rpcProxy(stub, () => { throw new TypeError(_NO_DO_RPC); }), to);
-  // One method per method of the class it points at: a Proxy would run a trap for every call.
-  for (const name of names) (stub as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>)[name] = (...args: unknown[]): Promise<unknown> => _rpc(to, name, args);
-  return stub;
+  const stub = _objectFetcher(to, id);
+  const endpoint = { head: { t: "req", kind: "rpc", to } };
+  return _bindingProxy(_rpcProxy(stub, (name) => {
+    // Fetch-only objects still expose a callable property. Invoking it, or a
+    // reserved handler, must fail synchronously, before scheduling a request.
+    if (!supported) return () => { throw new TypeError(_NO_DO_RPC); };
+    if (_HANDLERS.includes(name)) return () => { throw _reservedRpcMember(name); };
+    return _rpcProperty(endpoint, [name]);
+  }), to);
 };
 
 const _idFromName = (cls: string, name: string, scope?: Jurisdiction): DurableObjectId =>
@@ -157,16 +159,16 @@ const _facetClasses = new WeakMap<object, ObjectClass>();
 class DurableObjectNamespace {
   #cls: string;
   #scope: Jurisdiction | undefined;
-  #rpcNames: (() => string[] | null) | undefined;
-  #names: string[] | null | undefined;
-  constructor(cls: string, rpcNames?: () => string[] | null, scope?: Jurisdiction) {
+  #supportsRpc: (() => boolean) | undefined;
+  #supported: boolean | undefined;
+  constructor(cls: string, supportsRpc?: () => boolean, scope?: Jurisdiction) {
     this.#cls = cls;
-    this.#rpcNames = rpcNames;
+    this.#supportsRpc = supportsRpc;
     this.#scope = scope;
   }
   jurisdiction(...args: [name?: Jurisdiction]): DurableObjectNamespace {
     const [name] = args;
-    return new DurableObjectNamespace(this.#cls, this.#rpcNames, _jurisdiction(name));
+    return new DurableObjectNamespace(this.#cls, this.#supportsRpc, _jurisdiction(name));
   }
   idFromName(name: string = undefined!): DurableObjectId {
     return _idFromName(this.#cls, String(name), this.#scope);
@@ -196,8 +198,8 @@ class DurableObjectNamespace {
         throw new TypeError('get called with an unsupported locationHint: "offpeak"');
       }
     }
-    if (this.#names === undefined && this.#rpcNames) this.#names = this.#rpcNames();
-    return _makeStub(this.#cls, id, this.#names);
+    if (this.#supported === undefined && this.#supportsRpc) this.#supported = this.#supportsRpc();
+    return _makeStub(this.#cls, id, this.#supported);
   }
   getByName(name: string = undefined!, options?: unknown): RpcStub {
     return this.get(this.idFromName(name), options);
@@ -205,5 +207,10 @@ class DurableObjectNamespace {
 }
 
 // A stub for the built-in object that serves a binding; js/system/ has their classes.
-const _systemStub = (cls: string, name: string, methods: string[]): RpcStub & Record<string, (...args: unknown[]) => Promise<unknown>> =>
-  _makeStub(cls, _idFromName(cls, name), methods) as RpcStub & Record<string, (...args: unknown[]) => Promise<unknown>>;
+const _systemStub = (cls: string, name: string, methods: string[]): RpcStub & Record<string, (...args: unknown[]) => Promise<unknown>> => {
+  const id = _idFromName(cls, name);
+  const to = { cls, obj: id.toString(), name };
+  const calls: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
+  for (const method of methods) calls[method] = (...args) => _rpc(to, method, args);
+  return Object.assign(_objectFetcher(to, id), calls);
+};

@@ -177,9 +177,13 @@ const _start = (modules: ModuleTable, main: string, config: AppConfig, to: strin
   return root?.pending ? root.pending.then(ready) : ready();
 };
 
-const _handle = (event: EventState, head: FrameHead, payload: string, traced: boolean): unknown =>
-  head.t !== "req" ? _DELIVER[head.t](head, payload)
+const _handle = (event: EventState, head: FrameHead, payload: string, traced: boolean): unknown => {
+  if (!_HANDLED.has(head.t)) return _DELIVER[head.t](head, payload);
+  event.pending = 1;
+  const work = head.t !== "req" ? _DELIVER[head.t](head, payload)
     : traced || head.kind === "event" ? _request(event, head, payload, traced) : _serve(head, payload);
+  return Promise.resolve(work).finally(() => _releaseRpcResults(event));
+};
 
 // Delivery must finish this turn so that the cell can send any I/O the handler awaits. The
 // directory stays until the handler settles.
@@ -370,8 +374,6 @@ const _alarm = async (): Promise<void> => {
   _send({ t: "alarm-done", ok: error === null });
 };
 
-// Those of `_object`.
-let _ownRpcNames: Set<string> | null = null;
 const _serve = async (head: FrameHead, payload: string): Promise<void> => {
   // A release can follow the request before even its last argument has arrived.
   const owner = head.kind === "cap-rpc" && typeof head.cap === "number" ? _capExports.get(head.cap) : undefined;
@@ -389,12 +391,7 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
     if (rpc && !Array.isArray(args)) throw new TypeError("Invalid RPC arguments");
     if (head.kind === "cap-rpc") {
       if (!owner || !Array.isArray(args)) throw new Error("The RPC target is gone");
-      const result = await _invokeCap(owner.value, head, args);
-      try { return _rpcEncode({ t: "res", id: head.id }, result); }
-      finally {
-        // A forwarded answer has given the caller its own share of every handle.
-        if (_capStubs.has(owner.value)) _disposeResult(result);
-      }
+      return await _serveRpc(owner.value, head, args);
     }
     if (_object !== null) {
       const object = _object as unknown as Record<string, ObjectMethod>;
@@ -407,9 +404,8 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
         return await _serveHttp(head, payload, (request) => object.fetch(request) as Promise<Response>);
       }
       if (!(_object instanceof DurableObject)) throw new TypeError(_NO_DO_RPC);
-      const names = _ownRpcNames ??= new Set(_rpcNames(_object.constructor as unknown as ObjectClass));
-      if (!Array.isArray(args) || !names.has(head.method as string)) throw new TypeError("The Durable Object has no method " + head.method);
-      return _rpcEncode({ t: "res", id: head.id }, await object[head.method as string](...args));
+      if (!Array.isArray(args)) throw new TypeError("Invalid RPC arguments");
+      return await _serveRpc(_object, head, args);
     }
 
     const name = typeof head.entrypoint === "string" ? head.entrypoint : "";
@@ -422,11 +418,11 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
     }
     const ctx = _workerContext(typeof head.props === "string" ? _decode(head.props) : {});
     if (Array.isArray(args)) {
-      if (!_entrypointRpcNames(exported).includes(head.method as string)) {
+      if (typeof exported !== "function" || !(exported.prototype instanceof WorkerEntrypoint)) {
         throw new TypeError(`The RPC receiver does not implement the method "${head.method as string}".`);
       }
-      const instance = new (exported as new (ctx: WorkerContext, env: Env) => Record<string, ObjectMethod>)(ctx, _env);
-      return _rpcEncode({ t: "res", id: head.id }, await instance[head.method as string](...args));
+      const instance = new (exported as new (ctx: WorkerContext, env: Env) => WorkerEntrypoint)(ctx, _env);
+      return await _serveRpc(instance, head, args);
     }
     const who = name ? "Entrypoint " + name : "The main module";
     if (head.kind === "http") {

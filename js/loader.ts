@@ -83,12 +83,13 @@ const _workerLoader = (binding: string) => {
       getEntrypoint(name = "", options?: { props?: unknown }) {
         const service: ServiceOptions = { entrypoint: name };
         if (options?.props !== undefined) service.props = _encode(options.props);
+        const endpoint = { head: async () => ({ t: "req", kind: "rpc", to: await target(), ...service }) };
         return _rpcProxy({
           async fetch(input: string | Request, init?: RequestInit): Promise<Response> {
             const request = input instanceof Request && init === undefined ? input : new Request(input, init);
             return _fetch(await target(), request, service);
           },
-        }, async (method, args) => _rpcCall({ t: "req", id: 0, kind: "rpc", to: await target(), method, ...service }, args));
+        }, (name) => _rpcProperty(endpoint, [name]));
       },
     };
   };

@@ -32,6 +32,9 @@ interface EventState {
   run?: Invocation;
   /// Its `/tmp`, if the program has `node:fs`.
   files?: FsScope;
+  /// Intermediate RPC answers that have not been claimed by awaiting their promises.
+  rpc?: Set<RpcPending>;
+  pending?: number;
 }
 const _EVENT = {};
 const _event = (): EventState | undefined => {

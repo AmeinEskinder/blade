@@ -49,7 +49,8 @@ const _makeServiceStub = (to: string, entrypoint: string, props?: unknown) => {
     };
     Object.assign(stub, { queue });
   }
-  return _bindingProxy(_rpcProxy(stub, (method, args) => _rpcCall({ t: "req", id: 0, kind: "rpc", to, method, ...service }, args)), binding);
+  const endpoint = { head: { t: "req", kind: "rpc", to, ...service } };
+  return _bindingProxy(_rpcProxy(stub, (name) => _rpcProperty(endpoint, [name])), binding);
 };
 
 const _BINDINGS: Record<string, (value: never) => unknown> = {
@@ -57,7 +58,7 @@ const _BINDINGS: Record<string, (value: never) => unknown> = {
   var: (value: unknown): unknown => value,
   object({ class_name, script_name }: { class_name: string; script_name: string }): unknown {
     // The program, and with it the class, loads after its environment.
-    return new DurableObjectNamespace(class_name, script_name ? undefined : () => _rpcNames(_exportedClass(class_name)));
+    return new DurableObjectNamespace(class_name, script_name ? undefined : () => _exportedClass(class_name).prototype instanceof DurableObject);
   },
   service({ service, entrypoint, props }: { service: string; entrypoint: string; props: object }): unknown {
     return _makeServiceStub(service ? "service:" + service : _localWorker, entrypoint, props);

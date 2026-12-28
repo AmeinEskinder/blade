@@ -23,6 +23,11 @@ export default class extends WorkerEntrypoint {
   }
 
   async fetch(request) {
+    if (new URL(request.url).pathname === "/pipeline") return Response.json(await this.env.ADMIN.open().step()[0]);
+    if (new URL(request.url).pathname === "/sibling") {
+      const admin = this.env.ADMIN;
+      return Response.json(await admin.verify(admin.issue("alice", new Uint8Array()).user));
+    }
     if (new URL(request.url).pathname === "/stored") return this.env.REMOTE.getByName("records").fetch("http://auth/");
     if (new URL(request.url).pathname === "/keep") return Response.json(await this.env.ADMIN.keep(this.env.REMOTE.getByName("passed")) ?? null);
     if (new URL(request.url).pathname === "/kept") return Response.json(await this.env.ADMIN.kept());
