@@ -15,7 +15,11 @@ const _sqlParam = (v: unknown): SqlParam => {
 };
 // D1 keeps integer 1/0 for booleans regardless of the DO compat date.
 const _sqlParamD1 = (v: unknown): SqlParam => typeof v === "boolean" ? (v ? 1 : 0) : _sqlParam(v);
-const _sqlCell = (v: unknown): unknown => v !== null && typeof v === "object" ? Uint8Array.fromBase64((v as { b: string }).b).buffer : v;
+// Rows come from the host as arrays of cells; Blood turns them into what the program gets.
+const _rows = __ps_lib("rows") as {
+  cells(row: unknown[]): unknown[];
+  objects(columns: string[], rows: unknown[][], from: number): SqlRow[];
+};
 
 interface SqlRow {
   [column: string]: unknown;
@@ -73,11 +77,6 @@ const _nextCells = (cursor: SqlStorageCursor): unknown[] | undefined => {
   }
   return row;
 };
-const _sqlRow = (s: CursorState, row: unknown[]): SqlRow => {
-  const value: SqlRow = {};
-  for (let i = 0; i < row.length; i++) value[s.columns[i]] = _sqlCell(row[i]);
-  return value;
-};
 // Nothing can write in between, so many rows may come at once. After the last one comes null.
 const _restOf = (s: CursorState, id: number): void => {
   s.cursor = undefined;
@@ -105,14 +104,15 @@ class SqlStorageCursor {
     const s = _cursorState(this);
     const row = _nextCells(this);
     if (!row) return { done: true, value: undefined };
-    return { done: false, value: _sqlRow(s, row) };
+    return { done: false, value: _rows.objects(s.columns, [row], 0)[0] };
   }
   [Symbol.iterator](): SqlStorageCursor { return this; }
   toArray(): SqlRow[] {
     const s = _cursorState(this);
     const out: SqlRow[] = [];
     for (;;) {
-      while (s.at < s.rows.length) out.push(_sqlRow(s, s.rows[s.at++]));
+      for (const row of _rows.objects(s.columns, s.rows, s.at)) out.push(row);
+      s.at = s.rows.length;
       if (s.cursor === undefined) return out;
       _restOf(s, s.cursor);
     }
@@ -125,7 +125,7 @@ class SqlStorageCursor {
     return rows[0];
   }
   *raw(): Generator<unknown[]> {
-    for (let row = _nextCells(this); row; row = _nextCells(this)) yield row.map(_sqlCell);
+    for (let row = _nextCells(this); row; row = _nextCells(this)) yield _rows.cells(row);
   }
   close(): void {
     const s = _cursorState(this);

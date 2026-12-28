@@ -64,11 +64,21 @@ export class Probe extends DurableObject {
     const w = sql.exec("INSERT INTO t VALUES (?, ?, ?, ?, ?)", 7, 1.5, "it's \u{1F980}", new Uint8Array([0, 255, 10]), null);
     const row = sql.exec("SELECT * FROM t").one();
     const big = sql.exec("SELECT ? AS s", "x".repeat(200000)).one().s.length;
+    const dup = sql.exec("SELECT 1 AS a, 2 AS a").toArray();
+    const proto = sql.exec('SELECT 1 AS "__proto__"').one();
+    const blob = sql.exec("SELECT zeroblob(3) AS b").one().b;
+    const blobRaw = sql.exec("SELECT x'00ff' AS b").raw().next().value[0];
+    const nextRow = sql.exec("SELECT 42 AS answer").next().value;
     return [
       equal("rowsWritten", w.rowsWritten, 1),
       equal("row", [row.i, row.r, row.s, [...new Uint8Array(row.b)], row.n], [7, 1.5, "it's \u{1F980}", [0, 255, 10], null]),
       equal("raw", [...sql.exec("SELECT i, r FROM t").raw()], [[7, 1.5]]),
       equal("200 KB answer", big, 200000),
+      equal("a duplicate column keeps the last value", [dup, Object.keys(dup[0])], [[{ a: 2 }], ["a"]]),
+      equal("a __proto__ column is an own property", [Object.hasOwn(proto, "__proto__"), proto["__proto__"], Object.getPrototypeOf(proto) === Object.prototype], [true, 1, true]),
+      equal("a blob reads as bytes", [blob instanceof ArrayBuffer, [...new Uint8Array(blob)]], [true, [0, 0, 0]]),
+      equal("a blob reads as bytes raw", [blobRaw instanceof ArrayBuffer, [...new Uint8Array(blobRaw)]], [true, [0, 255]]),
+      equal("next reads one row", nextRow, { answer: 42 }),
       refused("a missing parameter", () => sql.exec("SELECT ?")),
       refused("one() on no rows", () => sql.exec("SELECT 1 WHERE 0").one()),
     ];
