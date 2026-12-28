@@ -8,12 +8,27 @@ export class Counter extends DurableObject {
     return this.calls();
   }
   calls() { return this.ctx.storage.kv.get("calls") ?? 0; }
+  undo(entry) { this.ctx.storage.kv.put("log", [...this.log(), entry]); }
+  log() { return this.ctx.storage.kv.get("log") ?? []; }
 }
 
 export class Job extends WorkflowEntrypoint {
   async run(event, step) {
     const { instanceId, payload, timestamp, workflowName } = event;
     const counter = this.env.COUNTS.getByName(instanceId);
+    if (payload.kind === "rollback" || payload.kind === "terminate") {
+      const rollback = async ({ output, ctx, error }) => counter.undo([ctx.step.count, output, error.message]);
+      await step.do("reserve", {}, () => counter.add(), { rollback });
+      await step.do("reserve", () => counter.add(), { rollback });
+      if (payload.kind === "terminate") return step.waitForEvent("hold", { type: "hold" });
+      await step.sleep("between deliveries", 20);
+      return step.do("fail", async () => { throw new NonRetryableError("permanent"); });
+    }
+    if (payload.kind === "partial") {
+      const first = await step.do("first", () => counter.add());
+      const second = await step.do("second", () => counter.add());
+      return [first, second];
+    }
     if (payload.kind === "cold-sleep") {
       const start = await step.do("clock", async () => Date.now());
       await step.sleep("over the crash", 2000);
@@ -79,6 +94,11 @@ export default {
     const create = (kind) => env.JOBS.create({ params: { kind, label: "kept" } });
     const calls = (job) => env.COUNTS.getByName(job.id).calls();
     if (path === "/after-restart") {
+      await check("termination reconstructs the rollback handlers after a crash", async () => {
+        const job = await env.JOBS.get("compensate");
+        await job.terminate();
+        equal(await env.COUNTS.getByName(job.id).log(), [[2, 2, "Workflow terminated"], [1, 1, "Workflow terminated"]]);
+      });
       await check("a crash keeps both step results, event order and original timestamp", async () => {
         const job = await ctx.exports.Job.get("cold");
         await send(job, "second");
@@ -89,6 +109,35 @@ export default {
       });
       return Response.json(results);
     }
+    await check("reverse compensation after failure and termination", async () => {
+      for (const kind of ["rollback", "terminate"]) {
+        const job = await create(kind);
+        if (kind === "terminate") {
+          await job.waitForStatus("waiting");
+          await job.terminate();
+        }
+        const msg = kind === "terminate" ? "Workflow terminated" : "permanent";
+        await job.waitForStatus(kind === "terminate" ? "terminated" : "errored", { timeout: 5000 });
+        const counter = env.COUNTS.getByName(job.id);
+        equal(await counter.log(), [[2, 2, msg], [1, 1, msg]]);
+        equal(await counter.calls(), 2);
+      }
+    });
+    await check("partial restart and replayable status subscriptions", async () => {
+      const job = await create("partial");
+      const subscription = await job.subscribe({ filter: ["workflow_completed"] });
+      const first = (await subscription.next()).value;
+      equal([first.instanceId, first.type, first.output], [job.id, "workflow_completed", [1, 2]]);
+      await job.restart({ fromStep: "second" });
+      equal((await job.waitForStatus("complete")).output, [1, 3]);
+      const next = await job.subscribe({ cursor: first.eventId, filter: ["workflow_completed"] });
+      equal((await next.next()).value.output, [1, 3]);
+      next[Symbol.dispose]();
+      equal((await next.next()).done, true);
+      let rejected = false;
+      try { await job.restart({ fromStep: "missing" }); } catch { rejected = true; }
+      equal([rejected, (await job.status()).output], [true, [1, 3]]);
+    });
     await check("same-name steps, sleep and sleepUntil", async () => {
       const job = await create("sleep");
       equal((await until(job, "complete")).output, [true, 1, [2, 2], 2]);
@@ -130,6 +179,10 @@ export default {
       await send(job, "first");
       await send(job, "second");
       equal((await until(job, "complete")).output, expected(4));
+    });
+    await check("compensations are pending when the process stops", async () => {
+      const [created] = await env.JOBS.createBatch([{ id: "compensate", params: { kind: "terminate" } }]);
+      await (created ?? await env.JOBS.get("compensate")).waitForStatus("waiting");
     });
     await check("a waiting instance is ready for a cold restart", async () => {
       const [created] = await env.JOBS.createBatch([{ id: "cold", params: { label: "kept" } }]);

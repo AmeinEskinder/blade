@@ -20,7 +20,7 @@ priv struct Replica {
 }
 
 /// A frame of an object that leaves once the change `after` counts.
-priv struct Gated { after: u64, head: std.json.Value, payload: Vec<u8> }
+priv struct Gated { sender: u64, after: u64, head: std.json.Value, payload: Vec<u8> }
 
 /// The local file of an object. Without a bucket it is the only one; with one, `None` means that
 /// this node does not own the object.
@@ -98,8 +98,11 @@ pub fn Cell.flush(mut c: Cell) needs { CellServices } {
 /// Sends what waited for the changes up to `durable`.
 priv fn Cell.let_out(mut c: Cell, at: u64, durable: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     while c.vms[at].gated.front() is .Some(g) && g.after <= durable {
-        let .Some(Gated { head, payload, .. }) = c.vms[at].gated.pop_front() else { break }
-        c.dispatch(at, head, payload)
+        let .Some(Gated { sender, head, payload, .. }) = c.vms[at].gated.pop_front() else { break }
+        let from = if c.vms[at].serial == sender { at } else { c.by_serial(sender) ?? continue }
+        if c.vms[from].dead is .Some(_) { continue }
+        if from != at { c.vms[from].holds = std.u64.saturating_sub(c.vms[from].holds, 1) }
+        c.dispatch(from, head, payload)
     }
 }
 

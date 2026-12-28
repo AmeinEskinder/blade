@@ -5,7 +5,8 @@
   "compatibility_date": "2026-12-14",
   "vars": { "SECRET": "parent only" },
   "worker_loaders": [{ "binding": "LOADER" }],
-  "services": [{ "binding": "SELF", "service": "modules" }],
+  "durable_objects": { "bindings": [{ "name": "PARENT", "class_name": "Parent" }] },
+  "services": [{ "binding": "SELF", "service": "modules" }, { "binding": "OBSERVER", "service": "modules", "entrypoint": "Observe" }],
   "rules": [
     { "type": "ESModule", "globs": ["*.mjs"] },
     { "type": "Text", "globs": ["**/*.sql"] },

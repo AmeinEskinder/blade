@@ -109,12 +109,18 @@ the next `get` start it again. A child inherits its parent's id unless startup s
 key is independent of that id. It concatenates a fixed-length hash of each name on the path from the root,
 so deleting a subtree takes one key range and a slash inside a name is ordinary data.
 
-On the first storage call of a turn, the host opens the facet's SQLite image from the root's reserved
-`_blade_facets` table. Each image has its own schema and KV table. Before the root commits, the host
-writes changed images back into that transaction and closes the private databases. Replication and
-snapshot invalidation therefore cover the whole tree. A facet shares the root's clock and CPU budget.
-Writing a facet copies its database image, so large databases cost more to update. Facet alarms,
-WebSocket hibernation and `facets.clone` are unsupported.
+The root keeps a row per 4 KiB page in `_blade_facet_pages` and an extent and alarm record per path in
+`_blade_facet_meta`. First use converts legacy `_blade_facets` images in the root transaction. A turn
+opens a private SQLite connection from the ordered pages. The pager reports changed page numbers as it
+publishes a commit, including spilled pages and changes to the header alone. Only those pages and changes
+of extent go back into the root transaction. LTX replication and snapshot invalidation cover the whole tree.
+Opening a cold facet still reads the whole image. Cloning first publishes pending source writes and replaces
+the destination range in a savepoint. A new handle starts a fresh instance with the copied storage.
+
+The partition index and fleet hints carry the minimum of the root alarm and all facet alarms. Each handler
+sees only its own alarm. The host commits a retry for the selected path before delivery and stores the
+exported class names and optional ids needed to restart that path after a crash. A replacement alarm on a
+sibling cannot cancel that retry. Facets share the parent's budget and do not hibernate WebSockets.
 
 ## Turns
 
@@ -239,6 +245,12 @@ The switch returns loader calls to the originating cell through the usual reques
 the sender's VM serial on the request. Only that parent or the child itself can address the child. Cells with loaders
 reserve eight slots before the Durable Objects. A load replaces the least recently used idle child. If all slots have
 outstanding work, the load fails. A new serial prevents a stale stub from reaching the replacement.
+
+The cell caps child CPU time and subrequests at the parent VM's effective limits. Tail destinations are
+checked as parent service grants and held separately from the child's bindings. The normal invocation
+trace includes child logs and limit failures. A loaded Durable Object class runs in that VM. Its parent
+lends it an opaque token for one facet's SQL, KV and savepoints. The host resolves the parent by serial
+and holds child messages behind the parent's disk or replication confirmation.
 
 ## Static assets
 
@@ -406,8 +418,11 @@ releases the alarm handler when no callback is running. The earliest deadline be
 The VM can now hibernate. A matching event sent before the deadline wins even when the alarm runs late.
 Consuming it and saving the result share a transaction. An event also wakes a waiting instance, while a
 paused one only queues it. A new run after termination, deletion or explicit restart cannot receive results
-from an old in-flight callback. An explicit restart clears the journal and queue. Process restarts and
-changes of owner keep both, using the existing alarm index and replicated changes.
+from an old in-flight callback. A full restart clears the journal and queue. A partial restart retains the
+journal prefix before the selected occurrence. Updating a step preserves its row id across attempts.
+The compensation stack records successful steps in completion order. An interrupted unwind replays the
+journal to recover callbacks, then consumes the stack in reverse order. A status log provides subscription
+cursors. Pending observers wake on each transition without repeatedly polling the actor.
 
 ## Outbound fetch, sockets and Workers AI
 
@@ -477,8 +492,10 @@ work with network egress disabled.
 The request and response each open a byte stream with independent credit. The VM registers the input stream
 before it waits for an object's gate. It answers as soon as it finds a handler, so the caller can await
 `opened` before writing. A missing handler rejects the connection. Once open, a handler error travels on the
-response stream. Returning from the handler closes the socket. Immediate TLS throws, and a STARTTLS upgrade's
-`opened` promise rejects.
+response stream. Returning from the handler closes the socket. For `secureTransport: "on"`, both sockets
+begin in the secure state. For `"starttls"`, a marker follows pending writes and the peer acknowledges it
+on the response stream. This closes the old reader and transfers future writes to the upgraded socket.
+The transition is local to the binding. Only egress sockets perform a TLS handshake or verify certificates.
 
 ## Alarms
 

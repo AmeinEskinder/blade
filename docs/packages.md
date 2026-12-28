@@ -65,3 +65,21 @@ return child.getEntrypoint().fetch(request);
 The child receives only the values and bindings you pass in `env`. With `globalOutbound: null` it cannot open a socket
 or make an outbound HTTP request. Pass a service binding as `globalOutbound` to send its global `fetch` calls there.
 Each cell caches up to eight loaded Workers. It evicts idle Workers first, so the callback can run again.
+
+Set `limits: { cpuMs: 50, subrequests: 4 }` in the loaded code to restrict the child. `subRequests`
+is also accepted. The cell takes the smaller of those values and the parent's effective limits.
+A zero subrequest budget prevents all calls. Supply service bindings as `tails: [env.OBSERVER]` for
+a trace of each child invocation. Each consumer must be reachable by the parent.
+
+Inside a Durable Object, use a class exported by the loaded module as a facet.
+
+```js
+const plugin = this.ctx.facets.get("plugin", () => ({
+  class: child.getDurableObjectClass("Plugin", { props: { tag: "local" } }),
+}));
+return plugin.run();
+```
+
+The instance lives in the loaded VM. It sees the child's environment and the facet's SQL and KV storage.
+Storage survives eviction. Use a named loader id so the cell can reload the module. Loaded classes do
+not register a global namespace or schedule alarms.

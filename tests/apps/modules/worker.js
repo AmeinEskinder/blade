@@ -1,3 +1,4 @@
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import text from "./query.sql";
 import bytes from "./data.bin";
 import lib from "./lib.common";
@@ -20,6 +21,44 @@ export default {
     });
   },
 };`;
+
+const dynamic = (source, options) => ({
+  compatibilityDate: "2026-12-14", mainModule: "worker.js", modules: { "worker.js": source }, ...options,
+});
+
+export class Parent extends DurableObject {
+  record(item) { this.ctx.storage.kv.put("trace", item); }
+  trace() { return this.ctx.storage.kv.get("trace"); }
+  async facet() {
+    this.ctx.storage.kv.put("n", 42);
+    this.ctx.facets.delete("loaded");
+    const worker = this.env.LOADER.get("class", () => dynamic(`
+      import { DurableObject } from "cloudflare:workers";
+      export class Plugin extends DurableObject {
+        bump() {
+          const { kv, sql } = this.ctx.storage;
+          sql.exec("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY)");
+          sql.exec("INSERT INTO items DEFAULT VALUES");
+          kv.put("n", (kv.get("n") ?? 0) + 1);
+          return [kv.get("n"), sql.exec("SELECT count(*) AS n FROM items").one().n, this.env.SECRET ?? null, this.ctx.props.tag];
+        }
+        fetch() { return new Response(String(this.ctx.storage.kv.get("n"))); }
+      }
+    `));
+    const get = () => this.ctx.facets.get("loaded", () => ({ class: worker.getDurableObjectClass("Plugin", { props: { tag: "ok" } }) }));
+    const first = await get().bump();
+    this.ctx.facets.abort("loaded", new Error("reset"));
+    const second = await get().bump();
+    return [first, second, await (await get().fetch("https://plugin.test")).text(), this.ctx.storage.kv.get("n")];
+  }
+}
+
+export class Observe extends WorkerEntrypoint {
+  async tail([item]) {
+    const id = new URL(item.event.request.url).pathname.slice(1);
+    await this.env.PARENT.getByName(id).record([item.outcome, item.logs[0]?.message[0], item.event.response.status]);
+  }
+}
 
 let creations = 0;
 export default {
@@ -50,6 +89,30 @@ export default {
       if (await (await stub.fetch("https://child.test/")).text() !== "ok") throw new Error("load failed");
     }
     const reloaded = await (await get()).json();
+    const evicted = creations === before + 1 && reloaded.msg === a.msg;
+    const id = crypto.randomUUID();
+    const parent = env.PARENT.getByName(id);
+    const limited = env.LOADER.load(dynamic(`
+      export default { async fetch(req, env) {
+        console.log("child log");
+        await env.API.fetch("https://self.test/bound");
+        try { await env.API.fetch("https://self.test/bound"); }
+        catch (e) { return new Response(e.message); }
+        return new Response("unbounded");
+      } };
+    `, { limits: { cpuMs: 100, subrequests: 1 }, env: { API: env.SELF }, tails: [env.OBSERVER] }));
+    const limit = await (await limited.getEntrypoint().fetch("https://limited.test/" + id)).text();
+    let trace;
+    for (let i = 0; i < 80 && !trace; i++) {
+      trace = await parent.trace();
+      if (!trace) await scheduler.wait(20);
+    }
+    const facet = await parent.facet();
+    let exceeded = false;
+    try {
+      await env.LOADER.load(dynamic("export default { fetch() { for (;;) {} } }", { limits: { cpuMs: 20 } }))
+        .getEntrypoint().fetch("https://busy.test/");
+    } catch (e) { exceeded = e.message.includes("limit"); }
     return Response.json({
       text: check(text === "SELECT 'café';\n"),
       data: check(bytes instanceof ArrayBuffer && String(new Uint8Array(bytes)) === "0,255,42,128"),
@@ -58,7 +121,11 @@ export default {
       bindings: check(a.msg === "hello" && String(a.keys) === "API,MSG" && a.service === env.SECRET),
       isolation: check(a.parent === null && a.blocked && a.socket),
       cached: check(cached),
-      eviction: check(creations === before + 1 && reloaded.msg === a.msg),
+      eviction: check(evicted),
+      "loaded Worker charged across awaits": check(limit === "Too many subrequests."),
+      "loaded Worker CPU ceiling": check(exceeded),
+      "delegated tail with logs": check(JSON.stringify(trace) === JSON.stringify(["ok", "child log", 200])),
+      "loaded facet storage, props and isolation": check(JSON.stringify(facet) === JSON.stringify([[1, 1, null, "ok"], [2, 2, null, "ok"], "2", 42])),
     });
   },
 };

@@ -1,30 +1,64 @@
-A facet runs on a private SQLite image. Inherit the parent's turn clock and
-deadline, and let the parent store the committed image in its own transaction.
+Record committed page numbers for private facet volumes during the pager successor walk.
 
 --- a/bsqlite/memory.blood
 +++ b/bsqlite/memory.blood
-@@ -70,6 +70,24 @@ pub fn Database.open_memory_rw() -> Database needs { std.sys.Fs } fails { Error
+@@ -4,7 +4,11 @@
+ /// opened image, laid out as its main file would be. Nothing else can name,
+ /// lock, read or recover it, so a commit copies pages straight in: no
+ /// journal, checksum, sync or read-back.
+-pub struct MemoryBase { priv bytes: std.bytes.Bytes = std.bytes.Bytes.new() }
++pub struct MemoryBase {
++    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
++    priv child: bool = false
++    priv changed: Vec<u64> = []
++}
+
+ pub fn MemoryBase.len(m: MemoryBase) -> u64 { m.bytes.len() }
+
+@@ -68,6 +72,28 @@
+ @inline
+ pub fn Database.open_memory_rw() -> Database needs { std.sys.Fs } fails { Error } {
      Database.open_memory_rw_with_key(default_hash_key())?
- }
- 
++}
++
 +/// Open a nested private volume in this turn.
 +pub fn Database.open_child(db: Database, image: [u8]) -> Database needs { std.sys.Fs } fails { Error } {
 +    let child = Database.open_memory(image, .Exclusive)?
++    child.session.pager.memory.child = true
 +    child.session.pager.deadline_ns = db.session.pager.deadline_ns
 +    child.session.pager.clock_wall_ns = db.session.pager.clock_wall_ns
 +    child
 +}
 +
-+/// The same committed bytes as the C interface's export_volume.
-+pub fn Database.memory_image(mut db: Database) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-+    if !(db.session.pager.lease.scope is .PrivateVolume) { fail Error.Usage }
++/// The successor walk sees resident, spilled and header-only edits alike.
++pub fn Database.child_changes(mut db: Database) -> Vec<u64> needs { std.sys.Fs } fails { Error } {
++    if !db.session.pager.memory.child || db.session.pager.pool.geometry.size != 4096 { fail Error.Usage }
 +    if in_transaction(db.session.pager) { fail Error.Transaction }
 +    flush_memory(mut db.session.pager)?
-+    let size = db.size_bytes()
-+    db.session.pager.memory.bytes.resize(size, 0)
-+    db.session.pager.memory.bytes.view_of().to_vec()
++    std.mem.replace(mut db.session.pager.memory.changed, [])
 +}
 +
++pub fn Database.child_page(db: Database, page: u64) -> Vec<u8> fails { Error } {
++    if page == 0 || page > db.session.pager.memory.len() / 4096 { fail Error.Corrupt }
++    db.session.pager.memory.bytes.view_range((page - 1) * 4096, page * 4096).to_vec()
+ }
+
  /// Patch only the 12 header bytes that change on a counter/extent-only commit:
- /// change_counter (24..28 BE), page_count (28..32 BE), and version-valid-for
- /// (92..96 BE), matching `encode_head` when `h.rest.count is .Valid`.
+--- a/bsqlite/storage/versions/seal.blood
++++ b/bsqlite/storage/versions/seal.blood
+@@ -686,6 +686,7 @@
+     // overwritten pages after a frame eviction, and .Window cursors key on stamp.
+     if private_main { p.io.proof_run = .None }
+     if header_only_page1 {
++        if p.memory.child { p.memory.changed.push(1) }
+         let tag1 = Tag { page: PageId { raw: 1 }, version: .Main(p.snap.main_epoch) }
+         forget_proven(mut p.pool, tag1)
+         match resident(p.pool, tag1) {
+@@ -715,6 +716,7 @@
+     loop {
+         let .Some((page, entry)) = next_entry_raw(mut p.work, d, mut it)? else { break }
+         let .Head(v) = entry else { fail Error.Corrupt }
++        if p.memory.child { p.memory.changed.push(page.raw.to_u64()) }
+         let mine = private_tag(page, v)
+         if keep_main {
+             let tag = Tag { page, version: .Main(p.snap.main_epoch) }

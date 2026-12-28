@@ -1,0 +1,13 @@
+namespace cell
+
+test "a loaded Worker can only lower its parent's effective limits" {
+    let parent = config.Limits { cpu_ms: 80, subrequests: 7 }
+    let lower = std.json.Value.parse(r#"{"limits":{"cpuMs":10,"subrequests":0}}"#) ?? .Null
+    let child = loaded_limits(lower, parent) ?? parent
+    assert child.cpu_ms == 10 && child.subrequests == 0
+    let higher = std.json.Value.parse(r#"{"limits":{"cpuMs":500,"subrequests":700}}"#) ?? .Null
+    let capped = loaded_limits(higher, parent) ?? config.Limits {}
+    assert capped.cpu_ms == 80 && capped.subrequests == 7
+    let invalid = std.json.Value.parse(r#"{"limits":{"subrequests":-1}}"#) ?? .Null
+    assert (try loaded_limits(invalid, parent)).is_err()
+}

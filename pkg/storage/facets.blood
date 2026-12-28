@@ -1,15 +1,64 @@
-/// A facet has its own schema, KV and savepoints. Keep the private SQLite images inside
-/// the root's transaction so replication, disk limits and crash recovery apply to them too.
+/// Private SQLite connections publish only pages named by their commit. The
+/// containing transaction owns the directory, pages and alarm metadata.
 namespace storage
+
+priv const FACET_PAGE: u64 = 4096
+
+priv fn put_facet_page(mut db: bsqlite.Database, path: str, page: u64, move bytes: Vec<u8>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.exec_internal("INSERT OR REPLACE INTO _blade_facet_pages(facet,page_no,bytes) VALUES (?,?,?)", [bsqlite.OwnedVal.text(path), .Int(page.to_i64()), .Blob(move bytes)])?
+}
+
+priv fn facet_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_facet_meta(facet TEXT PRIMARY KEY, page_count NOT NULL DEFAULT 0, alarm_ms, attempts NOT NULL DEFAULT 0, startup TEXT) WITHOUT ROWID")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS _blade_facet_pages(facet TEXT, page_no INTEGER, bytes BLOB NOT NULL, PRIMARY KEY(facet,page_no)) WITHOUT ROWID")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS _blade_facet_due ON _blade_facet_meta(alarm_ms)")?
+    if db.query("SELECT name FROM sqlite_schema WHERE name='_blade_facets'")?.len() == 0 { return }
+    // Read one old volume at a time. A crash rolls the entire conversion back.
+    loop {
+        let row = db.query("SELECT path,image FROM _blade_facets LIMIT 1")?
+        if row.len() == 0 { break }
+        let path = (row.cell(0, 0) ?? fail bsqlite.Error.Corrupt).as_str() ?? fail bsqlite.Error.Corrupt
+        let image = (row.cell(0, 1) ?? fail bsqlite.Error.Corrupt).as_blob() ?? fail bsqlite.Error.Corrupt
+        if image.len % FACET_PAGE != 0 { fail bsqlite.Error.Corrupt }
+        let count = image.len / FACET_PAGE
+        db.exec_internal("DELETE FROM _blade_facets WHERE path=?", [bsqlite.OwnedVal.text(path)])?
+        for i in 0..count {
+            put_facet_page(mut db, path, i + 1, image[i * FACET_PAGE..(i + 1) * FACET_PAGE].to_vec())?
+        }
+        db.exec_internal("INSERT INTO _blade_facet_meta(facet,page_count) VALUES (?,?)", [bsqlite.OwnedVal.text(path), .Int(count.to_i64())])?
+    }
+    let _ = db.exec("DROP TABLE _blade_facets")?
+}
+
+priv fn Store.ensure_facets(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    begin_store(mut s)?
+    if s.facet_tables { return }
+    let _ = s.db.exec("SAVEPOINT blade_migrate")?
+    if (try facet_tables(mut s.db)) is .Err(e) {
+        let _ = s.db.exec("ROLLBACK TO blade_migrate; RELEASE blade_migrate")?
+        fail e
+    }
+    let _ = s.db.exec("RELEASE blade_migrate")?
+    s.facet_tables = true
+}
 
 priv fn Store.open_facet(mut s: Store, path: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     for i in 0..s.facets.len() { if s.facets[i].path == path { return i } }
-    begin_store(mut s)?
-    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS _blade_facets(path TEXT PRIMARY KEY, image BLOB NOT NULL) WITHOUT ROWID")?
-    let rows = s.db.query_params("SELECT image FROM _blade_facets WHERE path = ?", [bsqlite.OwnedVal.text(path)])?
-    let image: Vec<u8> = match rows.cell(0, 0) { .Some(v) => match v.as_blob() { .Some(b) => b.to_vec(), .None => [] }, .None => [] }
-    let db = s.db.open_child(image)?
-    if image.is_empty() {
+    s.ensure_facets()?
+    let rows = s.db.query_params("SELECT page_no,bytes FROM _blade_facet_pages WHERE facet=? ORDER BY page_no", [bsqlite.OwnedVal.text(path)])?
+    let meta = s.db.query_params("SELECT page_count FROM _blade_facet_meta WHERE facet=?", [bsqlite.OwnedVal.text(path)])?
+    if (cell_int(meta, 0) ?? 0) != rows.len().to_i64() { fail bsqlite.Error.Corrupt }
+    let image = std.bytes.Bytes.new()
+    for i in 0..rows.len() {
+        let n = rows.cell(i, 0) ?? fail bsqlite.Error.Corrupt
+        if n.as_i64() != .Some((i + 1).to_i64()) { fail bsqlite.Error.Corrupt }
+        let value = rows.cell(i, 1) ?? fail bsqlite.Error.Corrupt
+        let page = value.as_blob() ?? fail bsqlite.Error.Corrupt
+        if page.len != FACET_PAGE { fail bsqlite.Error.Corrupt }
+        image.push_bytes(page)
+    }
+    let db = s.db.open_child(image.view_of())?
+    if image.len() == 0 {
         let init = try db.exec("PRAGMA cache_size=64; CREATE TABLE _blade_kv(k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID")
         if init is .Err(e) { bsqlite.Database.close(move db); fail e }
     }
@@ -18,19 +67,6 @@ priv fn Store.open_facet(mut s: Store, path: str) -> u64 needs { std.sys.Fs } fa
     child.limit(s.max_used, std.u64.saturating_sub(s.max_size, s.db.size_bytes()))
     s.facets.push_linear(move child)
     s.facets.len() - 1
-}
-
-/// Paths are concatenations of fixed-width hex hashes. The interval includes all descendants.
-priv fn Store.delete_facet(mut s: Store, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    begin_store(mut s)?
-    let i: u64 = 0
-    while i < s.facets.len() {
-        if !s.facets[i].path.starts_with(path) { i += 1; continue }
-        let .Ok(f) = move (try s.facets.swap_remove(i)) else { fail bsqlite.Error.Usage }
-        close_child(move f)
-    }
-    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS _blade_facets(path TEXT PRIMARY KEY, image BLOB NOT NULL) WITHOUT ROWID")?
-    let _ = s.db.exec_params("DELETE FROM _blade_facets WHERE path >= ? AND path < ?", [bsqlite.OwnedVal.text(path), bsqlite.OwnedVal.text("${path}g")])?
 }
 
 priv fn close_child(move f: Store) needs { std.sys.Fs } {
@@ -48,31 +84,154 @@ priv fn discard_facets(mut s: Store) needs { std.sys.Fs } {
     }
 }
 
-priv fn save_facets(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
-    for i in 0..s.facets.len() {
-        if !s.facets[i].in_tx { continue }
-        s.facets[i].db.set_deadline_ns(0)
-        let _ = s.facets[i].db.exec("COMMIT")?
-        let image = s.facets[i].db.memory_image()?
-        let key = bsqlite.OwnedVal.text(s.facets[i].path)
-        let _ = s.db.exec_params("INSERT OR REPLACE INTO _blade_facets(path, image) VALUES (?, ?)", [key, .Blob(move image)])?
+priv fn Store.publish_facet(mut s: Store, i: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !s.facets[i].in_tx { return }
+    s.facets[i].db.set_deadline_ns(0)
+    let _ = s.facets[i].db.exec("COMMIT")?
+    s.facets[i].in_tx = false
+    let path = s.facets[i].path.clone()
+    let count = (s.facets[i].db.size_bytes() / FACET_PAGE).to_i64()
+    let changes = s.facets[i].db.child_changes()?
+    for page in changes {
+        if page.to_i64() <= count {
+            let bytes = s.facets[i].db.child_page(page)?
+            put_facet_page(mut s.db, path, page, move bytes)?
+        }
     }
+    let key = bsqlite.OwnedVal.text(path)
+    s.db.exec_internal("DELETE FROM _blade_facet_pages WHERE facet=? AND page_no>?", [key, .Int(count)])?
+    s.db.exec_internal("INSERT INTO _blade_facet_meta(facet,page_count) VALUES (?,?) ON CONFLICT(facet) DO UPDATE SET page_count=excluded.page_count WHERE page_count<>excluded.page_count", [bsqlite.OwnedVal.text(path), .Int(count)])?
+}
+
+priv fn save_facets(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..s.facets.len() { s.publish_facet(i)? }
     discard_facets(mut s)
+}
+
+/// Paths are concatenations of fixed-width hex hashes. The interval includes all descendants.
+priv fn Store.replace_tree(mut s: Store, dst: str, src: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_facets()?
+    if !src.is_empty() {
+        if src.len() != dst.len() || src == dst { fail bsqlite.Error.Usage }
+        for i in 0..s.facets.len() {
+            if s.facets[i].path.starts_with(src) && (try s.publish_facet(i)) is .Err(e) {
+                // Publication may have written a prefix of the private commit.
+                s.rollback()
+                fail e
+            }
+        }
+    }
+    let _ = s.db.exec("SAVEPOINT blade_tree")?
+    let replaced = try {
+        for table in ["_blade_facet_pages", "_blade_facet_meta"] {
+            s.db.exec_internal("DELETE FROM ${table} WHERE facet>=? AND facet<?", [bsqlite.OwnedVal.text(dst), bsqlite.OwnedVal.text("${dst}g")])?
+            if src.is_empty() { continue }
+            let cols = if table == "_blade_facet_pages" { "page_no,bytes" } else { "page_count,alarm_ms,attempts,startup" }
+            s.db.exec_internal("INSERT INTO ${table} SELECT ? || substr(facet,?),${cols} FROM ${table} WHERE facet>=? AND facet<?", [
+                bsqlite.OwnedVal.text(dst), .Int(src.len().to_i64() + 1), bsqlite.OwnedVal.text(src), bsqlite.OwnedVal.text("${src}g"),
+            ])?
+        }
+    }
+    if replaced is .Err(e) {
+        let _ = s.db.exec("ROLLBACK TO blade_tree; RELEASE blade_tree")?
+        fail e
+    }
+    let _ = s.db.exec("RELEASE blade_tree")?
+    s.due_touched = true
+    if s.firing_path.starts_with(dst) { s.alarm_changed = true }
+    let i: u64 = 0
+    while i < s.facets.len() {
+        if !s.facets[i].path.starts_with(dst) { i += 1; continue }
+        let .Ok(f) = move (try s.facets.swap_remove(i)) else { fail bsqlite.Error.Usage }
+        close_child(move f)
+    }
+}
+
+priv fn Store.facet_alarm(mut s: Store, path: str, args: [std.json.Value]) -> str needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    s.ensure_facets()?
+    let action = arg_text(args, 2) ?? ""
+    if action == "get" {
+        if s.firing && s.firing_path == path && !s.alarm_changed { return "null" }
+        let rows = s.db.query_params("SELECT alarm_ms FROM _blade_facet_meta WHERE facet=?", [bsqlite.OwnedVal.text(path)])?
+        return std.json.encode<Option<i64>>(cell_int(rows, 0))
+    }
+    if action == "set" && args.len() >= 5 {
+        let .Some(ms) = args[3].as_f64() else { fail bsqlite.Error.Usage }
+        if ms < 0.0 || ms > 8.64e15 { fail Error { message: "setAlarm() takes a time in milliseconds or a Date" } }
+        let startup = arg_text(args, 4) ?? fail bsqlite.Error.Usage
+        s.db.exec_internal("INSERT INTO _blade_facet_meta(facet,alarm_ms,startup) VALUES (?,?,?) ON CONFLICT(facet) DO UPDATE SET alarm_ms=excluded.alarm_ms, attempts=0, startup=excluded.startup", [bsqlite.OwnedVal.text(path), .Int(ms.to_i64()), bsqlite.OwnedVal.text(startup)])?
+    } else if action == "delete" {
+        s.db.exec_internal("UPDATE _blade_facet_meta SET alarm_ms=NULL,attempts=0 WHERE facet=?", [bsqlite.OwnedVal.text(path)])?
+    } else { fail bsqlite.Error.Usage }
+    s.due_touched = true
+    if s.firing_path == path { s.alarm_changed = true }
+    "null"
+}
+
+pub fn Store.delegated_facet(mut s: Store, args: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let token = arg_text(args, 0) ?? ""
+    let path = s.facet_grants.lookup(token) ?? fail Error { message: "Facet was revoked." }
+    let op = arg_text(args, 1) ?? ""
+    if op != "sql" && op != "kv" && op != "savepoint" { fail Error { message: "Invalid delegated facet operation" } }
+    s.facet_call(path, op, args)?
 }
 
 pub fn Store.facet(mut s: Store, args: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     let path = arg_text(args, 0) ?? ""
     let op = arg_text(args, 1) ?? ""
     if path.is_empty() || args.len() < 2 { fail Error { message: "Invalid facet" } }
-    if op == "delete" {
-        try { s.delete_facet(path)? } catch { e => fail store_fail("Facet storage", e) }
+    if op == "grant" || op == "revoke" {
+        if op == "grant" {
+            let token = arg_text(args, 2) ?? fail Error { message: "Missing facet grant" }
+            s.facet_grants.insert(token.clone(), path.clone())
+        } else {
+            for token in s.facet_grants.keys() {
+                if s.facet_grants.lookup(token) is .Some(p) && p.starts_with(path) { let _ = s.facet_grants.remove(token) }
+            }
+        }
         let out = std.bytes.Bytes.new()
         out.push_str("null")
+        return out
+    }
+    s.facet_call(path, op, args)?
+}
+
+priv fn Store.facet_call(mut s: Store, path: str, op: str, args: [std.json.Value]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    if op == "delete" || op == "clone" || op == "alarm" {
+        let result = try {
+            if op == "alarm" { s.facet_alarm(path, args)? } else {
+                let dst = if op == "clone" { arg_text(args, 2) ?? fail bsqlite.Error.Usage } else { path }
+                s.replace_tree(dst, if op == "clone" { path } else { "" })?
+                "null"
+            }
+        } catch {
+            Error { message } => fail Error { message },
+            e => fail store_fail("Facet storage", e),
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str(result)
         return out
     }
     let kind: Op = if op == "sql" { .Sql } else if op == "kv" { .Kv } else if op == "savepoint" { .Savepoint } else {
         fail Error { message: "Unknown facet operation" }
     }
     let at = try { s.open_facet(path)? } catch { e => fail store_fail("Facet storage", e) }
-    s.facets[at].call(kind, args[2..args.len()])?
+    let result = s.facets[at].call(kind, args[2..args.len()])?
+    let action = arg_text(args, 2) ?? ""
+    // The alarm is in the root directory, so it must follow the private
+    // connection's savepoint even if only metadata changed.
+    if kind == .Savepoint {
+        let sql = if action == "begin" { "SAVEPOINT blade_facet" } else if action == "rollback" {
+            "ROLLBACK TO blade_facet; RELEASE blade_facet"
+        } else { "RELEASE blade_facet" }
+        try { let _ = s.db.exec(sql)? } catch { e => fail store_fail("Facet savepoint", e) }
+    }
+    if kind == .Kv && action == "deleteAll" {
+        try {
+            s.db.exec_internal("UPDATE _blade_facet_meta SET alarm_ms=NULL,attempts=0 WHERE facet=?", [bsqlite.OwnedVal.text(path)])?
+        } catch { e => fail store_fail("Facet alarm", e) }
+        s.due_touched = true
+        if s.firing_path == path { s.alarm_changed = true }
+    }
+    result
 }

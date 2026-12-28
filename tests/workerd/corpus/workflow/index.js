@@ -125,6 +125,20 @@ const surface = async (exports, env) => {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (url.pathname === "/restart") {
+      const instance = await env.SLOW.create({ id: "partial" });
+      const done = async () => {
+        for (let n = 0; n < 100; n++) {
+          const s = await instance.status();
+          if (s.status === "complete") return s.output;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+      };
+      return report([await done(), await attempt(async () => {
+        await instance.restart({ from: { name: "one", type: "do", count: 1 } });
+        return await done();
+      })]);
+    }
     if (url.pathname === "/exports") return report(await surface(ctx.exports, env));
     if (url.pathname === "/do") return env.OBJ.getByName("x").fetch(request);
     return new Response("not found", { status: 404 });

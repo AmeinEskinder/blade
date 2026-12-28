@@ -7,6 +7,13 @@ const attempt = async (fn) => {
 
 export class Child extends DurableObject {
   runs = 0;
+  alarm() { this.ctx.storage.kv.put("fired", true); }
+  async schedule() {
+    await this.ctx.storage.setAlarm(Date.now() + 60000);
+    const set = typeof await this.ctx.storage.getAlarm() === "number";
+    await this.ctx.storage.deleteAlarm();
+    return [set, await this.ctx.storage.getAlarm()];
+  }
   async bump() {
     const { sql, kv } = this.ctx.storage;
     sql.exec("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY)");
@@ -44,6 +51,16 @@ export class Parent extends DurableObject {
       starts++;
       return { class: this.ctx.exports.Child };
     };
+    const path = new URL(request.url).pathname;
+    if (path === "/clone") {
+      const source = facets.get("source", start);
+      await source.bump();
+      return Response.json(await attempt(async () => {
+        facets.clone("source", "target");
+        return [await facets.get("target", start).bump(), await source.bump()];
+      }));
+    }
+    if (path === "/alarm") return Response.json(await attempt(() => facets.get("time", start).schedule()));
     const deferred = facets.get("one", () => { throw new Error("unused startup"); });
     const first = facets.get("one", start);
     const second = facets.get("one", start);

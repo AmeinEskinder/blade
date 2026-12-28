@@ -25,7 +25,10 @@ export class Echo extends DurableObject {
       await socket.readable.cancel();
       return socket.closed;
     }
-    for await (const chunk of socket.readable) await writer.write(chunk);
+    for await (const chunk of socket.readable) {
+      if (localAddress === "tls.test:443") await writer.write(bytes(socket.secureTransport + ":" + socket.upgraded + "/"));
+      await writer.write(chunk);
+    }
     await writer.write(bytes(this.ctx.id.name + "/" + localAddress));
     await writer.close();
   }
@@ -92,12 +95,32 @@ async function bindingTests(env, test) {
     equal(await refused(() => socket.closed), "echo failed");
     equal(await refused(() => socket.readable.getReader().read()), "echo failed");
   });
-  await test("immediate TLS and STARTTLS are refused", async () => {
-    equal(await refused(() => stub.connect("a:1", { secureTransport: "on" })), "Incoming CONNECT with TLS not supported");
-    const socket = stub.connect("a:1", { secureTransport: "starttls" });
-    await socket.opened;
-    equal(await refused(() => socket.startTls().opened), "startTls() is not supported on this connection.");
-    await socket.closed;
+  for (const mode of ["on", "starttls"]) await test("local binding " + mode, async () => {
+    const plain = stub.connect("tls.test:443", { secureTransport: mode, allowHalfOpen: true });
+    if (mode === "starttls") {
+      const reader = plain.readable.getReader();
+      const writer = plain.writable.getWriter();
+      await writer.write(bytes("before"));
+      const result = await reader.read();
+      let reply = new TextDecoder().decode(result.value);
+      if (reply === "starttls:false/") reply += new TextDecoder().decode((await reader.read()).value);
+      equal(reply, "starttls:false/before");
+      reader.releaseLock();
+      writer.releaseLock();
+    }
+    const tls = mode === "on" ? plain : plain.startTls();
+    equal(await tls.opened, { remoteAddress: "tls.test:443" });
+    equal([tls.secureTransport, tls.upgraded], ["on", mode === "starttls"]);
+    equal(await refused(() => tls.startTls()), "Cannot startTls on a TLS socket.");
+    if (plain !== tls) {
+      equal(await refused(() => plain.writable.getWriter().write(bytes("stale"))), "Socket has been upgraded with startTls");
+      equal((await plain.readable.getReader().read()).done, true);
+    }
+    const writer = tls.writable.getWriter();
+    await writer.write(bytes("after"));
+    await writer.close();
+    equal(await new Response(tls.readable).text(), "on:" + tls.upgraded + "/afterecho/tls.test:443");
+    await tls.closed;
   });
 }
 

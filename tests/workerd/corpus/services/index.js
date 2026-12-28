@@ -66,19 +66,22 @@ export default {
       reader.releaseLock();
       return Response.json([locked, await attempt(() => stub.echo(stream))]);
     }
-    if (path === "/connect") {
+    if (path === "/connect" || path === "/connect-tls") {
       const out = [];
       const message = (e) => [e.name, e.message];
       for (const stub of [env.LOG.getByName("log"), env.ADMIN]) {
-        const socket = stub.connect({ hostname: "echo.test", port: 4321 });
-        const writer = socket.writable.getWriter();
-        await writer.write(new Uint8Array([37]));
-        out.push([socket.constructor.name, await socket.opened, JSON.parse(await new Response(socket.readable).text())]);
-        await socket.closed;
-        try { stub.connect("echo.test:4321", { secureTransport: "on" }); } catch (e) { out.push(message(e)); }
-        const upgrade = stub.connect("echo.test:4321", { secureTransport: "starttls" });
-        await upgrade.opened;
-        out.push(await upgrade.startTls().opened.catch(message));
+        for (const secureTransport of path === "/connect" ? ["off"] : ["on", "starttls"]) {
+          try {
+            const plain = stub.connect({ hostname: "echo.test", port: 4321 }, { secureTransport });
+            await plain.opened;
+            const socket = secureTransport === "starttls" ? plain.startTls() : plain;
+            await socket.opened;
+            const writer = socket.writable.getWriter();
+            await writer.write(new Uint8Array([37]));
+            out.push([socket.constructor.name, await socket.opened, JSON.parse(await new Response(socket.readable).text())]);
+            await socket.closed;
+          } catch (e) { out.push(message(e)); }
+        }
       }
       const refused = env.AUTH.connect("echo.test:4321");
       out.push(await refused.opened.catch(message), await refused.closed.catch(message));

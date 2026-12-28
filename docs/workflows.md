@@ -41,3 +41,44 @@ by step name and occurrence. Keep external effects inside `step.do` and make the
 effect but before its result is saved can repeat the effect. Use `NonRetryableError` from `cloudflare:workflows`
 to stop retries. Durations take milliseconds or strings like `"5 minutes"`. `step.sleepUntil` takes a Date or
 a timestamp in milliseconds.
+
+## Recovering from a failure
+
+Register a rollback when a later failure should undo a completed step.
+
+```js
+await step.do("reserve", {}, async () => {
+  await this.env.KV.put(event.instanceId, "reserved");
+  return event.instanceId;
+}, {
+  rollback: async ({ output }) => { await this.env.KV.delete(output); },
+});
+```
+
+A permanent uncaught failure or `terminate()` runs registered handlers in reverse completion order.
+Use `terminate({ rollback: false })` to skip them. A handler receives `{ ctx, output, error, stepName }`.
+A failed rollback is logged and the remaining handlers still run. Make each one idempotent because a
+crash after an external effect can repeat it. Keep the same step names and registration order on replay.
+
+Use `await instance.restart({ fromStep: "payment" })` to repeat payment and all later steps with the
+original input. Earlier steps return their saved results. For a repeated name, use
+`restart({ from: { name: "charge", count: 2, type: "do" } })`. Counts start at one. A missing step
+rejects the request without changing the instance. Restart clears queued events.
+
+## Watching an instance
+
+`await instance.waitForStatus("complete", { timeout: "2 minutes" })` returns the full status, including
+the output. The default timeout is one minute. Subscribe to replay transitions or wait for the next one.
+
+```js
+const changes = await instance.subscribe({ filter: ["workflow_completed", "workflow_errored"] });
+try {
+  const { value, done } = await changes.next();
+  if (!done) console.log(value.type, value.eventId);
+} finally {
+  changes[Symbol.dispose]();
+}
+```
+
+Pass the last `eventId` as `cursor` to resume after it. Subscriptions cover workflow status changes.
+They finish after the terminal event.

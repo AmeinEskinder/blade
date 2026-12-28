@@ -247,3 +247,39 @@ test "the file of a new object starts from a blank one, and never takes over the
         }
     }
 }
+
+priv fn facet_sql(mut s: Store, text: str) -> str needs { std.sys.Fs } {
+    let empty = std.json.Value.parse("[]") ?? .Null
+    match try s.facet([.Str { value: "a" }, .Str { value: "sql" }, .Str { value: text.clone() }, empty]) {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes),
+        .Err(Error { message }) => message,
+    }
+}
+
+test "one row in a ten MiB facet sends only changed pages to LTX" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let dir = "/tmp/blade-facet-pages-${std.sys.Clock.now()}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        if move (try Store.open("${dir}/obj.sqlite", .None, true)) is .Ok(store) {
+            assert facet_sql(mut store, "CREATE TABLE t(id INTEGER PRIMARY KEY, label TEXT, payload BLOB)").contains("\"d\":true")
+            for _ in 0..10 {
+                assert facet_sql(mut store, "INSERT INTO t(label,payload) VALUES ('old',zeroblob(1048576))").contains("\"w\":1")
+            }
+            assert facet_sql(mut store, "INSERT INTO t(label) VALUES ('old')").contains("\"w\":1")
+            assert (try store.commit()).is_ok()
+            let seed: Option<()> = try store.capture("${dir}/seed.ltx", 1, 0)
+            assert seed.is_some()
+            assert facet_sql(mut store, "SELECT sum(length(payload)) FROM t").contains("10485760")
+            assert facet_sql(mut store, "UPDATE t SET label='new' WHERE id=11").contains("\"w\":1")
+            assert (try store.commit()).is_ok()
+            let delta: Option<()> = try store.capture("${dir}/delta.ltx", 2, 1)
+            assert delta.is_some()
+            if (try std.sys.Fs.stat("${dir}/delta.ltx")) is .Ok(stat) {
+                assert stat.len > 0 && stat.len < 262144
+            } else { assert false }
+            assert facet_sql(mut store, "SELECT label FROM t WHERE id=11").contains("new")
+            Store.close(move store)
+        } else { assert false }
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}

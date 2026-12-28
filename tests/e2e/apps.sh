@@ -39,7 +39,24 @@ fresh tests/apps/facets
 check_app "facet seed" keep
 stop; start tests/apps/facets
 check_app "facet wake" kept
-crash; start tests/apps/facets
+crash
+# Rewrite the page directory in the format used by the previous release.
+python3 - "$work/data" <<'PYTHON' || failed=1
+import pathlib, sqlite3, sys
+path, = pathlib.Path(sys.argv[1]).glob("part-*/Parent/*.sqlite")
+with sqlite3.connect(path) as db:
+    db.execute("CREATE TABLE _blade_facets(path TEXT PRIMARY KEY, image BLOB NOT NULL) WITHOUT ROWID")
+    facets = db.execute("SELECT facet, page_count FROM _blade_facet_meta").fetchall()
+    assert facets
+    for facet, count in facets:
+        pages = db.execute("SELECT bytes FROM _blade_facet_pages WHERE facet=? ORDER BY page_no", (facet,))
+        image = b"".join(row[0] for row in pages)
+        assert len(image) == 4096 * count and image.startswith(b"SQLite format 3")
+        db.execute("INSERT INTO _blade_facets VALUES(?, ?)", (facet, image))
+    db.execute("DROP TABLE _blade_facet_pages")
+    db.execute("DROP TABLE _blade_facet_meta")
+PYTHON
+start tests/apps/facets
 check_app "facet recovery" recover
 
 echo "# RPC disposal and hibernation"

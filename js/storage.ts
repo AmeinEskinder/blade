@@ -209,7 +209,7 @@ interface DurableObjectTransaction extends DurableObjectStorage {
 
 // Bind every storage operation to the owning actor, including callbacks that
 // run after an await and savepoints created by a nested transaction.
-const _makeStorage = (facet?: () => string): DurableObjectStorage => {
+const _makeStorage = (facet?: () => string, startup?: () => string): DurableObjectStorage => {
   const savepoint = (op: "begin" | "release" | "rollback") =>
     facet ? __blade_facet(facet(), "savepoint", op) : __blade_savepoint(op);
   const kv = {
@@ -369,7 +369,10 @@ const _makeStorage = (facet?: () => string): DurableObjectStorage => {
       if (!(at instanceof Date) && (typeof at !== "number" || !Number.isFinite(at))) {
         throw new TypeError("Failed to execute 'setAlarm' on 'DurableObjectStorage': parameter 1 is not of type 'date'.");
       }
-      if (facet) throw new Error("Facets cannot set alarms.");
+      if (facet && startup) {
+        __blade_facet(facet(), "alarm", "set", at instanceof Date ? at.getTime() : at, startup());
+        return;
+      }
       if (typeof (_object as unknown as { alarm?: unknown } | null)?.alarm !== "function") {
         throw new TypeError("Your Durable Object class must have an alarm() handler in order to call setAlarm()");
       }
@@ -377,11 +380,12 @@ const _makeStorage = (facet?: () => string): DurableObjectStorage => {
     },
     async getAlarm(options?: unknown): Promise<number | null> {
       _checkDict(options, "getAlarm", "DurableObjectStorage", 1, "GetAlarmOptions");
-      return facet ? null : __blade_alarm("get");
+      return facet ? __blade_facet(facet(), "alarm", "get") : __blade_alarm("get");
     },
     async deleteAlarm(options?: unknown): Promise<void> {
       _checkDict(options, "deleteAlarm", "DurableObjectStorage", 1, "SetAlarmOptions");
-      if (!facet) __blade_alarm("delete");
+      if (facet) __blade_facet(facet(), "alarm", "delete");
+      else __blade_alarm("delete");
     },
     transaction: _runTransaction,
     transactionSync: _transactionSync,

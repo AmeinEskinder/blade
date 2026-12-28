@@ -71,6 +71,7 @@ pub struct Vm {
     gated: std.VecDeque<Gated>
     used_ms: u64
     traces: Vec<Trace> = []
+    tails: Vec<TailTarget> = []
 }
 
 /// Ordered by time, then by who set it first within a VM.
@@ -183,23 +184,35 @@ pub fn Cell.refuse(c: Cell, id: u64, why: str) needs { std.sys.Net } {
 // Turns
 // ---------------------------------------------------------------------------
 
+/// Loaded classes keep executing in the sandbox. Only opaque facet grants
+/// reach the parent store, and the parent's durability gate covers their posts.
+priv fn Cell.storage_owner(c: Cell, at: u64) -> Option<u64> {
+    if at >= c.workers() { return .Some(at) }
+    if at >= c.vms.len() || c.vms[at].parent == 0 { return .None }
+    let owner = c.by_serial(c.vms[at].parent) ?? return .None
+    if owner < c.workers() || c.vms[owner].dead is .Some(_) { return .None }
+    .Some(owner)
+}
+
 /// Points the host functions at the VM about to run. Returns what time it is for its turn.
 /// `processor_ns` is what the thread had used before.
 pub fn Cell.activate(c: Cell, at: u64, processor_ns: u64) -> std.time.Timestamp needs { std.sys.Clock } {
     let now = std.sys.Clock.wall()
     let workers = c.workers()
+    let owner = c.storage_owner(at)
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
         h.log_lines = 0
         h.subrequests_left = if at < c.vms.len() { c.vms[at].limits.subrequests } else { 0 }
         h.assets = if at < c.vms.len() { owner_of_class(c.app, c.vms[at].cls) } else { .None }
         h.active = if at < workers { .None } else { .Some(at - workers) }
+        h.facet_owner = if at < workers && owner is .Some(parent) { .Some(parent - workers) } else { .None }
         // The top level runs before any VM exists; streams it opens wait under serial zero.
         // They belong to no VM: the worker that runs the module keeps using them.
         h.vm_serial = if at < c.vms.len() { c.vms[at].serial } else { 0 }
         // bsqlite's own clock is a constant unless it is set.
-        if at >= workers {
-            h.stores[at - workers].db.set_clock_wall_ns(now.ns)
-            h.limit_disk(at - workers)
+        if owner is .Some(root) {
+            h.stores[root - workers].db.set_clock_wall_ns(now.ns)
+            h.limit_disk(root - workers)
             // End SQL at 90% of the turn so the program can catch the error.
             h.sql = SqlTime { budget_ns: c.vms[at].limits.cpu_ms * 900_000, processor_ns, look_ns: 0 }
         }
@@ -227,11 +240,11 @@ priv fn Cell.turn(mut c: Cell, at: u64, cause: u64, args: str) needs { handover.
     // A machine that is too busy looks like a program that computes too much, but for these numbers.
     if is_limit(out) { std.sys.Stdio.eprintln("[blade] ${c.vms[at].name()} had ${(handover.ThreadTime.spent_ns() - processor_ns) / 1_000_000} ms of the processor in ${(std.sys.Clock.now() - began.clock_ns) / 1_000_000} ms") }
     let workers = c.workers()
-    if at >= workers {
+    if c.storage_owner(at) is .Some(root) {
         std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
-            h.give_sql_time(at - workers)
-            h.stores[at - workers].keep_cursors()
-            h.stores[at - workers].set_deadline_ns(0)
+            h.give_sql_time(root - workers)
+            h.stores[root - workers].keep_cursors()
+            h.stores[root - workers].set_deadline_ns(0)
         })
     }
     let posted = c.take_posted()
@@ -259,22 +272,26 @@ priv fn Cell.finish_turn(mut c: Cell, at: u64, out: bless.OutcomeData, posted: [
         c.stop_vm(at, out.error.message)
         return
     }
-    if at >= c.workers() {
-        let alarm_ended = alarm_result(posted)
+    let owner = c.storage_owner(at)
+    if owner is .Some(root) {
+        let alarm_ended: Option<bool> = if root == at { alarm_result(posted) } else { .None }
         if alarm_ended is .Some(ok) { c.finish_alarm(at, ok) }
-        if !c.commit(at) {
+        if !c.commit(root) {
             // The VM now remembers writes the disk refused.
             c.stop_vm(at, "Storage could not be saved")
             return
         }
         if alarm_ended is .Some(_) { c.refresh_alarm(at) }
     }
-    let after = c.replicate(at)
+    let gate = owner ?? at
+    let after = c.replicate(gate)
     for what in posted {
         if c.vms[at].dead is .Some(_) { break }
         match what {
             .Send { head, payload } => if after is .Some(number) && head_text(head, "t") != "broken" {
-                c.vms[at].gated.push_back(Gated { after: number, head: head.clone(), payload: payload.clone() })
+                let sender = c.vms[at].serial
+                if gate != at { c.vms[at].holds += 1 }
+                c.vms[gate].gated.push_back(Gated { sender, after: number, head: head.clone(), payload: payload.clone() })
             } else {
                 c.dispatch(at, head, payload)
             },
@@ -352,10 +369,10 @@ pub fn Cell.stop_vm(mut c: Cell, at: u64, why: str) needs { std.sys.Fs, std.sys.
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.drop_codecs(stopped_serial) })
     c.vms[at].gated.clear()
     let workers = c.workers()
-    if at >= workers {
+    if c.storage_owner(at) is .Some(root) {
         std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
-            h.stores[at - workers].rollback()
-            h.count_disk(at - workers)
+            h.stores[root - workers].rollback()
+            h.count_disk(root - workers)
         })
     }
     let serial = c.vms[at].serial
@@ -1097,14 +1114,14 @@ priv fn Cell.fire_alarm(mut c: Cell, key: str) needs { handover.ThreadTime, Cell
     // The handler outlasted its own retry. Its end puts the right time back.
     if c.vms[at].alarm { return }
     let workers = c.workers()
-    let due = std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool { h.stores[at - workers].begin_alarm(now) ?? false })
+    let due = std.sync.Shared.with_mutex<Host, Option<str>>(c.host, |mut h: Host| -> Option<str> { h.stores[at - workers].begin_alarm(now) ?? .None })
     if !c.commit(at) {
         std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| { h.stores[at - workers].rollback() })
         return
     }
-    if due {
+    if due is .Some(head) {
         c.vms[at].alarm = true
-        c.deliver(at, "{\"t\":\"alarm\"}", "")
+        c.deliver(at, head, "")
     } else {
         c.refresh_alarm(at)
         let _ = c.replicate(at)

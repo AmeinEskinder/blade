@@ -55,6 +55,13 @@ const CHILD_PROBES = {
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
+    if (path === "/loader-class") {
+      const worker = env.LOADER.load({
+        compatibilityDate: "2026-12-14", mainModule: "child.js", limits: { cpuMs: 100, subRequests: 2 },
+        modules: { "child.js": 'import { DurableObject } from "cloudflare:workers"; export class Child extends DurableObject {}' },
+      });
+      return Response.json([typeof worker.getDurableObjectClass, typeof worker.getDurableObjectClass("Child")]);
+    }
     if (path === "/python") {
       const out = {};
       for (const [label, spec] of Object.entries(CHILD_PROBES)) {

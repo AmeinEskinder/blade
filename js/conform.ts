@@ -33,7 +33,7 @@ declare const cursor: SqlStorageCursor;
 const checkCursor: Pick<CF.SqlStorageCursor<Record<string, CF.SqlStorageValue>>, "close" | "columnNames" | "rowsRead" | "rowsWritten"> & Disposable = cursor;
 declare const state: DurableObjectState;
 const checkState: Pick<CF.DurableObjectState, "id" | "props" | "exports" | "waitUntil" | "blockConcurrencyWhile" | "abort"> & {
-  facets: Pick<CF.DurableObjectFacets, "abort" | "delete">;
+  facets: Pick<CF.DurableObjectFacets, "abort" | "delete" | "clone">;
 } = state;
 const checkFacetGet: (...args: Parameters<CF.DurableObjectFacets["get"]>) => Pick<RpcStub, "fetch"> = state.facets.get;
 declare const context: WorkerContext;
@@ -64,11 +64,15 @@ const checkScheduler: typeof CF.scheduler = scheduler;
 const checkSetInterval: typeof CF.setInterval = setInterval;
 const checkSetTimeout: typeof CF.setTimeout = setTimeout;
 declare const loaderCode: LoaderCode;
-const checkLoaderCode: Pick<CF.WorkerLoaderWorkerCode, "compatibilityDate" | "compatibilityFlags" | "mainModule"> = loaderCode;
+const checkLoaderCode: Pick<CF.WorkerLoaderWorkerCode, "compatibilityDate" | "compatibilityFlags" | "mainModule" | "limits"> = loaderCode;
 const checkStructuredClone: typeof CF.structuredClone = structuredClone;
 declare const htmlTokens: [Doctype, Comment, DocumentEnd];
 const checkHTMLTokens: [CF.Doctype, CF.Comment, CF.DocumentEnd] = htmlTokens;
 
+declare const worker: ReturnType<ReturnType<typeof _workerLoader>["load"]>;
+const checkLoaderClass: (...args: Parameters<CF.WorkerStub["getDurableObjectClass"]>) => object = worker.getDurableObjectClass;
+declare const workerCode: CF.WorkerLoaderWorkerCode;
+const checkLoaderTails: Pick<LoaderCode, "tails"> = workerCode;
 declare const workflow: WorkflowImpl;
 declare const workflowInstance: WorkflowInstance;
 declare const workflowStep: WorkflowStep;
@@ -77,6 +81,7 @@ const checkWorkflowInstance: Pick<CF.WorkflowInstance, "id" | "status" | "pause"
 const checkWorkflowCreate: (options?: CF.WorkflowInstanceCreateOptions) => Promise<typeof checkWorkflowInstance> = workflow.create;
 const checkWorkflowBatch: (batch: CF.WorkflowInstanceCreateOptions[]) => Promise<typeof checkWorkflowInstance[]> = workflow.createBatch;
 const checkWorkflowGet: (id: string) => Promise<typeof checkWorkflowInstance> = workflow.get;
+const checkWorkflowSubscribe: CF.WorkflowInstance["subscribe"] = workflowInstance.subscribe;
 const checkWorkflowSleep: Pick<CF.CloudflareWorkersModule.WorkflowStep, "sleep" | "sleepUntil"> = workflowStep;
 
 declare const trace: TraceItem;
@@ -91,7 +96,7 @@ export const conformance: unknown[] = [
   checkHeaders, checkRequest, checkResponse, checkSetInterval, checkSetTimeout, checkStructuredClone, checkTrace,
   checkHTMLTokens, checkStubConnect, checkServiceConnect, checkWebSocket, checkWorkflowDelete, checkWorkflowInstance,
   checkWorkflowCreate, checkWorkflowBatch, checkWorkflowGet, checkWorkflowSleep, checkAi, checkNamespace,
-  checkCursor, checkFacetGet, checkLoaderCode,
+  checkCursor, checkFacetGet, checkLoaderCode, checkLoaderClass, checkLoaderTails, checkWorkflowSubscribe,
 ];
 
 // What does not conform yet, sorted: names with what is missing.
@@ -108,7 +113,7 @@ export const conformance: unknown[] = [
 // DOMException: legacy codes also sit on the prototype, which Cloudflare omits.
 // DurableObject: instances lack fetch (subclasses add it); ctx is BLADE's own.
 // DurableObjectNamespace: get and getByName return BLADE’s own stub.
-// DurableObjectState: storage and WebSockets have different types. Facets lack clone and return BLADE’s own fetcher.
+// DurableObjectState: storage and WebSockets have different types. Facets return BLADE’s own fetcher.
 // DurableObjectStub: fetch takes string | Request; Socket uses BLADE streams; RPC methods are per-class and untyped.
 // ErrorEvent: message/filename/lineno/colno/error are unknown or loosely typed.
 // Event: target, currentTarget and srcElement may be null.
@@ -139,8 +144,8 @@ export const conformance: unknown[] = [
 // URLSearchParams: missing size/append/delete/get and the rest; init is not an iterable of iterables.
 // WebSocket: event handlers use BLADE events and loosely typed listeners.
 // WebSocketPair: indexed ends with BLADE's server class.
-// WorkerLoader: entrypoints support fetch and RPC. No getDurableObjectClass, tails, or per-stub resource limits.
-// Workflow: createBatch accepts the array form. Instances lack subscriptions, rollback and restart options.
+// WorkerLoader: entrypoints support fetch and RPC. No streaming tails or per-entrypoint overrides.
+// Workflow: createBatch accepts the array form. Subscriptions cover status transitions only.
 // WorkflowEntrypoint: no nominal RPC brand. Step results are unknown rather than generic.
 // queueMicrotask: takes TimerFn; Cloudflare takes Function.
 // subtle: exportKey can return a loose JsonWebKey without a typed kty. Named curves are checked at runtime.
