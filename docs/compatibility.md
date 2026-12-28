@@ -1,6 +1,8 @@
 ---
 title: Compatibility
 description: What of the Workers platform works, and what does not.
+group: Start
+order: 2
 ---
 
 - **Inbound TLS 1.3** with HTTP/2 multiplexing and HTTP/1.1 over ALPN. WebSockets use HTTP/1.1 Upgrade over
@@ -38,7 +40,7 @@ description: What of the Workers platform works, and what does not.
 - **`HTMLRewriter`** transforms UTF-8 response bodies as they arrive. Element, text, comment, doctype, end-tag and
   document-end handlers can be async. Select by tag, id, class, attribute, child or descendant, with `:not()`,
   `:first-child`, `:first-of-type`, `:nth-child()`, `:nth-of-type()` and selector lists. A transform preserves the
-  content type and drops the old content length. [Parser limits](/architecture#htmlrewriter) bound unfinished markup.
+  content type and drops the old content length. [Parser limits](architecture.md#htmlrewriter) bound unfinished markup.
 - **HTTP** supports streamed uploads to the network, services and Durable Objects. A buffer, a
   `FixedLengthStream` or a stream with `expectedLength` supplies the length. Other streams use chunked
   encoding even if the caller sets `Content-Length`. HTTP header values map each byte to the same code

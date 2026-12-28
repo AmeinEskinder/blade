@@ -1,6 +1,8 @@
 ---
 title: Quick start
 description: Install BLADE, write a Durable Object that counts, and serve it.
+group: Start
+order: 1
 ---
 
 ## Install
@@ -29,7 +31,9 @@ If `bwrap` has "no permissions", the system forbids user namespaces, as Ubuntu 2
 
 An app is a directory with a Worker and a `wrangler.json`. Make one with an object that counts:
 
-```json title="counter/wrangler.json"
+`counter/wrangler.json`:
+
+```json
 {
   "name": "counter",
   "main": "worker.js",
@@ -37,7 +41,9 @@ An app is a directory with a Worker and a `wrangler.json`. Make one with an obje
 }
 ```
 
-```js title="counter/worker.js"
+`counter/worker.js`:
+
+```js
 import { DurableObject } from "cloudflare:workers";
 
 export class Counter extends DurableObject {
@@ -70,5 +76,5 @@ curl localhost:8787/home      # {"name":"/home","visits":2}
 Each path is an object of its own, with its own SQLite file in `counter/.blade`. Stop BLADE, start it again, and the
 count goes on.
 
-TypeScript works as it is. For packages from npm, see [Packages](/packages). For bindings such as KV, D1 and R2, see
-[Configuration](/configuration).
+TypeScript works as it is. For packages from npm, see [Packages](packages.md). For bindings such as KV, D1 and R2, see
+[Configuration](configuration.md).

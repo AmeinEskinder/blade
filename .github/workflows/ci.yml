@@ -4,9 +4,9 @@ name: ci
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", "website/**"]
+    paths-ignore: ["**.md", "docs/**", "blud.toml"]
   pull_request:
-    paths-ignore: ["**.md", "website/**"]
+    paths-ignore: ["**.md", "docs/**", "blud.toml"]
   workflow_call:
 
 permissions:

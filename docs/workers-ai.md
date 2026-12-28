@@ -1,6 +1,8 @@
 ---
 title: Workers AI
 description: An ai binding that calls an inference endpoint of your choice.
+group: Use
+order: 8
 ---
 
 Add `"ai": { "binding": "AI" }` to the Worker's `wrangler.json`. Set `BLADE_AI_TOKEN` in the environment of

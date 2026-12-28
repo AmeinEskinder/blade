@@ -1,6 +1,8 @@
 ---
 title: More than one machine
 description: Several nodes that share a bucket, and deployments to all of them.
+group: Use
+order: 9
 ---
 
 Give the app to a bucket on an S3 server that supports conditional writes (tested with RustFS and Cloudflare R2).

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# e2e.sh [PART…]: runs the built binary against real processes and files: every promise that README.md and website/docs make. The parts are the
+# e2e.sh [PART…]: runs the built binary against real processes and files: every promise that README.md and docs make. The parts are the
 # files in tests/e2e. They mostly wait, so without names all run at once.
 set -uo pipefail
 cd "$(dirname "$0")/.."

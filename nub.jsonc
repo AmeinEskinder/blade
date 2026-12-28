@@ -1,4 +1,4 @@
 {
-  // For everything in this repository, website/ too. `nub run bless` puts it there.
+  // For everything in this repository. `nub run bless` puts it there.
   "nodeExecutable": "./.bless/bless"
 }

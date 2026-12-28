@@ -10,3 +10,5 @@ node_modules/
 tests/sql/.sqlite/
 tests/wpt/.suite
 tests/wpt/.fetch.*
+/site/
+/docs/changelog.md

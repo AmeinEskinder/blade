@@ -1,0 +1,37 @@
+# https://blud.bloodpkgs.org/guide/configuration.html
+title = "BLADE"
+description = "A small runtime for Durable Objects, written in Blood."
+url = "https://blade.bloodpkgs.org"
+branch = "main"
+logo = "docs/logo.svg"
+icon = "docs/logo.svg"
+image = "docs/social.png"
+links = [
+  { text = "Bless", href = "https://bless.bloodpkgs.org/" },
+  { text = "Ryuz Corp", href = "https://ryuzcorp.com/" },
+]
+# What the build stages and writes.
+exclude = ["vendor", "pkg/cell/js.blood"]
+
+[theme]
+accent = { light = "#c8102e", dark = "#ff5a6a" }
+
+# Where the pages were before blud made them.
+[redirects]
+quickstart = "docs/quickstart.md"
+compatibility = "docs/compatibility.md"
+cli = "docs/cli.md"
+configuration = "docs/configuration.md"
+packages = "docs/packages.md"
+workflows = "docs/workflows.md"
+tail-workers = "docs/tail-workers.md"
+workers-ai = "docs/workers-ai.md"
+fleet = "docs/fleet.md"
+how-it-works = "docs/how-it-works.md"
+performance = "docs/performance.md"
+architecture = "docs/architecture.md"
+contributing = "docs/contributing.md"
+changelog = "docs/changelog.md"
+"changelog/v0-1-0-beta-1" = "docs/changelog.md#blade-010-beta1"
+"changelog/v0-1-0-beta-2" = "docs/changelog.md#blade-010-beta2"
+"changelog/v0-1-0-beta-3" = "docs/changelog.md#blade-010-beta3"

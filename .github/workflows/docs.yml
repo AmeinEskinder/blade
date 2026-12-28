@@ -1,11 +1,16 @@
-# Builds website/ and puts it on https://ryuzcorp.com/blade.
+# Makes the documentation with blud and puts it on https://blade.bloodpkgs.org.
 name: docs
 
 on:
   push:
     branches: [main]
     paths: &paths
-      - "website/**"
+      - "docs/**"
+      - "examples/**"
+      - "pkg/**"
+      - "README.md"
+      - "blud.toml"
+      - "scripts/changelog.sh"
       - ".github/workflows/docs.yml"
   pull_request:
     paths: *paths
@@ -23,28 +28,23 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: website
+    env:
+      BLUD_VERSION: v0.2.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: nubjs/setup-nub@d2c61935b3f915d28be5bf551ba146cac40c1586 # v0.7.1
-      # Bless runs everything after this. It loads no native addons, so the build tools come as WebAssembly.
-      - run: nub -C .. ci --ignore-scripts
-      - run: nub -C .. run bless
-      - run: nub ci --cpu wasm32 --os linux
-      - run: nub run check
+      - uses: ./.github/actions/blood
+      - run: ./scripts/prepare.sh
+      - run: ./scripts/changelog.sh
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-      - run: nub run build
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+      - run: curl -fsSL "https://raw.githubusercontent.com/ryuzcorp/blud/$BLUD_VERSION/scripts/install.sh" | BLUD_INSTALL_DIR=$RUNNER_TEMP sh
+      - run: '"$RUNNER_TEMP/blud" build'
       - if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
         with:
-          path: website/dist
+          path: site
 
   deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 270" width="760" height="270" role="img" font-family="system-ui, sans-serif" font-size="14" fill="#1a1a1a">
+<title>front connects clients, the cells, egress, fleet and other nodes. Cells write SQLite files, egress reaches the internet, fleet the S3 bucket.</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8a8a8a"/></marker></defs>
+<g stroke="#8a8a8a" stroke-width="1.5" fill="none">
+<path d="M172 75L248 115" marker-end="url(#a)" marker-start="url(#a)"/>
+<path d="M172 195L248 145" marker-end="url(#a)" marker-start="url(#a)"/>
+<path d="M352 130L428 30" marker-end="url(#a)" marker-start="url(#a)"/>
+<path d="M352 130L428 95" marker-end="url(#a)" marker-start="url(#a)"/>
+<path d="M352 130L428 160" marker-end="url(#a)" marker-start="url(#a)"/>
+<path d="M352 130L428 225" marker-end="url(#a)" marker-start="url(#a)"/>
+<path d="M532 30L588 55" marker-end="url(#a)"/>
+<path d="M532 95L588 70" marker-end="url(#a)"/>
+<path d="M532 160L588 160" marker-end="url(#a)" marker-start="url(#a)"/>
+<path d="M532 225L588 225" marker-end="url(#a)" marker-start="url(#a)"/>
+</g>
+<rect x="10" y="55" width="160" height="40" rx="6" fill="#f4f4f4" stroke="#8a8a8a" stroke-dasharray="4 3"/><text x="90.0" y="80.0" text-anchor="middle">Clients</text>
+<rect x="10" y="175" width="160" height="40" rx="6" fill="#f4f4f4" stroke="#8a8a8a" stroke-dasharray="4 3"/><text x="90.0" y="200.0" text-anchor="middle">front of another node</text>
+<rect x="250" y="110" width="100" height="40" rx="6" fill="#fdecee" stroke="#c8102e"/><text x="300.0" y="135.0" text-anchor="middle">front</text>
+<rect x="430" y="10" width="100" height="40" rx="6" fill="#fdecee" stroke="#c8102e"/><text x="480.0" y="35.0" text-anchor="middle">cell 0</text>
+<rect x="430" y="75" width="100" height="40" rx="6" fill="#fdecee" stroke="#c8102e"/><text x="480.0" y="100.0" text-anchor="middle">cell 1</text>
+<rect x="430" y="140" width="100" height="40" rx="6" fill="#fdecee" stroke="#c8102e"/><text x="480.0" y="165.0" text-anchor="middle">egress</text>
+<rect x="430" y="205" width="100" height="40" rx="6" fill="#fdecee" stroke="#c8102e"/><text x="480.0" y="230.0" text-anchor="middle">fleet</text>
+<rect x="590" y="37" width="160" height="50" rx="6" fill="#f4f4f4" stroke="#8a8a8a" stroke-dasharray="4 3"/><text x="670.0" y="67.0" text-anchor="middle">a SQLite file per object</text>
+<rect x="590" y="140" width="160" height="40" rx="6" fill="#f4f4f4" stroke="#8a8a8a" stroke-dasharray="4 3"/><text x="670.0" y="165.0" text-anchor="middle">Internet</text>
+<rect x="590" y="205" width="160" height="40" rx="6" fill="#f4f4f4" stroke="#8a8a8a" stroke-dasharray="4 3"/><text x="670.0" y="230.0" text-anchor="middle">S3 bucket</text>
+</svg>

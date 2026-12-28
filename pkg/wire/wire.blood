@@ -1,4 +1,4 @@
-/// Frames, the only thing the processes exchange: `website/docs/architecture.mdx` has their meaning.
+/// Frames, the only thing the processes exchange: `docs/architecture.md` has their meaning.
 namespace wire
 
 /// The largest payload: one WebSocket message.

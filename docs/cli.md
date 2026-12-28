@@ -1,6 +1,8 @@
 ---
 title: Command line
 description: Every option of blade serve, HTTPS, and which hosts an app may reach.
+group: Use
+order: 3
 ---
 
 ```sh
@@ -8,7 +10,7 @@ blade serve [APP] [options]
 blade deploy [APP] [options]
 ```
 
-`blade deploy` puts an app into a bucket, for [more than one machine](/fleet).
+`blade deploy` puts an app into a bucket, for [more than one machine](fleet.md).
 
 | Option | Default | |
 |---|---|---|

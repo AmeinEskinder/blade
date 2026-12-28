@@ -1,6 +1,8 @@
 ---
 title: How it works
 description: The processes, storage, hibernation and limits.
+group: Inside
+order: 10
 ---
 
 - **`blade serve`** starts and ends the others and holds the TLS signing key when configured. Each gets a `bwrap` jail of its own: no capabilities, no files but
@@ -21,7 +23,7 @@ description: The processes, storage, hibernation and limits.
   newer storage. New code ignores old snapshots.
 - **Caches, KV, D1, R2, queues and cron** are Durable Objects of a second program that the app can't touch.
 
-[Architecture](/architecture) has the rest, down to the protocol between the processes.
+[Architecture](architecture.md) has the rest, down to the protocol between the processes.
 
 By default a VM gets 1 second of processor time per turn and 64 MB of memory. An SQL statement that takes 90% of a turn and a regular
 expression that searches too long fail with an error that the program can catch.

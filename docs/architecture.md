@@ -1,21 +1,11 @@
 ---
 title: Architecture
 description: The processes, their protocol, turns, hibernation and several nodes, in detail.
+group: Inside
+order: 12
 ---
 
-```mermaid
-flowchart LR
-  C[Clients] <--> F[front]
-  F <--> S0[cell 0]
-  F <--> S1[cell 1]
-  F <--> N[egress]
-  F <--> L[fleet]
-  F <--> O[front of another node]
-  L <--> B[(S3 bucket)]
-  N <--> I[Internet]
-  S0 --> D[(one SQLite file per object)]
-  S1 --> D
-```
+![front connects clients, the cells, egress, fleet and other nodes](processes.svg)
 
 Five kinds of process, all the same binary. They talk only through **links**: Unix sockets for control, signing and the frames below.
 
@@ -767,30 +757,6 @@ nonce. Until then, a frame longer than 1 KB ends the connection.
 
 A package's `caps` list the access to the system (`.Fs`, `.Net` and so on) that it may open for itself, and the compiler
 refuses the rest. Access that a caller passes on is not limited by it, but shows in a function's `needs`.
-
-```mermaid
-flowchart TD
-  blade --> keeper
-  blade --> front
-  blade --> cell
-  blade --> egress
-  blade --> fleet
-  keeper --> handover
-  front --> handover
-  keeper --> wire
-  front --> wire
-  cell --> wire
-  egress --> wire
-  fleet --> wire
-  fleet --> bucket
-  fleet --> ltx
-  cell --> delta
-  cell --> storage
-  storage --> ltx
-  cell --> crypto
-  cell --> html
-  cell --> intl
-```
 
 | Path | |
 |---|---|

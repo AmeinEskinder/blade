@@ -1,6 +1,8 @@
 ---
 title: Configuration
 description: What wrangler.json may say, environments, constants and limits.
+group: Use
+order: 4
 ---
 
 An app is a directory with JavaScript or TypeScript modules and a `wrangler.json` or `wrangler.jsonc`. A binding without

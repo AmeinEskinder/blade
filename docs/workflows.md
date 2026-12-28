@@ -1,6 +1,8 @@
 ---
 title: Workflows
 description: Steps that survive restarts, with retries, sleeps and events.
+group: Use
+order: 6
 ---
 
 Name the class in `wrangler.json`:

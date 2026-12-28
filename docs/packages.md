@@ -1,6 +1,8 @@
 ---
 title: Packages
 description: npm packages, bundled with esbuild.
+group: Use
+order: 5
 ---
 
 If the app has [esbuild](https://esbuild.github.io), BLADE bundles it on every local start and on `blade deploy`, so packages work as

@@ -1,6 +1,8 @@
 ---
 title: Tail Workers
 description: A Worker that gets the logs and errors of another.
+group: Use
+order: 7
 ---
 
 The `shop` Worker sends traces to `observer` with this entry in its `wrangler.json`.

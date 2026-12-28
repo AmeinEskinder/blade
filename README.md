@@ -1,4 +1,4 @@
-<p align="center"><img src="website/public/logo.svg" alt="A winged sword with a drop of blood below its tip" height="280"></p>
+<p align="center"><img src="docs/logo.svg" alt="A winged sword with a drop of blood below its tip" height="280"></p>
 <h1 align="center">BLADE</h1>
 <p align="center"><b>B</b>lood <b>L</b>ang <b>A</b>ctor <b>D</b>urable <b>E</b>xecution</p>
 
@@ -8,9 +8,16 @@ A runtime for Durable Objects, written in [Blood](https://blood-lang.org). Progr
 **Proof of concept.** Blood calls itself early pre-alpha and Bless is young. Programs are jailed and
 limited, but nobody has audited any of it: run only code you trust, and don't put it on the internet.
 
-**[Documentation](https://ryuzcorp.com/blade)**: [quick start](https://ryuzcorp.com/blade/quickstart),
-[command line](https://ryuzcorp.com/blade/cli), [configuration](https://ryuzcorp.com/blade/configuration),
-[what works](https://ryuzcorp.com/blade/compatibility), [how it works](https://ryuzcorp.com/blade/how-it-works)
+**[Documentation](https://blade.bloodpkgs.org)**: [quick start](docs/quickstart.md), [command line](docs/cli.md),
+[configuration](docs/configuration.md), [what works](docs/compatibility.md), [how it works](docs/how-it-works.md)
+
+- **Objects keep their memory.** After 10 idle seconds an object is saved to its SQLite file, variables included, and the
+  next request goes on from there.
+- **Writes are on the disk before you get the answer.** Writes that come together share the wait.
+- **Every process has a jail of its own**, and an app reaches only the hosts that you name.
+- **One machine or several**, which then [share an S3 bucket](docs/fleet.md).
+
+Work that keeps the processor busy takes several times as long as on Cloudflare, and work with data and connections does not.
 
 ## Install
 
@@ -42,7 +49,7 @@ curl localhost:8787/increment
 ```
 
 An app is a directory with a Worker in JavaScript or TypeScript and a `wrangler.json`. Durable Objects with SQLite, KV, D1, R2,
-queues, cron, Workflows, assets and packages from npm work. [Several machines](https://ryuzcorp.com/blade/fleet) can share an S3 bucket.
+queues, cron, Workflows, assets and packages from npm work. [Several machines](docs/fleet.md) can share an S3 bucket.
 
 ## Performance
 
@@ -50,13 +57,13 @@ On a laptop with an NVMe disk: 0.1 ms for a call to an object that reads 20 rows
 the disk takes, 4 ms to create an object, 0.5 ms to wake one, 60 MB/s into R2. A cell takes 26 MB, and 0.3 MB more per object in
 memory. The slowest 1% next to Cloudflare's workerd, whose V8 runs JavaScript faster:
 
-![BLADE and workerd compared: latency, memory and throughput](website/public/bench.svg)
+![BLADE and workerd compared: latency, memory and throughput](docs/bench.svg)
 
 ## Working on it
 
 With Blood 0.0.22, clang and git: `./scripts/build.sh` makes `bin/blade`, and `./tests/e2e.sh` tests it.
-[Contributing](https://ryuzcorp.com/blade/contributing) has the rest, and [Architecture](https://ryuzcorp.com/blade/architecture) how it is
-made. The documentation is in `website/docs`.
+[Contributing](docs/contributing.md) has the rest, and [Architecture](docs/architecture.md) how it is
+made. The documentation is in `docs`.
 
 ## Contributors
 
