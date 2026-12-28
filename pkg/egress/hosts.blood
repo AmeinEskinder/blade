@@ -5,6 +5,13 @@ namespace egress
 /// Error message matching workerd's refused outbound socket message.
 pub const CONNECT_REFUSED: str = "proxy request failed, cannot connect to the specified address"
 
+/// An operator-supplied HTTP(S) endpoint, preserving the configured path.
+pub fn operator_endpoint(url: str) -> Option<str> {
+    let _ = (try http.parse_url(url)).ok()?
+    if url.contains("?") || url.contains("#") { return .None }
+    .Some(url.clone())
+}
+
 /// A host as rules and URLs are compared: lower case, no brackets, no final dot.
 priv fn plain_host(host: str) -> str {
     let h = std.text.lower(host)

@@ -168,6 +168,7 @@ test "select keeps inherited options, replaces scoped fields and drops other env
     let source = r#"{
         "main":"index.ts", "compatibility_date":"2025-01-02", "compatibility_flags":["nodejs_als"], "no_bundle":true, "rules":[],
         "vars":{"SECRET":"default"}, "kv_namespaces":[], "r2_buckets":[], "d1_databases":[], "durable_objects":{},
+        "mtls_certificates":[], "ratelimits":[], "unsafe":{"bindings":[]}, "send_email":[], "version_metadata":{"binding":"V"}, "analytics_engine_datasets":[],
         "services":[], "queues":{}, "triggers":{}, "define":{"LEAK":"1"}, "limits":{"cpu_ms":99},
         "env":{"prod":{"vars":{"WORD":"here"},"no_bundle":false},"dev":{"vars":{"SECRET":"other"}}}
     }"#
@@ -278,4 +279,35 @@ test "the date or an explicit flag selects the registry" {
     assert modern_registry(std.json.Value.parse(r#"{"compatibility_date":"2026-11-17"}"#) ?? .Null)
     assert modern_registry(std.json.Value.parse(r#"{"compatibility_flags":["new_module_registry"]}"#) ?? .Null)
     assert !modern_registry(std.json.Value.parse(r#"{"compatibility_date":"2026-12-14","compatibility_flags":["legacy_module_registry"]}"#) ?? .Null)
+}
+
+test "outbound, metadata and measurement bindings have scoped grants" {
+    let source = r#"{
+        "mtls_certificates":[{"binding":"CERT","certificate_id":"client"}],
+        "send_email":[{"name":"MAIL","service":"inbox","allowed_sender_addresses":["a@b"]}],
+        "version_metadata":{"binding":"VERSION"},
+        "ratelimits":[{"name":"RL","namespace_id":"1","simple":{"limit":5,"period":10}}],
+        "unsafe":{"bindings":[{"type":"ratelimit","name":"OLD","namespace_id":"2","simple":{"limit":2,"period":60}}]},
+        "analytics_engine_datasets":[{"binding":"DATA"}]
+    }"#
+    let .Ok(root) = try std.json.Value.parse(source) else { assert false; return }
+    let .Ok(cfg) = try read(root) else { assert false; return }
+    assert cfg.certificates == ["client"]
+    assert cfg.mail_targets == ["inbox"] && cfg.services.is_empty()
+    assert cfg.json.contains(r#""dataset":"DATA""#)
+    assert cfg.json.contains(r#""type":"ratelimit","name":"OLD""#)
+    assert cfg.classes.contains("$$RateLimit") && cfg.classes.contains("$$Analytics")
+}
+
+test "invalid binding configuration is refused" {
+    for bad in [
+        r#"{"mtls_certificates":[{"binding":"B"}]}"#,
+        r#"{"version_metadata":{"binding":7}}"#,
+        r#"{"send_email":[{"name":"MAIL","allowed_destination_addresses":"a@b"}]}"#,
+        r#"{"send_email":[{"name":"MAIL","service":""}]}"#,
+        r#"{"unsafe":{"bindings":[{"type":"other"}]}}"#,
+        r#"{"analytics_engine_datasets":[{"binding":"B","dataset":1}]}"#,
+        r#"{"ratelimits":[{"name":"R","namespace_id":"1","simple":{"limit":1,"period":15}}]}"#,
+        r#"{"ratelimits":[{"name":"R","namespace_id":"1","simple":{"limit":0,"period":10}}]}"#,
+    ] { assert reading(bad).starts_with("wrangler.json:") }
 }

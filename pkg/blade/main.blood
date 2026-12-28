@@ -14,7 +14,7 @@ priv const MAX_STORAGE_LIMIT_BYTES: u64 = 1_099_511_627_776
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: blade serve [APP_DIR] [--env NAME] [--port N] [--host ADDR] [--data DIR] [--cells N] [--max-object-bytes N] [--max-data-bytes N]")
-    std.sys.Stdio.eprintln("                   [--tls-cert FILE --tls-key FILE] [--max-cpu-ms N] [--max-subrequests N]")
+    std.sys.Stdio.eprintln("                   [--tls-cert FILE --tls-key FILE] [--mtls-cert ID=CERT,KEY]... [--email-endpoint URL] [--max-cpu-ms N] [--max-subrequests N]")
     std.sys.Stdio.eprintln("                   [--service DIR]... [--allow-fetch HOST]... [--allow-connect HOST:PORT]... [--ai-endpoint URL]")
     std.sys.Stdio.eprintln("                   [--bucket s3://NAME --endpoint URL [--region NAME] [--advertise ADDR:PORT] [--confirm bucket|peers]]")
     std.sys.Stdio.eprintln("       blade deploy APP_DIR [--env NAME] [--service DIR]... --bucket s3://NAME[/PREFIX] --endpoint URL [--region NAME]")
@@ -71,6 +71,14 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
         else if args[i] == "--max-data-bytes" { o.max_data_bytes = number(value, MIN_STORAGE_LIMIT_BYTES, MAX_STORAGE_LIMIT_BYTES) ?? return .None }
         else if args[i] == "--service" { o.services.push(worker(value)) }
         else if args[i] == "--allow-fetch" { o.allowed.push(value.clone()) }
+        else if args[i] == "--mtls-cert" {
+            let pair = value.split("=")
+            if pair.len() != 2 || pair[0].trim().is_empty() || o.mtls.any(|cert: keeper.ClientCertificate| -> bool { cert.id == pair[0] }) { return .None }
+            let paths = pair[1].split(",")
+            if paths.len() != 2 || paths[0].is_empty() || paths[1].is_empty() { return .None }
+            o.mtls.push(keeper.ClientCertificate { id: pair[0].clone(), cert: paths[0].clone(), key: paths[1].clone() })
+        }
+        else if args[i] == "--email-endpoint" { o.email_endpoint = egress.operator_endpoint(value)? }
         else if args[i] == "--ai-endpoint" { o.ai_endpoint = egress.ai_endpoint(value)? }
         else if args[i] == "--allow-connect" {
             if egress.parse_connect_rule(value) is .None { return .None }
@@ -97,11 +105,11 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
 /// Runs the process `role`, over `link`.
 priv fn run_jailed(role: str, link: i32, args: Vec<str>) -> u8 needs { std.os.Libc, handover.Descriptors, handover.ThreadTime, front.FrontServices, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks } fails { front.StartError, std.sys.IoError } {
     if role == "front" && args.len() == 6 { return front.run(link, std.num.parse_u64(args[0]) ?? 1, args[1] == "fetch", args[2] == "connect", args[3] == "replicated", std.num.parse_u64(args[4]) ?? 1000, args[5] == "ai")? }
-    if role == "cell" && args.len() >= 11 {
+    if role == "cell" && args.len() >= 12 {
         let max_object_bytes = std.num.parse_u64(args[5]) ?? DEFAULT_MAX_OBJECT_BYTES
         let max_data_bytes = std.num.parse_u64(args[6]) ?? DEFAULT_MAX_DATA_BYTES
         let ceilings = config.Limits { cpu_ms: std.num.parse_u64(args[7]) ?? 1000, subrequests: std.num.parse_u64(args[8]) ?? 10_000 }
-        return cell.run(link, args[0], args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 1, args[4] == "replicated", max_object_bytes, max_data_bytes, ceilings, args[9], args[10] == "rest", args[11..args.len()].to_vec())
+        return cell.run(link, args[0], args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 1, args[4] == "replicated", max_object_bytes, max_data_bytes, ceilings, args[9], args[10] == "rest", args[11] == "webhook", args[12..args.len()].to_vec())
     }
     if role == "egress" {
         if (try handover.limit_threads(egress.MAX_THREADS)) is .Err(_) { fail front.StartError { message: "Cannot limit threads" } }
@@ -134,7 +142,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, handover.ThreadTime, fron
     // One that the user names may be a link. This one may have come with the app.
     if o.data == default_data(o.app.code.dir) { keeper.own_dir(o.data)? } else { std.sys.Fs.make_dir_all(o.data)? }
     let data = std.sys.Fs.resolve(o.data)?
-    if o.tls_key is .Some(_) {
+    if o.tls_key.is_some() || !o.mtls.is_empty() {
         o.jail_roots.push(data.clone())
         let dirs: Vec<str> = [o.app.code.dir.clone()]
         for service in o.services { dirs.push(service.code.dir.clone()) }
@@ -145,7 +153,8 @@ priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, handover.ThreadTime, fron
             let project = match find_bundler(root)? { .Some(b) => b.project, .None => root }
             o.jail_roots.push(project)
         }
-        let _ = o.key_path()?
+        if o.tls_key.is_some() { let _ = o.key_path()? }
+        o.check_client_files()?
     }
     keeper.check_tools()?
     if args[0] == "deploy" { return deploy(o, data)? }

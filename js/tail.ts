@@ -79,8 +79,10 @@ const _settled = (run: Invocation): void => {
 };
 
 const _waitUntil = (work: unknown): void => {
-  const run = _invocation();
+  const event = _event();
+  const run = event?.run;
   const waiting = _holdFiles(Promise.resolve(work)).catch((e) => { _uncaught("Uncaught in waitUntil", e); });
+  event?.emailWork?.push(waiting);
   if (run?.pending) {
     run.pending++;
     waiting.then(() => _settled(run));

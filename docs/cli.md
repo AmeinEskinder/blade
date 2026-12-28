@@ -27,6 +27,8 @@ blade deploy [APP] [options]
 | `--max-data-bytes N` | 50 GiB | What all objects may keep, each cell an equal part of it |
 | `--allow-fetch HOST` | none | A host for `fetch` and client WebSockets, or `*.example.com`, or `*` for all public ones. Repeatable |
 | `--allow-connect HOST:PORT` | none | Where programs may open sockets, or `*.example.com:PORT`, `HOST:*`, or `*:*` for all public ones. Repeatable |
+| `--mtls-cert ID=CERT.pem,KEY.pem` | none | Leaf-first client chain and matching unencrypted key for `mtls_certificates`. Repeat with distinct IDs |
+| `--email-endpoint URL` | none | Webhook for `send_email` bindings without a target service |
 | `--ai-endpoint URL` | none | Inference endpoint for Workers with an `ai` binding |
 | `--service DIR` | none | Another Worker. `services`, `script_name` and `tail_consumers` refer to the `name` in its config. Repeatable |
 | `--bucket s3://NAME[/PREFIX]` | none | Keep all data in this bucket, and share it with every other node that uses it |
@@ -34,6 +36,21 @@ blade deploy [APP] [options]
 | `--region NAME` | `AWS_REGION`, or `auto` | |
 | `--advertise ADDR:PORT` | 127.0.0.1:8788 | Where the other nodes reach this one |
 
+
+## Outbound client authentication and email
+
+```sh
+blade serve app --allow-fetch api.example.org --mtls-cert cert-1=/etc/blade/client.pem,/etc/blade/client.key
+blade serve app --service inbox --email-endpoint https://mail.example.org/receive
+```
+
+Keep both client files outside app, service and data directories. Each must be a regular file of at most
+64 KiB with no symbolic or additional hard links. Restart to replace client identities.
+The webhook receives a JSON POST with `messageId`, `from`, `to` and base64 `raw`. It must return a 2xx
+status. Redirects fail. This option grants no general fetch access.
+
+Configure `ratelimits`, `version_metadata` and `analytics_engine_datasets` in
+[`wrangler.json`](configuration.md). Rate limits and analytics use the existing `--data` directory and storage limits.
 
 ## HTTPS
 

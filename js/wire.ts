@@ -30,6 +30,8 @@ interface EventState {
   since?: unknown;
   /// Its trace, if a tail worker wants one.
   run?: Invocation;
+  /// Work that can still use the email reply capability after the handler returns.
+  emailWork?: Promise<unknown>[];
   /// Its `/tmp`, if the program has `node:fs`.
   files?: FsScope;
 }

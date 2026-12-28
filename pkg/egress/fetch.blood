@@ -6,7 +6,8 @@ priv const MAX_REDIRECTS: u64 = 20
 /// What a program asked for. Nothing in it can be trusted.
 pub struct Fetch {
     pub id: u64
-    ai: bool = false
+    operator_endpoint: bool = false
+    certificate: str = ""
     url: str
     method: str
     headers: Vec<(str, str)>
@@ -34,7 +35,7 @@ priv fn request_headers(f: wire.Frame) -> Option<Vec<(str, str)>> {
 pub fn Fetch.parse(f: wire.Frame, id: u64) -> Option<Fetch> {
     let headers = request_headers(f)?
     let length = f.number("bodyLength")
-    .Some(Fetch { id, length, url: f.text("url")?, method: f.text("method")?, headers, redirect: f.text("redirect") ?? "follow", body: [] })
+    .Some(Fetch { id, length, certificate: f.text("certificateId") ?? "", url: f.text("url")?, method: f.text("method")?, headers, redirect: f.text("redirect") ?? "follow", body: [] })
 }
 
 priv fn parse_method(name: str) -> Option<http.Method> {
@@ -151,10 +152,11 @@ priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs
     for _ in 0..=MAX_REDIRECTS {
         let at = try { http.parse_url(url)? } catch { _ => fail FetchFailed { why: "the URL is invalid" } }
         // RFC 6761 reserves .invalid for names that always fail to resolve.
+        if !f.certificate.is_empty() && !url.starts_with("https://") { fail FetchFailed { why: "mTLS requires HTTPS" } }
         let host = plain_host(at.host)
         if host == "invalid" || host.ends_with(".invalid") { fail FetchFailed { why: "no public address for ${at.host}" } }
         let hosts = fetch_hosts_for_port(e.rules, at.port)
-        if !f.ai && !host_allowed(at.host, hosts) { fail FetchFailed { why: "${at.host} is not allowed; start blade with --allow-fetch ${at.host}" } }
+        if !f.operator_endpoint && !host_allowed(at.host, hosts) { fail FetchFailed { why: "${at.host} is not allowed; start blade with --allow-fetch ${at.host}" } }
         let r = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 0, idle_ms: 60_000 })
         for i in 0..headers.len() {
             if is_connection_header(headers[i].0) { continue }
@@ -164,7 +166,7 @@ priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs
         if send_body { r = r.with_bytes_body(f.body.clone()) }
         let config = http.StreamConfig { allow_http: true, allow_private_ips: true, ..http.StreamConfig.default() }
         // The operator's AI endpoint may be private. A redirect fails, so no other host gets this.
-        let s = provide { PublicLookup(f.ai || address_allowed(at.host, hosts)) } {
+        let s = provide { PublicLookup(f.operator_endpoint || address_allowed(at.host, hosts)) } {
             if upload is .Some(pipe) {
                 e.upload(pipe, move r, config, f.length, mut replay)?
             } else {
@@ -189,6 +191,7 @@ priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs
             replay.bytes = []
             headers = without(headers, ["content-type", "content-encoding", "content-language", "content-location"])
         }
+        if !f.certificate.is_empty() && !http.same_origin(at, to) { fail FetchFailed { why: "mTLS cannot follow a cross-origin redirect" } }
         if !http.same_origin(at, to) { headers = without(headers, ["authorization", "cookie", "proxy-authorization"]) }
         url = http.url_text(to)
     }

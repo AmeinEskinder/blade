@@ -59,6 +59,7 @@ interface WorkerHandlers {
   fetch?: WorkerHandler;
   connect?: WorkerHandler;
   scheduled?: WorkerHandler;
+  email?: WorkerHandler;
   queue?: WorkerHandler;
   tail?: WorkerHandler;
 }
@@ -103,5 +104,5 @@ const _workerHandlers = (exported: unknown, ctx: WorkerContext): WorkerHandlers 
   // It has the environment and the context already, so a handler gets its event alone.
   const bound = (name: keyof WorkerHandlers): WorkerHandler | undefined =>
     typeof instance[name] === "function" ? (event) => instance[name]!(event) : undefined;
-  return { fetch: bound("fetch"), connect: bound("connect"), scheduled: bound("scheduled"), queue: bound("queue"), tail: bound("tail") };
+  return { fetch: bound("fetch"), connect: bound("connect"), scheduled: bound("scheduled"), queue: bound("queue"), email: bound("email"), tail: bound("tail") };
 };

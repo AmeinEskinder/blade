@@ -29,13 +29,16 @@ pub struct Config {
     services: Vec<BoundWorker>
     workflows: Vec<Workflow>
     tail_consumers: Vec<str>
+    certificates: Vec<str>
+    mail_targets: Vec<str>
     ai_egress: bool
     consumers: Vec<std.json.Value>
     crons: Vec<std.json.Value>
 }
 
 /// What BLADE reads at the top level.
-priv const TOP_LEVEL: [str; 20] = [
+priv const TOP_LEVEL: [str; 26] = [
+    "mtls_certificates", "send_email", "ratelimits", "unsafe", "version_metadata", "analytics_engine_datasets",
     "main", "assets", "ai", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
     "worker_loaders", "services", "workflows", "tail_consumers", "compatibility_date", "compatibility_flags", "migrations", "rules", "define", "limits",
 ]
@@ -91,6 +94,7 @@ priv struct Service {
 
 priv fn services() -> Vec<Service> {
     [
+        Service { type_name: "analytics", class_name: "$$Analytics", section: "", list: "analytics_engine_datasets", target: "dataset", fallback: "", others: [] },
         Service { type_name: "kv", class_name: "$$KV", section: "", list: "kv_namespaces", target: "id", fallback: "", others: ["preview_id", "remote"] },
         Service {
             type_name: "d1", class_name: "$$D1", section: "", list: "d1_databases", target: "database_id", fallback: "database_name",
@@ -199,7 +203,8 @@ pub fn select(root: std.json.Value, name: str) -> std.json.Value fails { AppErro
         section.to_owned()
     }
     // What Wrangler does not let an environment inherit.
-    let scoped: [str; 12] = [
+    let scoped: [str; 18] = [
+        "mtls_certificates", "send_email", "ratelimits", "unsafe", "version_metadata", "analytics_engine_datasets",
         "vars", "define", "durable_objects", "workflows", "kv_namespaces", "r2_buckets", "d1_databases", "queues", "services", "tail_consumers", "ai", "worker_loaders",
     ]
     let out = std.json.object()
@@ -483,6 +488,61 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
         .Some(.Object { keys, values }) => { for i in 0..keys.len() { bindings.push(binding_json("var", keys[i], values[i])) } },
         .Some(_) => fail refused("vars must be an object"),
     }
+    let certificates: Vec<str> = []
+    for entry in list_of(config, "", "mtls_certificates")? {
+        check_fields(entry, "mtls_certificates", ["binding", "certificate_id"])?
+        let name = text_of(entry, "binding")
+        let id = text_of(entry, "certificate_id")
+        if !is_identifier(name) || id.trim().is_empty() || id.contains("\0") { fail refused("mtls_certificates needs a binding and certificate_id") }
+        certificates.push(id.clone())
+        bindings.push(binding_json("mtls", name, .Str { value: id }))
+    }
+    if config.get_view("version_metadata") is .Some(entry) {
+        check_fields(entry, "version_metadata", ["binding"])?
+        let name = text_of(entry, "binding")
+        if !is_identifier(name) { fail refused("version_metadata needs a binding") }
+        bindings.push(binding_json("version", name, .Str { value: own_name.clone() }))
+    }
+    let mail_targets: Vec<str> = []
+    for entry in list_of(config, "", "send_email")? {
+        check_fields(entry, "send_email", ["name", "destination_address", "allowed_destination_addresses", "allowed_sender_addresses", "service"])?
+        let name = text_of(entry, "name")
+        if !is_identifier(name) { fail refused("send_email needs a name") }
+        for field in ["allowed_destination_addresses", "allowed_sender_addresses"] {
+            for addr in list_of(entry, "", field)? {
+                if !(addr.as_str() ?? "").contains("@") { fail refused("send_email.${field} needs addresses") }
+            }
+        }
+        if entry.get_view("destination_address") is .Some(addr) && !(addr.as_str() ?? "").contains("@") {
+            fail refused("send_email.destination_address needs an address")
+        }
+        let target = text_of(entry, "service")
+        if entry.get_view("service") is .Some(_) && target.trim().is_empty() { fail refused("send_email.service needs a Worker name") }
+        mail_targets.push(target.clone())
+        bindings.push(binding_json("email", name, entry))
+    }
+    if config.get_view("unsafe") is .Some(section) { check_fields(section, "unsafe", ["bindings"])? }
+    for legacy in [false, true] {
+        let entries = if legacy { list_of(config, "unsafe", "bindings")? } else { list_of(config, "", "ratelimits")? }
+        for entry in entries {
+            if legacy {
+                check_fields(entry, "unsafe.bindings", ["name", "type", "namespace_id", "simple"])?
+                if text_of(entry, "type") != "ratelimit" { fail refused("unsafe.bindings only supports ratelimit") }
+            } else { check_fields(entry, "ratelimits", ["name", "namespace_id", "simple"])? }
+            let name = text_of(entry, "name")
+            if !is_identifier(name) || text_of(entry, "namespace_id").trim().is_empty() { fail refused("ratelimits needs a name and namespace_id") }
+            let simple = entry.get_view("simple") ?? fail refused("ratelimits needs simple")
+            check_fields(simple, "ratelimits.simple", ["limit", "period"])?
+            let period = simple.get_view("period") ?? fail refused("ratelimits needs a period")
+            let count = simple.get_view("limit") ?? fail refused("ratelimits needs a limit")
+            let n = count.as_u64() ?? 0
+            if n == 0 || n > 9_007_199_254_740_991 || (period.as_u64() != .Some(10) && period.as_u64() != .Some(60)) {
+                fail refused("ratelimits needs a positive integer limit and period 10 or 60")
+            }
+            if !classes.contains("$$RateLimit") { classes.push("$$RateLimit") }
+            bindings.push(binding_json("ratelimit", name, entry))
+        }
+    }
     let ai_egress = false
     if config.get_view("ai") is .Some(ai) {
         check_fields(ai, "ai", ["binding", "service"])?
@@ -551,6 +611,9 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
             check_fields(found[i], "${service.list}[${i}]", names)?
             let name = text_of(found[i], "binding")
             if name.is_empty() { fail refused("every entry of ${service.list} needs a binding") }
+            if service.type_name == "analytics" && found[i].get_view("dataset") is .Some(v) && (v.as_str() ?? "").trim().is_empty() {
+                fail refused("analytics_engine_datasets.dataset needs a name")
+            }
             if service.list == "producers" && text_of(found[i], "queue").is_empty() { fail refused("every entry of producers needs a queue") }
             bindings.push(binding_json(service.type_name, name, with_target(found[i], service)))
             if !classes.contains(service.class_name) { classes.push(service.class_name.clone()) }
@@ -627,7 +690,7 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
     let mode = if node_of(config) == .AsyncContext { ",\"als\":true" } else if node_of(config) == .All && !v2 { ",\"legacyNode\":true" } else { "" }
     let registry = if modern_registry(config) { ",\"modern\":true" } else { "" }
     let json = "{\"bindings\":[${std.text.join(bindings, ",")}]${registry}${mode}${assets_json}${flags_json}${date_json}${node_json(config)}}"
-    Config { json, limits: limits_of(config)?, defines: defines_of(config)?, rules, loaders, classes, services: bound, workflows, tail_consumers, ai_egress, consumers, crons }
+    Config { json, limits: limits_of(config)?, defines: defines_of(config)?, rules, loaders, classes, services: bound, workflows, tail_consumers, certificates, mail_targets, ai_egress, consumers, crons }
 }
 
 priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }

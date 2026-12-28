@@ -386,6 +386,19 @@ offset are authenticated too. Offsets count plaintext, so a range read need only
 The bucket keeps the MD5 fingerprint of the key. Its VM is never snapshotted. The caller supplies the key for reads, including `head`, and
 again when resuming an upload.
 
+### Rate limits and analytics
+
+One `$RateLimit` object per namespace serializes admission across cells. An indexed SQLite table
+tracks successful calls by key and millisecond. Each check expires old rows and sums the requested
+window. Keys are limited to 1,024 bytes. Above 65,536 active admissions in a namespace, new checks
+fail closed until older windows expire.
+
+A `$Analytics` object owns each dataset. The binding snapshots blob bytes as base64 and validates
+field counts and sizes before queuing an RPC with `waitUntil`. The actor keeps the latest 10,000
+rows in `points` with a millisecond timestamp, index, doubles and blobs. Delivery is best effort.
+The version binding needs no actor. The linker hashes the linked module source, selected configuration
+and WebAssembly bytes once and supplies the same metadata to all VMs of that Worker.
+
 ## Workflows
 
 The linker gives each pair of script and workflow names a private actor class. The class name is
@@ -422,6 +435,19 @@ before dialing. It checks IPv4-mapped addresses against the IPv4 policy and excl
 documentation, local and multicast ranges. A redirect repeats these checks at the new host and port.
 TLS verifies the original host against the system's certificates or those in `SSL_CERT_FILE`.
 process with neither the app nor its data. For those calls it connects only to the hosts that `--allow-fetch` and the hosts and ports that
+
+For `mtls_certificates`, keeper checks both canonical paths and opened inodes and validates the
+client chain, key and clientAuth usage. A dedicated Unix socket delivers the PEM bytes to egress
+at startup and closes. Neither front nor a cell inherits that socket. A cell checks the certificate
+ID against the owning Worker's grant on each request. Egress selects the identity for that fetch
+alone, refuses cleartext and cross-origin redirects and still verifies the remote server.
+After verifying the server Finished, the TLS client answers CertificateRequest with its chain and
+a CertificateVerify signature using the TLS 1.3 client context and a mutually supported scheme.
+
+A `send_email` service grant permits only email events. A one-use RPC callback lets the recipient
+reply to the original Worker without a reverse service grant. The sender checks the envelope policy
+and the receiver reconstructs a fresh stream over the original bytes. Forward and reply chains stop
+after eight hops. For webhook delivery egress builds the POST to the operator's fixed URL and rejects redirects.
 
 For `env.AI.run()`, `keeper` gives `egress` the URL from `--ai-endpoint` and, in its private environment, the bearer
 token from `BLADE_AI_TOKEN`. The cell gets only the request format. `js/ai.ts` sends the JSON inputs, with the

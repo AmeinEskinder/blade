@@ -79,6 +79,19 @@ const checkWorkflowBatch: (batch: CF.WorkflowInstanceCreateOptions[]) => Promise
 const checkWorkflowGet: (id: string) => Promise<typeof checkWorkflowInstance> = workflow.get;
 const checkWorkflowSleep: Pick<CF.CloudflareWorkersModule.WorkflowStep, "sleep" | "sleepUntil"> = workflowStep;
 
+declare const mail: EmailMessage;
+declare const sender: ReturnType<typeof _sendEmail>;
+declare const limiter: ReturnType<typeof _rateLimit>;
+declare const version: ReturnType<typeof _versionMetadata>;
+declare const dataset: ReturnType<typeof _analyticsDataset>;
+declare const mtls: ReturnType<typeof _mtlsFetcher>;
+const checkEmailMessage: CF.EmailMessage = mail;
+const checkSendEmail: CF.SendEmail = sender;
+const checkRateLimit: CF.RateLimit = limiter;
+const checkVersion: CF.WorkerVersionMetadata = version;
+const checkAnalytics: CF.AnalyticsEngineDataset = dataset;
+const checkMtls: (input: Extract<Parameters<CF.Fetcher["fetch"]>[0], string>) => Promise<typeof checkResponse> = mtls.fetch;
+
 declare const trace: TraceItem;
 const checkTrace: CF.TraceItem = trace;
 
@@ -92,6 +105,7 @@ export const conformance: unknown[] = [
   checkHTMLTokens, checkStubConnect, checkServiceConnect, checkWebSocket, checkWorkflowDelete, checkWorkflowInstance,
   checkWorkflowCreate, checkWorkflowBatch, checkWorkflowGet, checkWorkflowSleep, checkAi, checkNamespace,
   checkCursor, checkFacetGet, checkLoaderCode,
+  checkEmailMessage, checkSendEmail, checkRateLimit, checkVersion, checkAnalytics, checkMtls,
 ];
 
 // What does not conform yet, sorted: names with what is missing.

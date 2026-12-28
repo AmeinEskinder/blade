@@ -285,6 +285,7 @@ kv-keys
 kv-list
 kv-options
 kv-string-chunk
+kv-validation
 kv-view-shadow
 label, comma, exponent, nullish
 localeCompare, normalize
@@ -371,6 +372,8 @@ r2-options
 r2-ranges
 r2-ssec
 randomUUID
+ratelimit-keys
+ratelimit-window
 raw-bytes-response
 raw-json-response
 raw-mixed-headers
@@ -519,4 +522,3 @@ ws-send-connecting
 ws-standard-urls
 ws-upgrade
 ws-upgrade-close-state
-kv-validation
