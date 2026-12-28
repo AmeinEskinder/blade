@@ -127,7 +127,7 @@ priv fn Cell.dynamic_bundle(c: Cell, parent: u64, code: std.json.Value, move_to:
         .None => "null",
     }
     let json = "${cfg.json[0..cfg.json.len() - 1]},\"resources\":${resources.encode()},\"capabilities\":${capabilities.encode()},\"outbound\":${outbound}}"
-    bundle.finish(main, json, std.json.encode<str>(move_to), [], "${c.vms[parent].limits.subrequests}, null, [], false, false")?
+    bundle.finish(main, json, std.json.encode<str>(move_to), [], "${c.vms[parent].limits.subrequests}, null, [], false, false, ${c.app.options.workerd_storage}, ${c.app.options.utf8_headers}")?
     bundle
 }
 

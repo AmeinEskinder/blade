@@ -5,10 +5,13 @@ Array new methods
 BYOB reader
 CompressionStream
 Date time zones
+DigestStream abort
+DigestStream algorithms and close
 ECDH, X25519
 ECDSA, Ed25519, HMAC, HKDF
 Error.captureStackTrace
 EventTarget, CustomEvent
+FetchEvent lifetime
 FinalizationRegistry
 FormData multipart
 Function constructor refused
@@ -41,6 +44,7 @@ WeakRef
 WebAssembly
 abort-defaults
 abort-static
+addEventListener fetch
 ai-errors
 ai-responses
 ai-validation
@@ -71,12 +75,16 @@ cache-body-and-url
 cache-delete
 cache-freshness
 cache-http
+cache-match-options
 cache-match-twice
 cache-open
 cache-put-consumes
 cache-put-refusals
 cache-put-string-chunks
 cache-status-text
+cache-surface
+cache-variant-replacement
+cache-variants
 caches.default
 chunk-shadow-response
 chunk-shadow-response-dataview
@@ -117,11 +125,14 @@ console methods
 ctx.exports, ctx.props
 d1-batch
 d1-bind-types
+d1-bookmark-format
 d1-causal
 d1-drizzle
+d1-dump
 d1-exec-errors
 d1-exec-lines
 d1-exec-unicode
+d1-invalid-bookmark
 d1-joins
 d1-meta
 d1-meta-fresh
@@ -226,9 +237,13 @@ formdata-basics
 generators
 getters and setters
 globalThis
+globals-compat
+globals-compat-date
 gzip-large
 gzip-member-names
 gzip-roundtrip
+header-non-ascii-bytes
+header-octet-forwarding
 headers-basics
 headers-forbidden-request-names
 headers-immutable-redirect
@@ -264,6 +279,7 @@ issue-blob-body-content-type
 issue-fetch-errors-legacy
 issue-file-last-modified
 issue-get-with-body
+issue-header-latin1
 issue-incoming-body
 issue-incoming-headers-mutation
 issue-incoming-redirect
@@ -285,6 +301,7 @@ kv-keys
 kv-list
 kv-options
 kv-string-chunk
+kv-validation
 kv-view-shadow
 label, comma, exponent, nullish
 localeCompare, normalize
@@ -313,6 +330,11 @@ module-registry-synthetic-query
 module-registry-tla-require
 module-registry-wasm-many
 module-registry-wasm-query
+navigator before default date
+navigator before language
+navigator disabled
+navigator globals
+navigator language disabled
 new on functions
 node-fs
 node-http
@@ -370,6 +392,8 @@ r2-multipart
 r2-options
 r2-ranges
 r2-ssec
+r2-ssec-access
+r2-ssec-multipart
 randomUUID
 raw-bytes-response
 raw-json-response
@@ -454,6 +478,7 @@ tee-basic
 tee-cancel-branch
 tee-cancel-reason
 tee-of-tee
+temporal-now
 text-decoder-stream
 text-encoder-stream
 thenable await
@@ -473,7 +498,10 @@ transform-write-cancel-running
 url-canparse
 url-idna
 url-relative
+wasm-source-url-legacy
+wasm-source-url-new
 websocket-send-copy
+withEnv async scopes
 workflow-exports
 workflow-exports-do
 workflow-status/binding
@@ -495,6 +523,7 @@ writable-release-before-start
 writable-write-states
 writer-released
 ws-do-released-close
+ws-handlers
 ws-handoff-close
 ws-hib-accept-pair-errors
 ws-hib-pair-auto
@@ -519,4 +548,3 @@ ws-send-connecting
 ws-standard-urls
 ws-upgrade
 ws-upgrade-close-state
-kv-validation

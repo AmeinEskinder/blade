@@ -132,13 +132,13 @@ const _rpcWrite = (v: object) => {
   if (v instanceof Request || v instanceof Response) {
     if (v.bodyUsed) throw new TypeError("This ReadableStream is disturbed.");
     const body = v.body === null ? null : _attachStream(v.body, true);
-    const headers = [...v.headers];
+    const headers = _wireHeaders(v.headers);
     if (v instanceof Request) return { $: "request", url: v.url, method: v.method, redirect: v.redirect, headers, body };
     if (v.webSocket !== null) throw new DOMException("Cannot clone a WebSocket", "DataCloneError");
     const { status, statusText, url, redirected, encoded } = _resStateOf(v);
     return { $: "response", status, statusText, url, redirected, encoded, headers, body };
   }
-  if (v instanceof Headers) return { $: "headers", headers: [...v] };
+  if (v instanceof Headers) return { $: "headers", headers: _wireHeaders(v) };
   return undefined;
 };
 const _rpcEncode = (head: FrameHead, value: unknown): void => {
@@ -164,12 +164,10 @@ const _rpcEncode = (head: FrameHead, value: unknown): void => {
 
 const _rpcHeaders = (value: unknown): Headers => {
   if (!Array.isArray(value)) throw new TypeError("Invalid RPC headers");
-  const headers = new Headers();
   for (const pair of value) {
     if (!Array.isArray(pair) || pair.length !== 2) throw new TypeError("Invalid RPC header");
-    headers.append(pair[0], pair[1]);
   }
-  return headers;
+  return _receivedHeaders(value);
 };
 
 interface RpcValue {

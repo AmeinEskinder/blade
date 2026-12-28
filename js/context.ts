@@ -142,6 +142,10 @@ class AsyncLocalStorage {
   }
 }
 
+// This scope follows the same continuations as user storage, independently of the
+// event's lifetime and of the environment passed to the entrypoint.
+const _envScope = new AsyncLocalStorage();
+
 interface AsyncResourceOptions {
   triggerAsyncId?: unknown;
 }

@@ -93,6 +93,24 @@ const routes = {
     });
   },
 
+  async "/ssec-multipart"() {
+    const options = { ssecKey: new Uint8Array(32).fill(42) };
+    const upload = await B.createMultipartUpload("multipart-key", options);
+    const resumed = B.resumeMultipartUpload(upload.key, upload.uploadId);
+    const part = (ssecKey) => attempt(async () =>
+      (await resumed.uploadPart(1, "abc", { ssecKey })).partNumber);
+    const parts = [await part("abc"), await part(new Uint8Array(32)), await part(undefined)];
+    const latest = await resumed.uploadPart(1, "done", options);
+    await resumed.complete([latest]);
+    return report({
+      parts,
+      invalid: await attempt(() => B.createMultipartUpload("bad-key", { ssecKey: "z".repeat(64) })),
+      head: await attempt(async () => (await B.head(upload.key, { ssecKey: "bad" })).size),
+      missing: await attempt(async () => (await B.get(upload.key)).text()),
+      wrong: await attempt(async () => (await B.get(upload.key, { ssecKey: new Uint8Array(32) })).text()),
+    });
+  },
+
  // The content etag: identical bytes answer one etag and two versions.
   async "/etag"() {
     const first = await B.put("etag/first", "abc");

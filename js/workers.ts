@@ -1,7 +1,8 @@
 // What a program imports from `cloudflare:workers`.
 
-// The bindings. One object for as long as the VM lives: a program may import it before they are there.
-const _env: Env = {};
+// The bindings live for the VM's lifetime. Only the imported view follows withEnv.
+const _baseEnv: Env = {};
+let _env: Env = _baseEnv;
 
 interface WorkerContext {
   readonly props: unknown;
@@ -53,6 +54,67 @@ const _workerContext = (props: unknown): WorkerContext => ({
   get exports(): Record<string, unknown> { return _buildExports(); },
 });
 
+const _FETCH = Symbol();
+class ExtendableEvent extends Event {
+  constructor(...[token]: [symbol]) {
+    if (token !== _FETCH) throw new TypeError("Illegal constructor");
+    super("fetch");
+  }
+  waitUntil(...[work]: [unknown]): void { _waitUntil(work); }
+}
+
+interface FetchState {
+  response?: Promise<Response>;
+  passThrough: boolean;
+}
+const _fetchEvents = new WeakMap<FetchEvent, FetchState>();
+const _fetchState = (event: FetchEvent): FetchState => {
+  const state = _fetchEvents.get(event);
+  if (!state) throw new TypeError("Illegal invocation");
+  return state;
+};
+class FetchEvent extends ExtendableEvent {
+  declare readonly request: Request;
+  constructor(...[token, request]: [symbol, Request]) {
+    super(token);
+    Object.defineProperties(this, {
+      request: { value: request, enumerable: true, configurable: true },
+      actorState: { value: undefined, enumerable: true, configurable: true },
+    });
+    _fetchEvents.set(this, { passThrough: false });
+  }
+  respondWith(...[value]: [Response | Promise<Response>]): void {
+    const state = _fetchState(this);
+    if (state.response) throw new DOMException("FetchEvent.respondWith() has already been called; it can only be called once.", "InvalidStateError");
+    if (this.eventPhase === Event.NONE) throw new DOMException("Too late to call FetchEvent.respondWith().", "InvalidStateError");
+    state.response = Promise.resolve(value);
+    this.stopImmediatePropagation();
+  }
+  passThroughOnException(): void { _fetchState(this).passThrough = true; }
+}
+_setTag(FetchEvent.prototype, "FetchEvent");
+_setTag(ExtendableEvent.prototype, "ExtendableEvent");
+Object.defineProperties(FetchEvent.prototype, {
+  target: { get: () => _globalThis, configurable: true },
+  currentTarget: { get: () => _globalThis, configurable: true },
+  isTrusted: { get: () => true, configurable: true },
+  respondWith: { enumerable: true },
+  passThroughOnException: { enumerable: true },
+});
+Object.defineProperty(ExtendableEvent.prototype, "waitUntil", { enumerable: true });
+
+const _serviceWorkerFetch = async (request: Request): Promise<Response> => {
+  const event = new FetchEvent(_FETCH, request);
+  _globalEvents.dispatchEvent(event);
+  const state = _fetchState(event);
+  if (state.response) {
+    try { return await state.response; }
+    catch (error) { if (!state.passThrough) throw error; }
+  }
+  if (state.passThrough && !request.bodyUsed) return fetch(request);
+  throw new Error("The main module has no fetch handler");
+};
+
 /// What a worker's default export may answer to.
 type WorkerHandler = (...args: unknown[]) => unknown;
 interface WorkerHandlers {
@@ -78,7 +140,30 @@ class WorkflowEntrypoint {
 // Instances cross an RPC boundary by reference.
 class RpcTarget {}
 
-const _WORKERS_MODULE = { DurableObject, WorkerEntrypoint, WorkflowEntrypoint, RpcTarget, env: _env, waitUntil: _waitUntil };
+// Static imports retain the proxy. Resolve each access in the caller's context,
+// including enumeration (e.g. spreading env to override a single binding).
+const _currentEnv = (): object => {
+  const scoped = _envScope.getStore();
+  return scoped !== null && (typeof scoped === "object" || typeof scoped === "function") ? scoped : _baseEnv;
+};
+const _importedEnv = new Proxy({}, {
+  get: (_, key) => Reflect.get(_currentEnv(), key),
+  has: (_, key) => Reflect.has(_currentEnv(), key),
+  ownKeys: () => Reflect.ownKeys(_currentEnv()),
+  getOwnPropertyDescriptor(_, key) {
+    const descriptor = Reflect.getOwnPropertyDescriptor(_currentEnv(), key);
+    return descriptor && { ...descriptor, configurable: true };
+  },
+  set: (_, key, value) => Reflect.set(_currentEnv(), key, value),
+  deleteProperty: (_, key) => Reflect.deleteProperty(_currentEnv(), key),
+  defineProperty: (_, key, descriptor) => Reflect.defineProperty(_currentEnv(), key, descriptor),
+  preventExtensions: () => false,
+});
+const withEnv = (newEnv: unknown, fn: () => unknown): unknown => {
+  if (typeof fn !== "function") throw new TypeError("Failed to execute 'withEnv' on 'EnvModule': parameter 2 is not of type 'function'.");
+  return _envScope.run(newEnv === _importedEnv ? _currentEnv() : newEnv, fn);
+};
+const _WORKERS_MODULE = { DurableObject, WorkerEntrypoint, WorkflowEntrypoint, RpcTarget, env: _importedEnv, withEnv, waitUntil: _waitUntil };
 
 const _ENTRYPOINT_HANDLERS = ["constructor", "fetch", "connect", "scheduled", "queue", "tail", "trace", "email", "test"];
 

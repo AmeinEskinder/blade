@@ -70,6 +70,21 @@ const groups = {
     "AbortSignal.timeout, any": "const s=AbortSignal.any([AbortSignal.timeout(5)]);await new Promise(r=>s.addEventListener('abort',r));return s.aborted",
     "queueMicrotask, scheduler.wait": "await scheduler.wait(1);return await new Promise(r=>queueMicrotask(()=>r(true)))",
     "performance, navigator": "return performance.now()>=0&&navigator.userAgent==='Cloudflare-Workers'",
+    "navigator globals": `
+      return navigator instanceof Navigator && navigator.userAgent === "Cloudflare-Workers" &&
+        navigator.language === "en" && navigator.languages.join() === "en" &&
+        navigator.hardwareConcurrency === 1 && navigator.platform === "";`,
+    "navigator before default date": { date: "2022-03-20", source: program(`
+      return typeof navigator === "undefined" && typeof Navigator === "undefined" &&
+        !("navigator" in globalThis) && !("Navigator" in globalThis);`) },
+    "navigator before language": { date: "2022-03-21", source: program(`
+      return navigator instanceof Navigator && !("language" in navigator) && !("languages" in navigator) &&
+        navigator.userAgent === "Cloudflare-Workers" && navigator.hardwareConcurrency === 1;`) },
+    "navigator language disabled": { flags: ["disable_navigator_language"], source: program(`
+      return navigator instanceof Navigator && !("language" in navigator) && !("languages" in navigator);`) },
+    "navigator disabled": { flags: ["no_global_navigator"], source: program(`
+      return typeof navigator === "undefined" && typeof Navigator === "undefined" &&
+        !("navigator" in globalThis) && !("Navigator" in globalThis);`) },
     "atob, btoa": "return atob(btoa('abc'))==='abc'",
     "TextDecoder latin1/utf-16": "return new TextDecoder('utf-16le').decode(new Uint8Array([97,0]))==='a'&&new TextDecoder('windows-1252').decode(new Uint8Array([128]))==='€'",
     "console methods": "console.table([1]);console.group('a');console.time('x');console.timeEnd('x');console.dir({});console.count();return true",
@@ -105,15 +120,76 @@ const groups = {
     "ECDH, X25519": "for(const n of [{name:'ECDH',namedCurve:'P-256'},{name:'X25519'}]){const k=await crypto.subtle.generateKey(n,true,['deriveBits']);await crypto.subtle.deriveBits({name:n.name,public:k.publicKey},k.privateKey,256)} return true",
     "ECDSA, Ed25519, HMAC, HKDF": "const k=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);const s=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},k.privateKey,new Uint8Array(1));return crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},k.publicKey,s,new Uint8Array(1))",
     "timingSafeEqual, DigestStream": "return crypto.subtle.timingSafeEqual(new Uint8Array(1),new Uint8Array(1))&&!!new crypto.DigestStream('SHA-256')",
+    "DigestStream algorithms and close": `
+      for (const name of ["SHA-256", "SHA-1", "SHA-384", "SHA-512", "MD5"]) {
+        const stream = new crypto.DigestStream(name);
+        const writer = stream.getWriter();
+        const digest = stream.digest;
+        if (!(stream instanceof WritableStream) || !(digest instanceof Promise)) return false;
+        let settled = false;
+        digest.then(() => { settled = true; });
+        const bytes = new Uint8Array([0, 97, 98, 0]);
+        await writer.write(bytes.subarray(1, 3));
+        bytes.fill(0);
+        await writer.write(new Uint8Array([99]).buffer);
+        if (settled || Number(stream.bytesWritten) !== 3) return false;
+        await writer.close();
+        const result = await digest;
+        const expected = await crypto.subtle.digest(name, new Uint8Array([97, 98, 99]));
+        if (!(result instanceof ArrayBuffer) || !crypto.subtle.timingSafeEqual(result, expected)) return false;
+      }
+      return true;`,
+    "DigestStream abort": `
+      const stream = new crypto.DigestStream("SHA-256");
+      const reason = new Error("cancelled");
+      const rejected = stream.digest.then(() => false, error => error === reason);
+      await stream.abort(reason);
+      return rejected;`,
     "randomUUID": "return crypto.randomUUID().length===36",
   },
   modules: {
+    "withEnv async scopes": { source: `
+      import { env, withEnv } from "cloudflare:workers";
+      const read = () => env.scope;
+      export default {
+        async fetch(_request, bindings) {
+          const run = scope => withEnv({ scope }, async () => {
+            await scheduler.wait(1);
+            const before = read();
+            const nested = await withEnv({ scope: scope + "!" }, async () => {
+              await Promise.resolve();
+              return read();
+            });
+            return [before, nested, read(), Object.keys(env), "scope" in env, bindings.scope];
+          });
+          const pending = Promise.all([run("first"), run("second")]);
+          const outside = read();
+          const sync = withEnv({ scope: "sync" }, read);
+          let thrown;
+          try { withEnv({ scope: "error" }, () => { throw new Error(read()); }); }
+          catch (e) { thrown = e.message; }
+          return Response.json([env === bindings, outside, sync, thrown, await pending, read()]);
+        },
+      };` },
     "import env, waitUntil from cloudflare:workers": { source: "import {env,waitUntil,WorkerEntrypoint,RpcTarget} from 'cloudflare:workers';export default{fetch(){return new Response(typeof waitUntil==='function'&&typeof RpcTarget==='function'&&!!env&&typeof WorkerEntrypoint==='function'?'ok':'no')}}" },
     "cloudflare:sockets connect": { source: "import {connect} from 'cloudflare:sockets';export default{fetch(){return new Response(typeof connect==='function'?'ok':'no')}}" },
     "class WorkerEntrypoint default": { source: "import {WorkerEntrypoint} from 'cloudflare:workers';export default class extends WorkerEntrypoint{fetch(){return new Response(this.env&&this.ctx?'ok':'no')}}" },
     "ctx.exports, ctx.props": { source: "export default{fetch(r,e,ctx){return new Response(ctx.exports&&ctx.props?'ok':'no')}}" },
     "top-level await": { source: "const x=await Promise.resolve('ok');export default{fetch(){return new Response(x)}}" },
     "addEventListener fetch": { source: "addEventListener('fetch',e=>e.respondWith(new Response('ok')))" },
+    "FetchEvent lifetime": { source: `
+      addEventListener("fetch", function (event) {
+        event.passThroughOnException();
+        let finished = false, duplicate;
+        const work = Promise.resolve().then(() => { finished = true; });
+        event.waitUntil(work);
+        event.respondWith(work.then(() => Response.json([
+          event instanceof FetchEvent, event instanceof ExtendableEvent, event instanceof Event,
+          event.type, event.request.method, event.isTrusted, event.cancelable, this === globalThis,
+          event.target === globalThis, event.currentTarget === globalThis, finished, duplicate,
+        ])));
+        try { event.respondWith(new Response("twice")); } catch (e) { duplicate = String(e); }
+      });` },
   },
   node: {
     "node:buffer": { source: "import * as n from 'node:buffer';const m=n.default??n;export default{fetch(){return new Response((m.Buffer.from('a').toString('hex')==='61')?'ok':'no')}}" },
@@ -142,4 +218,4 @@ const groups = {
 };
 
 export const probes = Object.entries(groups).flatMap(([group, list]) =>
-  Object.entries(list).map(([name, probe]) => ({ group, name, source: probe.source ?? program(probe) })));
+  Object.entries(list).map(([name, probe]) => ({ group, name, ...(typeof probe === "string" ? { source: program(probe) } : probe) })));

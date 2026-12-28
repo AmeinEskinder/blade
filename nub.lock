@@ -14,6 +14,9 @@ importers:
       bless:
         specifier: github:ryuzcorp/bless#v0.1.0-beta.4
         version: https://codeload.github.com/ryuzcorp/bless/tar.gz/6366deff0fc418ce99526648264539a484063533
+      temporal-polyfill:
+        specifier: 1.0.9
+        version: 1.0.9
       typescript:
         specifier: 5.9.3
         version: 5.9.3
@@ -27,6 +30,15 @@ packages:
     resolution: {gitHosted: true, integrity: sha512-0vE/FTUnekvhhuBf0O99PXH2GeYFV9HOQ06bKsj65/D1Lw9e2ZO/W4wpG3c6fIhR1R9DwBK3q8g8fVJq5vt/cQ==, tarball: https://codeload.github.com/ryuzcorp/bless/tar.gz/6366deff0fc418ce99526648264539a484063533}
     version: 0.0.0
 
+  temporal-polyfill@1.0.9:
+    resolution: {integrity: sha512-DPZZyb4Q8fwVUtWCN0Ugj4ZEHC0BfNHJxqRkNKpCSC9A0m7KowVRBz6mq8SjVvafMG+f7y8uioOICCNmj+j84Q==}
+
+  temporal-spec@1.0.1:
+    resolution: {integrity: sha512-wxVoanmDeavXie1vu2JaQ3WIc3JZnWAOYFBsJyATaVsXsycKYUflGsyBmrRSnoCpZJpwPyr38VpgSUlQ8CbFxg==}
+
+  temporal-utils@1.0.5:
+    resolution: {integrity: sha512-8gRTzLbYDO3e4riWZ+wbKQ70Q8A5j8EI7fpSPgni151f/dDg26mPwfin1d/xk0TssDGuPE3hNfUwWsZf9DZi3A==}
+
   typescript@5.9.3:
     resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
     engines: {node: '>=14.17'}
@@ -37,5 +49,14 @@ snapshots:
   '@cloudflare/workers-types@5.20261217.1': {}
 
   bless@https://codeload.github.com/ryuzcorp/bless/tar.gz/6366deff0fc418ce99526648264539a484063533: {}
+
+  temporal-polyfill@1.0.9:
+    dependencies:
+      temporal-spec: 1.0.1
+      temporal-utils: 1.0.5
+
+  temporal-spec@1.0.1: {}
+
+  temporal-utils@1.0.5: {}
 
   typescript@5.9.3: {}

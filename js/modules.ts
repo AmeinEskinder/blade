@@ -94,6 +94,12 @@ const _moduleRegistry = (entries: ModuleTable, main: string, config: AppConfig) 
       if (path === "node:buffer" && native) _nodeBuffer(ns as unknown as NodeBufferModule);
       if (entry?.kind === "node" && path === "node:process") {
         const proc = (ns as NodeProcessModule).default;
+        if (_compatibilityFlags.nodejs_process_version_24) {
+          const version = "v24.22.2";
+          Object.assign(proc, { version });
+          Object.assign(ns, { version });
+          proc.versions.node = version.slice(1);
+        }
         if (config.node && config.node.date >= "2025-04-01") Object.assign(proc.env, config.node.env);
         const getBuiltinModule = (id: string) => {
           if (typeof id !== "string") throw new TypeError("The id must be a string");

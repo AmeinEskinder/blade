@@ -407,7 +407,9 @@ async function bootBlade(dir) {
   if (process.env.TMPDIR) env.TMPDIR = process.env.TMPDIR;
   const child = spawn(
     bladeBin,
-    ["serve", dir, "--port", "0", "--data", join(dir, ".blade-data"), "--cells", "1",
+    // Match workerd's UTF-8 header conversion and its experimental local
+    // storage services. BLADE defaults to ByteString headers and encrypted SSE-C.
+    ["serve", dir, "--storage", "workerd-local", "--header-encoding", "utf8", "--port", "0", "--data", join(dir, ".blade-data"), "--cells", "1",
       "--allow-fetch", "127.0.0.1", "--allow-fetch", "localhost",
       ...(existsSync(join(dir, "service/wrangler.json")) ? ["--service", join(dir, "service")] : [])],
     { cwd: dir, env, stdio: ["ignore", "ignore", "pipe"] },
@@ -428,7 +430,7 @@ async function bootBlade(dir) {
       child.once("error", reject);
       // An app blade cannot start fails fast instead of timing out: the
       // fixture's cases all fail and the run goes on.
-      child.once("exit", (code) => reject(new Error(stderr.match(/^blade: .*/m)?.[0] ?? `blade exited ${code}`)));
+      child.once("exit", (code) => reject(new Error(stderr.match(/^blade: .*/gm)?.at(-1) ?? `blade exited ${code}`)));
     });
     await waitListening(addr);
     return { addr, stop: () => release(child) };
@@ -710,7 +712,8 @@ async function probeDir(probe) {
   await writeFile(join(dir, "wrangler.json"), JSON.stringify({
     name: "probe",
     main: "worker.js",
-    compatibility_date: "2026-12-01",
+    compatibility_date: probe.date ?? "2026-12-01",
+    compatibility_flags: probe.flags,
     // Else workerd looks for esbuild.
     no_bundle: true,
   }));

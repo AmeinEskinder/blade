@@ -89,7 +89,7 @@ const _waitUntil = (work: unknown): void => {
 
 interface TraceRequestData { url: string; method: string; headers: [string, string][] }
 const _tailRequest = ({ url, method, headers: pairs }: TraceRequestData): TraceRequest => {
-  const headers = Object.fromEntries(new Headers(pairs));
+  const headers = Object.fromEntries(_receivedHeaders(pairs));
   const original: TraceRequest = { url, method, headers, getUnredacted() { return original; } };
   const safe = { ...headers };
   for (const key of Object.keys(safe)) {
