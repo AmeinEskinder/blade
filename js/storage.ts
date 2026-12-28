@@ -35,16 +35,16 @@ interface CursorState {
   statements: number;
   at: number;
 }
-const _cursors = new WeakMap<SqlStorageCursor, CursorState>();
-const _cursorState = (cursor: SqlStorageCursor): CursorState => {
+const _cursors = new WeakMap<Cursor, CursorState>();
+const _cursorState = (cursor: Cursor): CursorState => {
   const s = _cursors.get(cursor);
-  if (s === undefined) throw new TypeError("Invalid SqlStorageCursor");
+  if (s === undefined) throw new TypeError("Invalid Cursor");
   return s;
 };
 let _cursorId = 0;
 // Bless clears WeakRefs during collection, but does not run JS finalizers. So queries
 // close what was abandoned, each time that there are twice as many.
-const _liveCursors = new Map<number, WeakRef<SqlStorageCursor>>();
+const _liveCursors = new Map<number, WeakRef<Cursor>>();
 let _collectAt = 16;
 const _collectCursors = (): void => {
   for (const [id, ref] of _liveCursors) {
@@ -54,7 +54,7 @@ const _collectCursors = (): void => {
   }
   _collectAt = Math.max(16, _liveCursors.size * 2);
 };
-const _nextCells = (cursor: SqlStorageCursor): unknown[] | undefined => {
+const _nextCells = (cursor: Cursor): unknown[] | undefined => {
   const s = _cursorState(cursor);
   const row = s.rows[s.at++];
   if (s.cursor !== undefined) {
@@ -92,8 +92,10 @@ const _restOf = (s: CursorState, id: number): void => {
     if (s.cursor === undefined) _liveCursors.delete(id);
   }
 };
-class SqlStorageCursor {
-  constructor({ c, r, w, d, n, cursor, read }: SqlCursorData) {
+class Cursor {
+  constructor(data: SqlCursorData) {
+    if (!data) throw new TypeError("Illegal constructor");
+    const { c, r, w, d, n, cursor, read } = data;
     _cursors.set(this, { columns: c, rows: r, written: w, changed: d, statements: n, at: 0, cursor, read: read ?? r.length });
     if (cursor !== undefined) _liveCursors.set(cursor, new WeakRef(this));
   }
@@ -106,7 +108,7 @@ class SqlStorageCursor {
     if (!row) return { done: true, value: undefined };
     return { done: false, value: _rows.objects(s.columns, [row], 0)[0] };
   }
-  [Symbol.iterator](): SqlStorageCursor { return this; }
+  [Symbol.iterator](): Cursor { return this; }
   toArray(): SqlRow[] {
     const s = _cursorState(this);
     const out: SqlRow[] = [];
@@ -183,210 +185,294 @@ const _stored = (text: string): unknown => _decode(text, (node) => {
   throw new TypeError("Invalid stored object");
 });
 
-interface DurableObjectStorage {
-  sql: { exec: (query: unknown, ...params: unknown[]) => SqlStorageCursor; readonly databaseSize: number };
-  kv: {
-    get(key: unknown): unknown;
-    put(key: unknown, value: unknown): void;
-    delete(key: unknown): boolean;
-    list(options?: KvListOptions): Map<string, unknown>;
-  };
-  get: (key: unknown, options?: unknown) => Promise<unknown>;
-  put: (key?: unknown, value?: unknown, options?: unknown) => Promise<void>;
-  delete: (key: unknown, options?: unknown) => Promise<unknown>;
-  list: (options?: KvListOptions) => Promise<Map<string, unknown>>;
-  deleteAll: (options?: unknown) => Promise<void>;
-  setAlarm: (at: unknown, options?: unknown) => Promise<void>;
-  getAlarm: (options?: unknown) => Promise<number | null>;
-  deleteAlarm: (options?: unknown) => Promise<void>;
-  transaction: (run: (txn: DurableObjectTransaction) => unknown) => Promise<unknown>;
-  transactionSync: (run: () => unknown) => unknown;
-  sync: () => Promise<void>;
+// WebIDL methods are enumerable and have no formal arguments on Workers.
+const _bindingMethods = (obj: object): void => {
+  for (const name of Object.getOwnPropertyNames(obj)) {
+    if (name === "constructor") continue;
+    const desc = Object.getOwnPropertyDescriptor(obj, name);
+    if (!desc) continue;
+    if (typeof desc.value === "function") Object.defineProperty(desc.value, "length", { value: 0 });
+    if (!desc.enumerable) Object.defineProperty(obj, name, { ...desc, enumerable: true });
+  }
+};
+const _bindingClass = (ctor: { prototype: object; name: string }): void => {
+  _bindingMethods(ctor.prototype);
+  Object.defineProperty(ctor.prototype, Symbol.toStringTag, { value: ctor.name, writable: true, configurable: true });
+};
+_bindingClass(Cursor);
+
+class Statement {
+  constructor() { throw new TypeError("Illegal constructor"); }
 }
+
+type FacetPath = () => string;
+class SqlStorage {
+  #facet: FacetPath | undefined;
+  constructor(facet?: FacetPath) { this.#facet = facet; }
+  declare Cursor: typeof Cursor;
+  declare Statement: typeof Statement;
+  exec(query: unknown, ...params: unknown[]): Cursor {
+    const facet = this.#facet;
+    const text = String(query);
+    const values = params.map(_sqlParam);
+    if (_liveCursors.size >= _collectAt) _collectCursors();
+    return new Cursor(facet ? __blade_facet(facet(), "sql", text, values) : __blade_sql(text, values, ++_cursorId));
+  }
+  get databaseSize(): number { return this.#facet ? __blade_facet(this.#facet(), "sql", "", null) : __blade_sql("", null); }
+}
+Object.assign(SqlStorage.prototype, { Cursor, Statement });
+_bindingClass(SqlStorage);
+
+// The list inherits the Workers iterator helpers, including the two that
+// the pinned runtime does not yet install.
+if (!("includes" in Iterator.prototype)) {
+  Object.defineProperty(Iterator.prototype, "includes", {
+    configurable: true, writable: true,
+    value: function includes(this: IteratorObject<unknown>, item: unknown): boolean {
+      for (const value of this) if (value === item || Object.is(value, item)) return true;
+      return false;
+    },
+  });
+}
+if (!("join" in Iterator.prototype)) {
+  Object.defineProperty(Iterator.prototype, "join", {
+    configurable: true, writable: true,
+    value: function join(this: IteratorObject<unknown>, separator?: string): string {
+      return Array.from(this).join(separator);
+    },
+  });
+}
+const _entries = new WeakMap<ListIterator, MapIterator<[string, unknown]>>();
+class ListIterator extends Iterator<[string, unknown]> {
+  constructor(rows: Map<string, unknown>) {
+    super();
+    // Older programs use keys() on the result of a synchronous list.
+    const iterator = new Proxy(this, {
+      get(target, key, receiver) {
+        return key === "keys" ? () => rows.keys() : Reflect.get(target, key, receiver);
+      },
+    });
+    _entries.set(iterator, rows.entries());
+    return iterator;
+  }
+  next(): IteratorResult<[string, unknown]> {
+    const entries = _entries.get(this);
+    if (!entries) throw _illegalInvocation();
+    return entries.next();
+  }
+}
+_bindingClass(ListIterator);
+
+class SyncKvStorage {
+  #facet: FacetPath | undefined;
+  constructor(facet?: FacetPath) { this.#facet = facet; }
+  get(key: unknown): unknown {
+    const k = _key(key, arguments.length, "get", true);
+    const s = this.#facet ? __blade_facet(this.#facet(), "kv", "get", k) : __blade_kv("get", k);
+    return s === null ? undefined : _stored(s);
+  }
+  put(key: unknown, value: unknown): void {
+    const k = _key(key, arguments.length, "put", true);
+    if (arguments.length === 1) throw new TypeError("Failed to execute 'put' on 'SyncKvStorage': parameter 2 is not of type 'Value'.");
+    const text = _storeValue(value);
+    if (this.#facet) __blade_facet(this.#facet(), "kv", "put", k, text);
+    else __blade_kv("put", k, text);
+  }
+  delete(key: unknown): boolean {
+    const k = _key(key, arguments.length, "delete", true);
+    return this.#facet ? __blade_facet(this.#facet(), "kv", "delete", k) : __blade_kv("delete", k);
+  }
+  list(options?: KvListOptions): ListIterator {
+    const o: KvListOptions = _checkDict(options, "list", "DurableObjectStorage", 1, "ListOptions");
+    if (o.start !== undefined && o.startAfter !== undefined) {
+      throw new TypeError("list() cannot be called with both start and startAfter values.");
+    }
+    const optStr = (v: unknown): string | null => v === undefined ? null : String(v);
+    let limit: number | null = null;
+    if (o.limit !== undefined) {
+      if (typeof o.limit === "bigint") throw new TypeError("Cannot convert a BigInt value to a number");
+      const num = Number(o.limit);
+      if (Number.isFinite(num) && (num > 2147483647 || num < -2147483648)) {
+        throw new TypeError("Value out of range. Must be between -2147483648 and 2147483647 (inclusive).");
+      }
+      limit = Number.isFinite(num) ? Math.trunc(num) : 0;
+      if (limit < 1) throw new TypeError("List limit must be positive.");
+    }
+    const args = [optStr(o.prefix), optStr(o.start), optStr(o.startAfter), optStr(o.end), limit, Boolean(o.reverse)] as const;
+    const rows = this.#facet ? __blade_facet(this.#facet(), "kv", "list", ...args) : __blade_kv("list", ...args);
+    return new ListIterator(new Map(rows.map(([k, v]) => [k, _stored(v)])));
+  }
+}
+_bindingClass(SyncKvStorage);
+
 interface DurableObjectTransaction extends DurableObjectStorage {
-  rollback: () => void;
+  rollback(): void;
 }
 
-// Bind every storage operation to the owning actor, including callbacks that
-// run after an await and savepoints created by a nested transaction.
-const _makeStorage = (facet?: () => string): DurableObjectStorage => {
-  const savepoint = (op: "begin" | "release" | "rollback") =>
-    facet ? __blade_facet(facet(), "savepoint", op) : __blade_savepoint(op);
-  const kv = {
-    get(key: unknown): unknown {
-      const k = _key(key, arguments.length, "get", true);
-      const s = facet ? __blade_facet(facet(), "kv", "get", k) : __blade_kv("get", k);
-      return s === null ? undefined : _stored(s);
-    },
-    put(key: unknown, value: unknown): void {
-      const k = _key(key, arguments.length, "put", true);
-      if (arguments.length === 1) throw new TypeError("Failed to execute 'put' on 'SyncKvStorage': parameter 2 is not of type 'Value'.");
-      const text = _storeValue(value);
-      if (facet) __blade_facet(facet(), "kv", "put", k, text);
-      else __blade_kv("put", k, text);
-    },
-    delete(key: unknown): boolean {
-      const k = _key(key, arguments.length, "delete", true);
-      return facet ? __blade_facet(facet(), "kv", "delete", k) : __blade_kv("delete", k);
-    },
-    list(options?: KvListOptions): Map<string, unknown> {
-      const o: KvListOptions = _checkDict(options, "list", "DurableObjectStorage", 1, "ListOptions");
-      if (o.start !== undefined && o.startAfter !== undefined) {
-        throw new TypeError("list() cannot be called with both start and startAfter values.");
-      }
-      const optStr = (v: unknown): string | null => v === undefined ? null : String(v);
-      let limit: number | null = null;
-      if (o.limit !== undefined) {
-        if (typeof o.limit === "bigint") throw new TypeError("Cannot convert a BigInt value to a number");
-        const num = Number(o.limit);
-        if (Number.isFinite(num) && (num > 2147483647 || num < -2147483648)) {
-          throw new TypeError("Value out of range. Must be between -2147483648 and 2147483647 (inclusive).");
-        }
-        limit = Number.isFinite(num) ? Math.trunc(num) : 0;
-        if (limit < 1) throw new TypeError("List limit must be positive.");
-      }
-      const args = [optStr(o.prefix), optStr(o.start), optStr(o.startAfter), optStr(o.end), limit, Boolean(o.reverse)] as const;
-      const rows = facet ? __blade_facet(facet(), "kv", "list", ...args) : __blade_kv("list", ...args);
-      return new Map(rows.map(([k, v]) => [k, _stored(v)]));
-    },
-  };
+// Each transaction has the same storage and queue as its owner.
+interface StorageState {
+  facet?: FacetPath;
+  queue: Promise<unknown>;
+}
+const _stores = new WeakMap<DurableObjectStorage, StorageState>();
+const _storeOf = (storage: DurableObjectStorage): StorageState => {
+  const state = _stores.get(storage);
+  if (!state) throw new TypeError("Illegal invocation");
+  return state;
+};
+const _savepoint = (s: StorageState, op: "begin" | "release" | "rollback"): void => {
+  if (s.facet) __blade_facet(s.facet(), "savepoint", op);
+  else __blade_savepoint(op);
+};
 
-  const _transactionSync = (run: () => unknown): unknown => {
-    savepoint("begin");
+const _PUT_SHAPE_ERROR =
+  "put() may only be called with a single key-value pair and optional options as put(key, value, options) or with multiple key-value pairs and optional options as put(entries, options)";
+
+const _putValue = (storage: DurableObjectStorage, hasArgs: boolean, key: unknown, value: unknown, options?: unknown): void => {
+  if (!hasArgs) throw new TypeError("Failed to execute 'put' on 'DurableObjectStorage': parameter 1 is not of type 'string or object'.");
+  const isEntries = ((typeof key === "object" && key !== null) || typeof key === "function") && !Array.isArray(key);
+  if (isEntries) {
+    if (value !== undefined && value !== null && typeof value !== "object" && typeof value !== "function") {
+      throw new TypeError(_PUT_SHAPE_ERROR);
+    }
+    storage.transactionSync(() => {
+      for (const [k, v] of Object.entries(key)) {
+        if (v !== undefined) storage.kv.put(k, v);
+      }
+    });
+    return;
+  }
+  if (typeof key === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
+  const strKey = String(key);
+  _checkDict(options, "put", "DurableObjectStorage", 3, "PutOptions");
+  if (value === undefined) throw new TypeError("put() called with undefined value.");
+  storage.kv.put(strKey, value);
+};
+
+// Track the enclosing transaction via the VM async context so sibling transactions serialize
+// while awaited calls nested inside a callback run as savepoints.
+const _TX_CTX_KEY = {};
+const _inTransaction = (state: StorageState): boolean => {
+  const ctx = __ps_async_ctx_get() as unknown[] | undefined;
+  if (ctx === undefined) return false;
+  for (let i = ctx.length - 2; i >= 0; i -= 2) {
+    if (ctx[i] === _TX_CTX_KEY && ctx[i + 1] === state) return true;
+  }
+  return false;
+};
+
+class DurableObjectStorage {
+  declare kv: SyncKvStorage;
+  declare sql: SqlStorage;
+  constructor(facet?: FacetPath) {
+    this.kv = new SyncKvStorage(facet);
+    this.sql = new SqlStorage(facet);
+    _stores.set(this, { facet, queue: Promise.resolve() });
+  }
+  transactionSync<T>(run: () => T): T {
+    const state = _storeOf(this);
+    _savepoint(state, "begin");
     try {
       const value = run();
       if (value instanceof Promise) throw new TypeError("transactionSync callbacks must not return a promise");
-      savepoint("release");
+      _savepoint(state, "release");
       return value;
     } catch (e) {
-      savepoint("rollback");
+      _savepoint(state, "rollback");
       throw e;
     }
-  };
+  }
 
-  let _txQueue: Promise<unknown> = Promise.resolve();
-
-  const _PUT_SHAPE_ERROR =
-    "put() may only be called with a single key-value pair and optional options as put(key, value, options) or with multiple key-value pairs and optional options as put(entries, options)";
-
-  const _putValue = (hasArgs: boolean, key: unknown, value: unknown, options?: unknown): void => {
-    if (!hasArgs) throw new TypeError("Failed to execute 'put' on 'DurableObjectStorage': parameter 1 is not of type 'string or object'.");
-    const isEntries = ((typeof key === "object" && key !== null) || typeof key === "function") && !Array.isArray(key);
-    if (isEntries) {
-      if (value !== undefined && value !== null && typeof value !== "object" && typeof value !== "function") {
-        throw new TypeError(_PUT_SHAPE_ERROR);
-      }
-      _transactionSync(() => {
-        for (const [k, v] of Object.entries(key)) {
-          if (v !== undefined) kv.put(k, v);
-        }
-      });
-      return;
-    }
-    if (typeof key === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
-    const strKey = String(key);
-    _checkDict(options, "put", "DurableObjectStorage", 3, "PutOptions");
-    if (value === undefined) throw new TypeError("put() called with undefined value.");
-    kv.put(strKey, value);
-  };
-
-  // Track the enclosing transaction via the VM async context so sibling transactions serialize
-  // while awaited calls nested inside a callback run as savepoints.
-  const _TX_CTX_KEY = {};
-  const _inTransaction = (): boolean => {
-    const ctx = __ps_async_ctx_get() as unknown[] | undefined;
-    if (ctx === undefined) return false;
-    for (let i = ctx.length - 2; i >= 0; i -= 2) {
-      if (ctx[i] === _TX_CTX_KEY) return true;
-    }
-    return false;
-  };
-
-  const _runTransaction = async (run: (txn: DurableObjectTransaction) => unknown): Promise<unknown> => {
+  async transaction<T>(run: (txn: DurableObjectTransaction) => Promise<T>): Promise<T | undefined> {
+    const state = _storeOf(this);
     let rolledBack = false;
-    const txn: DurableObjectTransaction = {
-      ...storage,
-      rollback(): void { rolledBack = true; },
-    };
-    const execute = async (): Promise<unknown> => {
-      savepoint("begin");
+    const txn: DurableObjectTransaction = Object.create(DurableObjectStorage.prototype);
+    txn.kv = this.kv;
+    txn.sql = this.sql;
+    _stores.set(txn, state);
+    txn.rollback = () => { rolledBack = true; };
+    const execute = async (): Promise<T | undefined> => {
+      _savepoint(state, "begin");
       const cur = __ps_async_ctx_get() as unknown[] | undefined;
-      const prev = __ps_async_ctx_swap(cur === undefined ? [_TX_CTX_KEY, true] : [...cur, _TX_CTX_KEY, true]);
+      const prev = __ps_async_ctx_swap(cur === undefined ? [_TX_CTX_KEY, state] : [...cur, _TX_CTX_KEY, state]);
       try {
         const value = await run(txn);
         if (rolledBack) {
-          savepoint("rollback");
+          _savepoint(state, "rollback");
           return undefined;
         }
-        savepoint("release");
+        _savepoint(state, "release");
         return value;
       } catch (e) {
-        savepoint("rollback");
+        _savepoint(state, "rollback");
         throw e;
       } finally {
         __ps_async_ctx_swap(prev);
       }
     };
-    if (_inTransaction()) return execute();
-    const next = _txQueue.then(execute, execute);
+    if (_inTransaction(state)) return execute();
+    const next = state.queue.then(execute, execute);
     // Defer the tail by a microtask so callers' reactions on `next` settle before the next transaction runs.
-    _txQueue = next.then(() => Promise.resolve(), () => Promise.resolve());
+    state.queue = next.then(() => Promise.resolve(), () => Promise.resolve());
     return next;
-  };
-
-  const storage: DurableObjectStorage = {
-    sql: {
-      exec(query: unknown, ...params: unknown[]): SqlStorageCursor {
-        const text = String(query);
-        const values = params.map(_sqlParam);
-        if (_liveCursors.size >= _collectAt) _collectCursors();
-        return new SqlStorageCursor(facet ? __blade_facet(facet(), "sql", text, values) : __blade_sql(text, values, ++_cursorId));
-      },
-      get databaseSize(): number { return facet ? __blade_facet(facet(), "sql", "", null) : __blade_sql("", null); },
-    },
-    kv,
-    async get(key: unknown, options?: unknown): Promise<unknown> {
-      _checkDict(options, "get", "DurableObjectStorage", 2, "GetOptions");
-      if (!Array.isArray(key)) return kv.get(_key(key, arguments.length, "get"));
-      return new Map(key.map((k) => `${k}`).sort().map((k): [string, unknown] => [k, kv.get(k)]).filter(([, v]) => v !== undefined));
-    },
-    async put(key?: unknown, value?: unknown, options?: unknown): Promise<void> {
-      _putValue(arguments.length > 0, key, value, options);
-    },
-    async delete(key: unknown, options?: unknown): Promise<unknown> {
-      _checkDict(options, "delete", "DurableObjectStorage", 2, "PutOptions");
-      if (!Array.isArray(key)) return kv.delete(_key(key, arguments.length, "delete"));
-      return key.map((k) => `${k}`).filter((k) => kv.delete(k)).length;
-    },
-    async list(options?: KvListOptions): Promise<Map<string, unknown>> { return kv.list(options); },
-    async deleteAll(options?: unknown): Promise<void> {
-      _checkDict(options, "deleteAll", "DurableObjectStorage", 1, "PutOptions");
-      if (facet) __blade_facet(facet(), "kv", "deleteAll");
-      else __blade_kv("deleteAll");
-    },
-    async setAlarm(at: unknown, options?: unknown): Promise<void> {
-      _checkDict(options, "setAlarm", "DurableObjectStorage", 2, "SetAlarmOptions");
-      if (!(at instanceof Date) && (typeof at !== "number" || !Number.isFinite(at))) {
-        throw new TypeError("Failed to execute 'setAlarm' on 'DurableObjectStorage': parameter 1 is not of type 'date'.");
-      }
-      if (facet) throw new Error("Facets cannot set alarms.");
-      if (typeof (_object as unknown as { alarm?: unknown } | null)?.alarm !== "function") {
-        throw new TypeError("Your Durable Object class must have an alarm() handler in order to call setAlarm()");
-      }
-      __blade_alarm("set", at instanceof Date ? at.getTime() : at);
-    },
-    async getAlarm(options?: unknown): Promise<number | null> {
-      _checkDict(options, "getAlarm", "DurableObjectStorage", 1, "GetAlarmOptions");
-      return facet ? null : __blade_alarm("get");
-    },
-    async deleteAlarm(options?: unknown): Promise<void> {
-      _checkDict(options, "deleteAlarm", "DurableObjectStorage", 1, "SetAlarmOptions");
-      if (!facet) __blade_alarm("delete");
-    },
-    transaction: _runTransaction,
-    transactionSync: _transactionSync,
-    // Writes are durable before anything leaves the object, so there is nothing to wait for.
-    async sync() {},
-  };
-  return storage;
-};
+  }
+  async get(key: unknown, options?: unknown): Promise<unknown> {
+    _checkDict(options, "get", "DurableObjectStorage", 2, "GetOptions");
+    if (!Array.isArray(key)) return this.kv.get(_key(key, arguments.length, "get"));
+    return new Map(key.map((k) => `${k}`).sort().map((k): [string, unknown] => [k, this.kv.get(k)]).filter(([, v]) => v !== undefined));
+  }
+  async put(key?: unknown, value?: unknown, options?: unknown): Promise<void> {
+    _putValue(this, arguments.length > 0, key, value, options);
+  }
+  async delete(key: unknown, options?: unknown): Promise<unknown> {
+    _checkDict(options, "delete", "DurableObjectStorage", 2, "PutOptions");
+    if (!Array.isArray(key)) return this.kv.delete(_key(key, arguments.length, "delete"));
+    return key.map((k) => `${k}`).filter((k) => this.kv.delete(k)).length;
+  }
+  async list(options?: KvListOptions): Promise<Map<string, unknown>> { return new Map(this.kv.list(options)); }
+  async deleteAll(options?: unknown): Promise<void> {
+    _checkDict(options, "deleteAll", "DurableObjectStorage", 1, "PutOptions");
+    const { facet } = _storeOf(this);
+    if (facet) __blade_facet(facet(), "kv", "deleteAll");
+    else __blade_kv("deleteAll");
+  }
+  async setAlarm(at: unknown, options?: unknown): Promise<void> {
+    _checkDict(options, "setAlarm", "DurableObjectStorage", 2, "SetAlarmOptions");
+    if (!(at instanceof Date) && (typeof at !== "number" || !Number.isFinite(at))) {
+      throw new TypeError("Failed to execute 'setAlarm' on 'DurableObjectStorage': parameter 1 is not of type 'date'.");
+    }
+    if (_storeOf(this).facet) throw new Error("Facets cannot set alarms.");
+    if (typeof (_object as unknown as { alarm?: unknown } | null)?.alarm !== "function") {
+      throw new TypeError("Your Durable Object class must have an alarm() handler in order to call setAlarm()");
+    }
+    __blade_alarm("set", at instanceof Date ? at.getTime() : at);
+  }
+  async getAlarm(options?: unknown): Promise<number | null> {
+    _checkDict(options, "getAlarm", "DurableObjectStorage", 1, "GetAlarmOptions");
+    return _storeOf(this).facet ? null : __blade_alarm("get");
+  }
+  async deleteAlarm(options?: unknown): Promise<void> {
+    _checkDict(options, "deleteAlarm", "DurableObjectStorage", 1, "SetAlarmOptions");
+    if (!_storeOf(this).facet) __blade_alarm("delete");
+  }
+  async sync(): Promise<void> {}
+  async getCurrentBookmark(): Promise<string> {
+    const { facet } = _storeOf(this);
+    const sequence = (facet ? __blade_facet(facet(), "sql", "sequence", true) : __blade_sql("sequence", true)) - 1;
+    return "00000000-" + sequence.toString(16).padStart(8, "0") + "-00000000-00000000000000000000000000000000";
+  }
+  async getBookmarkForTime(time: unknown): Promise<string> {
+    if (!(time instanceof Date) && typeof time !== "number") {
+      throw new TypeError("Failed to execute 'getBookmarkForTime' on 'DurableObjectStorage': parameter 1 is not of type 'date'.");
+    }
+    if (!Number.isFinite(Number(time))) throw new TypeError("The value cannot be converted because it is not a valid Date.");
+    throw new Error(_NO_PITR);
+  }
+  async onNextSessionRestoreBookmark(bookmark: unknown): Promise<string> {
+    if (!arguments.length) throw new TypeError("Failed to execute 'onNextSessionRestoreBookmark' on 'DurableObjectStorage': parameter 1 is not of type 'string'.");
+    void `${bookmark}`;
+    throw new Error(_NO_PITR);
+  }
+}
+const _NO_PITR = "This Durable Object's storage back-end does not implement point-in-time recovery.";
+_bindingClass(DurableObjectStorage);

@@ -182,7 +182,8 @@ export const cases = [
   { name: "codegen-wasm-import", fixture: "codegen", path: "/wasm-import" },
   { name: "kv-get-types", fixture: "kvbindings", path: "/get-types" },
   { name: "kv-keys", fixture: "kvbindings", path: "/keys" },
-  { name: "kv-validation", fixture: "kvbindings", path: "/validation" },
+  // This route writes and reads back the full 25 MiB KV value limit.
+  { name: "kv-validation", fixture: "kvbindings", path: "/validation", timeoutMs: 30_000 },
   { name: "kv-list", fixture: "kvbindings", path: "/list" },
   { name: "kv-bulk", fixture: "kvbindings", path: "/bulk" },
   { name: "kv-options", fixture: "kvbindings", path: "/options" },

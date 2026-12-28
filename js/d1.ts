@@ -73,7 +73,8 @@ class D1PreparedStatement {
     }
     return row[column as string];
   }
-  async raw({ columnNames = false }: { columnNames?: unknown } = {}): Promise<unknown> {
+  async raw(options?: { columnNames?: unknown }): Promise<unknown> {
+    const { columnNames = false } = options ?? {};
     const [{ columns, rows }] = await this._query([this]);
     return columnNames ? [columns, ...rows] : rows;
   }
@@ -147,6 +148,7 @@ _BINDINGS.d1 = ({ database_id }: { database_id: string }): unknown => {
   };
   const database = {
     prepare: (sql: unknown): D1PreparedStatement => new D1PreparedStatement(query, sql, []),
+    query: (sql: unknown): Promise<D1Result> => new D1PreparedStatement(query, sql, []).all(),
     batch: async (statements: D1PreparedStatement[]): Promise<D1Result[]> => (await query(statements)).map((answer) => answer._result()),
     async dump(): Promise<ArrayBuffer> {
       const image = await reported(stub.dump(), "D1_DUMP_ERROR");

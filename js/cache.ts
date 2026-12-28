@@ -32,9 +32,16 @@ const _cacheStub = (cache: Cache): StoreStub => {
   if (name === undefined) throw new TypeError("Illegal invocation");
   return _systemStub("$Cache", name, []);
 };
+const _unsupportedCacheMethod = (owner: string, method: string): never => {
+  throw new Error(`Failed to execute '${method}' on '${owner}': the method is not implemented.`);
+};
 class Cache {
   constructor(name: string) { _cacheNames.set(this, name); }
   get [Symbol.toStringTag](): string { return "Cache"; }
+  add(): never { return _unsupportedCacheMethod("Cache", "add"); }
+  addAll(): never { return _unsupportedCacheMethod("Cache", "addAll"); }
+  keys(): never { return _unsupportedCacheMethod("Cache", "keys"); }
+  matchAll(): never { return _unsupportedCacheMethod("Cache", "matchAll"); }
   async put(input: Request | string, response: Response): Promise<void> {
     const stub = _cacheStub(this);
     const request = _cacheRequest(input);
@@ -71,6 +78,10 @@ const _defaultCache = new Cache("default");
 class CacheStorage {
   get [Symbol.toStringTag](): string { return "CacheStorage"; }
   get default(): Cache { return _defaultCache; }
+  delete(): never { return _unsupportedCacheMethod("CacheStorage", "delete"); }
+  has(): never { return _unsupportedCacheMethod("CacheStorage", "has"); }
+  keys(): never { return _unsupportedCacheMethod("CacheStorage", "keys"); }
+  match(): never { return _unsupportedCacheMethod("CacheStorage", "match"); }
   async open(cacheName: unknown): Promise<Cache> { return new Cache("named:" + String(cacheName)); }
 }
 const caches = new CacheStorage();

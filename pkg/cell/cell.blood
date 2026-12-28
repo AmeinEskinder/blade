@@ -67,6 +67,8 @@ pub struct Vm {
     alarm: bool
     /// It is being loaded for an event, whose turn follows at once.
     starting: bool
+    /// A broken input gate discarded the instance. Its module can still build the next one.
+    restart: bool = false
     /// What it said that the bucket, or the disk, has to know the reasons for first, in order.
     gated: std.VecDeque<Gated>
     used_ms: u64
@@ -260,6 +262,15 @@ priv fn Cell.finish_turn(mut c: Cell, at: u64, out: bless.OutcomeData, posted: [
         return
     }
     if at >= c.workers() {
+        // A broken gate takes the whole turn with it, even a response the
+        // handler posted after catching the exception.
+        for what in posted {
+            if what is .Send { head, .. } {
+                let t = head_text(head, "t")
+                if t == "broken" { c.break_gate(at, head); return }
+                if t == "abort" { c.stop_vm(at, head_text(head, "message")); return }
+            }
+        }
         let alarm_ended = alarm_result(posted)
         if alarm_ended is .Some(ok) { c.finish_alarm(at, ok) }
         if !c.commit(at) {
@@ -273,7 +284,7 @@ priv fn Cell.finish_turn(mut c: Cell, at: u64, out: bless.OutcomeData, posted: [
     for what in posted {
         if c.vms[at].dead is .Some(_) { break }
         match what {
-            .Send { head, payload } => if after is .Some(number) && head_text(head, "t") != "broken" {
+            .Send { head, payload } => if after is .Some(number) {
                 c.vms[at].gated.push_back(Gated { after: number, head: head.clone(), payload: payload.clone() })
             } else {
                 c.dispatch(at, head, payload)
@@ -338,6 +349,31 @@ priv fn Cell.fail_owed(mut c: Cell, serial: u64, why: str) needs { std.sys.Net }
             let _ = c.owed.remove(id)
             c.refuse(id, why)
         }
+    }
+}
+
+/// Every pending call saw this incarnation. Keep the exception's class and
+/// tell each stub that later calls through it must fail too.
+priv fn Cell.break_gate(mut c: Cell, at: u64, head: std.json.Value) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let serial = c.vms[at].serial
+    let why = head_text(head, "message")
+    let name = head_text(head, "name")
+    let error = "{\"name\":${std.json.encode<str>(name)},\"message\":${std.json.encode<str>(why)},\"broken\":true}"
+    for id in c.owed.keys() {
+        if c.owed.lookup(id) != .Some(serial) { continue }
+        let _ = c.owed.remove(id)
+        c.send("{\"t\":\"res\",\"id\":${id},\"error\":${error}}", [])
+    }
+    c.stop_vm(at, why)
+    let workers = c.workers()
+    let clean = std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool {
+        (try h.stores[at - workers].reset()).is_ok()
+    })
+    // Only keep the module when nothing on the link can reach the old actor.
+    let vm = c.vms[at]
+    if clean && !vm.starting && !vm.alarm && vm.sockets.is_empty() && !c.waits(at) {
+        c.vms[at].dead = .None
+        c.vms[at].restart = true
     }
 }
 
@@ -444,13 +480,9 @@ priv fn grants(head: std.json.Value) -> Vec<str> {
 /// Puts a frame of the VM's on the link, with the link's numbers for its own. A frame about
 /// something the VM does not have (any more) is dropped: a request it was failed for, a stream
 /// whose reader left.
-pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) needs { std.sys.Clock, std.sys.Net } {
     let t = head_text(head, "t")
     let serial = c.vms[at].serial
-    if t == "broken" {
-        c.stop_vm(at, head_text(head, "message"))
-        return
-    }
     if t == "req" || t == "res" {
         for target in grants(head) { if !c.may_reach(at, target) { return } }
     }
@@ -866,6 +898,13 @@ priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u6
     let workers = c.workers()
     for at in workers..c.vms.len() {
         if c.vms[at].obj == id && c.vms[at].cls == cls {
+            if c.vms[at].restart {
+                c.vms[at].restart = false
+                let known = std.sync.Shared.with_mutex<Host, Option<str>>(c.host, |mut h: Host| -> Option<str> { h.stores[at - workers].name() ?? .None })
+                c.vms[at].starting = true
+                c.start_vm(at, known)
+                c.vms[at].starting = false
+            }
             return match c.vms[at].dead { .Some(why) => .Err(why.clone()), .None => .Ok(at) }
         }
     }
@@ -937,7 +976,7 @@ priv fn Cell.make_room(mut c: Cell) -> bool needs { std.sys.Clock, std.sys.Fs, s
 pub fn Cell.close_object(mut c: Cell, at: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     let workers = c.workers()
     if at < workers { return }
-    let saved = c.vms[at].dead is .None && c.is_idle(at) && c.save_vm(at)
+    let saved = c.vms[at].dead is .None && !c.vms[at].restart && c.is_idle(at) && c.save_vm(at)
     // Also what a VM committed before it was stopped.
     if c.replicated && c.file_of(c.vms[at].cls, c.vms[at].obj) is .Some(_) && c.has_changes(at) { let _ = c.capture(at) }
     if saved { std.sys.Stdio.eprintln("[blade] hibernated ${c.vms[at].name()}") }
@@ -1044,6 +1083,7 @@ priv fn Host.index_alarm(mut h: Host, key: str, due: Option<i64>) -> bool needs 
 /// look at the object, one too late delays its alarm. So an alarm that is new or moves earlier is noted before the
 /// commit, and one that moves later after it. That a deleted one goes from the index shows when it would be due.
 priv fn Host.commit(mut h: Host, at: u64, key: str) -> (bool, Option<i64>) needs { std.sys.Fs } {
+    if h.stores[at].pending() { return (true, .None) }
     let .Ok(moved) = try h.stores[at].alarm_move() else { return (false, .None) }
     let due: Option<i64> = .None
     let later = false

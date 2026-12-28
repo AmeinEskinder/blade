@@ -77,6 +77,7 @@ cache-put-consumes
 cache-put-refusals
 cache-put-string-chunks
 cache-status-text
+cache-surface
 caches.default
 chunk-shadow-response
 chunk-shadow-response-dataview
@@ -138,16 +139,27 @@ do-workflow/exports-surface
 do/alarm-handler
 do/alarms
 do/block-concurrency
+do/block-fail-limit
+do/block-fail-nested
+do/block-fail-open-tx
+do/block-fail-rpc
+do/block-fail-top
 do/block-refusals
 do/facets
 do/ids
 do/jurisdiction
+do/method-lengths
 do/nested-block-drain
 do/nested-block-order
 do/nested-hold-crossabort
 do/nested-hold-crossabort-error
 do/nested-hold-crossabort-none
 do/nested-hold-crossfail
+do/nested-hold-fetch
+do/nested-hold-order
+do/nested-hold-prearmed-after-fail
+do/nested-hold-throwstuck
+do/nested-hold-timers
 do/nested-siblings
 do/nested-siblings-await
 do/nested-siblings-await-second
@@ -169,8 +181,11 @@ do/storage-list
 do/storage-list-fields
 do/storage-options
 do/storage-put-entries
+do/storage-surface
 do/storage-sync
 do/stub-errors
+do/stub-surface
+do/thrower
 do/transaction
 do/transaction-nested
 do/transaction-overlap
@@ -285,6 +300,7 @@ kv-keys
 kv-list
 kv-options
 kv-string-chunk
+kv-validation
 kv-view-shadow
 label, comma, exponent, nullish
 localeCompare, normalize
@@ -519,4 +535,3 @@ ws-send-connecting
 ws-standard-urls
 ws-upgrade
 ws-upgrade-close-state
-kv-validation

@@ -96,7 +96,7 @@ pub fn Cell.flush(mut c: Cell) needs { CellServices } {
 }
 
 /// Sends what waited for the changes up to `durable`.
-priv fn Cell.let_out(mut c: Cell, at: u64, durable: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+priv fn Cell.let_out(mut c: Cell, at: u64, durable: u64) needs { std.sys.Clock, std.sys.Net } {
     while c.vms[at].gated.front() is .Some(g) && g.after <= durable {
         let .Some(Gated { head, payload, .. }) = c.vms[at].gated.pop_front() else { break }
         c.dispatch(at, head, payload)

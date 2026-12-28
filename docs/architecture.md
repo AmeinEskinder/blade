@@ -99,7 +99,9 @@ An unscoped id keeps its original encoding. A namespace scoped by `jurisdiction(
 to a string, RPC and a restart. The supported names are `eu`, `us`, `fedramp` and `fedramp-high`. These
 separate identities on the same hosts. They provide no placement or regulatory guarantee. Standalone
 workerd refuses all named jurisdictions, so the differential covers its default scope and unknown names.
-The app tests exercise named scopes.
+Workers can create named scopes. An object can use a scoped id but cannot request a new named scope.
+The VM remembers the namespace of the last 4,096 ids it minted so it can reject a known foreign id.
+Older digests carry no class tag, so this check does not establish ownership of an arbitrary string.
 
 ### Facets
 
@@ -145,6 +147,15 @@ What a turn did leaves the cell only when it succeeded:
 3. The disk has it. Before a cell waits for that it runs what else has arrived, for 5 ms at most, so that writes to an object that
    come together share the wait.
 4. The outbox is sent.
+
+An open storage savepoint keeps the transaction open across turns. The object can send a subrequest and
+resume its callback. The storage and alarm changes commit when the last savepoint closes. A failed
+`blockConcurrencyWhile` discards the turn's frames and rolls back the transaction before the next instance starts.
+The cell rejects all the calls still owed by that instance. A stub that saw the failure remembers it.
+
+The VM tracks the current critical section in the async context. Its child sections take turns in call order.
+Timers and subrequest completions wait for the children of the section that armed them. A handler's own
+timers wait for the whole gate. The VM checks at delivery, including for timers armed before the section opened.
 
 Before a write that may need space, `storage.blood` compares the size of the object with `--max-object-bytes`, and what
 all objects of the cell have on the disk, as of their last commits, with the cell's part of `--max-data-bytes`. The one

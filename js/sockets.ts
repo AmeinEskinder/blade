@@ -262,6 +262,51 @@ const _tcpMakeWritable = (st: TcpState, owner: Socket): WritableStream =>
     },
   });
 
+const _unsigned = (value: unknown): number => {
+  if (typeof value === "bigint") throw new TypeError("Cannot convert a BigInt value to a number");
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new TypeError("The value cannot be converted because it is not an integer.");
+  if (n < 0) throw new TypeError("The value cannot be converted because it is negative and this API expects a positive number.");
+  return Math.trunc(n);
+};
+
+// A binding accepts a SocketAddress dictionary or the authority of a URL.
+const _bindingAddress = (address: unknown): { hostname: string; port: number } => {
+  if (address == null) throw new TypeError("Cannot initialize SocketAddress with required members from an undefined or null value.");
+  const invalid = "Specified address is empty string, contains unsupported characters or is too long.";
+  if (typeof address === "object" || typeof address === "function") {
+    const obj = address as SocketAddressInput;
+    const hostname = `${obj.hostname}`;
+    const port = _unsigned(obj.port);
+    if (port > 65535) throw new TypeError("Value out of range. Must be less than or equal to 65535.");
+    if (hostname.length > 255 || /[^!-~]/.test(hostname)) throw new TypeError(invalid);
+    return { hostname, port };
+  }
+  const text = `${address}`;
+  if (!text.trim()) throw new TypeError("Specified address is missing hostname.");
+  const authority = text.split(/[/?#]/, 1)[0].trimEnd().replace(/[\t\n\r]/g, "");
+  const parsed = /^(\[[0-9a-fA-F:.]+\]|[^\s:\\]+)(?::(\d*))?$/.exec(authority);
+  if (!parsed || Number(parsed[2]) > 65535) throw new TypeError("Specified address could not be parsed.");
+  if (!parsed[2]) throw new TypeError("Specified address is missing port.");
+  if (text.length > 255 || /[^!-~]/.test(text)) throw new TypeError(invalid);
+  return { hostname: parsed[1].replace(/^\[|\]$/g, ""), port: Number(parsed[2]) };
+};
+const _bindingOptions = (options?: SocketOptionsInput): SocketOptionsInput => {
+  if (options === null) throw new TypeError("Cannot initialize SocketOptions with required members from an undefined or null value.");
+  const { secureTransport, allowHalfOpen, highWaterMark } = _checkDict(options, "connect", "Fetcher", 2, "SocketOptions");
+  if (typeof highWaterMark === "bigint") {
+    if (highWaterMark < 0n || highWaterMark >= 2n ** 64n) {
+      throw new TypeError("The value cannot be converted because it is either negative and this API expects a positive bigint, or the value would be truncated.");
+    }
+  } else if (highWaterMark !== undefined) {
+    const n = Number(highWaterMark);
+    if (!Number.isFinite(n)) throw new TypeError("The value cannot be converted because it is not an integer.");
+    if (n < 0) throw new TypeError("The value cannot be converted because it is negative and this API expects a positive bigint.");
+    if (n >= 2 ** 64) throw new TypeError("Value out of range. Must be less than or equal to 18446744073709551615.");
+  }
+  return { secureTransport, allowHalfOpen, highWaterMark };
+};
+
 const _parseTcpPort = (value: unknown): number => {
   const n = typeof value === "number" ? value : Number(value);
   if (!Number.isInteger(n)) throw new TypeError("The value cannot be converted because it is not an integer.");
@@ -424,7 +469,8 @@ const _socketAddress = (hostname: string, port: number): string =>
   (hostname.includes(":") && !hostname.startsWith("[") ? "[" + hostname + "]" : hostname) + ":" + port;
 
 const _dial = (address: string | SocketAddressInput, options?: SocketOptionsInput, binding?: SocketBinding): Socket => {
-  const { hostname, port } = _parseTcpAddress(address);
+  const { hostname, port } = binding ? _bindingAddress(address) : _parseTcpAddress(address);
+  if (binding) options = _bindingOptions(options);
   const secure = options?.secureTransport ?? "off";
   if (secure !== "off" && secure !== "on" && secure !== "starttls") {
     throw new TypeError("Unsupported value in secureTransport socket option: " + String(secure));

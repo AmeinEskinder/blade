@@ -55,26 +55,45 @@ interface FrameAnswer {
   head: FrameHead;
   payload: string;
 }
+interface RemoteFailure {
+  name: string;
+  message: string;
+  broken?: boolean;
+  dom?: boolean;
+  value?: string;
+}
+const _brokenStubs = new WeakMap<object, RemoteFailure>();
+const _remoteError = (failure: RemoteFailure, remote: boolean): unknown => {
+  const { name, message, value, dom } = failure;
+  const error = value ? _decode(value) : dom ? new DOMException(message, name) : _makeError(name, message);
+  if (remote && error instanceof Object) Object.assign(error, { remote: true });
+  return error;
+};
 interface FrameCall {
+  target?: object;
+  rpc: boolean;
   resolve: (answer: FrameAnswer) => void;
   reject: (reason: unknown) => void;
 }
 const _calls = new Map<number, FrameCall>();
 // `send` sends the request under the number it gets.
-const _call = (send: (id: number) => void): Promise<FrameAnswer> => {
+const _call = (send: (id: number) => void, to?: unknown, rpc = false): Promise<FrameAnswer> => {
+  const target = to !== null && typeof to === "object" ? to : undefined;
+  const failure = target && _brokenStubs.get(target);
+  if (failure) return Promise.reject(_remoteError(failure, false));
   _chargeSubrequest();
   const id = ++_lastId;
   send(id);
-  return new Promise((resolve, reject) => { _calls.set(id, { resolve, reject }); });
+  return new Promise((resolve, reject) => { _calls.set(id, { resolve, reject, target, rpc }); });
 };
 const _answered = (head: FrameHead, payload: string): void => {
   const call = _calls.get(head.id as number);
   if (!call) return;
   _calls.delete(head.id as number);
   if (!head.error) return call.resolve({ head, payload });
-  const error = _makeError((head.error as { name: string }).name, (head.error as { message: string }).message);
-  (error as { remote?: unknown }).remote = true;
-  call.reject(error);
+  const failure = head.error as RemoteFailure;
+  if (failure.broken && call.target) _brokenStubs.set(call.target, failure);
+  call.reject(_remoteError(failure, !(failure.broken && call.rpc)));
 };
 
 // Bodies on their way out, by stream number.
@@ -262,3 +281,14 @@ const _collect = async (body: Uint8Array | ArrayBuffer | ArrayBufferView | Reada
 
 const _failure = (e: unknown): { name: string; message: string } =>
   e instanceof Error ? { name: String(e.name), message: String(e.message) } : { name: "Error", message: String(e) };
+
+
+// A handler may throw a cloneable object with fields of its own.
+const _handlerFailure = (e: unknown): RemoteFailure => {
+  if (e instanceof DOMException) return { ..._failure(e), dom: true };
+  if (e !== null && typeof e === "object" && !(e instanceof Error)) {
+    try { return { name: "Error", message: "Uncaught exception", value: _encode(e) }; }
+    catch { /* Fall back to the error text. */ }
+  }
+  return _failure(e);
+};

@@ -188,6 +188,33 @@ test "no write is committed without the deletion of the snapshot" {
     }
 }
 
+test "a broken gate rolls back an open savepoint across turns" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let dir = "/tmp/blade-gate-${std.sys.Clock.now()}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        if move (try Store.open("${dir}/a.sqlite", .None, false)) is .Ok(store) {
+            let _ = said(mut store, "CREATE TABLE t(v); INSERT INTO t VALUES (1)")
+            assert (try store.commit()).is_ok()
+            assert (try store.call(.Savepoint, [.Str { value: "begin" }])).is_ok()
+            assert (try put_key(mut store)).is_ok()
+            let _ = said(mut store, "INSERT INTO t VALUES (2)")
+            assert (try store.commit()).is_ok()
+            assert store.pending()
+            assert (try store.reset()).is_ok()
+            assert !store.pending()
+            assert said(mut store, "SELECT sum(v) FROM t").contains("[[1]]")
+            let bytes = store.call(.Kv, [.Str { value: "get" }, .Str { value: "k" }]) ?? std.bytes.Bytes.new()
+            assert std.text.from_utf8_lossy(bytes.view_of()) == "null"
+            assert (try store.call(.Savepoint, [.Str { value: "begin" }])).is_ok()
+            assert (try put_key(mut store)).is_ok()
+            assert (try store.call(.Savepoint, [.Str { value: "release" }])).is_ok()
+            assert (try store.commit()).is_ok()
+            Store.close(move store)
+        } else { assert false }
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
 test "an alarm moves with the commit, not before it" {
     provide { std.sys.Clock.Live, std.sys.SystemFs } {
         let dir = "/tmp/blade-alarm-${std.sys.Clock.now()}"
