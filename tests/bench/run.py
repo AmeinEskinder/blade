@@ -8,7 +8,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 PORT = "9301"
 BLADE = [f"{ROOT}/bin/blade", "serve", f"{HERE}/app", "--port", PORT]
-WORKERD = glob.glob(f"{ROOT}/tests/workerd/node_modules/@cloudflare/workerd-*/bin/workerd")[0]
+WORKERD = glob.glob(f"{os.path.realpath(f'{ROOT}/tests/workerd/node_modules/workerd')}/../@cloudflare/workerd-*/bin/workerd")[0]
 SERVERS = {
     "workerd": lambda data: [WORKERD, "serve", f"{HERE}/app/workerd.capnp", "-d", f"disk={data}"],
     "blade": lambda data: [*BLADE, "--data", data, "--cells", "1"],

@@ -11,5 +11,6 @@
   },
   "engines": {
     "node": ">=22.19"
-  }
+  },
+  "packageManager": "nub@0.11.9"
 }

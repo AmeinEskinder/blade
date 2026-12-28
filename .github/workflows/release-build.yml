@@ -34,10 +34,10 @@ jobs:
           packages: bubblewrap file jq musl-dev
       - run: sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
       - run: ./scripts/build.sh --static
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: nubjs/setup-nub@d2c61935b3f915d28be5bf551ba146cac40c1586 # v0.7.1
         with:
           node-version: 24
-      - run: npm --prefix tests/npm ci --ignore-scripts
+      - run: nub -C tests/npm ci --ignore-scripts
       - run: ./tests/e2e.sh basics apps assets events network jail fleet tails
       - run: ./tests/e2e.sh limits
       - run: ./scripts/package.sh

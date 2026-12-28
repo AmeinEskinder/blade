@@ -12,7 +12,7 @@
 
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { brotliCompressSync, gzipSync } from "node:zlib";
@@ -27,11 +27,12 @@ import { probes } from "./probes.mjs";
 const here = dirname(fileURLToPath(import.meta.url));
 const corpus = join(here, "corpus");
 // The native binary from the platform package the lockfile pins, never the
-// npm shim or install.js's unchecked download: `npm ci --ignore-scripts`
+// npm shim or install.js's unchecked download: `nub ci --ignore-scripts`
 // installs only what the lockfile names.
 const platform = { linux: "linux", darwin: "darwin", win32: "windows" }[process.platform];
 const arch = process.arch === "x64" ? "64" : process.arch;
-const nativeWorkerd = join(here, `node_modules/@cloudflare/workerd-${platform}-${arch}/bin/workerd`);
+const installed = join(here, "node_modules/workerd");
+const nativeWorkerd = join(existsSync(installed) ? realpathSync(installed) : installed, `../@cloudflare/workerd-${platform}-${arch}/bin/workerd`);
 // The spawns run inside the fixture copy, so binary paths must be absolute.
 const workerdBin = resolve(process.env.WORKERD_BIN ?? nativeWorkerd);
 const bladeBin = resolve(process.env.BLADE_BIN ?? join(here, "..", "..", "bin", "blade"));
@@ -78,7 +79,7 @@ if (!existsSync(bladeBin)) {
 async function verifyWorkerd() {
   try {
     const pinned = JSON.parse(await readFile(join(here, "package.json"), "utf8")).dependencies.workerd;
-    const installed = JSON.parse(await readFile(join(here, "node_modules/workerd/package.json"), "utf8")).version;
+    const { version } = JSON.parse(await readFile(join(installed, "package.json"), "utf8"));
     // The binary names its own build date: 1.YYYYMMDD.N reports YYYY-MM-DD.
     // Recent builds print two lines (`workerd YYYY-MM-DD`, then `v8 ...`);
     // older ones print just the date on one line.
@@ -86,13 +87,13 @@ async function verifyWorkerd() {
     const reported = versionOutput.split(/\r?\n/, 1)[0].replace(/^workerd\s+/, "");
     const date = /^1\.(\d{4})(\d{2})(\d{2})\./.exec(pinned);
     const expected = date && `${date[1]}-${date[2]}-${date[3]}`;
-    if (pinned !== installed || !expected || !reported.endsWith(expected)) {
-      throw new Error(`package.json pins ${pinned}, installed ${installed}, binary reports "${versionOutput}"`);
+    if (pinned !== version || !expected || !reported.endsWith(expected)) {
+      throw new Error(`package.json pins ${pinned}, installed ${version}, binary reports "${versionOutput}"`);
     }
     return installed;
   } catch (error) {
     console.error(`workerd install is not the pinned one: ${error.message}`);
-    console.error("run: npm --prefix tests/workerd ci --ignore-scripts");
+    console.error("run: nub -C tests/workerd ci --ignore-scripts");
     process.exit(2);
   }
 }

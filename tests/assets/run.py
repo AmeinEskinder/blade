@@ -28,7 +28,7 @@ def serve(app, assets, worker=False, service=None, bundle=False):
     (app / "wrangler.jsonc").write_text("// assets\n" + json.dumps(config))
     env = os.environ.copy()
     if bundle:
-        env["BLADE_ESBUILD"] = str(next(Path("tests/npm/node_modules/@esbuild").glob("linux-*/bin/esbuild")).resolve())
+        env["BLADE_ESBUILD"] = str(next(Path("tests/npm/node_modules/esbuild").resolve().parent.glob("@esbuild/linux-*/bin/esbuild")).resolve())
     proc = subprocess.Popen(args, env=env)
     try:
         for _ in range(200):

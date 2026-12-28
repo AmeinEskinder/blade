@@ -3,7 +3,7 @@ title: Contributing
 description: Building, checking and testing BLADE.
 ---
 
-With Blood 0.0.22, clang and git. The binary of a release (`--static`) runs on any Linux and is optimized by what a first build
+With Blood 0.0.22, clang, git and [Nub](https://nubjs.com). The binary of a release (`--static`) runs on any Linux and is optimized by what a first build
 runs in `tests/training`; it needs clang, lld and llvm 23, and `musl-dev`:
 
 ```sh
@@ -12,8 +12,8 @@ runs in `tests/training`; it needs clang, lld and llvm 23, and `musl-dev`:
 ./tests/e2e.sh                           # a minute and a half; also needs curl, jq and python3; `e2e.sh limits` runs tests/e2e/limits.sh
 ./tests/bench/run.py 5 result.json       # against workerd, a quarter of an hour; `chart.py` draws website/public/bench.svg from it
 ./tests/chaos.py SEED SECONDS [peers]    # three nodes that fail at random; no confirmed write may get lost
-npm --prefix tests/npm ci --ignore-scripts  # once, for the tests with packages
-npm --prefix tests/workerd ci --ignore-scripts && node tests/workerd/run.mjs    # against workerd; about a minute
+nub -C tests/npm ci --ignore-scripts     # once, for the tests with packages
+nub -C tests/workerd ci --ignore-scripts && node tests/workerd/run.mjs    # against workerd; about a minute
 ```
 
 `tests/workerd/` runs the same programs on BLADE and on Cloudflare's workerd. The cases in `passing.txt` must give the
@@ -26,7 +26,7 @@ with SQLite, and `tests/wpt/run.sh` runs the official tests of the web platform:
 What a program sees of the language, the web and Node is mostly Bless's: change it there, then set `bless_commit` in
 `scripts/deps.sh`. `BLESS=../bless ./scripts/build.sh` takes that commit from a checkout before it is pushed.
 
-`js/` is what BLADE adds to that runtime: TypeScript that Bless strips the types from when a cell starts. `npm ci && npm run check` checks them. `js/conform.ts` lists what does not have Cloudflare's types yet.
+`js/` is what BLADE adds to that runtime: TypeScript that Bless strips the types from when a cell starts. `nub ci && nub run check` checks them. `js/conform.ts` lists what does not have Cloudflare's types yet.
 
 To release, set `VERSION` in `pkg/blade/main.blood`, land it on `main` and push the tag `vVERSION`. CI builds, tests and
 publishes.
