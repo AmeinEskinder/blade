@@ -3,9 +3,9 @@ The text API still takes UTF-8 headers. Both use the same head validation.
 
 --- a/http/client/client.blood
 +++ b/http/client/client.blood
-@@ -244,8 +244,7 @@
+@@ -244,8 +244,7 @@ priv const REQ_HDR_TRACE_SECRET: u8 = 8u8
  priv const REQ_HDR_USER_AGENT: u8 = 16u8
-
+ 
  @overflow(wrap)
 -priv fn scan_req_headers(headers: str) -> Option<u8> {
 -    let bs: [u8] = headers
@@ -13,9 +13,9 @@ The text API still takes UTF-8 headers. Both use the same head validation.
      let hlen: u64 = bs.len
      let flags: u8 = 0u8
      let at: u64 = 0u64
-@@ -309,6 +308,13 @@
+@@ -309,6 +308,13 @@ pub fn http.format_request_head(method: http.Method, u: http.Url, accept: str, h
  }
-
+ 
  priv fn request_wire_head(method: Method, u: Url, accept: str, headers: str, framing: HeadFraming, keep_alive: bool, extra: u64) -> str fails { BadUrl } {
 +    let out = request_wire_prefix(method, u, accept, headers, framing, keep_alive, extra)?
 +    out.push(headers)
@@ -27,7 +27,7 @@ The text API still takes UTF-8 headers. Both use the same head validation.
      let accept_ok: bool = (accept.len == 3u64 && accept.byte(0u64) == 42u8 && accept.byte(1u64) == 47u8 && accept.byte(2u64) == 42u8)
          || scan_field_value_inner(accept, 0u64, accept.len) == accept.len
      if !host_ok(u.host) || !request_target_ok(method, u.target) || !accept_ok {
-@@ -367,7 +373,10 @@
+@@ -367,7 +373,10 @@ priv fn request_wire_head(method: Method, u: Url, accept: str, headers: str, fra
      if (hflags & REQ_HDR_CONN) == 0u8 {
          out.push(if keep_alive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" })
      }
@@ -39,20 +39,20 @@ The text API still takes UTF-8 headers. Both use the same head validation.
      if framing is .Chunked {
          out.push("Transfer-Encoding: chunked\r\n")
      } else if framing is .Length(n) {
-@@ -378,7 +387,6 @@
+@@ -378,7 +387,6 @@ priv fn request_wire_head(method: Method, u: Url, accept: str, headers: str, fra
          }
      }
      out.push("\r\n")
 -    out
  }
-
+ 
  /// Shared writer for HTTP and HTTPS requests: validates and writes the closing head, then `body`.
 --- a/http/h1/stream_client.blood
 +++ b/http/h1/stream_client.blood
-@@ -738,18 +738,35 @@
+@@ -777,18 +777,35 @@ priv fn stream_transport_read(
      }
  }
-
+ 
 +// A ClientHeader value can contain obs-text. It need not be a UTF-8 string.
 +priv fn stream_wire_head(req: ClientRequest, parsed: Url, accept: str, framing: HeadFraming) -> std.bytes.Bytes fails { ClientError } {
 +    let fields = std.bytes.Bytes.new()
@@ -98,7 +98,7 @@ The text API still takes UTF-8 headers. Both use the same head validation.
          ClientBody.Text { data } => if data.len > 0u64 { out.push_str(data) },
 --- a/http/h1/upload.blood
 +++ b/http/h1/upload.blood
-@@ -18,14 +18,8 @@
+@@ -18,14 +18,8 @@ pub linear struct HttpUpload {
  pub fn HttpUpload.open(move req: ClientRequest, cfg: StreamConfig, length: Option<u64>) -> HttpUpload from {}
      needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { ClientError } {
      let url = client_fetch_parse_url(req.method, req.url)?

@@ -5,7 +5,7 @@ group: Project
 order: 13
 ---
 
-With Blood 0.0.22, clang, git and [Nub](https://nubjs.com). The binary of a release (`--static`) runs on any Linux and is optimized by what a first build
+With Blood 0.0.25, clang, git and [Nub](https://nubjs.com). The binary of a release (`--static`) runs on any Linux and is optimized by what a first build
 runs in `tests/training`; it needs clang, lld and llvm 23, and `musl-dev`:
 
 ```sh
@@ -27,9 +27,9 @@ with SQLite, and `tests/wpt/run.sh` runs the official tests of the web platform:
 `failing.txt`, which may only get shorter. The language, WebAssembly and `Intl` are tested in Bless.
 
 What a program sees of the language, the web and Node is mostly [Bless](https://bless.bloodpkgs.org)'s, a dependency like
-others: Blood takes its packages from a release, Nub its TypeScript. Change it there, and `scripts/use-bless.sh 0.1.0-beta.3`
+others: Blood takes its packages from a release, Nub its TypeScript. Change it there, and `scripts/use-bless.sh 0.1.0-beta.4`
 sets the release everywhere here. To try a change before its release, give the tag to a commit of your checkout and name that
-in `BLESS`: `BLESS=../bless scripts/use-bless.sh 0.1.0-beta.3`, then `BLESS=../bless ./scripts/build.sh`.
+in `BLESS`: `BLESS=../bless scripts/use-bless.sh 0.1.0-beta.4`, then `BLESS=../bless ./scripts/build.sh`.
 
 `js/` is what BLADE adds to that runtime: TypeScript that Bless strips the types from when a cell starts. `nub run check` checks them. `js/conform.ts` lists what does not have Cloudflare's types yet.
 

@@ -94,7 +94,7 @@ priv fn Binary.binds(b: Binary) -> Vec<str> {
     binds
 }
 
-/// A process in its jail: no files but the binary and `binds`, no other processes in sight, no
+/// A process in its jail: no files but the binary, `/dev/null` and `binds`, no other processes in sight, no
 /// capabilities, and only the system calls of its role. Bless already denies programs all of
 /// it; this is what remains if Bless or Blood has a hole.
 priv struct Jailed {
@@ -114,6 +114,8 @@ priv fn Jailed.command(j: Jailed, binary: Binary, inherited: i32) -> std.sys.Com
     let argv: Vec<str> = ["/usr/bin/prlimit", "--as=${j.memory}", "--core=0", "--nofile=4096"]
     if j.max_file > 0 { argv.push("--fsize=${j.max_file}") }
     argv.append_move(["--", "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--as-pid-1", "--cap-drop", "ALL", "--seccomp", "0"])
+    // bwrap reads the filter from descriptor 0 and closes it. Blood opens this in its place, and would make a pipe without.
+    argv.append_move(["--dev-bind", "/dev/null", "/dev/null"])
     argv.append_move(binary.binds())
     argv.append_move(j.binds.clone())
     argv.append_move(["--remount-ro", "/", "--", "/blade", j.role.name(), "${inherited}"])

@@ -42,7 +42,7 @@ done
 fresh tests/fetch --allow-fetch '*'
 check "* does not allow the operator's own network" "$(get alone)" "TypeError: fetch failed: no public address for localhost"
 egress=/proc/$(processes egress | tail -1)
-check "jail of egress: neither the app nor its data" "$(ls "$egress/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "blade etc "
+check "jail of egress: neither the app nor its data" "$(ls "$egress/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "blade dev etc "
 fresh tests/fetch
 check "nothing is allowed unless it is asked for" "$(get alone)" "TypeError: Outbound fetch is disabled; start blade with --allow-fetch HOST"
 kill "$server"

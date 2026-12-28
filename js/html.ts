@@ -1,4 +1,4 @@
-// pkg/html owns the tokenizer, open-element stack and selector state.
+// pkg/rewriter owns the tokenizer, open-element stack and selector state.
 // The binding owns JS callbacks, their edits and the two stream readers.
 type HTMLContent = string | ReadableStream | Response;
 interface ContentOptions { html?: boolean }

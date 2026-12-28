@@ -40,12 +40,12 @@ for cell in $(processes cell); do taskset -apc "0-$(($(nproc --all) - 1))" "$cel
 
 cell=$(processes cell | head -1); jail="/proc/$cell"
 check "jail: no network" "$(awk 'NR>2 && $1!="lo:"' "$jail/net/dev" | wc -l)" 0
-check "jail: no files of the system" "$(ls "$jail/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "app blade data "
+check "jail: no files of the system" "$(ls "$jail/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "app blade data dev "
 check "jail: no capabilities" "$(awk '/CapEff/{print $2}' "$jail/status")" 0000000000000000
 check "jail: a filter for system calls" "$(awk '/^Seccomp:/{print $2}' "$jail/status")" 2
 check "jail: no terminal" "$(ps -o tty= -p "$cell" | tr -d ' ')" "?"
 jail="/proc/$(processes front)"
-check "jail: front has no network and no files" "$(awk 'NR>2 && $1!="lo:"' "$jail/net/dev" | wc -l) $(ls "$jail/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "0 blade "
+check "jail: front has no network and no files" "$(awk 'NR>2 && $1!="lo:"' "$jail/net/dev" | wc -l) $(ls "$jail/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "0 blade dev "
 check "jail: front has a filter and no capabilities" "$(awk '/^Seccomp:|CapEff/{print $2}' "$jail/status" | tr '\n' ' ')" "0000000000000000 2 "
 kill -9 "$front"; wait "$front" 2>/dev/null
 for _ in $(seq 40); do kill -0 "$cell" 2>/dev/null || break; sleep 0.05; done

@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-commit=0d07ddcf89721ce27cff19f8a346029fc0f28937 # v0.0.22
+commit=427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
 
 pin="$commit $(cat scripts/deps.sh patches/* | sha256sum)"
 
@@ -23,7 +23,7 @@ rm -rf vendor/bsqlite/cabi
 # What only its tests need is a package that Blood can fetch.
 sed -i 's|Dep { name: "verify" }|Dep { name: "verify", source: .Blood }|' vendor/{bsqlite,tls}/package.blood
 sed -i 's|"pkg/|"vendor/|g' vendor/{http,tls,tls/io}/package.blood
-sed -i -E 's/Dep \{ name: "(schedule|verify)"/&, source: .Blood/' vendor/http/{,tls/}package.blood
+sed -i -E 's/Dep \{ name: "(html|schedule|verify)"/&, source: .Blood/' vendor/http/{,tls/}package.blood
 for patch in patches/*.patch; do patch -s -F0 --no-backup-if-mismatch -d vendor -p1 <"$patch"; done
 # Bless brings the `tls` that everyone has, so ours is `keyless`. The names in the first list belong to variables called `tls`.
 sed -i -E 's/name: "tls(\.io)?"/name: "keyless\1"/' vendor/{tls,tls/io,http,http/tls}/package.blood

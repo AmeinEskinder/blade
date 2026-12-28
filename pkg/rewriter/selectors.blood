@@ -1,7 +1,7 @@
 /// A selector is a sequence of compound tests. Each bit in a stack frame says
 /// whether the prefix ending at that step matched here, or above us. There is
 /// no backtracking, and no ancestor attributes or sibling nodes to retain.
-namespace html
+namespace rewriter
 
 priv const INVALID: str = "Parser error: Invalid selector."
 priv const EMPTY: str = "Parser error: The selector is empty."

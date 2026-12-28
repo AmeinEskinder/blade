@@ -4,15 +4,15 @@ host lookup, TLS handshake, socket waits and response reader.
 
 --- a/http/h1/stream_client.blood
 +++ b/http/h1/stream_client.blood
-@@ -884,6 +884,7 @@
-
+@@ -926,6 +926,7 @@ priv fn stream_read_head(
+ 
  priv fn stream_exchange_open(
      move initial_transport: StreamTransport,
 +    move received: std.bytes.Bytes,
      secure: bool,
      req: ClientRequest,
      cfg: StreamConfig,
-@@ -900,7 +901,7 @@
+@@ -942,7 +943,7 @@ priv fn stream_exchange_open(
      )
      let read_chunk: u64 = stream_effective_chunk(cfg)
      let head_limit: u64 = stream_effective_head_limit(cfg)
@@ -21,7 +21,7 @@ host lookup, TLS handshake, socket waits and response reader.
      let head_res: Result<(ReplyHead, ClientHeaders), ClientError> = try {
          stream_check_cancel(cancel, req.method, req.url)?
          stream_transport_write(mut transport, wire_req, head_deadline, cancel, req.method, req.url)?
-@@ -1044,6 +1045,20 @@
+@@ -1085,6 +1086,20 @@ priv fn stream_open_inner(
      default_accept: str,
      cancel: Option<std.tasks.CancelToken>,
  ) -> HttpStream from {} needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ClientError } {
@@ -42,7 +42,7 @@ host lookup, TLS handshake, socket waits and response reader.
      let started: u64 = std.sys.Clock.now()
      let total_deadline: Option<u64> = stream_opt_deadline(started, req.timeout.total_ms)
      let connect_deadline: Option<StreamDeadline> = stream_pick_deadline(
-@@ -1052,14 +1067,11 @@
+@@ -1093,14 +1108,11 @@ priv fn stream_open_inner(
          total_deadline,
      )
      stream_check_cancel(cancel, req.method, req.url)?
@@ -57,7 +57,7 @@ host lookup, TLS handshake, socket waits and response reader.
      stream_check_cancel(cancel, req.method, req.url)?
      let _ = stream_remaining_ms(connect_deadline, req.method, req.url)?
      let addrs: Vec<str> = try {
-@@ -1151,7 +1163,7 @@
+@@ -1192,7 +1204,7 @@ priv fn stream_open_inner(
                  RequestError.Tls { kind: TlsErrorKind.Protocol, detail: "unexpected ALPN h2 for HTTP/1.1 stream" },
              )
          }
@@ -66,7 +66,7 @@ host lookup, TLS handshake, socket waits and response reader.
      } else {
          let (sock, poller): (std.os.Fd, std.sys.Poller) = try {
              prepare_socket(move fd)?
-@@ -1168,7 +1180,7 @@
+@@ -1209,7 +1221,7 @@ priv fn stream_open_inner(
              events: [],
              interest: std.sys.Interest.of(.Readable),
          }
@@ -74,26 +74,26 @@ host lookup, TLS handshake, socket waits and response reader.
 +        (move transport, total_deadline)
      }
  }
-
-@@ -1217,7 +1229,7 @@
+ 
+@@ -1258,7 +1270,7 @@ priv fn stream_open_tls_inner(
          },
      }
      defer wire_req.zeroize()
 -    stream_exchange_open(StreamTransport.Tls { stream }, true, req, cfg, wire_req, total_deadline, cancel)?
 +    stream_exchange_open(StreamTransport.Tls { stream }, std.bytes.Bytes.new(), true, req, cfg, wire_req, total_deadline, cancel)?
  }
-
+ 
  priv fn stream_open_fd_inner(
-@@ -1263,7 +1275,7 @@
+@@ -1304,7 +1316,7 @@ priv fn stream_open_fd_inner(
          events: [],
          interest: std.sys.Interest.of(.Readable),
      }
 -    stream_exchange_open(move transport, false, req, cfg, wire_req, total_deadline, cancel)?
 +    stream_exchange_open(move transport, std.bytes.Bytes.new(), false, req, cfg, wire_req, total_deadline, cancel)?
  }
-
+ 
  /// Resolves, dials, performs TLS via `http.Tls` for `https://` (or cleartext when `config.allow_http`
---- a/http/h1/upload.blood
+--- /dev/null
 +++ b/http/h1/upload.blood
 @@ -0,0 +1,166 @@
 +/// The sending half of HttpStream. The same transport, deadlines and response
@@ -151,7 +151,7 @@ host lookup, TLS handshake, socket waits and response reader.
 +            let _ = try { std.sys.Net.recv_upto(fd, mut buf, want)? } catch {
 +                err => {
 +                    if fetch_is_errno(err, std.os.EAGAIN) || fetch_is_errno(err, std.os.EINTR) { return false }
-+                    fail stream_io_err(u.req.method, u.req.url, err, u.idle)
++                    fail stream_io_err(u.req.method, u.req.url, err)
 +                },
 +            }
 +        },
@@ -187,7 +187,7 @@ host lookup, TLS handshake, socket waits and response reader.
 +                        if fetch_is_errno(err, std.os.EAGAIN) {
 +                            stream_wait_fd(fd, mut poller, mut events, mut interest, std.sys.Interest.of(.Readable).with(.Writable), idle, .None, req.method, req.url)?
 +                        } else if !fetch_is_errno(err, std.os.EINTR) {
-+                            fail stream_io_err(req.method, req.url, err, idle)
++                            fail stream_io_err(req.method, req.url, err)
 +                        }
 +                        0u64
 +                    },

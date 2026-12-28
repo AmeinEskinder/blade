@@ -1,9 +1,9 @@
 --- a/http/h1/fetch.blood
 +++ b/http/h1/fetch.blood
-@@ -1002,38 +1002,21 @@
+@@ -1066,40 +1066,23 @@ priv fn http.fetch_addresses(allow_private_ips: bool, u: http.Url) -> Vec<str> n
      addrs
  }
-
+ 
 -/// Dials one IPv4 literal under the remaining wall-clock deadline; maps `ETIMEDOUT` to `Timeout`.
 +/// Dials a validated IPv4 or IPv6 literal without another lookup.
  priv fn http.fetch_dial_one(addr: str, port: u16, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { http.FetchError } {
@@ -34,8 +34,8 @@
 +            fail http.FetchError.Network { err }
          },
      }
--}
--
+ }
+ 
 -/// Counts remaining addresses in `addrs[from..]` that `fetch_dial_one` currently supports
 -/// dialing (IPv4 literals), so unsupported IPv6 or malformed entries do not shrink the
 -/// per-attempt timeout budget.
@@ -47,10 +47,12 @@
 -        }
 -    }
 -    count
- }
-
+-}
+-
  /// Divides the remaining time in `(now_ns, deadline)` evenly across `remaining_addrs` (`>= 1`)
-@@ -1066,19 +1049,14 @@
+ /// so an unresponsive earlier address cannot consume the whole connect budget. Returns
+ /// `deadline` when `now_ns >= deadline` or `remaining_addrs <= 1`, gives at least `1` ns when
+@@ -1130,19 +1113,14 @@ priv fn http.fetch_dial(addrs: Vec<str>, port: u16, host: str, deadline: u64) ->
              let why: http.FetchError = last ?? http.FetchError.NoAddress { host: host.clone() }
              fail why
          }
@@ -74,7 +76,7 @@
                  last = Option.Some(http.FetchError.Timeout {})
 --- a/http/h1/stream_client.blood
 +++ b/http/h1/stream_client.blood
-@@ -993,9 +993,8 @@
+@@ -1034,9 +1034,8 @@ priv fn stream_dial_addrs(
              .None => read_deadline(std.sys.Clock.now(), CLIENT_FETCH_NO_TIMEOUT_MS),
          }
          let dialed: Result<std.os.Fd, FetchError> = try {
@@ -86,7 +88,7 @@
              } else {
                  eff_deadline
              }
-@@ -1025,7 +1024,7 @@
+@@ -1066,7 +1065,7 @@ priv fn stream_dial_addrs(
                      .None => TimeoutPhase.Connect,
                  }
                  let err: ClientError = stream_req_err(method, url, RequestError.Timeout { phase })

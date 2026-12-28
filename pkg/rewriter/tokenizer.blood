@@ -1,7 +1,7 @@
 /// One streaming tokenizer. Only an unfinished markup token or a split UTF-8
 /// scalar survives an input slice. The returned event batch is bounded even
 /// when every byte of the input starts another token.
-namespace html
+namespace rewriter
 
 @derive(Copy, Eq)
 priv enum State {

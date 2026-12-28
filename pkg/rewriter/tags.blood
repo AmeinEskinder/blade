@@ -1,6 +1,6 @@
 /// Open elements retain selector prefixes and sibling counters only. A matching
 /// end tag carries the number of unclosed children to discard before it.
-namespace html
+namespace rewriter
 
 priv const XHTML: str = "http://www.w3.org/1999/xhtml"
 priv const SVG: str = "http://www.w3.org/2000/svg"

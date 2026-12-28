@@ -4,8 +4,8 @@ decoder and dynamic table for incoming blocks.
 
 --- a/http/h2/h2.blood
 +++ b/http/h2/h2.blood
-@@ -88,6 +88,7 @@
-
+@@ -89,6 +89,7 @@ pub const H2_MAX_STREAMS_CAP: u32 = 16_384
+ 
  @derive(Copy)
  pub struct H2Config {
 +    pub huffman: bool = false,
@@ -14,10 +14,10 @@ decoder and dynamic table for incoming blocks.
      /// Outgoing response body cap (0 falls back to max_body), separate from
 --- a/http/h2/hpack.blood
 +++ b/http/h2/hpack.blood
-@@ -1009,10 +1009,108 @@
+@@ -1014,10 +1014,108 @@ pub fn hpack_encode_date(value: [u8], mut out: std.bytes.Bytes) {
      })
  }
-
+ 
 +/// RFC 7541 Appendix B, excluding EOS. Octets are emitted most significant bit first.
 +priv const HPACK_CODES: [u32; 256] = [
 +    0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7,
@@ -123,7 +123,7 @@ decoder and dynamic table for incoming blocks.
      let max_add: u64 = if first { 1u64 } else { 0u64 }
      for f in fields {
          max_add += 22u64 + f.name.len() + f.value.len()
-@@ -1029,16 +1127,14 @@
+@@ -1034,16 +1132,14 @@ priv fn hpack_encode(fields: Vec<H2Field>, first: bool, mut out: std.bytes.Bytes
              } else {
                  if name == 0u64 {
                      w.push(16u8)
@@ -144,7 +144,7 @@ decoder and dynamic table for incoming blocks.
      })
 --- a/http/h2/send.blood
 +++ b/http/h2/send.blood
-@@ -5,7 +5,7 @@
+@@ -5,7 +5,7 @@ priv fn h2_emit(mut c: H2Conn, id: u32, fields: Vec<H2Field>, end: bool, mut out
      let hdr_at = out.len()
      out.resize(hdr_at + 9, 0)
      let reset_table: bool = !c.grpc_hpack_primed && (!c.sent_headers || c.peer_table_pending_reset)

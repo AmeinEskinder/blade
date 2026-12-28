@@ -3,24 +3,32 @@ from then on, to find out sooner that no row has a value; a connection that open
 
 --- a/bsqlite/session/schema_exec.blood
 +++ b/bsqlite/session/schema_exec.blood
-@@ -403,23 +403,14 @@
-     fts_flush(mut s)?
+@@ -631,13 +631,9 @@ priv fn run_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } f
      stamp_sql_clock(mut s.pager)
      if edit is .Delta(delta) { execute_delta(mut s, delta.clone())?; return }
--    let keep = !s.trusted && (edit is .CreateTable(_) || edit is .CreateIndex(_))
+     if !s.pager.trusted_schema && edit is .CreateTable { untrusted_check: true, .. } { fail .Sql { at: 0 } }
+-    let keep = !s.trusted && (edit is .CreateTable || edit is .CreateIndex(_))
      let boundary = begin_statement(mut s)?
      let floor = s.pager.work.spool_top
      let changed = try {
--        // IF NOT EXISTS no-ops arrive as SchemaEdit.NoChange (keep == false), and CreateIndex
--        // reloads s.catalog mid-edit to build the new tree, so snapshot before apply_schema_edit.
+-        // IF NOT EXISTS no-ops arrive as SchemaEdit.NoChange (keep == false); apply_schema_edit
+-        // consumes s.catalog for incremental updates, so snapshot before it runs.
 -        let before: Option<Catalog> = if keep { s.catalog.clone() } else { .None }
-         drop_effects(mut s, edit)?
-         if apply_schema_edit(mut s, edit)? {
-             advance_layout(mut s)?
-             let next = ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
+         if edit is .Drop(names, _) {
+             delete_drop_stats(mut s, names.view_of())?
+         }
+@@ -650,17 +646,7 @@ priv fn run_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } f
+                 .NeedsReload => ss_writer_catalog_with_key(mut s.pager, s.hash_key)?,
+                 .Unchanged => fail Error.Corrupt,
+             }
 -            if keep {
 -                match move before {
--                    .Some(old) => s.facts.current = preserve_classes_with_key(mut s.pager, old, next, s.facts, s.hash_key)?,
+-                    .Some(old) => {
+-                        let kept = preserve_classes_with_key(
+-                            mut s.pager, old, next, mut s.facts, s.hash_key,
+-                        )?
+-                        s.facts.current = move kept
+-                    }
 -                    .None => s.facts.current = .Unavailable,
 -                }
 -            } else { s.facts.current = .Unavailable }

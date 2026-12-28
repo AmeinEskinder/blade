@@ -61,7 +61,7 @@ memory. The slowest 1% next to Cloudflare's workerd, whose V8 runs JavaScript fa
 
 ## Working on it
 
-With Blood 0.0.22, clang and git: `./scripts/build.sh` makes `bin/blade`, and `./tests/e2e.sh` tests it.
+With Blood 0.0.25, clang and git: `./scripts/build.sh` makes `bin/blade`, and `./tests/e2e.sh` tests it.
 [Contributing](docs/contributing.md) has the rest, and [Architecture](docs/architecture.md) how it is
 made. The documentation is in `docs`.
 

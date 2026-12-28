@@ -332,7 +332,7 @@ bytes come out. The state does not hibernate: a stream that was open then fails.
 ### HTMLRewriter
 
 `js/html.ts` takes the response body once and returns a byte stream. Its first pull opens a parser in the VM's
-table in `pkg/cell`. Each call to `pkg/html` takes up to 16 KiB, returns the consumed length and a batch of at most
+table in `pkg/cell`. Each call to `pkg/rewriter` takes up to 16 KiB, returns the consumed length and a batch of at most
 129 events, and leaves the rest of the input chunk with the reader. A split UTF-8 scalar waits for the next chunk.
 Ordinary text goes out immediately, with a final empty text event when the node ends. A quoted attribute, comment
 or partial end tag can span calls. Script, style, title and textarea content only ends at its own closing tag.
@@ -769,7 +769,7 @@ refuses the rest. Access that a caller passes on is not limited by it, but shows
 | `pkg/cell` | `cell.blood` main loop and turns, `clock.blood` the time a turn has, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `modules.blood` its imports, `loader.blood` the dynamic Worker VMs, `assets.blood`, `replicate.blood` waiting for confirmation |
 | `pkg/fleet` | `fleet.blood` the link and the threads, `apps.blood` deployments, `bundle.blood` their format, `objects.blood` one job after another per object, `replica.blood` taking over, committing and merging, `lease.blood`, `peers.blood` votes, `journal.blood`, `recovery.blood`, `balance.blood` moving objects, `wake.blood` alarms, `sweep.blood` deleting, `records.blood` what the bucket holds |
 | `pkg/bucket` | An S3 client, on connections that it keeps |
-| `pkg/html` | The tokenizer and selectors of `HTMLRewriter`. No capabilities |
+| `pkg/rewriter` | The tokenizer and selectors of `HTMLRewriter`. No capabilities |
 | `pkg/delta` | Bytes as their differences from others |
 | `pkg/ltx` | Reading and writing LTX files. No capabilities |
 | `pkg/storage` | An object's SQLite file, with its alarm and snapshot. `capture.blood` takes changes out of SQLite's log |

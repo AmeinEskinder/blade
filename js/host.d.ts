@@ -68,7 +68,7 @@ declare function __blade_upload(body: Uint8Array, id: number): boolean;
 declare function __blade_upload(body: null, id: number, offset: number): string;
 declare function __blade_upload(body: null, id: number): void;
 
-/// One pull from pkg/html returns the consumed byte count and ordered token events.
+/// One pull from pkg/rewriter returns the consumed byte count and ordered token events.
 /// A string answer from any operation is a parser error.
 type HTMLAttribute = [name: string, value: string, raw: string, spelling: string];
 type HTMLEvent =

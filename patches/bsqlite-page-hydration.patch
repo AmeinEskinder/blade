@@ -5,7 +5,7 @@ leaves the log alone, as if another connection still had it open.
 
 --- a/bsqlite/storage/pager.blood
 +++ b/bsqlite/storage/pager.blood
-@@ -1015,3 +1015,86 @@
+@@ -1161,3 +1161,86 @@ priv fn clamp_busy_timeout(ms: i64) -> i64 {
      if ms > 2_147_483_647 { return 2_147_483_647 }
      ms
  }

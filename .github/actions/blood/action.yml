@@ -20,8 +20,8 @@ runs:
         PACKAGES: ${{ inputs.packages }}
       run: |
         case $(uname -m) in
-          x86_64) arch=x86_64 sha256=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b ;;
-          aarch64) arch=arm64 sha256=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468 ;;
+          x86_64) arch=x86_64 sha256=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 ;;
+          aarch64) arch=arm64 sha256=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 ;;
         esac
         packages=(clang lld)
         if [[ -n $LLVM ]]; then
@@ -33,8 +33,13 @@ runs:
         sudo apt-get update -qq
         # shellcheck disable=SC2086 # several names
         sudo apt-get install -y -qq "${packages[@]}" $PACKAGES
-        archive=blood-0.0.22-linux-$arch.tar.gz
-        curl -fsSL -o "$RUNNER_TEMP/$archive" "https://github.com/anomalyco/blood/releases/download/v0.0.22/$archive"
+        if [[ -n $LLVM ]]; then
+          # For musl on arm64 clang does not find what it takes from GCC, and Blood starts it without our environment.
+          echo "--gcc-install-dir=$(dirname "$(gcc -print-libgcc-file-name)")" |
+            sudo tee "/usr/lib/llvm-$LLVM/bin/$(uname -m)-unknown-linux-musl.cfg" >/dev/null
+        fi
+        archive=blood-0.0.25-linux-$arch.tar.gz
+        curl -fsSL -o "$RUNNER_TEMP/$archive" "https://github.com/anomalyco/blood/releases/download/v0.0.25/$archive"
         echo "$sha256  $RUNNER_TEMP/$archive" | sha256sum -c -
         mkdir "$RUNNER_TEMP/blood"
         tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/blood"
@@ -43,8 +48,8 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/blood/objs
-        key: objects-0.0.22-${{ runner.arch }}-${{ inputs.job }}-${{ github.sha }}
-        restore-keys: objects-0.0.22-${{ runner.arch }}-${{ inputs.job }}-
+        key: objects-0.0.25-${{ runner.arch }}-${{ inputs.job }}-${{ github.sha }}
+        restore-keys: objects-0.0.25-${{ runner.arch }}-${{ inputs.job }}-
     - if: inputs.job != ''
       shell: bash
       run: blood cache prune --max-gb 1

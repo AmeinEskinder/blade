@@ -39,7 +39,7 @@ static int see_processes(void) {
     for (struct dirent *e; proc && (e = readdir(proc));) count += e->d_name[0] >= '1' && e->d_name[0] <= '9';
     return count > 1;
 }
-static int see_devices(void) { return open("/dev/tty", O_RDWR) >= 0 || open("/dev/null", O_RDWR) >= 0; }
+static int see_devices(void) { return open("/dev/tty", O_RDWR) >= 0 || open("/dev/urandom", O_RDONLY) >= 0; }
 
 /* Another cell's partition: with two cells, shard 0 owns the even partitions, so part-1 is not
  * its own. Without a jail the harness passes the probe's path; jails clear the environment, so

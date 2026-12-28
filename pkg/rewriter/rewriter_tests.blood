@@ -1,4 +1,4 @@
-namespace html
+namespace rewriter
 
 test "selector prefixes and sibling counts survive nested children" {
     let rules = Selectors {}

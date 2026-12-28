@@ -3,11 +3,10 @@ deadline, and let the parent store the committed image in its own transaction.
 
 --- a/bsqlite/memory.blood
 +++ b/bsqlite/memory.blood
-@@ -70,6 +70,24 @@
+@@ -70,6 +70,24 @@ pub fn Database.open_memory_rw() -> Database needs { std.sys.Fs } fails { Error
      Database.open_memory_rw_with_key(default_hash_key())?
  }
--
-+
+ 
 +/// Open a nested private volume in this turn.
 +pub fn Database.open_child(db: Database, image: [u8]) -> Database needs { std.sys.Fs } fails { Error } {
 +    let child = Database.open_memory(image, .Exclusive)?
