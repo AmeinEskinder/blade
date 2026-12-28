@@ -9,6 +9,8 @@
 #include <linux/futex.h>
 #include <linux/io_uring.h>
 #include <linux/perf_event.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sched.h>
@@ -16,23 +18,48 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/personality.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+extern int blade_open_beneath(const char *path, int flags, unsigned mode, int make_dirs);
+extern int blade_lockdown(int cell);
+extern int blade_watch_creates(int channel);
+
 static char page[4096];
 
 /* Files. These may fail without the kernel's filter: the jail has no such file. */
 static int read_passwd(void) { return open("/etc/passwd", O_RDONLY) >= 0; }
 static int run_shell(void) { execl("/bin/sh", "sh", "-c", "exit 0", NULL); return 0; }
+/* Copy this static ELF to a writable bind. The replacement's --ran branch is the only
+ * successful exit. A missing file, a non-executable mount or a setup failure is distinct. */
+static int run_copy(int at) {
+    int outside = getenv("BLADE_ESCAPE_PROBE") != NULL;
+    const char *path = outside ? "./copy" : "/data/part-0/copy";
+    int src = open(outside ? "/proc/self/exe" : "/blade", O_RDONLY);
+    int dst = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0755);
+    if (src < 0 || dst < 0 || fchmod(dst, 0755)) return 0;
+    ssize_t n;
+    while ((n = read(src, page, sizeof page)) > 0) if (write(dst, page, n) != n) return 0;
+    if (n || close(src) || close(dst)) return 0;
+    char *args[] = {"copy", "--ran", NULL}, *env[] = {NULL};
+    if (at) syscall(SYS_execveat, AT_FDCWD, path, args, env, 0);
+    else execve(path, args, env);
+    return 0;
+}
+static int data_execve(void) { return run_copy(0); }
+static int data_execveat(void) { return run_copy(1); }
+
 static int see_processes(void) {
     DIR *proc = opendir("/proc");
     int count = 0;
@@ -110,7 +137,7 @@ static int x32_call(void) { syscall(0x40000000 | SYS_getpid); return 1; }
 
 static const struct { const char *name; int (*attempt)(void); } attempts[] = {
 #define TRY(name) {#name, name}
-    TRY(read_passwd), TRY(run_shell), TRY(see_processes), TRY(see_devices), TRY(write_elsewhere), TRY(read_other_partition), TRY(read_data_in_app),
+    TRY(read_passwd), TRY(run_shell), TRY(data_execve), TRY(data_execveat), TRY(see_processes), TRY(see_devices), TRY(write_elsewhere), TRY(read_other_partition), TRY(read_data_in_app),
     TRY(ip_socket), TRY(sctp_socket), TRY(connect_by_sending), TRY(packet_socket), TRY(crypto_socket), TRY(make_process), TRY(make_namespace), TRY(enter_namespace),
     TRY(mount_something), TRY(trace_process), TRY(read_process), TRY(signal_process), TRY(memory_file), TRY(load_bpf),
     TRY(use_io_uring), TRY(handle_faults), TRY(count_events), TRY(use_keys), TRY(change_personality), TRY(load_module),
@@ -186,7 +213,47 @@ static int fsize_test(long long limit) {
     return (hit_efbig && written <= limit) ? 0 : 1;
 }
 
+/* Make the same calls on kernels with and without openat2. */
+static int beneath(int fallback) {
+    if (fallback) {
+        struct sock_filter code[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_openat2, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        struct sock_fprog program = {4, code};
+        if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program)) return 1;
+    }
+    if (blade_lockdown(1)) return 1;
+    int fd = blade_open_beneath("part-0/real/file", O_RDONLY, 0, 0);
+    if (fd < 0) return 1;
+    close(fd);
+    if (blade_open_beneath("part-0/link/file", O_TRUNC | O_WRONLY, 0, 0) >= 0) return 1;
+    if (blade_open_beneath("part-0/real/link", O_RDONLY, 0, 0) >= 0) return 1;
+    if (blade_open_beneath("part-0/link/subdir", 0, 0, 1) >= 0) return 1;
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--beneath")) return beneath(atoi(argv[2]));
+    if (argc == 2 && !strcmp(argv[1], "--ran")) return getauxval(AT_BASE) != 0;
+    if (argc > 2 && !strcmp(argv[1], "--jailed")) {
+        argc -= 2;
+        argv += 2;
+        if (blade_lockdown(!strcmp(argv[0], "cell"))) return 2;
+    }
+    if (argc == 3 && !strcmp(argv[1], "--quota")) {
+        if (blade_watch_creates(atoi(argv[2])) || blade_lockdown(1)) return 2;
+        for (int i = 0; i < 64; ++i) {
+            char path[64];
+            snprintf(path, sizeof path, "/data/part-0/quota-%d", i);
+            int fd = i % 2 ? mkdir(path, 0700) : open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (fd < 0) return errno == ENOSPC && i == 16 ? 0 : 1;
+            if (!(i % 2)) close(fd);
+        }
+        return 1;
+    }
     if (argc == 3 && strcmp(argv[1], "--thread-limit") == 0) return thread_limit(atoi(argv[2]));
     if (argc == 3 && strcmp(argv[1], "--fsize-test") == 0) return fsize_test(atoll(argv[2]));
     for (size_t i = 0; i < sizeof attempts / sizeof *attempts; i++) {

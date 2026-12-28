@@ -18,13 +18,13 @@ blade deploy [APP] [options]
 | `--max-cpu-ms N` | 1000 | Ceiling for a Worker's processor time per turn, 10 to 30000 ms |
 | `--max-subrequests N` | 10000 | Ceiling for calls per invocation, up to 10 million |
 | `--port N` | 8787 | |
-| `--host ADDR` | 127.0.0.1 | The IPv4 address to serve on |
+| `--host ADDR` | 127.0.0.1 | The IPv4 or IPv6 address to serve on, for example `::1` or `[::1]` |
 | `--tls-cert FILE` | none | PEM certificate chain, server leaf first (CA certificates cannot be leaves). Requires `--tls-key` |
 | `--tls-key FILE` | none | Matching unencrypted PEM private key. Requires `--tls-cert` |
 | `--data DIR` | `APP/.blade` | Without a local app, `.blade` in the current directory |
 | `--cells N` | 4 | Processes that run the app, 1 to 16. May change between runs |
 | `--max-object-bytes N` | 10 GiB | What one object may keep. Then its writes fail with `SQLITE_FULL` |
-| `--max-data-bytes N` | 50 GiB | What all objects may keep, each cell an equal part of it |
+| `--max-data-bytes N` | 50 GiB | What all objects may keep, each cell an equal part of it. Also sets the [file and directory limit](architecture.md) |
 | `--allow-fetch HOST` | none | A host for `fetch` and client WebSockets, or `*.example.com`, or `*` for all public ones. Repeatable |
 | `--allow-connect HOST:PORT` | none | Where programs may open sockets, or `*.example.com:PORT`, `HOST:*`, or `*:*` for all public ones. Repeatable |
 | `--ai-endpoint URL` | none | Inference endpoint for Workers with an `ai` binding |
@@ -32,8 +32,13 @@ blade deploy [APP] [options]
 | `--bucket s3://NAME[/PREFIX]` | none | Keep all data in this bucket, and share it with every other node that uses it |
 | `--endpoint URL` | | Of the S3 server. Needed with `--bucket` |
 | `--region NAME` | `AWS_REGION`, or `auto` | |
-| `--advertise ADDR:PORT` | 127.0.0.1:8788 | Where the other nodes reach this one |
+| `--advertise ADDR:PORT` | 127.0.0.1:8788 | Where the other nodes reach this one, for example `[::1]:8788` |
 
+
+Use `--host ::1` for IPv6 loopback and open `http://[::1]:8787/`. The port is always a separate
+option. With `--host ::` the listener binds all IPv6 interfaces and accepts IPv4 too when the kernel
+allows IPv4-mapped connections (`net.ipv6.bindv6only=0`). For `--advertise`, put brackets
+around an IPv6 address before adding the port. Choose an address the other nodes can reach.
 
 ## HTTPS
 

@@ -27,6 +27,14 @@ priv fn number(text: str, least: u64, most: u64) -> Option<u64> {
     if n < least || n > most { .None } else { .Some(n) }
 }
 
+/// Without a port, IPv6 literals may also be written without the URL brackets.
+priv fn serve_address(value: str) -> Option<std.sys.IpAddr> {
+    if value.starts_with("[") && value.ends_with("]") {
+        return .Some(.V6(std.sys.Ipv6Addr.parse(value[1..value.len() - 1]) ?? return .None))
+    }
+    try std.sys.IpAddr.parse(value)
+}
+
 priv fn default_data(app: str) -> str { std.path.join(app, ".blade") }
 
 priv fn worker(dir: str) -> keeper.ServiceApp {
@@ -44,7 +52,7 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
     if (args.len() - i) % 2 != 0 || (deploy && !local) { return .None }
     let app = if local { args[1].clone() } else { "" }
     let o = keeper.Options {
-        app: worker(app), data: default_data(app), address: std.sys.Ipv4Addr.LOCALHOST, port: 8787,
+        app: worker(app), data: default_data(app), address: .V4(std.sys.Ipv4Addr.LOCALHOST), port: 8787,
         services: [], cells: DEFAULT_CELLS, max_object_bytes: DEFAULT_MAX_OBJECT_BYTES, max_data_bytes: DEFAULT_MAX_DATA_BYTES,
         allowed: [], connect_allowed: [], ai_endpoint: "", ca_file: .None, bucket: .None,
     }
@@ -62,7 +70,7 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
         }
         else if args[i] == "--max-cpu-ms" { o.ceilings.cpu_ms = number(value, 10, 30_000) ?? return .None }
         else if args[i] == "--max-subrequests" { o.ceilings.subrequests = number(value, 1, 10_000_000) ?? return .None }
-        else if args[i] == "--host" { o.address = std.sys.Ipv4Addr.parse(value) ?? return .None }
+        else if args[i] == "--host" { o.address = serve_address(value) ?? return .None }
         else if args[i] == "--tls-cert" { o.tls_cert = .Some(value.clone()) }
         else if args[i] == "--tls-key" { o.tls_key = .Some(value.clone()) }
         else if args[i] == "--data" { o.data = value.clone() }
@@ -95,13 +103,22 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
 }
 
 /// Runs the process `role`, over `link`.
-priv fn run_jailed(role: str, link: i32, args: Vec<str>) -> u8 needs { std.os.Libc, handover.Descriptors, handover.ThreadTime, front.FrontServices, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks } fails { front.StartError, std.sys.IoError } {
+priv fn run_jailed(role: str, link: i32, args: Vec<str>) -> u8 needs { std.os.Libc, handover.Partitions, handover.Descriptors, handover.ThreadTime, front.FrontServices, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks } fails { front.StartError, std.sys.IoError } {
+    if role == "cell" || role == "fleet" {
+        let channel = std.num.parse_i32(std.sys.Env.var("BLADE_QUOTA_FD") ?? "") ?? -1
+        if channel < 0 || (try handover.Descriptors.blade_watch_creates(channel)) is .Err(_) {
+            fail front.StartError { message: "Cannot enforce the data directory quota" }
+        }
+    }
+    if (try handover.Descriptors.blade_lockdown(if role == "cell" { 1 } else { 0 })) is .Err(_) {
+        fail front.StartError { message: "Cannot restrict the jailed process" }
+    }
     if role == "front" && args.len() == 6 { return front.run(link, std.num.parse_u64(args[0]) ?? 1, args[1] == "fetch", args[2] == "connect", args[3] == "replicated", std.num.parse_u64(args[4]) ?? 1000, args[5] == "ai")? }
     if role == "cell" && args.len() >= 11 {
         let max_object_bytes = std.num.parse_u64(args[5]) ?? DEFAULT_MAX_OBJECT_BYTES
         let max_data_bytes = std.num.parse_u64(args[6]) ?? DEFAULT_MAX_DATA_BYTES
         let ceilings = config.Limits { cpu_ms: std.num.parse_u64(args[7]) ?? 1000, subrequests: std.num.parse_u64(args[8]) ?? 10_000 }
-        return cell.run(link, args[0], args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 1, args[4] == "replicated", max_object_bytes, max_data_bytes, ceilings, args[9], args[10] == "rest", args[11..args.len()].to_vec())
+        return provide { PartitionFs } { cell.run(link, args[0], args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 1, args[4] == "replicated", max_object_bytes, max_data_bytes, ceilings, args[9], args[10] == "rest", args[11..args.len()].to_vec()) }
     }
     if role == "egress" {
         if (try handover.limit_threads(egress.MAX_THREADS)) is .Err(_) { fail front.StartError { message: "Cannot limit threads" } }
@@ -113,12 +130,12 @@ priv fn run_jailed(role: str, link: i32, args: Vec<str>) -> u8 needs { std.os.Li
             local: args[6] == "local", peers: args[7] == "peers", url: args[2].clone(), endpoint: args[3].clone(), zone: args[4].clone(), address: args[5].clone(), access_key: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "",
             secret: std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? "", token: std.sys.Env.var("AWS_SESSION_TOKEN"),
         }
-        return fleet.run(link, args[0], std.num.parse_u64(args[1]) ?? 1, settings)?
+        return provide { PartitionFs } { fleet.run(link, args[0], std.num.parse_u64(args[1]) ?? 1, settings)? }
     }
     usage()
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, handover.ThreadTime, front.FrontServices, keeper.KeeperServices, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { config.AppError, front.StartError, keeper.StartError, std.sys.IoError } {
+priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, handover.Partitions, handover.ThreadTime, front.FrontServices, keeper.KeeperServices, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { config.AppError, front.StartError, keeper.StartError, std.sys.IoError } {
     // What follows the name of another process than this one is the number of its link's descriptor, and
     // what `keeper` has the process work with.
     if args.len() >= 2 && args[0] != "serve" && args[0] != "deploy" && (std.num.parse_i32(args[1]) ?? -1) >= 0 { return run_jailed(args[0], std.num.parse_i32(args[1]) ?? 0, args[2..args.len()].to_vec())? }
@@ -171,7 +188,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, handover.ThreadTime, fron
 }
 
 pub fn main() -> u8 {
-    provide { std.os.Libc, handover.Descriptors, handover.Processor, handover.ThreadTime.Live, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Signals.Live, std.sys.SystemStdio, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks } {
+    provide { std.os.Libc, handover.Partitions, handover.Descriptors, handover.Processor, handover.ThreadTime.Live, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Signals.Live, std.sys.SystemStdio, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks } {
         try { run(std.os.args())? } catch {
             config.AppError { message } => { std.sys.Stdio.eprintln("blade: ${message}"); 1 },
             front.StartError { message } => { std.sys.Stdio.eprintln("blade: ${message}"); 1 },

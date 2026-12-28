@@ -93,3 +93,16 @@ test "only the machine's own calls" {
     assert on_x86(.Cell, X32, []) == KILL
     assert on_x86(.Cell, X32 | 1, []) == KILL
 }
+
+test "bootstrap grants only the exec used by bwrap and the filter installation operation" {
+    for role in [Role.Front { nodes: false }, Role.Front { nodes: true }, Role.Cell, Role.Fleet, Role.Egress] {
+        assert on_x86(role, 59, []) == ALLOW
+        assert on_x86(role, 317, [1]) == ALLOW
+        assert on_x86(role, 317, [0]) == KILL
+        for n in [322u32, 319, 134] { assert on_x86(role, n, []) == KILL }
+        let arm = seccomp_filter(role, .Arm, false)
+        assert verdict(arm, AARCH64, 221, []) == ALLOW
+        assert verdict(arm, AARCH64, 277, [1]) == ALLOW
+        for n in [281u32, 279] { assert verdict(arm, AARCH64, n, []) == KILL }
+    }
+}

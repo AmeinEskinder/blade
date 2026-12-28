@@ -1,0 +1,38 @@
+/// Inside the writable jails. Cover SQLite's own opens, including its logs and scratch files,
+/// as well as direct opens by the cell and fleet.
+namespace blade
+
+priv fn partition_fd(path: str, flags: i32, mode: u32, make_dirs: bool) -> std.os.Fd needs { handover.Partitions } fails { std.sys.IoError } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path[6..path.len()]) ?? fail std.sys.io_of(std.os.EINVAL, path)
+        let raw = try { handover.Partitions.open(name, flags, mode, if make_dirs { 1 } else { 0 })? } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path),
+        }
+        std.os.from_raw(raw)
+    }
+}
+
+priv layer PartitionFs: std.sys.Fs needs { std.sys.Fs, std.os.Libc, handover.Partitions } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !path.starts_with("/data/") { return move std.sys.Fs.open(path, how)? }
+        partition_fd(path, std.sys.open_flags(how), 420, false)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if !path.starts_with_bytes(b"/data/") { return move std.sys.Fs.open_mode_os(path, how, mode)? }
+        let name = path.to_str() ?? fail std.sys.io_of(std.os.EINVAL, "partition")
+        partition_fd(name, std.sys.open_flags(how), mode, false)?
+    }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if !dir.starts_with("/data/") { return std.sys.Fs.list(dir)? }
+        let fd = partition_fd(dir, std.os.o_directory(), 0, false)?
+        let opened = std.os.DirFd.from_raw(std.os.into_raw(move fd))
+        defer std.os.DirFd.close_quiet(move opened)
+        try { opened.list_dir()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, dir) }
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        if !path.starts_with("/data/") { return std.sys.Fs.make_dir_all(path)? }
+        let fd = partition_fd(path, 0, 0, true)?
+        std.sys.Fs.close(move fd)?
+    }
+    ..
+}

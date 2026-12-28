@@ -214,7 +214,14 @@ priv fn wait_or_abort(move running: Vec<Running>, signals: std.sys.SignalWatcher
 
 /// Serves `o.app`. It only returns when that has ended.
 pub fn serve(move o: Options) -> u8 needs { KeeperServices } fails { StartError, std.sys.IoError } requires o.cells > 0 && o.cells <= wire.PARTITIONS {
-    prepare_data(o.data, o.bucket is .Some(_))?
+    let replicated = o.bucket is .Some(_)
+    prepare_data(o.data, replicated)?
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(o.data) ?? fail StartError { message: "Invalid data directory" }
+        if (try handover.Descriptors.blade_quota_init(path, wire.max_entries(o.max_data_bytes), if replicated { 1 } else { 0 })) is .Err(_) {
+            fail StartError { message: "Cannot use the data directory: check links, file count and free inodes" }
+        }
+    }
     // Of another user's terminal they can read what is typed, which is that user's choice.
     let _ = try handover.unread_terminal()
     let binary = Binary.find()?
@@ -245,9 +252,10 @@ pub fn serve(move o: Options) -> u8 needs { KeeperServices } fails { StartError,
     let stopped = StopReason.FrontEnded
     let failure: Option<StartError> = try {
         let scheme = if k.options.tls_cert.is_some() { k.start_signer(mut poller)?; "https" } else { "http" }
-        let port = give_listener(k.link, handover.CLIENTS, std.sys.SocketAddr.v4(k.options.address, k.options.port))?
+        let address = std.sys.SocketAddr.from_ip(k.options.address, k.options.port)
+        let port = give_listener(k.link, handover.CLIENTS, address)?
         if k.options.bucket is .Some(b) { let _ = give_listener(k.link, handover.NODES, b.advertise)? }
-        stopped = k.run(mut poller, signals, "${scheme}://${k.options.address.text()}:${port}")?
+        stopped = k.run(mut poller, signals, "${scheme}://${address.with_port(port).text()}")?
         Option<StartError>.None
     } catch {
         StartError { message } => .Some(StartError { message }),

@@ -795,8 +795,20 @@ def deployed_tails():
     for node in nodes: node.stop()
 
 
+def ipv6():
+    probe = subprocess.run(["node", f"{ROOT}/tests/ipv6.mjs", "--probe"])
+    if probe.returncode == 77: return
+    probe.check_returncode()
+    a, b = [Node(n, prefix="ipv6", advertise="[::1]") for n in (1, 2)]
+    check("IPv6 owner writes", a.get("add/ipv6/one"), "1")
+    check("IPv6 peer forwards a write", b.get("add/ipv6/two"), "2")
+    check("IPv6 owner sees both writes", a.get("list/ipv6"), "one,two")
+    for n in (a, b): n.stop()
+
+
 def everything():
     if not ENDPOINT:
+        ipv6()
         deployments()
         deployed_tails()
     quorum()

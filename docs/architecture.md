@@ -20,12 +20,29 @@ Five kinds of process, all the same binary. They talk only through **links**: Un
 Each but the first runs in a jail that `bwrap` makes, as its only process: no files but the binary and what the table
 says, no `/proc`, no capabilities, and no network of the machine unless it needs one. `seccomp.blood` lists the system
 calls that each role may make. Any other ends the process: nothing in the jail can start a process, open a kind of socket
-that the role has no use for, or reach the parts of the kernel where most of its holes were. A released binary is static,
-so its jail holds no library, and nothing in it may make memory executable, though a cell and `fleet` could still write a
-program into the data directory and become it, under the same list. `egress` and `fleet` start threads, and set the most
-that they may have (`RLIMIT_NPROC`) before they read anything. That works from Linux 5.14 on, which counts them per jail;
-an older one would count all processes of the user. No file may grow far beyond the largest object (`RLIMIT_FSIZE`), but
-nothing stops a cell that was taken over from writing many files. `tests/escape.py` tries to get out.
+that the role has no use for, or reach the parts of the kernel where most of its holes were.
+
+`bwrap` installs the first filter before it runs `/blade`, so that filter permits `execve`. At entry every
+role stacks a second filter before reading requests or starting threads. It kills the process on `execve`,
+`execveat` or an attempt to make memory executable, including in builds that loaded shared libraries.
+The first filter already denies `memfd_create` and `uselib`. A program written to a writable bind cannot
+replace the role, even on a filesystem that permits execution. `egress` and `fleet` also limit their threads
+with `RLIMIT_NPROC` on Linux 5.14 and later, which count them per jail. `RLIMIT_FSIZE` bounds a single file.
+
+Keeper counts the entries in the writable partition trees at startup, or the whole replica tree with a
+bucket. It refuses links, special files and multiply linked files. The budget is one entry per 16 KiB
+of `--max-data-bytes`, with a minimum of 1,024 and a maximum of 1,048,576. A cell counts each partition's
+share before admitting new objects, leaving space for the database, class directory, log and temporary files.
+The cell and fleet open data files with `openat2` beneath `/data` without following links. On `ENOSYS`
+they walk one component at a time with `O_NOFOLLOW`.
+
+Even direct creation calls in a compromised cell or fleet need a reservation from keeper. Linux seccomp
+notifications pause `mkdir`, `mkdirat`, creation opens and every `openat2` (its flags are in user memory).
+Keeper never reads the caller's pointers. It charges one entry per attempt and recounts after at most
+4,096 attempts to reclaim deletions and failed attempts. It returns `ENOSPC` when the budget is spent
+or fewer than 257 free inodes remain on a filesystem with an inode limit. The count is per running node,
+not a filesystem-wide reservation against other writers. This needs seccomp user notification with
+`CONTINUE` (Linux 5.5 or later). `tests/escape.py` exercises both filters and the quota.
 
 A process gets its link as an open descriptor when it starts, and can neither find nor open another one. The first
 process (`pkg/keeper`) opens the sockets that `front` listens on, makes the links, and sends `front` its ends of them. On

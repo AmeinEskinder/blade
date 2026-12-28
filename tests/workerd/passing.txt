@@ -285,6 +285,7 @@ kv-keys
 kv-list
 kv-options
 kv-string-chunk
+kv-validation
 kv-view-shadow
 label, comma, exponent, nullish
 localeCompare, normalize
@@ -519,4 +520,3 @@ ws-send-connecting
 ws-standard-urls
 ws-upgrade
 ws-upgrade-close-state
-kv-validation

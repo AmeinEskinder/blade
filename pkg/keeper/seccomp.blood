@@ -60,7 +60,7 @@ priv fn common(dynamic: bool) -> Vec<Call> {
         on("madvise", 28, 233), on("ftruncate", 77, 46), on("truncate", 76, 45), on("fallocate", 285, 47),
         on("futex", 202, 98), on("getpid", 39, 172), on("getrandom", 318, 278), on("uname", 63, 160),
         on("clock_gettime", 228, 113), on("gettimeofday", 96, 169), on("restart_syscall", 219, 128),
-        on("exit", 60, 93), on("exit_group", 231, 94), on("execve", 59, 221), on("rt_sigaction", 13, 134),
+        on("exit", 60, 93), on("exit_group", 231, 94), on("rt_sigaction", 13, 134),
         on("rt_sigprocmask", 14, 135), on("rt_sigreturn", 15, 139), on("sigaltstack", 131, 132),
         on("epoll_create1", 291, 20), on("epoll_ctl", 233, 21), on("epoll_wait", 232, NONE),
         on("epoll_pwait", 281, 22), on("epoll_pwait2", 441, 441), on("poll", 7, NONE), on("ppoll", 271, 73),
@@ -89,7 +89,7 @@ priv fn common(dynamic: bool) -> Vec<Call> {
 /// For files that it writes.
 priv fn files() -> Vec<Call> {
     [
-        on("flock", 73, 32), on("fsync", 74, 82), on("fdatasync", 75, 83), on("mkdir", 83, NONE),
+        on("openat2", 437, 437), on("flock", 73, 32), on("fsync", 74, 82), on("fdatasync", 75, 83), on("mkdir", 83, NONE),
         on("mkdirat", 258, 34), on("unlink", 87, NONE), on("unlinkat", 263, 35),
         on("rmdir", 84, NONE), on("rename", 82, NONE), on("renameat", 264, 38), on("renameat2", 316, 276), on("fchmod", 91, 52),
     ]
@@ -129,6 +129,10 @@ priv fn sockets() -> Vec<Call> {
 /// for a cache of names, over `AF_UNIX`.
 priv fn calls_of(role: Role, dynamic: bool) -> Vec<Call> {
     let calls = common(dynamic)
+    // bwrap installs this *before* exec. jail.c revokes these startup calls after loading /blade.
+    calls.push(on("execve", 59, 221))
+    calls.push(Call { name: "seccomp", x86: 317, arm: 277, check: .Argument { index: 0, values: [1] } })
+    if role is .Cell { calls.push(on("sendmsg", 46, 211)) }
     if role is .Cell || role is .Fleet { calls.append_move(files()) }
     if role is .Front { nodes } {
         calls.append_move(given_sockets())

@@ -19,27 +19,33 @@ fresh tests/apps/network
 check_app "binding sockets" ""
 
 echo "# IPv6"
-. tests/tcp/cert.sh
-mkfifo "$work/ports"
-node tests/ipv6.mjs "$work/srv.pem" "$work/srv.key" >"$work/ports" &
-server=$!
-ports=$(head -1 "$work/ports")
-if ! jq -e '.http and .https and .tcp and .http4 and .tcp4' <<<"$ports" >/dev/null || [[ -z $ports ]]; then
-    echo "FAIL  IPv6 servers did not start"
-    failed=1
-else
-    query=$(jq -rn --arg ports "$ports" '$ports | @uri')
-    tcp=$(jq -r .tcp <<<"$ports")
-    fresh tests/apps/network --allow-fetch '*' --allow-connect '*:*'
-    check_app "public-only IPv6" "denied?ports=$query"
-    http=$(jq -r .http <<<"$ports")
-    SSL_CERT_FILE="$work/ca.pem" fresh tests/apps/network --allow-fetch '*' --allow-fetch "[::1]:$http"
-    check_app "IPv6 port rules" "restricted?ports=$query"
-    SSL_CERT_FILE="$work/ca.pem" fresh tests/apps/network --allow-fetch '[::1]' --allow-fetch localhost \
-        --allow-connect "[::1]:$tcp" --allow-connect "localhost:$tcp"
-    check_app "IPv6" "allowed?ports=$query"
+if ipv6_available; then
+    fresh tests/tls/app --host ::1
+    url="http://[::1]:$port"
+    check "IPv6 HTTP/1.1 Host" "$(curl --noproxy '*' -fsS --http1.1 --max-time 10 "$url/probe")" "$url/probe"
+    timeout -k 2 15 node tests/ipv6.mjs --inbound "$url" || failed=1
+    . tests/tcp/cert.sh
+    mkfifo "$work/ports"
+    node tests/ipv6.mjs "$work/srv.pem" "$work/srv.key" >"$work/ports" &
+    server=$!
+    ports=$(head -1 "$work/ports")
+    if ! jq -e '.http and .https and .tcp and .http4 and .tcp4' <<<"$ports" >/dev/null || [[ -z $ports ]]; then
+        echo "FAIL  IPv6 servers did not start"
+        failed=1
+    else
+        query=$(jq -rn --arg ports "$ports" '$ports | @uri')
+        tcp=$(jq -r .tcp <<<"$ports")
+        fresh tests/apps/network --allow-fetch '*' --allow-connect '*:*'
+        check_app "public-only IPv6" "denied?ports=$query"
+        http=$(jq -r .http <<<"$ports")
+        SSL_CERT_FILE="$work/ca.pem" fresh tests/apps/network --allow-fetch '*' --allow-fetch "[::1]:$http"
+        check_app "IPv6 port rules" "restricted?ports=$query"
+        SSL_CERT_FILE="$work/ca.pem" fresh tests/apps/network --allow-fetch '[::1]' --allow-fetch localhost \
+            --allow-connect "[::1]:$tcp" --allow-connect "localhost:$tcp"
+        check_app "IPv6" "allowed?ports=$query"
+    fi
+    kill "$server"
 fi
-kill "$server"
 
 echo "# Workers AI"
 ai_port=$((port + 1))

@@ -3,7 +3,7 @@
 
 blade runs with a `bwrap` that only writes down how it was called and the filter it got. Then the real
 one makes the same jails around tests/escape.c instead of blade."""
-import os, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
+import ctypes, os, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLADE = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else f"{ROOT}/bin/blade")
@@ -12,8 +12,8 @@ WORKED, FAILED, KILLED = 0, 1, 128 + signal.SIGSYS
 # What a role is meant to have: `front` alone and that of a fleet, and so on. The fleet process sees all
 # of the data, including partitions that no cell of this node owns.
 GRANTED = {"front": set(), "front-nodes": {"ip_socket"}, "cell": set(), "egress": {"ip_socket"}, "fleet": {"ip_socket", "read_other_partition"}}
-# Only a binary with libraries may load code, and the one for names looks for a cache.
-IF_DYNAMIC = {role: {"make_code"} | ({"unix_socket"} if role in ("egress", "fleet") else set()) for role in GRANTED}
+# A dynamic libc looks for a cache of names. The loader has finished before the second filter.
+IF_DYNAMIC = {role: {"unix_socket"} if role in ("egress", "fleet") else set() for role in GRANTED}
 
 work = tempfile.TemporaryDirectory()
 os.chdir(work.name)
@@ -82,7 +82,7 @@ def record(roles, flags, cells=1):
 
 def attempt(args, name, filtered, role):
     """Runs one attempt in the jail that `args` make."""
-    args = args[:args.index("--") + 1] + ["/blade", name]
+    args = args[:args.index("--") + 1] + ["/blade", *(["--jailed", role] if filtered else []), name]
     for i, arg in enumerate(args):
         if args[i - 2] == "--ro-bind" and arg == "/blade": args[i - 1] = f"{work.name}/escape"
     if not filtered:
@@ -97,7 +97,14 @@ def write_probe(path):
     with open(path, "w") as f: f.write("outside")
 
 
-subprocess.run(["clang", "-static", "-O1", "-o", "escape", f"{ROOT}/tests/escape.c"], check=True)
+def static_probe(name, *sources):
+    # Zig's clang driver links the native GNU target dynamically even with -static.
+    target = ["-target", f"{os.uname().machine}-linux-musl"] if b"ziglang" in subprocess.check_output(["clang", "--version"]) else []
+    subprocess.run(["clang", *target, "-static", "-O1", "-o", name, f"{ROOT}/tests/{name}.c", *sources], check=True)
+
+
+handover = f"{ROOT}/pkg/handover"
+static_probe("escape", f"{handover}/handover.c", f"{handover}/jail.c", f"{handover}/partition.c")
 # The data is in the app's directory, as it is by default, and so is that of an earlier run.
 shutil.copytree(f"{ROOT}/examples/counter", "app")
 write_probe("app/.blade/part-1/probe")
@@ -108,7 +115,8 @@ os.environ["BLADE_ESCAPE_PROBE"] = os.path.abspath("app/state/part-1/probe")
 # Without a jail everything works, or the attempts would prove nothing.
 free = {name for name in names if subprocess.run(["./escape", name], stderr=subprocess.DEVNULL).returncode == WORKED}
 check("every attempt works without a jail", free == set(names), f"these do not: {sorted(set(names) - free)}")
-for role, args in jails().items():
+recorded = jails()
+for role, args in recorded.items():
     dynamic = "LD_LIBRARY_PATH" in args
     ended = {name: attempt(args, name, True, role) for name in names}
     granted = GRANTED[role] | (IF_DYNAMIC[role] if dynamic else set())
@@ -116,13 +124,43 @@ for role, args in jails().items():
     check(f"{role}: nothing works that should not", not wrong, wrong)
     # The filter, and not only what else the jail lacks, stops most.
     killed = {n for n, r in ended.items() if r.returncode == KILLED}
+    if role in ("cell", "fleet"):
+        for name in ("data_execve", "data_execveat"):
+            check(f"{role}: {name} killed after writing a static ELF", name in killed and name in free, ended[name])
+    # /bin/sh itself is absent from the mount namespace.
+    check(f"{role}: execve blocked at entry", "run_shell" in killed)
+    killed.discard("run_shell")
     unfiltered = {n for n in killed if attempt(args, n, False, role).returncode == WORKED}
     check(f"{role}: the filter is what stops {len(killed)} of them", len(killed) >= 18 and killed == unfiltered, f"killed {sorted(killed)}, else worked {sorted(unfiltered)}")
 
 
+def quota():
+    """Direct syscalls in a cell, bypassing storage. The supervising process owns the budget."""
+    subprocess.run(["clang", "-shared", "-fPIC", "-pthread", "-o", "quota.so", f"{handover}/quota.c", f"{handover}/handover.c"], check=True)
+    lib = ctypes.CDLL("./quota.so")
+    data = os.path.abspath("app/state")
+    # The local keeper counts the partition roots and their descendants, excluding replicas.
+    count = sum(1 + sum(len(dirs) + len(files) for _, dirs, files in os.walk(f"{data}/{name}"))
+                for name in os.listdir(data) if name.startswith("part-"))
+    if lib.blade_quota_init(os.fsencode(data), ctypes.c_uint64(count + 16), 0): return False
+    channel = lib.blade_quota_channel()
+    try:
+        args = recorded["cell"]
+        cmd = args[:args.index("--") + 1] + ["/blade", "--quota", str(channel)]
+        cmd[cmd.index("/blade") - 1] = f"{work.name}/escape"
+        with open("cell.filter", "rb") as flt:
+            result = subprocess.run([BWRAP, *cmd], stdin=flt, env={}, pass_fds=(channel,), timeout=15)
+        return result.returncode == 0
+    finally:
+        os.close(channel)
+
+
+check("cell: kernel stops file and directory creation at the keeper quota", quota())
+
+
 def bundler():
     """What a hostile esbuild can do when blade runs it, and what it can without a jail."""
-    subprocess.run(["clang", "-static", "-O1", "-o", "bundler", f"{ROOT}/tests/bundler.c"], check=True)
+    static_probe("bundler")
     os.makedirs("project/state")
     for path, text in {"outside": "x", "project/state/secret": "x", "project/worker.js": "", "project/wrangler.json": '{"main": "worker.js"}'}.items():
         with open(path, "w") as f: f.write(text)
@@ -268,6 +306,29 @@ def real_limits():
         fblade.wait(timeout=15)
     return cell_lim, egress_lim, fleet_lim
 
+
+base = "app/state/part-0"
+write_probe(f"{base}/real/file")
+os.symlink("real", f"{base}/link")
+os.symlink("file", f"{base}/real/link")
+for fallback in (0, 1):
+    r = attempt_args(recorded["cell"], ["--beneath", str(fallback)], "cell")
+    check(f"cell: no data links (fallback={fallback})", r.returncode == 0 and open(f"{base}/real/file").read() == "outside", r)
+os.unlink(f"{base}/link")
+os.unlink(f"{base}/real/link")
+
+def rejected_data(data):
+    result = subprocess.run([BLADE, "serve", "app", "--port", "0", "--data", data, "--max-data-bytes", "65536"],
+                            capture_output=True, timeout=15)
+    return result.returncode == 1 and b"file count" in result.stderr
+
+
+os.makedirs("unsafe/part-0")
+os.symlink("../part-1", "unsafe/part-0/Class")
+check("keeper refuses a nested link before opening storage", rejected_data("unsafe"))
+os.unlink("unsafe/part-0/Class")
+for i in range(1024): open(f"unsafe/part-0/empty-{i}", "w").close()
+check("keeper refuses too many empty files at startup", rejected_data("unsafe"))
 
 wrong = links()
 check("links that came with the app lead nowhere", not wrong, wrong)

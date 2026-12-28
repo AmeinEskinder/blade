@@ -41,3 +41,17 @@ test "only a local app selects an environment and only serve sets host ceilings"
         assert parse_options(["deploy", "app", "--max-cpu-ms", "2000", "--bucket", "s3://test", "--endpoint", "http://localhost"]) is .None
     }
 }
+
+test "serve accepts literal addresses and advertises IPv6 with a port" {
+    provide { std.sys.SystemEnv } {
+        for host in ["::1", "[::1]", "::", "[::]", "2001:db8::1"] {
+            let .Some(o) = parse_options(["serve", "app", "--host", host.clone(), "--bucket", "s3://test", "--endpoint", "http://localhost", "--advertise", "[::1]:8788"]) else { assert false; return }
+            assert o.address is .V6(_)
+            assert o.bucket is .Some(b) && b.advertise.text() == "[::1]:8788"
+        }
+        for host in ["[::1", "::1]", "[::1]:80", "[127.0.0.1]", "[]", "localhost"] {
+            assert parse_options(["serve", "app", "--host", host.clone()]) is .None
+        }
+        assert parse_options(["serve", "app", "--advertise", "::1:8788"]) is .None
+    }
+}

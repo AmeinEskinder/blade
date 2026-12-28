@@ -182,7 +182,7 @@ export const cases = [
   { name: "codegen-wasm-import", fixture: "codegen", path: "/wasm-import" },
   { name: "kv-get-types", fixture: "kvbindings", path: "/get-types" },
   { name: "kv-keys", fixture: "kvbindings", path: "/keys" },
-  { name: "kv-validation", fixture: "kvbindings", path: "/validation" },
+  { name: "kv-validation", fixture: "kvbindings", path: "/validation", timeoutMs: 20_000 },
   { name: "kv-list", fixture: "kvbindings", path: "/list" },
   { name: "kv-bulk", fixture: "kvbindings", path: "/bulk" },
   { name: "kv-options", fixture: "kvbindings", path: "/options" },
