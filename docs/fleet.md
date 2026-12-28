@@ -32,12 +32,24 @@ Any node answers any request. It works as [Cello](https://github.com/ryuzcorp/ce
 - **Nothing is said before it is safe:** an object's changes go to the bucket as [LTX](https://github.com/superfly/ltx)
   files. An answer, a call or a WebSocket message that depends on a write leaves once the bucket has it. A write
   therefore takes as long as two requests to the bucket, or less with `--confirm peers`. A read need not wait for that.
-- **A node that dies** loses nothing it confirmed. The others take over its objects as they are needed, after about ten
+- **A node that dies** loses nothing it confirmed. The others take over its objects as they are needed, after about 12
   seconds, or at once after a clean stop. Alarms that were due run then.
 - **A database of more than 32 MB** comes back page by page. The new owner gets the pages the object asks for first, and
   the rest in the background. Until then a query that reads much of it can exceed the time limit of its turn. A smaller
   one is fetched whole before the first request.
-- **A node that cannot reach the bucket** for 5 to 8 seconds stops, so run it under something that starts it again.
+- **A node that cannot renew its lease** stops serving when either clock reaches 10.5 seconds from the start of
+  its last successful renewal. A node normally renews every two seconds. It retries temporary bucket errors.
+  Run it under a supervisor that restarts it if the outage lasts longer.
+
+## Stop a node
+
+Send `SIGTERM` or `SIGINT` to `blade serve`. Allow 12 seconds before forcing it to exit. The node stops
+taking requests, saves awake objects as their turns finish, and uploads the snapshots before releasing its lease.
+The next node running the same build and app resumes the saved VMs without running their constructors.
+A second signal, a crash, or a busy object that cannot hibernate in time can cost unsaved memory.
+Keep important state in storage.
+
+## Protect node connections
 
 Nodes prove to each other that they know a secret from the bucket, and encrypt what they send with keys of that one
 connection (X25519, AES-256-GCM). Nobody has audited Blood's cryptography, so use a private network for `--advertise`
@@ -47,3 +59,19 @@ With `--confirm peers` on every node, a write counts as soon as enough nodes hav
 majority of more. That is faster than the bucket, which still gets it a moment later. Then keep each `--data` directory
 across restarts: if so many nodes crash and lose their disks that nobody can tell what was confirmed last, the object
 stays closed. Older versions of BLADE cannot use such a bucket any more.
+
+## Rotate the shared secret
+
+Upgrade all nodes first so they can reload `fleet.json` and use the same `journal-id` across rotations.
+Leave `journal-id` in the bucket, including when a node is offline.
+
+1. Read `fleet.json` under the bucket prefix and keep its ETag. Preserve `format`.
+2. Copy `secret` into `previous_secret`. Set `secret` to 32 new random bytes encoded as 64 lowercase hex
+   digits. Replace the object with an `If-Match` on the ETag. If the condition fails, read it again before editing.
+3. Wait for every running node to log `fleet keys updated`. Nodes check every 1.5 seconds. A failed read or
+   malformed record leaves the last valid keys in use. Nodes that missed the update can still use the old key.
+4. Read the record again. Remove `previous_secret` with another conditional write once all nodes have the new key.
+   Wait for each node to log the update before the next rotation.
+
+Existing links keep their session keys. To end sessions that might have used a compromised secret, restart each
+node in turn after retiring that secret.

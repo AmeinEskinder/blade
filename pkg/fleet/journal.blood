@@ -105,9 +105,18 @@ priv fn drain(b: bucket.Bucket, dir: str, node: str) needs { FleetServices } fai
     }
 }
 
-priv fn open_journal(b: bucket.Bucket, data: str, secret: str, node: str) -> str needs { FleetServices } fails { std.sys.IoError, bucket.Unavailable } {
+/// Before rotation the directory was named after the first secret. Pin that name once in
+/// the bucket so even a disk offline across several rotations can still drain its votes.
+priv fn open_journal(b: bucket.Bucket, data: str, keys: Keys, node: str) -> str needs { FleetServices } fails { std.sys.IoError, bucket.Unavailable } {
+    let first = if keys.previous.is_empty() { keys.secret.clone() } else { keys.previous.clone() }
+    let id = bucket.sha256_hex(std.bytes.of_str(first))
+    if b.put("journal-id", id, .New)? is .Refused {
+        let pinned = b.get("journal-id")? ?? fail bucket.Unavailable { why: "missing journal-id" }
+        id = std.text.from_utf8_lossy(pinned.body)
+        if !wire.valid_object_id(id) { fail bucket.Unavailable { why: "damaged journal-id" } }
+    }
     let root = "${data}/peer-wal"
-    let dir = "${root}/${bucket.sha256_hex(std.bytes.of_str(secret))}"
+    let dir = "${root}/${id}"
     std.sys.Fs.make_dir_all(dir)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(data))?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?

@@ -87,6 +87,7 @@ pub struct Switch {
     ai_ok: bool
     /// Objects can be on other nodes.
     replicated: bool
+    stopping: bool = false
     /// The port of each object that is found or being looked for, by `class/id`.
     routes: Map<str, u64>
     /// The cell that got the last request for a worker.
@@ -270,6 +271,7 @@ pub fn Switch.accept(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) 
 
 /// The port a request from `from` is for, or why it cannot go anywhere.
 priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64) -> Result<u64, str> {
+    if s.stopping { return .Err(STOPPED) }
     let .Some(to) = f.head.get_view("to") else { return .Err(wire.NO_OBJECT) }
     // Tail requests are made only by the cell itself, under serial zero. A VM's link
     // number always includes its nonzero serial, even if it calls the host directly.

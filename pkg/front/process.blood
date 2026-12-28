@@ -10,6 +10,7 @@ pub linear struct Process {
     port: u64
     socket: Socket
     ready: bool
+    hibernated: bool = false
     started_ms: u64
     /// When it last showed that it is alive.
     heard_ms: u64

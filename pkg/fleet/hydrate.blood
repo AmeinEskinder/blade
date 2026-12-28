@@ -180,7 +180,14 @@ pub fn Fleet.hydrate(f: Fleet, o: ObjectId, move mine: Owned, page: u64) -> Opti
             }
         } catch {
             BadChanges { why } => return f.give_up(o, mine, why),
-            bucket.Unavailable { why } => return f.give_up(o, mine, why),
+            bucket.Unavailable { .. } => {
+                // read() fetches the whole range before advancing the checksum or the map.
+                // Keep both and let an outstanding upload run between background batches.
+                let _ = f.backoff(RETRY_MS)
+                mine.partial = .Some(move copy)
+                f.enqueue(o, .Hydrate { epoch, page })
+                return .Some(mine)
+            },
             std.sys.IoError { path, .. } => return f.give_up(o, mine, "I/O error ${path}"),
         }
         if done {

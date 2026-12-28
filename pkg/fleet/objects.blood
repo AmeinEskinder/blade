@@ -186,13 +186,11 @@ priv fn Fleet.check(f: Fleet, o: ObjectId) needs { FleetServices } {
 
 /// Asks the bucket until it has answered.
 priv fn Fleet.still_owns(f: Fleet, o: ObjectId, epoch: u64, etag: str) -> bool needs { FleetServices } {
+    let delay: u64 = 100
     loop {
         match (try f.is_owner(o, epoch, etag)) {
             .Ok(yes) => return yes,
-            .Err(_) => {
-                f.check_lease()
-                pause(RETRY_MS)
-            },
+            .Err(_) => { delay = f.backoff(delay) },
         }
     }
 }
@@ -277,6 +275,7 @@ priv fn Fleet.keep_trying(f: Fleet, o: ObjectId, move mine: Owned, job: Job) -> 
     if job is .Merge && (mine.base != mine.epoch || mine.partial is .Some(_)) { return .Some(mine) }
     // Never clone a database's page map for a change to its ownership record or its log.
     let partial = std.mem.replace(mut mine.partial, .None)
+    let delay: u64 = 100
     loop {
         let tried = try { Tried.Done { after: f.attempt(o, mine, job)? } } catch {
             bucket.Unavailable { .. } => Tried.Again,
@@ -290,8 +289,12 @@ priv fn Fleet.keep_trying(f: Fleet, o: ObjectId, move mine: Owned, job: Job) -> 
                 return .Some(after)
             },
             .Again => {
-                f.check_lease()
-                pause(RETRY_MS)
+                delay = f.backoff(delay)
+                // Compaction can wait behind a new upload or a page fault.
+                if job is .Merge {
+                    f.enqueue(o, .Merge)
+                    return .Some(mine)
+                }
             },
             .GivenUp { why } => return f.give_up(o, mine, why),
         }

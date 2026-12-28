@@ -7,6 +7,7 @@ pub linear struct Fleet {
     listener: Vec<std.os.Fd>
     nodes: Vec<Node>
     membership: Membership
+    lease: Deadline = Deadline {}
     /// Objects on nodes that could not be reached, by port, and when to ask about them again.
     unreachable: Vec<Unreachable>
 }
@@ -24,16 +25,45 @@ pub fn Fleet.close(move fleet: Fleet) needs { std.sys.Net } {
     std.Vec.drain_with<Node>(move nodes) { move n => Node.close(move n) }
 }
 
+/// The two processes share the host clocks. Absolute deadlines charge both the bucket
+/// round trip and time in the socket queue. Local mode has no lease.
+@derive(Copy)
+pub struct Deadline { mono_ms: u64 = std.u64.MAX, wall_ms: u64 = std.u64.MAX }
+
+priv fn read_deadline(frame: wire.Frame) -> Deadline {
+    Deadline { mono_ms: frame.number("until_ms") ?? 0, wall_ms: frame.number("until_wall_ms") ?? 0 }
+}
+
+priv fn check_lease(d: Deadline) needs { std.sys.Clock } fails { StartError } {
+    if d.mono_ms == std.u64.MAX { return }
+    if std.sys.Clock.now() / 1_000_000 >= d.mono_ms || (std.sys.Clock.wall().ns / 1_000_000).to_u64() >= d.wall_ms {
+        fail StartError { message: "The fleet lease expired" }
+    }
+}
+
+priv fn set_keys(mut m: Membership, frame: wire.Frame) {
+    std.mem.volatile_zero_slice(mut m.secret)
+    std.mem.volatile_zero_slice(mut m.previous)
+    m.secret = std.bytes.of_str(frame.text("secret") ?? "")
+    m.previous = std.bytes.of_str(frame.text("previous_secret") ?? "")
+}
+
 /// The fleet process has a lease: this node has a name now.
 pub fn Front.join_fleet(mut f: Front, frame: wire.Frame) {
-    f.fleet.membership = Membership { name: frame.text("node") ?? "", secret: std.bytes.of_str(frame.text("secret") ?? "") }
+    f.fleet.membership.name = frame.text("node") ?? ""
+    set_keys(mut f.fleet.membership, frame)
+    f.fleet.lease = read_deadline(frame)
 }
 
 /// Handles what the fleet process says about objects. `false` means it is a frame for the switch.
 pub fn Front.take_from_fleet(mut f: Front, t: str, frame: wire.Frame) -> bool needs { FrontServices } {
     let port = frame.number("port") ?? 0
     let now = f.now.ms
-    if t.starts_with("peer-") {
+    if f.switch.stopping && t != "stored" && t != "durable" && t != "lost" && t != "hydrated" && t != "complete" { return true }
+    if t == "keys" {
+        set_keys(mut f.fleet.membership, frame)
+        std.sys.Stdio.eprintln("[blade] fleet keys updated")
+    } else if t.starts_with("peer-") {
         f.to_peer(frame)
     } else if t == "quiesce" {
         f.switch.quiesce(frame, now)
@@ -131,7 +161,7 @@ pub fn Front.accept_nodes(mut f: Front) needs { FrontServices } {
         if f.fleet.listener.is_empty() { return }
         let fd = match move (try std.sys.Net.accept_nonblocking(f.fleet.listener[0])) { .Ok(fd) => fd, .Err(_) => return }
         match (try new_keypair()) {
-            .Ok((sk, _)) => f.add_node(move Node.accept(f.switch.open_port(MAX_GREETING_MS), move fd, sk, f.now.ms)),
+            .Ok((sk, _)) => f.add_node(move Node.accept(f.switch.open_port(MAX_GREETING_MS), move fd, sk, f.now.ms, key_id(f.fleet.membership.secret))),
             .Err(_) => std.sys.Net.close_quiet(move fd),
         }
     }
@@ -201,7 +231,7 @@ priv fn Front.take_from_node(mut f: Front, i: u64, port: u64, frame: wire.Frame)
     (try f.switch.accept(port, frame.clone(), f.now.ms)).is_ok()
 }
 
-priv fn Front.drop_node(mut f: Front, port: u64) needs { std.sys.Net } {
+pub fn Front.drop_node(mut f: Front, port: u64) needs { std.sys.Net } {
     let .Some(i) = f.place_of_node(port) else { return }
     let n = match move (try f.fleet.nodes.swap_remove(i)) { .Ok(n) => n, .Err(_) => return }
     for sought in std.mem.replace(mut n.waiting, []) { f.ask_again(sought) }
@@ -210,7 +240,7 @@ priv fn Front.drop_node(mut f: Front, port: u64) needs { std.sys.Net } {
 }
 
 /// Writes what can be written. Returns whether a node has too much waiting for it.
-pub fn Front.flush_nodes(mut f: Front) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+pub fn Front.flush_nodes(mut f: Front) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { StartError, std.sys.IoError } {
     let broken: Vec<u64> = []
     let busy = false
     for i in 0..f.fleet.nodes.len() {
@@ -219,7 +249,7 @@ pub fn Front.flush_nodes(mut f: Front) -> bool needs { std.sys.Net, std.sys.Poll
             continue
         }
         let dialing = f.fleet.nodes[i].link.stage is .Dialing
-        if !dialing { f.fleet.nodes[i].socket.flush() }
+        if !dialing { f.fleet.nodes[i].socket.flush(f.fleet.lease)? }
         let n = f.fleet.nodes[i]
         busy = busy || n.socket.output.len() > BUSY_LINK_BYTES
         std.sys.Poll.modify_fd(mut f.poller, n.socket.fd.borrow(), std.sys.Token { raw: n.port }, watch(!dialing, dialing || !n.socket.output.is_empty()))?

@@ -78,6 +78,16 @@ priv struct Membership {
     /// This node's own name.
     name: str
     secret: Vec<u8>
+    previous: Vec<u8> = []
+}
+
+/// A public fingerprint selects the key. Both proofs and both directions still use the
+/// selected secret and the original transcript, never the fingerprint itself.
+priv fn key_id(secret: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(secret)) }
+
+priv fn Membership.select_key(m: Membership, frame: wire.Frame) -> [u8] from { m } {
+    if !m.previous.is_empty() && frame.text("kid") == .Some(key_id(m.previous)) { return m.previous[0..m.previous.len()] }
+    m.secret[0..m.secret.len()]
 }
 
 /// The two ends of a connection and the ephemeral public key of each.
@@ -169,9 +179,9 @@ pub fn NodeLink.dialer(name: str, stage: Stage, secret_key: [u8; 32]) -> NodeLin
     }
 }
 
-pub fn NodeLink.listener(secret_key: [u8; 32], mut output: std.bytes.Bytes) -> NodeLink {
+pub fn NodeLink.listener(secret_key: [u8; 32], mut output: std.bytes.Bytes, kid: str) -> NodeLink {
     let public_key = std.enc.hex_32(std.crypto.x25519(secret_key, X25519_BASEPOINT))
-    wire.push(mut output, "{\"t\":\"challenge\",\"key\":\"${public_key}\"}", [])
+    wire.push(mut output, "{\"t\":\"challenge\",\"key\":\"${public_key}\",\"kid\":\"${kid}\"}", [])
     NodeLink {
         name: "", dialed: false, stage: .Challenge, secret_key, public_key, welcome_proof: "",
         cipher: .None, broken: false,
@@ -273,11 +283,15 @@ priv fn NodeLink.greet(mut l: NodeLink, f: wire.Frame, mut output: std.bytes.Byt
         let ends = Ends { dialer: m.name.clone(), listener: l.name.clone(), dialer_key: l.public_key.clone(), listener_key: peer_key.clone() }
         let sk = l.secret_key
         std.mem.volatile_zero(mut l.secret_key)
-        let .Some((cipher, dialer_proof, listener_proof)) = derive_session(m.secret, true, mut sk, peer_key, ends) else { return false }
+        // A listener still on the old key advertises it. In the opposite direction
+        // the old dialer offers its sole key and the updated listener recognizes it.
+        let secret = m.select_key(f)
+        let kid = key_id(secret)
+        let .Some((cipher, dialer_proof, listener_proof)) = derive_session(secret, true, mut sk, peer_key, ends) else { return false }
         l.cipher = .Some(cipher)
         l.welcome_proof = listener_proof
         l.stage = .Welcome
-        wire.push(mut output, "{\"t\":\"join\",\"node\":${std.json.encode<str>(m.name)},\"key\":\"${l.public_key}\",\"proof\":\"${dialer_proof}\"}", [])
+        wire.push(mut output, "{\"t\":\"join\",\"kid\":\"${kid}\",\"node\":${std.json.encode<str>(m.name)},\"key\":\"${l.public_key}\",\"proof\":\"${dialer_proof}\"}", [])
         return true
     }
     if l.dialed && l.stage is .Welcome && t == "welcome" {
@@ -293,7 +307,9 @@ priv fn NodeLink.greet(mut l: NodeLink, f: wire.Frame, mut output: std.bytes.Byt
         let ends = Ends { dialer: peer_name.clone(), listener: m.name.clone(), dialer_key: peer_key.clone(), listener_key: l.public_key.clone() }
         let sk = l.secret_key
         std.mem.volatile_zero(mut l.secret_key)
-        let .Some((cipher, dialer_proof, listener_proof)) = derive_session(m.secret, false, mut sk, peer_key, ends) else { return false }
+        let secret = m.select_key(f)
+        if f.text("kid") is .Some(kid) && kid != key_id(secret) { std.mem.volatile_zero(mut sk); return false }
+        let .Some((cipher, dialer_proof, listener_proof)) = derive_session(secret, false, mut sk, peer_key, ends) else { return false }
         if !std.crypto.ct_eq(f.text("proof") ?? "", dialer_proof) {
             cipher.wipe()
             return false
@@ -321,9 +337,9 @@ pub fn Node.dial(port: u64, name: str, address: std.sys.SocketAddr, now_ms: u64)
 }
 
 /// Takes a connection from another node, and challenges it.
-pub fn Node.accept(port: u64, move fd: std.os.Fd, secret_key: [u8; 32], now_ms: u64) -> Node {
+pub fn Node.accept(port: u64, move fd: std.os.Fd, secret_key: [u8; 32], now_ms: u64, kid: str) -> Node {
     let socket = Socket.new(move fd)
-    let link = NodeLink.listener(secret_key, mut socket.output)
+    let link = NodeLink.listener(secret_key, mut socket.output, kid)
     Node { port, link, socket: move socket, since_ms: now_ms, heard_ms: now_ms, waiting: [] }
 }
 

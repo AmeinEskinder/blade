@@ -1213,6 +1213,7 @@ priv fn Cell.tidy(mut c: Cell, quiet: bool) needs { handover.ThreadTime, CellSer
 priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { handover.ThreadTime, CellServices, std.sys.Poll } fails { std.sys.IoError } {
     std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(c.link), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
     let draining = false
+    let hibernating = false
     let leaving = false
     // It has said that it is done, and nothing has come since.
     let told = false
@@ -1234,16 +1235,27 @@ priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { handover.Threa
         if c.inbox.with_mutex(|mut i: Inbox| -> Option<wire.Frame> { i.waiting.pop_front() }) is .Some(f) {
             told = false
             if c.replicated && f.text("t") == .Some("drain") { draining = true }
+            else if c.replicated && f.text("t") == .Some("hibernate") {
+                draining = true
+                hibernating = true
+            }
             else if c.replicated && f.text("t") == .Some("leave") { leaving = true }
             else { c.handle(f) }
         }
         if c.draining is .Some(_) { c.drain() }
         // A page that a turn waited for may have brought more.
-        if draining && c.draining is .None && c.inbox.with_mutex(|mut i: Inbox| -> bool { i.waiting.is_empty() }) && c.drained() {
-            if leaving { return }
-            if !told {
-                told = true
-                c.send("{\"t\":\"drained\"}", [])
+        if draining && c.draining is .None && c.inbox.with_mutex(|mut i: Inbox| -> bool { i.waiting.is_empty() }) {
+            if hibernating {
+                if !told && c.hibernate() {
+                    told = true
+                    c.send("{\"t\":\"hibernated\"}", [])
+                }
+            } else if c.drained() {
+                if leaving { return }
+                if !told {
+                    told = true
+                    c.send("{\"t\":\"drained\"}", [])
+                }
             }
         }
         c.run_due(draining)

@@ -35,8 +35,10 @@ pub fn Socket.read(mut s: Socket) -> Received needs { std.sys.Net } {
 }
 
 /// Sends what the socket will take. A failure shows up as the end of the next read.
-pub fn Socket.flush(mut s: Socket) needs { std.sys.Net } {
+pub fn Socket.flush(mut s: Socket, lease: Deadline) needs { std.sys.Clock, std.sys.Net } fails { StartError } {
     while !s.output.is_empty() {
+        // Check at dispatch, including each retry after a partial write or a pause.
+        check_lease(lease)?
         let n = std.sys.Net.send_from(s.fd, s.output, 0) ?? 0
         if n == 0 { return }
         s.output.consume(n)

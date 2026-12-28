@@ -32,11 +32,11 @@ process (`pkg/keeper`) opens the sockets that `front` listens on, makes the link
 that link `front` replies a byte at a time, to start or replace processes, say that it serves or how a deployment ended.
 The bucket's credentials go from the first process to `fleet`, past `front`.
 
-When `front` ends everything ends. The cells see their links close and hibernate their objects, `fleet` uploads what
-is left, and whatever still runs after 12 seconds is killed. `SIGINT` and `SIGTERM` do the same; a second one kills at
-once. When the first process is killed, the kernel kills the others, even one that hangs (`--die-with-parent`). That
-costs the memory of the objects that were awake, but nothing that was confirmed, and the data directory is free for the
-next start.
+On `SIGINT` or `SIGTERM`, the first process closes its link to `front`. With a bucket, `front` stays up to relay
+the final snapshots. Otherwise the cells hibernate their objects when their links close. After 12 seconds the first
+process kills whatever still runs. A second signal ends the wait at once. When the first process is killed, the kernel kills the
+others, even one that hangs (`--die-with-parent`). That costs the memory of the objects that were awake, but nothing
+that was confirmed, and the data directory is free for the next start.
 
 In a cell `/data` holds only the partitions it owns, bound to `/data/part-0` through `/data/part-f`.
 The app and services are always at `/app` and `/services/N`, even when they came from the bucket. A link where one of blade's own
@@ -521,7 +521,8 @@ it may already count before that, once enough nodes have it on disk. The fleet p
 |---|---|
 | `app.json` | The format, SHA-256 of the deployed app and number of services |
 | `apps/SHA256.bundle` | That app and all its services |
-| `fleet.json` | The format of all this, and the secret that nodes prove to each other |
+| `fleet.json` | The format, the current `secret`, and optionally `previous_secret` during rotation |
+| `journal-id` | The name of this fleet's directory under `peer-wal`, fixed across secret changes |
 | `nodes/NAME.json` | A node's lease, which it renews. Every start of a node makes a new name |
 | `drained/NAME` | Everything that name voted for has reached the bucket |
 | `cells/CLASS/ID/own.json` | The object's owner, its `epoch`, the epoch `base` that holds the database, its `voters` and whether it is `offered` to the next owner |
@@ -576,9 +577,11 @@ the files it gets and puts them and their alarm hints in the bucket. Too few ans
 Only then does it build the database. It copies it to its own epoch before adding to it, points `base` there and
 deletes the older ones.
 
-The journal in `replicas/peer-wal` stays when the other local copies go. Before joining again, a node uploads
-what it still has for each object's `base` and leaves word under `drained/` for its old name. That counts as its
-answer. A running node does the same for files that linger, so an alarm can be found even if nobody calls the object.
+The journal in `replicas/peer-wal` stays when the other local copies go. The first node to create `journal-id`
+uses the SHA-256 of the original secret, so disks from before rotation keep the same directory. Before joining
+again, a node uploads what it still has for each object's `base` and leaves word under `drained/` for its old name.
+That counts as its answer. A running node does the same for files that linger, so an alarm can be found even if
+nobody calls the object.
 
 Up to 32 MiB of changes, the new owner gets the files whole. Above that, the fleet process reads their headers
 and the indexes at their ends. The last change to name a page says where to get it. Fleet makes a file of the right
@@ -590,10 +593,17 @@ more with one range request, checks each frame and writes the pages in place. Be
 and checks each file's checksum. Until it finishes, new writes stay in SQLite's log, even across a close. SQLite
 looks there first, so a page from the bucket can never take the place of a newer one.
 
-**Leases** decide when others may try. A node that cannot renew its lease ends a second and a half before it
-expires, by the monotonic and by the wall clock. Reads of pages already here do
-not wait for the bucket, so a node that was frozen past its lease can answer some from old state in the moment before
-it ends.
+**Leases** last 12 seconds. Every two seconds `fleet` starts a conditional renewal. Before the PUT it reads the
+monotonic and wall clocks. On success it sends `front` both readings plus 10.5 seconds. A late reply cannot extend
+an expired deadline. Other nodes wait an extra second past the recorded expiry before taking over.
+
+`front` checks both clocks after each poll and before each socket write, including retries of buffered bytes.
+If either deadline has passed, it closes the links without dispatching another turn or sending a queued reply.
+This also covers reads served entirely from memory and a pause between a turn and its answer.
+
+After a bucket error, uploads, compaction, page reads, and discovery retry with jitter. Only the lease thread
+renews the lease. A failed listing leaves the voter set intact. Peer confirmations need a complete listing less than
+6.5 seconds old and at least two seconds left on the owner's safe window and the other voters' leases.
 
 **Finding an object.** A front process that doesn't know where an object is holds the frames for it and asks its fleet
 process (`locate`). It remembers the answer until the object moves: a node that is asked for an object it does not have
@@ -611,8 +621,14 @@ the object back as above. The difference of one object when the number is odd ne
 hints that are due and asks the object, wherever it is, which loads it. The object's own database has the truth.
 
 **When something ends.** Without its fleet process a node owns nothing for certain, so the front process ends too.
-Without a cell, the objects of that cell are taken over again from the bucket. A node that stops finishes its uploads
-and deletes its lease, so nobody waits for it to expire. Unlike with one node, objects in memory are not saved then.
+Without a cell, the objects of that cell are taken over again from the bucket.
+
+On a clean stop, `front` closes the listeners and client and node links. It refuses new requests and sends
+`hibernate` to every cell. Each cell saves its idle VMs as above while outstanding turns finish. It sends a
+`commit` for each final change and waits for both `stored` and `durable`, even with peer confirmation.
+`front` allows ten seconds for this, within the 12-second shutdown limit. Once all cells answer, it closes
+the link to `fleet`. Fleet finishes the uploads, drains the journal, writes `drained/NAME`, and deletes the lease.
+A forced stop or a VM that stays busy past the deadline can still lose unsaved memory.
 
 ## Watchdog
 
@@ -634,7 +650,10 @@ refuses any other nonsense at the expense of that program alone.
 
 | `t` | From | Fields |
 |---|---|---|
-| `ready` | cell, egress, fleet | Requests can come. From `fleet` with the node's name as `node` and the fleet's `secret` |
+| `ready` | cell, egress, fleet | Requests can come. From `fleet` with `node`, the key ring, and both lease deadlines |
+| `lease` | fleet to front | `until_ms` on the monotonic clock and `until_wall_ms` on the wall clock |
+| `keys` | fleet to front | `secret` and optional `previous_secret` for new connections |
+| `hibernate`, `hibernated` | front to cell, then back | Save awake objects and wait for their uploads before shutdown |
 | `failed` | cell, fleet | `message`: why the app cannot start. The process then exits |
 | `deployed` | fleet | `sha256` of the app ready on disk |
 | `drain` | front to cell | Finish outstanding work, then say `drained` |
@@ -794,8 +813,10 @@ An object is named by `cls` and `obj` here. For a database that is still coming,
 
 A `req` of the `kind` `wake` loads an object. Its `res` has `alarm`, when the object's alarm is due.
 
-Between nodes, the one that was dialed sends `challenge` with an ephemeral X25519 public `key`. The other answers with
-`join`: its name as `node`, its own ephemeral `key` and a `proof`. `welcome` with a `proof` ends the greeting. From the
+Between nodes, the listener sends `challenge` with an ephemeral X25519 public `key` and a `kid`, the SHA-256
+of its current secret as lowercase hex. The dialer uses that secret if it has it, or offers its current one.
+Its `join` carries its name as `node`, its ephemeral `key`, the selected `kid`, and a `proof`. The listener can
+verify the proof with either key during rotation. A `welcome` with the listener's proof ends the greeting. From the
 fleet's secret and the X25519 shared secret, HKDF-SHA256 derives each side's proof and a pair of directional
 AES-256-GCM keys; every frame after `welcome` travels as a length-prefixed AES-256-GCM record with a monotonic sequence
 nonce. Until then, a frame longer than 1 KB ends the connection.
@@ -814,7 +835,7 @@ refuses the rest. Access that a caller passes on is not limited by it, but shows
 | `pkg/handover` | Open descriptors for other processes. A few lines of C, the only ones, for what Blood's library lacks |
 | `pkg/front` | `front.blood` main loop, `client.blood` HTTP and WebSocket connections, `switch.blood` routing, `process.blood` the other processes; for several nodes `routes.blood` where objects are, `nodes.blood` and `fleet.blood` the links to other nodes |
 | `pkg/cell` | `cell.blood` main loop and turns, `clock.blood` the time a turn has, `vm.blood` a VM's limits and host functions, `app.blood` loading an app, `modules.blood` its imports, `loader.blood` the dynamic Worker VMs, `assets.blood`, `replicate.blood` waiting for confirmation |
-| `pkg/fleet` | `fleet.blood` the link and the threads, `apps.blood` deployments, `bundle.blood` their format, `objects.blood` one job after another per object, `replica.blood` taking over, committing and merging, `lease.blood`, `peers.blood` votes, `journal.blood`, `recovery.blood`, `balance.blood` moving objects, `wake.blood` alarms, `sweep.blood` deleting, `records.blood` what the bucket holds |
+| `pkg/fleet` | `fleet.blood` the link and the threads, `apps.blood` deployments, `bundle.blood` their format, `objects.blood` one job after another per object, `replica.blood` taking over, committing and merging, `lease.blood`, `keys.blood` key rotation, `peers.blood` votes, `journal.blood`, `recovery.blood`, `balance.blood` moving objects, `wake.blood` alarms, `sweep.blood` deleting, `records.blood` what the bucket holds |
 | `pkg/bucket` | An S3 client, on connections that it keeps |
 | `pkg/rewriter` | The tokenizer and selectors of `HTMLRewriter`. No capabilities |
 | `pkg/delta` | Bytes as their differences from others |
