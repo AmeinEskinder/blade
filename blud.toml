@@ -6,12 +6,19 @@ branch = "main"
 logo = "docs/logo.svg"
 icon = "docs/logo.svg"
 image = "docs/social.png"
+organization = { text = "Ryuz Corp", href = "https://ryuzcorp.com/" }
 links = [
   { text = "Bless", href = "https://bless.bloodpkgs.org/" },
   { text = "Ryuz Corp", href = "https://ryuzcorp.com/" },
 ]
 # What the build stages and writes.
 exclude = ["vendor", "pkg/cell/js.blood"]
+
+[agents]
+notes = """
+Use BLADE to run a Cloudflare Worker with Durable Objects on your own Linux machine: `blade serve DIR` takes a folder with a `wrangler.json`.
+Look at Compatibility before you rely on an API of Cloudflare. It is a proof of concept that nobody has audited: run only code that you trust, and not on the internet.
+"""
 
 [theme]
 accent = { light = "#c8102e", dark = "#ff5a6a" }

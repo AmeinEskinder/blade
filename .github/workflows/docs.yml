@@ -29,11 +29,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      BLUD_VERSION: v0.2.0
+      BLUD_VERSION: v0.3.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 0 # for the day each page last changed
       - uses: ./.github/actions/blood
       - run: ./scripts/prepare.sh
       - run: ./scripts/changelog.sh
@@ -45,6 +46,7 @@ jobs:
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
         with:
           path: site
+          include-hidden-files: true # .well-known, where agents look
 
   deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
