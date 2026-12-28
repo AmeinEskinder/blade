@@ -43,12 +43,16 @@ const _scopedHex = (hex: string, scope?: Jurisdiction): string =>
 
 class DurableObjectId {
   #hex: string;
-  #name: string | undefined;
-  constructor(hex: string, name: string | undefined) { this.#hex = hex; this.#name = name; }
-  get name(): string | undefined { return this.#name; }
-  get jurisdiction(): Jurisdiction | undefined {
-    for (const [name, tag] of _scopeTags) if (this.#hex.endsWith(tag)) return name;
-    return undefined;
+  declare readonly name: string | undefined;
+  declare readonly jurisdiction: Jurisdiction | undefined;
+  constructor(hex: string, name: string | undefined) {
+    this.#hex = hex;
+    let jurisdiction: Jurisdiction | undefined;
+    for (const [scope, tag] of _scopeTags) if (hex.endsWith(tag)) jurisdiction = scope;
+    Object.defineProperties(this, {
+      jurisdiction: { value: jurisdiction, enumerable: true, configurable: true },
+      name: { value: name, enumerable: true, configurable: true },
+    });
   }
   toString(): string { return this.#hex; }
   equals(other: unknown): boolean { return other instanceof DurableObjectId && other.#hex === this.#hex; }
@@ -164,12 +168,35 @@ const _makeStub = (cls: string, id: DurableObjectId, supported = true): RpcStub 
   }), to);
 };
 
-const _idFromName = (cls: string, name: string, scope?: Jurisdiction): DurableObjectId =>
-  new DurableObjectId(scope ? _scopedHex(__blade_id(cls, name), scope) : __blade_id(cls, name), name);
+const _illegalInvocation = (): TypeError =>
+  new TypeError("Illegal invocation: function called with incorrect `this` reference. See https://developers.cloudflare.com/workers/observability/errors/#illegal-invocation-errors for details.");
 
-// A loopback export identifies the local constructor a facet can start.
-const _facetClasses = new WeakMap<object, ObjectClass>();
-// A parameter with a default does not count in a method's `length`, which is zero on Workers.
+// Existing ids are opaque digests. Remember the namespace of ids minted here
+// without changing the address of any existing store.
+const _idClasses = new Map<string, string>();
+const _mintId = (cls: string, hex: string, name?: string): DurableObjectId => {
+  if (_idClasses.size >= 4096) _idClasses.delete(_idClasses.keys().next().value!);
+  _idClasses.set(hex, cls);
+  return new DurableObjectId(hex, name);
+};
+const _idFromName = (cls: string, name: string, scope?: Jurisdiction): DurableObjectId =>
+  _mintId(cls, _scopedHex(__blade_id(cls, name), scope), name);
+
+interface NamespaceState {
+  cls: string;
+  scope?: Jurisdiction;
+  rpcNames?: () => string[] | null;
+  names?: string[] | null;
+}
+const _namespaces = new WeakMap<object, NamespaceState>();
+const _namespaceOf = (value: object): NamespaceState => {
+  const ns = _namespaces.get(value);
+  if (!ns) throw _illegalInvocation();
+  return ns;
+};
+const _checkScope = (ns: NamespaceState, id: DurableObjectId): void => {
+  if (ns.scope && id.jurisdiction !== ns.scope) throw new TypeError("Jurisdiction does not match the namespace.");
+};
 class DurableObjectNamespace {
   #cls: string;
   #scope: Jurisdiction | undefined;
@@ -184,28 +211,30 @@ class DurableObjectNamespace {
     const [name] = args;
     return new DurableObjectNamespace(this.#cls, this.#supportsRpc, _jurisdiction(name));
   }
-  idFromName(name: string = undefined!): DurableObjectId {
-    return _idFromName(this.#cls, String(name), this.#scope);
+  idFromName(name: string): DurableObjectId {
+    const { cls, scope } = _namespaceOf(this);
+    return _idFromName(cls, String(name), scope);
   }
-  idFromString(hex: string = undefined!): DurableObjectId {
+  idFromString(hex: string): DurableObjectId {
+    const ns = _namespaceOf(this);
     if (!/^[0-9a-f]{64}$/.test(hex)) throw new TypeError("Invalid Durable Object ID: must be 64 hex digits");
+    const cls = _idClasses.get(hex);
+    if (cls && cls !== ns.cls) throw new TypeError("Durable Object ID is not valid for this namespace.");
     const id = new DurableObjectId(hex, undefined);
-    this.#checkScope(id);
+    _checkScope(ns, id);
     return id;
   }
-  newUniqueId(...args: [options?: { jurisdiction?: Jurisdiction }]): DurableObjectId {
-    const [raw] = args;
+  newUniqueId(raw?: { jurisdiction?: Jurisdiction }): DurableObjectId {
+    const ns = _namespaceOf(this);
     const options = _checkDict(raw, "newUniqueId", "DurableObjectNamespace", 1, "NewUniqueIdOptions");
-    const scope = _jurisdiction(options.jurisdiction) ?? this.#scope;
-    if (this.#scope && this.#scope !== scope) throw new TypeError("Jurisdiction does not match the namespace.");
-    return new DurableObjectId(_scopedHex(crypto.getRandomValues(new Uint8Array(32)).toHex(), scope), undefined);
+    const scope = _jurisdiction(options.jurisdiction) ?? ns.scope;
+    if (ns.scope && ns.scope !== scope) throw new TypeError("Jurisdiction does not match the namespace.");
+    return _mintId(ns.cls, _scopedHex(crypto.getRandomValues(new Uint8Array(32)).toHex(), scope));
   }
-  #checkScope(id: DurableObjectId): void {
-    if (this.#scope && id.jurisdiction !== this.#scope) throw new TypeError("Jurisdiction does not match the namespace.");
-  }
-  get(id: DurableObjectId = undefined!, rawOptions?: unknown): RpcStub {
+  get(id: DurableObjectId, rawOptions?: unknown): RpcStub {
+    const ns = _namespaceOf(this);
     if (!(id instanceof DurableObjectId)) throw new TypeError("get() takes a DurableObjectId");
-    if (this.#scope) this.#checkScope(id);
+    _checkScope(ns, id);
     if (rawOptions !== undefined) {
       const options = _checkDict(rawOptions, "get", "DurableObjectNamespace", 2, "GetDurableObjectOptions");
       if (options.locationHint === "offpeak" && !_flags.has("offpeak_location_hint")) {
@@ -215,10 +244,13 @@ class DurableObjectNamespace {
     if (this.#supported === undefined && this.#supportsRpc) this.#supported = this.#supportsRpc();
     return _makeStub(this.#cls, id, this.#supported);
   }
-  getByName(name: string = undefined!, options?: unknown): RpcStub {
+  getByName(name: string, options?: unknown): RpcStub {
+    _namespaceOf(this);
     return this.get(this.idFromName(name), options);
   }
 }
+_bindingClass(DurableObjectId);
+_bindingClass(DurableObjectNamespace);
 
 // A stub for the built-in object that serves a binding; js/system/ has their classes.
 const _systemStub = (cls: string, name: string, methods: string[]): RpcStub & Record<string, (...args: unknown[]) => Promise<unknown>> => {

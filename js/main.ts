@@ -146,6 +146,7 @@ const _start = (modules: ModuleTable, main: string, config: AppConfig, to: strin
   _BINDINGS.ai = (target: string) => new Ai(target, aiRest);
   for (const flag of config.flags ?? []) _flags.add(flag);
   _compatDate = config.date ?? "";
+  for (const name of classes) _objectClasses.add(name);
   for (const flag of _flags) _compatibilityFlags[flag] = true;
   _compatibilityFlags.rpc_dispose_cancels_call = _rpcDisposeCancels();
   const flag = (name: string, since: string, off = `no_${name}`): boolean =>
@@ -178,6 +179,7 @@ const _start = (modules: ModuleTable, main: string, config: AppConfig, to: strin
     const { type, name, value } = binding;
     const instance = _BINDINGS[type](value as never);
     if (instance && typeof instance === "object" && ["kv", "d1", "r2", "queue", "object"].includes(type)) {
+      if (type === "kv" || type === "r2" || type === "queue") _bindingMethods(instance);
       _configured.set(instance, binding);
     }
     bind(name, instance);
@@ -254,6 +256,8 @@ const _exports = {
 const _MAX_BLOCK_DEPTH = 64;
 interface BlockFrame {
   depth: number;
+  parent?: BlockFrame;
+  done?: boolean;
   children?: Promise<void>;
 }
 
@@ -276,23 +280,32 @@ class ObjectGate {
     this.#parent?.check();
     if (this.failure) throw this.failure.reason;
   }
+  owner(): BlockFrame | undefined {
+    const ctx = __ps_async_ctx_get() as AsyncContext;
+    if (ctx) {
+      for (let i = ctx.length - 2; i >= 0; i -= 2) {
+        if (ctx[i] === this) return ctx[i + 1] as BlockFrame;
+      }
+    }
+  }
+  // Look when the task is ready. A section may have opened since it was armed.
+  hold(owner?: BlockFrame): Promise<void> | null {
+    while (owner?.done && !owner.children) owner = owner.parent;
+    return owner ? owner.children ?? null : this.blocked;
+  }
   async run<T>(fn: () => Promise<T>): Promise<T> {
     if (typeof fn !== "function") {
       throw new TypeError("Failed to execute 'blockConcurrencyWhile' on 'DurableObjectState': parameter 1 is not of type 'function'.");
     }
     const ctx = __ps_async_ctx_get() as AsyncContext;
-    let outer: BlockFrame | undefined;
-    if (ctx) {
-      for (let i = ctx.length - 2; i >= 0; i -= 2) {
-        if (ctx[i] === this) { outer = ctx[i + 1] as BlockFrame; break; }
-      }
-    }
+    let outer = this.owner();
+    while (outer?.done) outer = outer.parent;
     if (outer && outer.depth >= _MAX_BLOCK_DEPTH) throw new Error("blockConcurrencyWhile() calls are nested too deeply.");
-    const frame: BlockFrame = { depth: outer ? outer.depth + 1 : 0 };
+    const frame: BlockFrame = { depth: outer ? outer.depth + 1 : 0, parent: outer };
     const previous = outer?.children;
-    let release: (() => void) | undefined;
+    const turn = Promise.withResolvers<void>();
     if (outer) {
-      outer.children = new Promise<void>((done) => { release = done; });
+      outer.children = turn.promise;
     } else {
       while (this.blocked) await this.blocked;
     }
@@ -301,7 +314,11 @@ class ObjectGate {
       if (outer) {
         if (previous) await previous;
         this.check();
-        await new Promise<void>((done) => setTimeout(() => done(), 0));
+        // The child's first turn belongs to the child, just like its own timers.
+        const prev = __ps_async_ctx_swap([...(ctx ?? []), this, frame]);
+        let start: Promise<void>;
+        try { start = scheduler.wait(0); } finally { __ps_async_ctx_swap(prev); }
+        await start;
       } else {
         await Promise.resolve();
       }
@@ -315,10 +332,14 @@ class ObjectGate {
       return result;
     } catch (e) {
       this.break(e);
+      // The host rejects the callers. No guest catch can resume a dead event.
+      if (this === _rootGate) return new Promise<T>(() => {});
       throw e;
     } finally {
-      release?.();
-      if (!--this.#count) {
+      frame.done = true;
+      if (outer?.children === turn.promise) outer.children = undefined;
+      turn.resolve();
+      if (!--this.#count && !this.failure) {
         this.blocked = null;
         this.#open?.();
         this.#open = undefined;
@@ -326,7 +347,41 @@ class ObjectGate {
     }
   }
 }
-const _rootGate = new ObjectGate((reason) => _broken(reason));
+let _rootGate = new ObjectGate((reason) => _broken(reason));
+
+// Bless keeps the callback and its context. Delay delivery itself so an interval
+// re-arms only once, when its callback actually runs.
+const _timerOwners = new Map<number, BlockFrame | undefined>();
+_timerHost.timer = (id, delay) => {
+  __bless_timer(id, delay);
+  if (delay === null) _timerOwners.delete(id);
+  else if (_self && !_self.startsWith("@")) _timerOwners.set(id, _rootGate.owner());
+};
+const _timer = async (head: FrameHead): Promise<void> => {
+  const id = head.id as number;
+  const owner = _timerOwners.get(id);
+  const gate = _rootGate;
+  for (let wait; (wait = gate.hold(owner));) await wait;
+  if (gate.failure) return;
+  _timerOwners.delete(id);
+  try { _fireTimer(head); } catch (e) { console.error("Uncaught", e); }
+  // Bless schedules an interval again before entering its callback's context.
+  if (_timerOwners.has(id)) _timerOwners.set(id, owner);
+};
+
+// Let the transport receive the body and register its streams right away.
+// Only the continuation in the calling section has to wait.
+const _afterInput = <T>(work: Promise<T>): Promise<T> =>
+  _self && !_self.startsWith("@") ? _resumeInput(work) : work;
+const _resumeInput = async <T>(work: Promise<T>): Promise<T> => {
+  const gate = _rootGate;
+  const owner = gate.owner();
+  try { return await work; }
+  finally {
+    for (let wait; (wait = gate.hold(owner));) await wait;
+    gate.check();
+  }
+};
 
 let _hibWsTimeout: number | null = null;
 class DurableObjectState<Id extends DurableObjectId | string = DurableObjectId> {
@@ -350,7 +405,8 @@ class DurableObjectState<Id extends DurableObjectId | string = DurableObjectId> 
   blockConcurrencyWhile<T>(run: () => Promise<T>): Promise<T> { return this.#gate.run(run); }
   abort(reason?: unknown): never {
     const err = new Error(reason === undefined ? "Application called abort() to reset Durable Object." : String(reason));
-    this.#gate.break(err);
+    if (this.#gate === _rootGate && !this.#gate.blocked) _send({ t: "abort", ..._failure(err) });
+    else this.#gate.break(err);
     throw err;
   }
   acceptWebSocket(socket: unknown, tags?: unknown): void { _socketContext.acceptWebSocket(socket, tags); }
@@ -360,24 +416,28 @@ class DurableObjectState<Id extends DurableObjectId | string = DurableObjectId> 
   getWebSocketAutoResponse(): WebSocketRequestResponsePair | null { return _socketContext.getWebSocketAutoResponse(); }
   getWebSocketAutoResponseTimestamp(socket: unknown): Date | null { return _socketContext.getWebSocketAutoResponseTimestamp(socket); }
   setHibernatableWebSocketEventTimeout(timeoutMs?: unknown): void {
-    _hibWsTimeout = timeoutMs === undefined ? null : Number(timeoutMs);
+    const timeout = timeoutMs == null ? 0 : _unsigned(timeoutMs);
+    if (timeout > 604800000) throw new Error("Event timeout should not exceed 604800000 ms.");
+    _hibWsTimeout = timeout || null;
   }
   getHibernatableWebSocketEventTimeout(): number | null { return _hibWsTimeout; }
 }
-Object.defineProperty(DurableObjectState.prototype, Symbol.toStringTag, { value: "DurableObjectState", writable: true, enumerable: false, configurable: true });
-for (const name of [
-  "abort", "acceptWebSocket", "blockConcurrencyWhile", "getHibernatableWebSocketEventTimeout",
-  "getTags", "getWebSocketAutoResponse", "getWebSocketAutoResponseTimestamp", "getWebSockets",
-  "setHibernatableWebSocketEventTimeout", "setWebSocketAutoResponse", "waitUntil",
-]) {
-  const desc = Object.getOwnPropertyDescriptor(DurableObjectState.prototype, name);
-  if (desc) Object.defineProperty(DurableObjectState.prototype, name, { ...desc, enumerable: true });
-}
+_bindingClass(DurableObjectState);
+_bindingMethods(Cache.prototype);
+_bindingMethods(CacheStorage.prototype);
 
 const _boot = async ({ cls, obj, name }: FrameHead): Promise<void> => {
   _self = (cls as string) + "/" + (obj as string);
   if ((cls as string).startsWith("@")) return;
   try {
+    if (_rootGate.failure) {
+      for (const id of _timerOwners.keys()) clearTimeout(id);
+      _timerOwners.clear();
+      _liveCursors.clear();
+      _rootGate = new ObjectGate((reason) => _broken(reason));
+      _hibWsTimeout = null;
+      _object = null;
+    }
     const ctx = new DurableObjectState(new DurableObjectId(obj as string, name as string | undefined ?? undefined));
     const flow = typeof cls === "string" && _workflows.get(cls);
     _object = flow ? new WorkflowActor(ctx, flow) : new (_app as Record<string, ObjectClass>)[cls as string](ctx, _env);
@@ -389,7 +449,7 @@ const _boot = async ({ cls, obj, name }: FrameHead): Promise<void> => {
 // The object never became what its events expect: drop it, and let the next one start afresh.
 const _broken = (e: unknown): void => {
   console.error("Uncaught in the constructor or blockConcurrencyWhile", e);
-  _send({ t: "broken", message: _failure(e).message });
+  _send({ t: "broken", ..._failure(e) });
 };
 
 type ObjectMethod = (...args: unknown[]) => unknown;
@@ -450,6 +510,7 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
         if (typeof object.fetch !== "function") throw new Error("The Durable Object has no fetch handler");
         return await _serveHttp(head, payload, (request) => object.fetch(request) as Promise<Response>);
       }
+      if (!(_object instanceof DurableObject)) throw new TypeError(_NO_DO_RPC);
       if (!(_object instanceof DurableObject)) throw new TypeError(_NO_DO_RPC);
       if (!Array.isArray(args)) throw new TypeError("Invalid RPC arguments");
       return await _serveRpc(_object, head, args);
@@ -518,7 +579,7 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
       socket._state.txEnded = true;
       await socket.close();
     } else _uncaught("Uncaught", e);
-    _send({ t: "res", id: head.id, error: _failure(e) });
+    _send({ t: "res", id: head.id, error: _handlerFailure(e) });
   } finally {
     // The response is already on its way. Background replies can register more work as they settle.
     while (email?.emailWork?.length) await Promise.allSettled(email.emailWork.splice(0));
@@ -532,7 +593,7 @@ const _answer = ({ id }: FrameHead, value: unknown): void => { _sendText({ t: "r
 type DeliverHandler = (head: FrameHead, payload: string) => unknown;
 const _DELIVER: Record<string, DeliverHandler> = {
   "cap-release": _releaseCap, "cap-end": ({ cap }) => { if (typeof cap === "number") _capImports.delete(cap); },
-  boot: _boot, alarm: _alarm, timer: _fireTimer, res: _answered,
+  boot: _boot, alarm: _alarm, timer: _timer, res: _answered,
   data: _received, end: _ended, starttls: ({ sid }) => _tcpHandleStartTls(sid as number), credit: _credited, cancel: _cancelled,
   "ws-open": _socketOpened, "ws-msg": _socketMessage, "ws-close": _socketClosed,
 };

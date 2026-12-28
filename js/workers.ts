@@ -13,17 +13,55 @@ interface WorkerContext {
 
 // A loopback binding is both a stub and a factory for stubs with their own props.
 let _localWorker = "worker";
+const _objectClasses = new Set<string>();
+const _facetClasses = new WeakMap<object, ObjectClass>();
+const _facetProps = new WeakMap<object, string>();
+class DurableObjectClass {}
+class LoopbackDurableObjectClass extends DurableObjectClass {}
+class LoopbackDurableObjectNamespace extends DurableObjectNamespace {}
+_bindingClass(DurableObjectClass);
+_bindingClass(LoopbackDurableObjectClass);
+_bindingClass(LoopbackDurableObjectNamespace);
+
+// A bound function has no own prototype. Both call and construct return
+// the specialization and inherit their binding methods from the handle.
+const _loopbackHandle = (prototype: object, bind: (options?: unknown) => object): object => {
+  const handle = function(options?: unknown) { return arguments.length ? bind(options) : bind(); }.bind(null);
+  Reflect.deleteProperty(handle, "length");
+  Reflect.deleteProperty(handle, "name");
+  return Object.setPrototypeOf(handle, prototype);
+};
+const _props = (options: unknown, owner: string): unknown => {
+  const { props } = _checkDict(options, "(called as function)", owner, 1, "Options");
+  if (props !== undefined && (props === null || typeof props !== "object")) {
+    throw new TypeError("Incorrect type for the 'props' field on 'Options': the provided value is not of type 'Object'.");
+  }
+  return props;
+};
+const _objectHandle = (name: string, Class: ObjectClass): object => {
+  const namespace = _objectClasses.has(name) || Class.prototype instanceof DurableObject;
+  const ctor = namespace ? LoopbackDurableObjectNamespace : LoopbackDurableObjectClass;
+  const handle = _loopbackHandle(ctor.prototype, function(options) {
+    if (!arguments.length) throw new TypeError(`Failed to execute '(called as function)' on '${ctor.name}': parameter 1 is not of type 'Options'.`);
+    const props = _props(options, ctor.name);
+    const specialized = new DurableObjectClass();
+    _facetClasses.set(specialized, Class);
+    if (props !== undefined) _facetProps.set(specialized, _encode(props));
+    return specialized;
+  });
+  if (namespace) _namespaces.set(handle, { cls: name, rpcNames: () => _rpcNames(Class) });
+  _facetClasses.set(handle, Class);
+  return handle;
+};
 const _loopback = (entrypoint: string) => {
   const stub = _makeServiceStub(_localWorker, entrypoint);
   const bind = (options?: unknown) => {
-    const { props } = _checkDict(options, "(called as function)", "LoopbackServiceStub", 1, "Options");
-    if (props !== undefined && (props === null || typeof props !== "object")) {
-      throw new TypeError("Incorrect type for the 'props' field on 'Options': the provided value is not of type 'Object'.");
-    }
+    const props = _props(options, "LoopbackServiceStub");
     try { return _makeServiceStub(_localWorker, entrypoint, props); }
     catch (e) { throw new DOMException(_failure(e).message, "DataCloneError"); }
   };
-  return _bindingProxy(new Proxy(bind, { get: (_, prop) => Reflect.get(stub, prop) }), { $: "service", to: _localWorker, entrypoint });
+  return _bindingProxy(new Proxy(_loopbackHandle(LoopbackServiceStub.prototype, bind), { get: (target, prop, receiver) =>
+    prop in target ? Reflect.get(target, prop, receiver) : Reflect.get(stub, prop) }), { $: "service", to: _localWorker, entrypoint });
 };
 
 let _cachedExports: Record<string, unknown> | null = null;
@@ -32,12 +70,10 @@ const _buildExports = (): Record<string, unknown> => {
   const out: Record<string, unknown> = {};
   if (_app !== null) {
     for (const [name, value] of Object.entries(_app)) {
-      if (typeof value === "function" && value.prototype instanceof DurableObject) {
-        const namespace = new DurableObjectNamespace(name);
-        _facetClasses.set(namespace, _exportedClass(name));
-        out[name] = namespace;
-      } else if (typeof value === "function" ? value.prototype instanceof WorkerEntrypoint : value !== null && typeof value === "object") {
+      if (typeof value === "function" ? value.prototype instanceof WorkerEntrypoint : value !== null && typeof value === "object") {
         out[name] = _loopback(name === "default" ? "" : name);
+      } else if (typeof value === "function" && !(value.prototype instanceof WorkflowEntrypoint)) {
+        out[name] = _objectHandle(name, value as ObjectClass);
       }
     }
   }

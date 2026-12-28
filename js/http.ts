@@ -488,7 +488,10 @@ const _BAD_LOCATION = "Invalid Location header; unable to follow redirect.";
 const _STREAM_REDIRECT = "A request with a one-time-use body (it was initialized from a stream, not a buffer) encountered a redirect requiring the body to be retransmitted. To avoid this error in the future, construct this request from a buffer-like body initializer.";
 
 type FetchService = ServiceOptions | { certificateId: string } | { kind: "mail-webhook" } | { kind: "ai"; model: string };
-const _fetch = async (to: ObjectAddress | string, request: Request, service?: FetchService): Promise<Response> => {
+const _fetch = (to: ObjectAddress | string, request: Request, service?: FetchService): Promise<Response> =>
+  _afterInput(_fetchThrough(to, request, service));
+
+const _fetchThrough = async (to: ObjectAddress | string, request: Request, service?: FetchService): Promise<Response> => {
   const s = _reqStateOf(request);
   if (request.bodyUsed) throw new TypeError("Cannot reconstruct a Request with a used body.");
   const body = _takeBody(request);
@@ -530,7 +533,7 @@ const _fetchHops = async (to: ObjectAddress | string, service: FetchService | un
       const head: FrameHead = { t: "req", id, to, kind: "http", url, method, redirect, headers, ...service };
       if (to !== "net") head.cf = s.cf;
       _sendBody(head, snapshot !== undefined && body instanceof Uint8Array ? _uploadStream(snapshot, body.length) : body, signal);
-    });
+    }, to);
     let answer: FrameAnswer;
     try {
       answer = await (signal === null ? sent : _unlessAborted(signal, sent));
@@ -650,7 +653,7 @@ const _fetchData = (url: string, method: string): Response => {
 };
 const fetch = async (...[input, init]: [string | Request | URL, RequestInit?]): Promise<Response> => {
   const request = _fetchRequest(input, init);
-  if (request.url.startsWith("data:")) { _chargeSubrequest(); return _fetchData(request.url, request.method); }
+  if (request.url.startsWith("data:")) { _chargeSubrequest(); return _afterInput(Promise.resolve(_fetchData(request.url, request.method))); }
   if (!/^https?:/.test(request.url)) throw new TypeError("fetch needs an http or https URL");
   if (_outbound === null) throw _outboundDenied();
   if (_outbound) return _outbound.fetch(request);
@@ -677,6 +680,9 @@ const _serveHttp = async (head: FrameHead, payload: string, handle: (request: Re
   _bodyStateOf(request).data = body;
   try {
     const response = await handle(request);
+    // A handler can return before its last nested section has run. The
+    // response belongs to that event until the gate opens successfully.
+    while (_rootGate.blocked) await _rootGate.blocked;
     if (!(response instanceof Response)) throw new TypeError("The handler did not return a Response");
     const rs = _resStateOf(response);
     const bs = _bodyStateOf(response);

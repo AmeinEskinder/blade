@@ -4,27 +4,50 @@
 // properties instead of asking what it is.
 interface Binding { $: string; to?: string; cls?: string; [key: string]: unknown }
 class Fetcher {
-  #to: Binding | ObjectAddress;
-  constructor(to: Binding | ObjectAddress) { this.#to = to; }
-  connect(...[address, options]: Parameters<typeof _connect>): Socket {
-    const to = this.#to;
+  constructor(to: Binding | ObjectAddress) { _bindings.set(this, to); }
+  async fetch(input: string | Request, init?: RequestInit): Promise<Response> {
+    const to = _bindings.get(this);
+    if (!to) throw _illegalInvocation();
+    if (!("$" in to)) return _fetch(to, _fetchRequest(input, init));
+    const { to: service, entrypoint, props } = to as unknown as ServiceOptions & { to: string };
+    return _fetch(service, _fetchRequest(input, init), { entrypoint, props });
+  }
+  connect(...args: Parameters<typeof _connect>): Socket {
+    const to = _bindings.get(this);
+    if (!to) throw _illegalInvocation();
+    if (!arguments.length) throw new TypeError("Failed to execute 'connect' on 'Fetcher': parameter 1 is not of type 'SocketAddress or string'.");
+    const [address, options] = args;
     if (!("$" in to)) return _dial(address, options, { to });
     const { to: service, entrypoint, props } = to as unknown as ServiceOptions & { to: string };
     return _dial(address, options, { to: service, service: { entrypoint, props } });
   }
-  dup(): this { return this; }
   [Symbol.dispose](): void {}
   static binding(v: object): Binding | undefined {
-    const to = #to in v ? v.#to : _bindingProxies.get(v);
+    const to = _bindings.get(v);
     return to && !("$" in to) ? { $: "objectStub", ...to } : to;
   }
 }
-// Those of the stubs that are a Proxy.
-const _bindingProxies = new WeakMap<object, Binding | ObjectAddress>();
+const _bindings = new WeakMap<object, Binding | ObjectAddress>();
 const _bindingProxy = <T extends object>(stub: T, binding: Binding | ObjectAddress): T => {
-  _bindingProxies.set(stub, binding);
+  _bindings.set(stub, binding);
   return stub;
 };
+class DurableObjectStub extends Fetcher {
+  declare readonly name: string | undefined;
+  declare readonly id: DurableObjectId;
+  constructor(to: ObjectAddress, id: DurableObjectId) {
+    super(to);
+    Object.defineProperties(this, {
+      name: { value: id.name, enumerable: true, configurable: true },
+      id: { value: id, enumerable: true, configurable: true },
+    });
+  }
+}
+class LoopbackServiceStub extends Fetcher {}
+Object.defineProperty(DurableObjectStub, "name", { value: "DurableObject" });
+_bindingClass(Fetcher);
+_bindingClass(DurableObjectStub);
+_bindingClass(LoopbackServiceStub);
 
 // Byte streams and HTTP bodies go over the link as they are. In a stream of values the
 // length of each chunk comes first, its high bit set for a Uint8Array sent as bytes.
@@ -262,11 +285,11 @@ const _disposeResult = (value: unknown): void => {
 };
 
 const _rpcExchange = async (fields: FrameHead, args: unknown[], revive = _rpcRevive): Promise<unknown> => {
-  const { head, payload } = await _call((id) => _rpcEncode({ ...fields, id }, args));
+  const { head, payload } = await _call((id) => _rpcEncode({ ...fields, id }, args), fields.to, true);
   const answer = _rpcDecode(head, payload, revive);
   return _rpcResult(answer instanceof Promise ? await answer : answer);
 };
 
 const _rpcCanceled = "The RPC call was canceled because its promise was disposed.";
 const _rpcCall = (fields: FrameHead, args: unknown[]): Promise<unknown> =>
-  _disposableCall(() => _rpcExchange(fields, args), _rpcCanceled);
+  _disposableCall(() => _afterInput(_rpcExchange(fields, args)), _rpcCanceled);

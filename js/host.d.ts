@@ -16,7 +16,7 @@ interface SqlCursorData {
 /// size in bytes when `params` is null.
 declare function __blade_sql(query: string, params: unknown[], cursor?: number): SqlCursorData;
 declare function __blade_sql(query: "", params: null): number;
-/// Read or advance the D1 commit sequence in the current transaction.
+/// Read or advance the storage sequence in the current transaction.
 declare function __blade_sql(query: "sequence", advance: boolean): number;
 /// Base64 of a standalone SQLite image without object metadata.
 declare function __blade_sql(query: "dump", params: null): string;
@@ -31,6 +31,7 @@ declare function __blade_facet(path: string, op: "alarm", action: "get"): number
 declare function __blade_facet(path: string, op: "alarm", action: "delete"): null;
 declare function __blade_facet(path: string, op: "sql", query: string, params: unknown[]): SqlCursorData;
 declare function __blade_facet(path: string, op: "sql", query: "", params: null): number;
+declare function __blade_facet(path: string, op: "sql", query: "sequence", advance: boolean): number;
 declare function __blade_facet(path: string, op: "kv", action: "get", key: string): string | null;
 declare function __blade_facet(path: string, op: "kv", action: "put", key: string, value: string): null;
 declare function __blade_facet(path: string, op: "kv", action: "delete", key: string): boolean;

@@ -11,7 +11,7 @@ type FacetStartup = () => FacetStartupOptions | Promise<FacetStartupOptions>;
 
 const _facetClass = (value: unknown): ObjectClass => {
   if (typeof value === "function" && value.prototype instanceof DurableObject) return value as ObjectClass;
-  if (value !== null && typeof value === "object") {
+  if (value !== null && (typeof value === "object" || typeof value === "function")) {
     const Class = _facetClasses.get(value);
     if (Class) return Class;
     const binding = Fetcher.binding(value);
@@ -68,6 +68,8 @@ class FacetActor {
       return JSON.stringify(route);
     });
     if (this.#props && typeof this.#props === "object") ctx.props = { ...this.#props };
+    const props = _facetProps.get(options.class as object);
+    if (props !== undefined) Object.assign(ctx, { props: _decode(props) });
     this.#methods = new Set(_rpcNames(Class));
     return new Class(ctx, _env);
   }

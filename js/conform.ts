@@ -31,12 +31,16 @@ declare const namespace: DurableObjectNamespace;
 const checkNamespace: NamespaceIds & {
   jurisdiction(...args: Parameters<CF.DurableObjectNamespace["jurisdiction"]>): NamespaceIds;
 } = namespace;
-declare const cursor: SqlStorageCursor;
+declare const cursor: Cursor;
 const checkCursor: Pick<CF.SqlStorageCursor<Record<string, CF.SqlStorageValue>>, "close" | "columnNames" | "rowsRead" | "rowsWritten"> & Disposable = cursor;
 declare const state: DurableObjectState;
-const checkState: Pick<CF.DurableObjectState, "id" | "props" | "exports" | "waitUntil" | "blockConcurrencyWhile" | "abort"> & {
+const checkState: Pick<CF.DurableObjectState, "id" | "props" | "exports" | "waitUntil" | "blockConcurrencyWhile" | "abort" |
+  "setHibernatableWebSocketEventTimeout" | "getHibernatableWebSocketEventTimeout"> & {
   facets: Pick<CF.DurableObjectFacets, "abort" | "delete" | "clone">;
 } = state;
+const checkStorage: Pick<CF.DurableObjectStorage, "transactionSync" | "sync" | "getAlarm" | "setAlarm" | "deleteAlarm" |
+  "deleteAll" | "getCurrentBookmark" | "getBookmarkForTime" | "onNextSessionRestoreBookmark"> = state.storage;
+const checkSql: Pick<CF.SqlStorage, "databaseSize"> = state.storage.sql;
 const checkFacetGet: (...args: Parameters<CF.DurableObjectFacets["get"]>) => Pick<RpcStub, "fetch"> = state.facets.get;
 declare const context: WorkerContext;
 const checkContext: Pick<CF.ExecutionContext, "props" | "exports" | "waitUntil" | "passThroughOnException"> = context;
@@ -52,6 +56,8 @@ const checkRpcHandle: Disposable = remoteHandle.dup();
 declare const r2Object: R2Object;
 const checkR2Checksums: CF.R2Checksums = r2Object.checksums;
 const checkR2Object: CF.R2Object = r2Object;
+declare const queue: ReturnType<typeof _queueBinding>;
+const checkQueue: Pick<CF.Queue, "metrics"> = queue;
 declare const bucket: ReturnType<typeof _r2Bucket>;
 const checkR2Bucket: Omit<CF.R2Bucket, "get" | "put"> = bucket;
 declare const headers: Headers;
@@ -114,11 +120,11 @@ export const conformance: unknown[] = [
   checkBlob, checkCompressionStream, checkDecompressionStream, checkFixedLengthStream, checkIdentityTransformStream,
   checkReadableStream, checkWritableStream, checkTransformStream, checkTextEncoderStream, checkTextDecoderStream,
   checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkCryptoKey, checkSubtle, checkDurableObjectId,
-  checkState, checkContext, checkObjectStub, checkR2Bucket, checkR2Checksums, checkR2Object, checkScheduler,
+  checkState, checkContext, checkObjectStub, checkQueue, checkR2Bucket, checkR2Checksums, checkR2Object, checkScheduler,
   checkHeaders, checkRequest, checkResponse, checkSetInterval, checkSetTimeout, checkStructuredClone, checkTrace,
   checkHTMLTokens, checkStubConnect, checkServiceConnect, checkWebSocket, checkWorkflowDelete, checkWorkflowInstance,
   checkWorkflowCreate, checkWorkflowBatch, checkWorkflowGet, checkWorkflowSleep, checkAi, checkNamespace,
-  checkCursor, checkFacetGet, checkLoaderCode, checkLoaderClass, checkLoaderTails, checkWorkflowSubscribe,
+  checkCursor, checkStorage, checkSql, checkFacetGet, checkLoaderCode, checkLoaderClass, checkLoaderTails, checkWorkflowSubscribe,
   checkRpcPromise, checkRpcProperty, checkRpcHandle,
   checkEmailMessage, checkSendEmail, checkRateLimit, checkVersion, checkAnalytics, checkMtls,
   checkDigestStream, checkWithEnv,
@@ -154,7 +160,7 @@ export const conformance: unknown[] = [
 // KVNamespace: get answers unknown, not string | null; keys and options are loosely typed.
 // MessageEvent: data/origin/ports are unknown or loosely typed.
 // performance: only timeOrigin/now; Cloudflare also has toJSON and the rest.
-// Queue: no metrics; send/sendBatch take unknown bodies and loose options.
+// Queue: send/sendBatch take unknown bodies and loose options.
 // R2Bucket: get and put lack the overloads for unconditional requests.
 // R2ObjectBody: body and json have the types of BLADE’s Response.
 // Request: cf is unknown, the signal and body use the runtime’s own types.

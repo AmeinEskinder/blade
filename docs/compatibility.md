@@ -95,6 +95,9 @@ order: 2
 - **Durable Objects:** also those of another Worker (`script_name`).
   `sql.exec`, `kv` and async storage, `transaction` and `transactionSync`; alarms; hibernating WebSockets with tags,
   attachments and automatic answers. SQL cursors support early `close()` and `using`.
+  A failed `blockConcurrencyWhile` breaks pending calls and rolls back open transactions. Get a fresh
+  stub to reach the next instance. `getCurrentBookmark()` records a sequence in the store. Point-in-time
+  recovery is unavailable.
   `ctx.facets.get(name, () => ({ class: ctx.exports.Child }))` opens a child with its own SQL and KV storage.
   `abort(name, error)` resets it and keeps its data. `delete(name)` removes its data and descendants.
   `clone(source, target)` copies a subtree. Exported facet classes can set independent storage alarms.
