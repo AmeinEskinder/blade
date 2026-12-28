@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/ryuzcorp/blade/main/scripts/install
 
 Both check the download against the release's `SHA256SUMS`. `gh attestation verify FILE --repo ryuzcorp/blade` shows
 that a file was built here. There are only betas so far; both commands ask for the newest. mise takes a release a day
-after it came out, unless you name it: `'github:ryuzcorp/blade[prerelease=true]@0.1.0-beta.3'`.
+after it came out, unless you name it: `'github:ryuzcorp/blade[prerelease=true]@0.1.0-beta.4'`.
 
 If `bwrap` has "no permissions", the system forbids user namespaces, as Ubuntu 24.04 and containers do. On Ubuntu:
 `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`. That permits them for every program.
@@ -47,7 +47,7 @@ queues, cron, Workflows, assets and packages from npm work. [Several machines](h
 ## Performance
 
 On a laptop with an NVMe disk: 0.1 ms for a call to an object that reads 20 rows, 1 ms for one that writes, which is how long
-the disk takes, 4 ms to create an object, 2 ms to wake one, 60 MB/s into R2. A cell takes 27 MB, and 0.3 MB more per object in
+the disk takes, 4 ms to create an object, 0.5 ms to wake one, 60 MB/s into R2. A cell takes 26 MB, and 0.3 MB more per object in
 memory. The slowest 1% next to Cloudflare's workerd, whose V8 runs JavaScript faster:
 
 ![BLADE and workerd compared: latency, memory and throughput](website/public/bench.svg)
