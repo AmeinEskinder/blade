@@ -524,7 +524,6 @@ encoding/encodeInto.any.js	Invalid encodeInto() destination: Float64Array, backe
 encoding/encodeInto.any.js	Invalid encodeInto() destination: Int16Array, backed by: SharedArrayBuffer
 encoding/encodeInto.any.js	Invalid encodeInto() destination: Int32Array, backed by: SharedArrayBuffer
 encoding/encodeInto.any.js	Invalid encodeInto() destination: Int8Array, backed by: SharedArrayBuffer
-encoding/encodeInto.any.js	Invalid encodeInto() destination: SharedArrayBuffer
 encoding/encodeInto.any.js	Invalid encodeInto() destination: Uint16Array, backed by: SharedArrayBuffer
 encoding/encodeInto.any.js	Invalid encodeInto() destination: Uint32Array, backed by: SharedArrayBuffer
 encoding/encodeInto.any.js	Invalid encodeInto() destination: Uint8ClampedArray, backed by: SharedArrayBuffer
