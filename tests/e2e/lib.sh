@@ -47,3 +47,10 @@ check_app() { # name path
 }
 server=
 trap 'crash; kill $server 2>/dev/null; rm -rf "$work"' EXIT
+
+ipv6_available() {
+    local status=0
+    node tests/ipv6.mjs --probe || status=$?
+    if [[ $status != 0 && $status != 77 ]]; then exit "$status"; fi
+    [[ $status == 0 ]]
+}

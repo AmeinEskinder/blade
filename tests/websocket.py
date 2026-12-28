@@ -3,11 +3,13 @@ import base64, os, socket, struct
 
 
 class Socket:
-    def __init__(self, port, path):
-        self.s = socket.create_connection(("127.0.0.1", port))
+    def __init__(self, port, path, host="127.0.0.1", tls=None):
+        self.s = socket.create_connection((host, port))
+        if tls: self.s = tls.wrap_socket(self.s, server_hostname=host)
+        authority = f"[{host}]:{port}" if ":" in host else "x"
         self.s.settimeout(20)
         key = base64.b64encode(os.urandom(16)).decode()
-        self.s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+        self.s.sendall(f"GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
                        f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n".encode())
         self.buffer = b""
         while b"\r\n\r\n" not in self.buffer:

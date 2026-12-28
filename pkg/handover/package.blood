@@ -2,7 +2,8 @@
 Package {
     name: "handover"
     ffi: Ffi {
-        symbols: ["blade_inherit", "blade_give", "blade_take", "blade_unread_terminal", "blade_limit_threads", "blade_thread_ns"]
-        linux: Link { c_sources: ["handover.c"] }
+        symbols: ["blade_inherit", "blade_give", "blade_take", "blade_unread_terminal", "blade_limit_threads", "blade_thread_ns",
+            "blade_lockdown", "blade_watch_creates", "blade_quota_init", "blade_quota_channel", "blade_open_beneath"]
+        linux: Link { c_sources: ["handover.c", "jail.c", "quota.c", "partition.c"] }
     }
 }

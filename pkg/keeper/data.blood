@@ -99,7 +99,7 @@ priv fn move_classes(data: str) needs { std.sys.Fs } fails { StartError } {
 
 priv fn move_object_file(data: str, cls: str, id: str, name: str) needs { std.sys.Fs } fails { StartError } {
     let to = "${wire.part_dir(data, wire.partition_of(id))}/${cls}"
-    try { std.sys.Fs.make_dir_all(to)? } catch { _ => fail StartError { message: "Cannot make ${to}" } }
+    own_dir(to)?
     move_one("${data}/${cls}/${name}", "${to}/${name}")?
 }
 

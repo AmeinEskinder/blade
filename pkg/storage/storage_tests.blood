@@ -333,3 +333,19 @@ test "cloning copies a subtree, deleting or shrinking it removes every page" {
         let _ = try std.sys.Fs.remove_tree(dir)
     }
 }
+
+test "partition admission counts empty files and directories and reclaims deleted entries" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/blade-count-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all("${dir}/Class")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.write("${dir}/Class/empty", [])?
+        let (p, bytes) = Partition.scan(dir, 7)?
+        assert bytes == 0
+        assert !p.admit()
+        std.sys.Fs.remove("${dir}/Class/empty")?
+        assert p.admit()
+        std.sys.Fs.write("${dir}/Class/file", [1u8])?
+         assert !p.admit()
+    }
+}
