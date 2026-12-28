@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/logo.svg" alt="A winged sword with a drop of blood below its tip" height="280"></p>
+<p align="center"><img src="docs/cover.jpg" alt="BLADE, Blood Lang Actor Durable Execution: a red sword with wings at its hilt, between gothic arches"></p>
 <h1 align="center">BLADE</h1>
 <p align="center"><b>B</b>lood <b>L</b>ang <b>A</b>ctor <b>D</b>urable <b>E</b>xecution</p>
 
