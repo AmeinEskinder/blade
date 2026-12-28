@@ -3,7 +3,7 @@
 # optimized by what a first build ran, see scripts/train.sh. That needs clang, lld and llvm 23, and musl-dev.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-./scripts/prepare.sh
+. scripts/prepare.sh
 mkdir -p bin
 if [[ ${1:-} == --static ]]; then
     TRAIN=./scripts/train.sh node_modules/bless/scripts/release.sh --target "$(uname -m)-unknown-linux-musl" blade.main bin/blade
