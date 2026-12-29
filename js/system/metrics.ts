@@ -1,34 +1,59 @@
-// The namespace selects a single actor across cells. Keep at most 65,536
-// admissions and no more than one minute of history, even with hostile keys.
+// The namespace selects a single actor across cells. The counts live in the
+// object's memory, which survives hibernation, so a check writes nothing: no
+// rows, no fsync. Each key holds the counts of the two buckets covering the
+// sliding window, weighted by their overlap, so the limiter is approximate the
+// way Cloudflare's is. At most 65,536 keys are tracked: the expired ones go
+// first, then the least recently used. A full map evicts; it never refuses.
 _SYSTEM.$RateLimit = class $RateLimit extends DurableObject {
-  constructor(ctx: DurableObjectCtx, env: Env) {
-    super(ctx, env);
-    const { sql } = ctx.storage;
-    sql.exec("CREATE TABLE IF NOT EXISTS admissions(n INTEGER PRIMARY KEY, key TEXT, at_ms INTEGER, delta INTEGER)");
-    sql.exec("CREATE INDEX IF NOT EXISTS admissions_key ON admissions(key, at_ms)");
-    sql.exec("CREATE INDEX IF NOT EXISTS admissions_time ON admissions(at_ms)");
-  }
+  buckets = new Map<string, { prev: number; curr: number; start: number; len: number }>();
   admit(key: string, limit: number, period: number, delta: number): boolean {
-    const { sql } = this.ctx.storage;
+    const len = period * 1000;
     const now = Date.now();
-    sql.exec("DELETE FROM admissions WHERE at_ms <= ?", now - 60000);
-    const { used } = sql.exec("SELECT total(delta) AS used FROM admissions WHERE key = ? AND at_ms > ?", key, now - period * 1000).one();
-    if (Number(used) >= limit) return false;
-    const { active } = sql.exec("SELECT count(*) AS active FROM admissions").one();
-    if (Number(active) >= 65536) return false;
-    sql.exec("INSERT INTO admissions(key, at_ms, delta) VALUES (?, ?, ?)", key, now, delta);
+    let bucket = this.buckets.get(key);
+    if (bucket === undefined || bucket.len !== len) {
+      bucket = { prev: 0, curr: 0, start: now, len };
+      this.buckets.set(key, bucket);
+      if (this.buckets.size > 65536) {
+        for (const [name, other] of this.buckets) {
+          if (this.buckets.size <= 65536) break;
+          if (now - other.start >= 2 * other.len) this.buckets.delete(name);
+        }
+        for (const name of this.buckets.keys()) {
+          if (this.buckets.size <= 65536) break;
+          if (name !== key) this.buckets.delete(name);
+        }
+      }
+    } else {
+      if (now - bucket.start >= 2 * len) {
+        bucket.prev = 0;
+        bucket.curr = 0;
+        bucket.start = now;
+      } else if (now - bucket.start >= len) {
+        bucket.prev = bucket.curr;
+        bucket.curr = 0;
+        bucket.start += len;
+      }
+      this.buckets.delete(key);
+      this.buckets.set(key, bucket);
+    }
+    const elapsed = Math.min(Math.max(now - bucket.start, 0), len);
+    if (bucket.curr + bucket.prev * (1 - elapsed / len) >= limit) return false;
+    bucket.curr += delta;
     return true;
   }
 };
 
+// One row per point, one JSON column, the latest 10,000 rows. Nothing reads
+// them back; the operator inspects the file. At most about 22 KiB a point,
+// far below what an object may keep.
 _SYSTEM.$Analytics = class $Analytics extends DurableObject {
   constructor(ctx: DurableObjectCtx, env: Env) {
     super(ctx, env);
-    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS points(n INTEGER PRIMARY KEY, at_ms INTEGER, idx TEXT, doubles TEXT, blobs TEXT)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS points(n INTEGER PRIMARY KEY, point TEXT)");
   }
-  record(index: string, doubles: string, blobs: string): void {
+  record(point: string): void {
     const { sql } = this.ctx.storage;
-    sql.exec("INSERT INTO points(at_ms, idx, doubles, blobs) VALUES (?, ?, ?, ?)", Date.now(), index, doubles, blobs);
+    sql.exec("INSERT INTO points(point) VALUES (?)", point);
     sql.exec("DELETE FROM points WHERE n <= last_insert_rowid() - 10000");
   }
 };

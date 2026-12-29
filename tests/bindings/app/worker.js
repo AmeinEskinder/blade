@@ -14,6 +14,18 @@ export default {
       if (route === "received") return new Response(await env.KV.get("received"));
       if (route === "version") return Response.json(env.VERSION);
       if (route === "RL" || route === "OLD") return Response.json(await env[route].limit({ key: url.search || "one" }));
+      if (route === "fill") {
+        const n = Number(url.searchParams.get("n") || "5000");
+        const o = Number(url.searchParams.get("o") || "0");
+        for (let i = o; i < o + n; i++) await env.RL.limit({ key: "fill-" + i });
+        return new Response("filled " + n);
+      }
+      if (route === "bloat") {
+        const blob = new Uint8Array(16384);
+        const n = Number(url.searchParams.get("n") || "200");
+        for (let i = 0; i < n; i++) env.METRICS.writeDataPoint({ indexes: ["b" + i], doubles: [i], blobs: [blob] });
+        return new Response("bloated " + n);
+      }
       if (route === "metrics") {
         const data = new Uint8Array([0, 1, 2, 255]);
         const result = env.METRICS.writeDataPoint({ indexes: ["ok"], doubles: [2.5], blobs: ["hi", data.subarray(1, 3), data.buffer] });

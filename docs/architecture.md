@@ -388,14 +388,15 @@ again when resuming an upload.
 
 ### Rate limits and analytics
 
-One `$RateLimit` object per namespace serializes admission across cells. An indexed SQLite table
-tracks successful calls by key and millisecond. Each check expires old rows and sums the requested
-window. Keys are limited to 1,024 bytes. Above 65,536 active admissions in a namespace, new checks
-fail closed until older windows expire.
+One `$RateLimit` object per namespace serializes admission across cells. It keeps the counts in its
+own memory, which survives hibernation, so a check writes nothing. Each key holds the counts of the
+two buckets covering the sliding window, weighted by their overlap. Keys are limited to 1,024 bytes.
+At most 65,536 keys are tracked; a full map drops the expired ones, then the least recently used,
+and never refuses for want of room.
 
 A `$Analytics` object owns each dataset. The binding snapshots blob bytes as base64 and validates
 field counts and sizes before queuing an RPC with `waitUntil`. The actor keeps the latest 10,000
-rows in `points` with a millisecond timestamp, index, doubles and blobs. Delivery is best effort.
+points, one JSON row per point. Delivery is best effort.
 The version binding needs no actor. The linker hashes the linked module source, selected configuration
 and WebAssembly bytes once and supplies the same metadata to all VMs of that Worker.
 

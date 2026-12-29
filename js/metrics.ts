@@ -41,7 +41,7 @@ const _analyticsDataset = ({ dataset }: { dataset: string }) => {
         if (size > 16384) throw new RangeError("Blobs exceed 16 KiB");
         encoded.push(bytes.toBase64());
       }
-      _waitUntil(stub.record(index, JSON.stringify(doubles), JSON.stringify(encoded)));
+      _waitUntil(stub.record(JSON.stringify({ at: Date.now(), index, doubles, blobs: encoded })));
     },
   };
 };

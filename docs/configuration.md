@@ -93,11 +93,6 @@ A missing environment stops the command. Each `--service` directory uses its own
   "env": {
     "prod": {
       "vars": { "GREETING": "hello" },
-  "mtls_certificates": [{ "binding": "MY_CERT", "certificate_id": "cert-1" }],
-  "send_email": [{ "name": "EMAIL", "allowed_destination_addresses": ["in@example.org"] }],
-  "ratelimits": [{ "name": "RL", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } }],
-  "version_metadata": { "binding": "CF_VERSION_METADATA" },
-  "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "events" }],
       "define": { "DEBUG": "false", "process.env.MODE": "\"production\"" },
       "limits": { "cpu_ms": 50, "subrequests": 5 }
     }

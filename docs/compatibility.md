@@ -50,9 +50,14 @@ order: 2
 - **Email Workers** support `cloudflare:email`, raw `EmailMessage` sends, local or service events,
   rejection, forwarding, replies and an optional outbound webhook. Messages are limited to 8 MiB
   with a header section within 64 KiB. SMTP and structured message builders are unavailable.
-- **Rate limits** use a shared sliding window with bounded history. **Version metadata** uses the
-  local build and config file. **Analytics Engine** writes points to local SQLite with bounded
-  retention. The hosted Analytics SQL API is unavailable.
+- **Rate limits** share one in-memory sliding window per `namespace_id`, including legacy
+  `unsafe.bindings` entries. Each key counts the current and previous 10- or 60-second buckets,
+  weighted by overlap: approximate under memory pressure, the way Cloudflare's is. At most 65,536
+  keys are tracked; the expired ones go first, then the least recently used. A full map evicts,
+  never refuses for want of room, and a key under its limit is always admitted. Counts reset when
+  blade restarts. **Version metadata** uses the local build and config file. **Analytics Engine**
+  writes each point as one JSON row to local SQLite and retains the latest 10,000. The hosted
+  Analytics SQL API is unavailable.
 - **Workers:** `fetch`, `email`, `queue`, `scheduled` and `tail` handlers, as an object or a `WorkerEntrypoint`; service bindings, with
   `fetch` and RPC, to itself and to other Workers, also with `Symbol.dispose`. Service fetches follow up to 20 redirects,
   with `manual` to return the redirect or `error` to throw (requires `fetch_redirect_error`). `ctx.props` from the binding or from

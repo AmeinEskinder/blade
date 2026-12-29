@@ -50,7 +50,7 @@ The webhook receives a JSON POST with `messageId`, `from`, `to` and base64 `raw`
 status. Redirects fail. This option grants no general fetch access.
 
 Configure `ratelimits`, `version_metadata` and `analytics_engine_datasets` in
-[`wrangler.json`](configuration.md). Rate limits and analytics use the existing `--data` directory and storage limits.
+[`wrangler.json`](configuration.md). Analytics points use the existing `--data` directory and storage limits.
 
 ## HTTPS
 

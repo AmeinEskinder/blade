@@ -75,25 +75,34 @@ check "same version across cells" "$(get version)" "$version"
 check "analytics validation" "$(get metrics)" 'undefined:7'
 sleep 10.1
 check "rate window expires" "$(get RL)" '{"success":true}'
+check "analytics bloat" "$(get 'bloat?n=200')" "bloated 200"
+check "app storage writes still work" "$(get local)" "in@example.org:body"
+for o in 0 5000 10000 15000 20000 25000 30000 35000 40000 45000 50000 55000 60000 65000; do check "fill past the key bound $o" "$(get "fill?n=5000&o=$o")" "filled 5000"; done
+check "key under its limit admitted past the bound" "$(get 'RL?after-fill')" '{"success":true}'
+check "evicted key starts over under its limit" "$(get 'RL?fill-0')" '{"success":true}'
 stop
 python3 - "$work/data" <<'PY' || failed=1
-import sqlite3, sys, time
+import json, sqlite3, sys
 from pathlib import Path
-with sqlite3.connect(next(Path(sys.argv[1]).glob('part-*/$Analytics/*.sqlite'))) as db:
-    assert db.execute('select idx, doubles, blobs from points').fetchall() == [('ok', '[2.5]', '["aGk=","AQI=","AAEC/w=="]')]
-print("ok    analytics persisted immutable bytes")
-# Leave one expired admission and 65,535 active ones, with the limited key first in line.
-with sqlite3.connect(next(Path(sys.argv[1]).glob('part-*/$RateLimit/*.sqlite'))) as db:
-    now = time.time_ns() // 1_000_000
-    db.execute('delete from admissions')
-    db.execute('insert into admissions(key, at_ms, delta) values (?, ?, 1)', ('expired', now - 60_000))
-    db.execute('insert into admissions(key, at_ms, delta) values (?, ?, 2)', ('one', now))
-    db.executemany('insert into admissions(key, at_ms, delta) values (?, ?, 1)', ((str(i), now) for i in range(65534)))
+for f in Path(sys.argv[1]).glob('part-*/$RateLimit/*.sqlite'):
+    with sqlite3.connect(f) as db:
+        assert db.execute("select count(*) from sqlite_master where name='admissions'").fetchone() == (0,), f
+print("ok    rate limiter writes nothing")
+files = list(Path(sys.argv[1]).glob('part-*/$Analytics/*.sqlite'))
+assert len(files) == 1, files
+size = files[0].stat().st_size
+assert size < 20_000_000, size
+with sqlite3.connect(files[0]) as db:
+    rows = db.execute('select point from points').fetchall()
+assert len(rows) == 201, len(rows)
+first = json.loads(rows[0][0])
+assert (first['index'], first['doubles'], first['blobs']) == ('ok', [2.5], ['aGk=', 'AQI=', 'AAEC/w==']), first
+assert isinstance(first['at'], int)
+assert all(json.loads(r[0])['index'].startswith('b') for r in rows[1:])
+print("ok    analytics keeps one JSON row per point")
 PY
 start "$app" --service "$service" --email-endpoint "http://127.0.0.1:$((peer + 1))/mail/ai/run/"
-check "expired admission frees the last slot" "$(get 'RL?last')" '{"success":true}'
-check "full rate namespace refuses unrelated key" "$(get 'RL?new')" '{"success":false}'
-check "unrelated key cannot evict active limit" "$(get RL)" '{"success":false}'
+check "limits reset with the process" "$(get RL)" '{"success":true}'
 check "webhook send" "$(get webhook)" sent
 check "webhook path and body" "$(cat "$work/received")" "/mail/ai/run/:out@example.org:in@example.org:body"
 check "stable version after restart" "$(get version)" "$version"
