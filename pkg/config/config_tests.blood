@@ -312,6 +312,88 @@ test "outbound, metadata and measurement bindings have scoped grants" {
     assert cfg.classes.contains("$$RateLimit") && cfg.classes.contains("$$Analytics")
 }
 
+test "oidc_tokens bind an audience with a signing algorithm" {
+    assert reading("{\"oidc_tokens\":[{\"binding\":\"B\",\"audience\":\"api.example.com\"}]}") == binding("oidc_tokens", "{\"binding\":\"B\",\"audience\":\"api.example.com\"}")
+    assert reading("{\"oidc_tokens\":[{\"binding\":\"B\",\"audience\":\"aud\",\"alg\":\"RS256\"}]}") == binding("oidc_tokens", "{\"binding\":\"B\",\"audience\":\"aud\",\"alg\":\"RS256\"}")
+    assert reading("{\"oidc_tokens\":[{\"binding\":\"B\",\"audience\":\"aud\",\"alg\":\"ES256\"}]}") == binding("oidc_tokens", "{\"binding\":\"B\",\"audience\":\"aud\",\"alg\":\"ES256\"}")
+    for bad in [
+        "{\"oidc_tokens\":{}}",
+        "{\"oidc_tokens\":[{\"audience\":\"aud\"}]}",
+        "{\"oidc_tokens\":[{\"binding\":\"bad-name\",\"audience\":\"aud\"}]}",
+        "{\"oidc_tokens\":[{\"binding\":\"T\"}]}",
+        "{\"oidc_tokens\":[{\"binding\":\"T\",\"audience\":7}]}",
+        "{\"oidc_tokens\":[{\"binding\":\"T\",\"audience\":\"\"}]}",
+        "{\"oidc_tokens\":[{\"binding\":\"T\",\"audience\":\"with space\"}]}",
+        r#"{"oidc_tokens":[{"binding":"T","audience":"café"}]}"#,
+        "{\"oidc_tokens\":[{\"binding\":\"T\",\"audience\":\"aud\",\"alg\":\"ES512\"}]}",
+        "{\"oidc_tokens\":[{\"binding\":\"T\",\"audience\":\"aud\",\"alg\":7}]}",
+        "{\"oidc_tokens\":[{\"binding\":\"T\",\"audience\":\"aud\",\"aud\":\"x\"}]}",
+    ] { assert reading(bad).starts_with("wrangler.json:") }
+}
+
+test "federated_credentials bind one provider with its own rules" {
+    let aws = "{\"binding\":\"B\",\"provider\":\"aws\",\"role_arn\":\"arn:aws:iam::123456789012:role/app\",\"region\":\"eu-west-1\"}"
+    assert reading("{\"federated_credentials\":[${aws}]}") == binding("federated_credentials", aws)
+    let wip = "projects/123/locations/global/workloadIdentityPools/abcd/providers/efgh"
+    let gcp = "{\"binding\":\"B\",\"provider\":\"gcp\",\"workload_identity_provider\":\"${wip}\"}"
+    assert reading("{\"federated_credentials\":[${gcp}]}") == binding("federated_credentials", gcp)
+    let full = "{\"binding\":\"B\",\"provider\":\"gcp\",\"workload_identity_provider\":\"${wip}\",\"service_account\":\"app@proj.iam.gserviceaccount.com\",\"scopes\":[\"https://www.googleapis.com/auth/cloud-platform\"]}"
+    assert reading("{\"federated_credentials\":[${full}]}") == binding("federated_credentials", full)
+    let anthropic = "{\"binding\":\"B\",\"provider\":\"anthropic\",\"organization_id\":\"123e4567-e89b-12d3-a456-426614174000\",\"federation_rule_id\":\"fdrl_abc\"}"
+    assert reading("{\"federated_credentials\":[${anthropic}]}") == binding("federated_credentials", anthropic)
+    let openai = "{\"binding\":\"B\",\"provider\":\"openai\",\"identity_provider_id\":\"idp-1\",\"service_account_id\":\"sa-1\"}"
+    assert reading("{\"federated_credentials\":[${openai}]}") == binding("federated_credentials", openai)
+    for bad in [
+        "{\"federated_credentials\":{}}",
+        "{\"federated_credentials\":[{\"binding\":\"A\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"A\",\"provider\":\"azure\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"bad-name\",\"provider\":\"aws\",\"role_arn\":\"arn:aws:iam::123456789012:role/a\",\"region\":\"eu-west-1\"}]}",
+        "{\"federated_credentials\":[${aws[0..aws.len() - 1]},\"extra\":1}]}",
+        "{\"federated_credentials\":[{\"binding\":\"A\",\"provider\":\"aws\",\"region\":\"eu-west-1\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"A\",\"provider\":\"aws\",\"role_arn\":\"arn:aws:iam::123:role/a\",\"region\":\"eu-west-1\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"A\",\"provider\":\"aws\",\"role_arn\":\"arn:aws-cn:iam::123456789012:role/a\",\"region\":\"eu-west-1\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"A\",\"provider\":\"aws\",\"role_arn\":\"arn:aws:iam::123456789012:role/\",\"region\":\"eu-west-1\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"A\",\"provider\":\"aws\",\"role_arn\":\"arn:aws:iam::123456789012:role/a b\",\"region\":\"eu-west-1\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"A\",\"provider\":\"aws\",\"role_arn\":\"arn:aws:iam::123456789012:role/a\",\"region\":\"us-gov-west-1\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"A\",\"provider\":\"aws\",\"role_arn\":\"arn:aws:iam::123456789012:role/a\",\"region\":\"US-EAST-1\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"A\",\"provider\":\"aws\",\"role_arn\":\"arn:aws:iam::123456789012:role/a\",\"region\":\"us-east\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"A\",\"provider\":\"aws\",\"role_arn\":\"arn:aws:iam::123456789012:role/a\",\"region\":\"eu-west-1\",\"audience\":\"with space\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"G\",\"provider\":\"gcp\",\"workload_identity_provider\":\"projects/abc/locations/global/workloadIdentityPools/abcd/providers/efgh\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"G\",\"provider\":\"gcp\",\"workload_identity_provider\":\"projects/123/locations/global/workloadIdentityPools/abc/providers/efgh\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"G\",\"provider\":\"gcp\",\"workload_identity_provider\":\"projects/123/locations/global/workloadIdentityPools/gcp-x/providers/efgh\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"G\",\"provider\":\"gcp\",\"workload_identity_provider\":\"${wip}\",\"scopes\":[\"https://example.com/x\"]}]}",
+        "{\"federated_credentials\":[{\"binding\":\"G\",\"provider\":\"gcp\",\"workload_identity_provider\":\"${wip}\",\"scopes\":\"https://www.googleapis.com/auth/cloud-platform\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"G\",\"provider\":\"gcp\",\"workload_identity_provider\":\"${wip}\",\"service_account\":\"app@gmail.com\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"G\",\"provider\":\"gcp\",\"workload_identity_provider\":\"${wip}\",\"subject\":\"user@example.com\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"G\",\"provider\":\"gcp\",\"workload_identity_provider\":\"${wip}\",\"service_account\":\"app@proj.iam.gserviceaccount.com\",\"subject\":\"user@example.com\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"G\",\"provider\":\"gcp\",\"workload_identity_provider\":\"${wip}\",\"service_account\":\"app@proj.iam.gserviceaccount.com\",\"subject\":\"nope\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"G\",\"provider\":\"gcp\",\"workload_identity_provider\":\"${wip}\",\"target_url\":\"http://example.com\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"G\",\"provider\":\"gcp\",\"workload_identity_provider\":\"${wip}\",\"target_url\":\"https://example.com/hook\",\"service_account\":\"app@proj.iam.gserviceaccount.com\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"G\",\"provider\":\"gcp\",\"workload_identity_provider\":\"${wip}\",\"target_url\":\"https://example.com\",\"service_account\":\"app@proj.iam.gserviceaccount.com\",\"scopes\":[\"https://www.googleapis.com/auth/cloud-platform\"]}]}",
+        "{\"federated_credentials\":[{\"binding\":\"G\",\"provider\":\"gcp\",\"workload_identity_provider\":\"${wip}\",\"target_url\":\"https://example.com\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"N\",\"provider\":\"anthropic\",\"organization_id\":\"NOT-A-UUID\",\"federation_rule_id\":\"fdrl_abc\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"N\",\"provider\":\"anthropic\",\"organization_id\":\"123E4567-E89B-12D3-A456-426614174000\",\"federation_rule_id\":\"fdrl_abc\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"N\",\"provider\":\"anthropic\",\"organization_id\":\"123e4567-e89b-12d3-a456-426614174000\",\"federation_rule_id\":\"rule_1\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"N\",\"provider\":\"anthropic\",\"organization_id\":\"123e4567-e89b-12d3-a456-426614174000\",\"federation_rule_id\":\"fdrl_abc\",\"workspace_id\":\"ws_1\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"O\",\"provider\":\"openai\",\"identity_provider_id\":\"\",\"service_account_id\":\"sa-1\"}]}",
+        "{\"federated_credentials\":[{\"binding\":\"O\",\"provider\":\"openai\",\"identity_provider_id\":\"a b\",\"service_account_id\":\"sa-1\"}]}",
+    ] { assert reading(bad).starts_with("wrangler.json:") }
+    let many: Vec<str> = []
+    for i in 0..21 { many.push("\"https://www.googleapis.com/auth/scope${i}\"") }
+    assert reading("{\"federated_credentials\":[{\"binding\":\"G\",\"provider\":\"gcp\",\"workload_identity_provider\":\"${wip}\",\"scopes\":[${std.text.join(many, ",")}]}]}").contains("at most 20")
+    let sa = "{\"binding\":\"B\",\"provider\":\"gcp\",\"workload_identity_provider\":\"${wip}\",\"service_account\":\"app@proj.iam.gserviceaccount.com\",\"target_url\":\"https://example.com\"}"
+    assert reading("{\"federated_credentials\":[${sa}]}") == binding("federated_credentials", sa)
+}
+
+test "an environment selects its own token bindings" {
+    let source = "{\"oidc_tokens\":[{\"binding\":\"T\",\"audience\":\"top\"}],\"federated_credentials\":[],\"env\":{\"prod\":{\"oidc_tokens\":[{\"binding\":\"T\",\"audience\":\"prod\"}]}}}"
+    let .Ok(root) = try std.json.Value.parse(source) else { assert false; return }
+    let .Ok(prod) = try select(root, "prod") else { assert false; return }
+    assert prod.encode().contains("\"audience\":\"prod\"") && !prod.encode().contains("\"audience\":\"top\"")
+    let .Ok(base) = try select(root, "") else { assert false; return }
+    assert base.encode().contains("\"audience\":\"top\"")
+}
+
 test "invalid binding configuration is refused" {
     for bad in [
         r#"{"mtls_certificates":[{"binding":"B"}]}"#,

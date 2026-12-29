@@ -62,10 +62,24 @@ const _mtlsFetcher = (certificateId: string) => ({
   },
 });
 
+// Declared but not served yet: the minting slice gives these their bodies. They fail closed, so a
+// declared binding never hands out a token or credential it did not mint.
+const _unservedOidc = (binding: string, method: string): never => {
+  throw new Error(`env.${binding}.${method} is declared but OIDC minting is not served yet`);
+};
+
 const _BINDINGS: Record<string, (value: never) => unknown> = {
   mtls: _mtlsFetcher,
   loader: _workerLoader,
   var: (value: unknown): unknown => value,
+  oidc_tokens(value: { binding?: unknown }): unknown {
+    const binding = typeof value?.binding === "string" ? value.binding : "oidc_tokens";
+    return { getToken: async (): Promise<string> => _unservedOidc(binding, "getToken()") };
+  },
+  federated_credentials(value: { binding?: unknown }): unknown {
+    const binding = typeof value?.binding === "string" ? value.binding : "federated_credentials";
+    return { fetch: async (): Promise<Response> => _unservedOidc(binding, "fetch()") };
+  },
   object({ class_name, script_name }: { class_name: string; script_name: string }): unknown {
     // The program, and with it the class, loads after its environment.
     return new DurableObjectNamespace(class_name, script_name ? undefined : () => _exportedClass(class_name).prototype instanceof DurableObject);

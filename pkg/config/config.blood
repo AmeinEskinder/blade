@@ -38,10 +38,11 @@ pub struct Config {
 }
 
 /// What BLADE reads at the top level.
-priv const TOP_LEVEL: [str; 26] = [
+priv const TOP_LEVEL: [str; 28] = [
     "mtls_certificates", "send_email", "ratelimits", "unsafe", "version_metadata", "analytics_engine_datasets",
     "main", "assets", "ai", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
-    "worker_loaders", "services", "workflows", "tail_consumers", "compatibility_date", "compatibility_flags", "migrations", "rules", "define", "limits",
+    "worker_loaders", "services", "workflows", "tail_consumers", "oidc_tokens", "federated_credentials",
+    "compatibility_date", "compatibility_flags", "migrations", "rules", "define", "limits",
 ]
 /// Only about how Wrangler builds, deploys or serves a program: without them it does the same.
 priv const HARMLESS: [str; 25] = [
@@ -211,9 +212,10 @@ pub fn select(root: std.json.Value, name: str) -> std.json.Value fails { AppErro
         section.to_owned()
     }
     // What Wrangler does not let an environment inherit.
-    let scoped: [str; 18] = [
+    let scoped: [str; 20] = [
         "mtls_certificates", "send_email", "ratelimits", "unsafe", "version_metadata", "analytics_engine_datasets",
         "vars", "define", "durable_objects", "workflows", "kv_namespaces", "r2_buckets", "d1_databases", "queues", "services", "tail_consumers", "ai", "worker_loaders",
+        "oidc_tokens", "federated_credentials",
     ]
     let out = std.json.object()
     for i in 0..keys.len() {
@@ -517,6 +519,39 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
         if !is_identifier(name) { fail refused("version_metadata needs a binding") }
         bindings.push(binding_json("version", name, .Str { value: own_name.clone() }))
     }
+    // Descriptors only: what the token is for, and which provider exchanges it. The minting
+    // slice serves them; no secrets travel here.
+    let tokens = list_of(config, "", "oidc_tokens")?
+    for i in 0..tokens.len() {
+        let path = "oidc_tokens[${i}]"
+        check_fields(tokens[i], path, ["binding", "audience", "alg"])?
+        let name = text_of(tokens[i], "binding")
+        if !is_identifier(name) { fail refused("\"${path}\" needs a binding") }
+        let audience = required_field(tokens[i], path, "audience")?
+        if !valid_audience(audience) { fail refused("\"${path}.audience\" must be 1 to 2048 printable ASCII bytes without whitespace") }
+        let alg = match tokens[i].get_view("alg") {
+            .None => "ES256",
+            .Some(v) => v.as_str() ?? fail refused("\"${path}.alg\" must be a string"),
+        }
+        if alg != "ES256" && alg != "RS256" { fail refused("\"${path}.alg\" must be \"ES256\" or \"RS256\"") }
+        bindings.push(binding_json("oidc_tokens", name, tokens[i]))
+    }
+    let federated = list_of(config, "", "federated_credentials")?
+    for i in 0..federated.len() {
+        let path = "federated_credentials[${i}]"
+        let entry = federated[i]
+        let name = text_of(entry, "binding")
+        if !is_identifier(name) { fail refused("\"${path}\" needs a binding") }
+        let provider = required_field(entry, path, "provider")?
+        if provider != "aws" && provider != "gcp" && provider != "anthropic" && provider != "openai" {
+            fail refused("\"${path}.provider\" must be one of \"aws\", \"gcp\", \"anthropic\" or \"openai\"")
+        }
+        if provider == "aws" { check_aws(entry, path)? }
+        else if provider == "gcp" { check_gcp(entry, path)? }
+        else if provider == "anthropic" { check_anthropic(entry, path)? }
+        else { check_openai(entry, path)? }
+        bindings.push(binding_json("federated_credentials", name, entry))
+    }
     let mail_targets: Vec<str> = []
     for entry in list_of(config, "", "send_email")? {
         check_fields(entry, "send_email", ["name", "destination_address", "allowed_destination_addresses", "allowed_sender_addresses", "service"])?
@@ -738,6 +773,286 @@ priv fn is_identifier(s: str) -> bool {
         if !(is_letter(b) || b == '_' || (i > 0 && b >= '0' && b <= '9')) { return false }
     }
     true
+}
+/// The required string field of a binding entry: present, a string, and not blank.
+priv fn required_field(entry: std.json.Value, path: str, field: str) -> str fails { AppError } {
+    match entry.get_view(field) {
+        .Some(v) => {
+            let text = v.as_str() ?? fail refused("\"${path}.${field}\" must be a string")
+            if text.trim().is_empty() { fail refused("\"${path}.${field}\" must not be empty") }
+            text.clone()
+        },
+        .None => fail refused("\"${path}\" needs \"${field}\""),
+    }
+}
+
+/// The optional string field of a binding entry: missing is nothing, present must be a non-blank string.
+priv fn maybe_field(entry: std.json.Value, path: str, field: str) -> Option<str> fails { AppError } {
+    match entry.get_view(field) {
+        .None => .None,
+        .Some(v) => {
+            let text = v.as_str() ?? fail refused("\"${path}.${field}\" must be a string")
+            if text.trim().is_empty() { fail refused("\"${path}.${field}\" must not be empty") }
+            .Some(text.clone())
+        },
+    }
+}
+
+/// The optional string field, or `default` when missing. Present must be a non-blank string.
+priv fn field_or(entry: std.json.Value, path: str, field: str, default: str) -> str fails { AppError } {
+    match maybe_field(entry, path, field)? {
+        .Some(text) => text,
+        .None => default.clone(),
+    }
+}
+
+/// Printable ASCII without whitespace, 1 to 2048 bytes: a JWT audience.
+priv fn valid_audience(audience: str) -> bool {
+    valid_printable(audience) && audience.len() <= 2048
+}
+
+/// 1 to 256 printable ASCII bytes without whitespace: an OpenAI identifier.
+priv fn valid_openai_id(value: str) -> bool {
+    valid_printable(value) && value.len() <= 256
+}
+
+priv fn valid_printable(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 33 || b > 126 { return false }
+    }
+    true
+}
+
+priv fn valid_role_arn(arn: str) -> bool {
+    if !arn.starts_with("arn:aws:iam::") { return false }
+    // A role never holds a colon, so the ARN holds `:role/` exactly once.
+    let suffix = arn[13..arn.len()].clone()
+    let parts: Vec<str> = suffix.split(":role/")
+    if parts.len() != 2 { return false }
+    let account = parts[0]
+    if account.len() != 12 { return false }
+    for i in 0..12 {
+        if !(account.byte(i) >= '0' && account.byte(i) <= '9') { return false }
+    }
+    let role = parts[1]
+    if role.is_empty() || role.len() > 512 { return false }
+    for segment in role.split("/") {
+        if segment.is_empty() || segment.len() > 64 { return false }
+        for i in 0..segment.len() {
+            let b = segment.byte(i)
+            if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '=' || b == ',' || b == '.' || b == '@' || b == '_' || b == '-') {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn valid_region(value: str) -> bool {
+    if value.is_empty() || value.len() > 32 { return false }
+    if value.starts_with("cn-") || value.starts_with("us-gov-") { return false }
+    let parts: Vec<str> = value.split("-")
+    if parts.len() < 3 { return false }
+    for i in 0..parts.len() {
+        if parts[i].is_empty() { return false }
+        for j in 0..parts[i].len() {
+            let b = parts[i].byte(j)
+            if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { return false }
+        }
+    }
+    let last = parts[parts.len() - 1]
+    for i in 0..last.len() {
+        if !(last.byte(i) >= '0' && last.byte(i) <= '9') { return false }
+    }
+    true
+}
+
+priv fn valid_pool_id(id: str) -> bool {
+    if id.len() < 4 || id.len() > 32 || id.starts_with("gcp-") { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    true
+}
+
+priv fn valid_wip(value: str) -> bool {
+    let parts: Vec<str> = value.split("/")
+    if parts.len() != 8 { return false }
+    if parts[0] != "projects" || parts[2] != "locations" || parts[3] != "global" { return false }
+    if parts[4] != "workloadIdentityPools" || parts[6] != "providers" { return false }
+    let project = parts[1]
+    if project.is_empty() || project.len() > 20 { return false }
+    for i in 0..project.len() {
+        if !(project.byte(i) >= '0' && project.byte(i) <= '9') { return false }
+    }
+    valid_pool_id(parts[5]) && valid_pool_id(parts[7])
+}
+
+priv fn valid_scope(scope: str) -> bool {
+    let prefix = "https://www.googleapis.com/auth/"
+    if scope.len() > 2048 || !scope.starts_with(prefix) { return false }
+    let rest = scope[prefix.len()..scope.len()]
+    if rest.is_empty() { return false }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b < 33 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn valid_sa_email(email: str) -> bool {
+    let parts: Vec<str> = email.split("@")
+    if parts.len() != 2 { return false }
+    let local = parts[0]
+    let domain = parts[1]
+    if local.is_empty() || local.len() > 64 || domain.len() <= 21 || domain.len() > 255 { return false }
+    if !domain.ends_with(".gserviceaccount.com") { return false }
+    if local.starts_with(".") || local.ends_with(".") || local.contains("..") { return false }
+    for i in 0..local.len() {
+        let b = local.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-') { return false }
+    }
+    for i in 0..domain.len() {
+        let b = domain.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-') { return false }
+    }
+    true
+}
+
+priv fn valid_workspace_email(email: str) -> bool {
+    let parts: Vec<str> = email.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return false }
+    let domain = parts[1]
+    if !domain.contains(".") || domain.starts_with(".") || domain.ends_with(".") { return false }
+    for i in 0..email.len() {
+        let b = email.byte(i)
+        if b < 33 || b == 127 { return false }
+    }
+    true
+}
+
+/// An HTTPS public DNS origin without a path, query, fragment, port or userinfo.
+priv fn valid_target_origin(raw: str) -> bool {
+    if !raw.starts_with("https://") { return false }
+    let host = raw[8..raw.len()]
+    if host.is_empty() || !host.contains(".") || host.ends_with(".") || host.contains("---") { return false }
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") { return false }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b == '@' || b == ':' || b == '/' || b == '?' || b == '#' || b == '\\' { return false }
+    }
+    // Without colons an all-digit-and-dot host is an IPv4 literal.
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !((b >= '0' && b <= '9') || b == '.') { return true }
+    }
+    false
+}
+
+priv fn valid_uuid(value: str) -> bool {
+    if value.len() != 36 { return false }
+    for i in 0..36 {
+        let b = value.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+        } else if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// A provider's tagged identifier: its prefix and 1 to 128 letters, digits, `_` or `-`.
+priv fn valid_tagged(value: str, prefix: str) -> bool {
+    if !value.starts_with(prefix) { return false }
+    let rest = value[prefix.len()..value.len()]
+    if rest.is_empty() || rest.len() > 128 { return false }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+/// A federated AWS entry: its role, region and audience.
+priv fn check_aws(entry: std.json.Value, path: str) fails { AppError } {
+    check_fields(entry, path, ["binding", "provider", "role_arn", "region", "audience"])?
+    let role_arn = required_field(entry, path, "role_arn")?
+    if !valid_role_arn(role_arn) {
+        fail refused("\"${path}.role_arn\" must be a full IAM role ARN (arn:aws:iam::<12-digit-account-id>:role/<role-name>)")
+    }
+    let aws_region = required_field(entry, path, "region")?
+    if !valid_region(aws_region) { fail refused("\"${path}.region\" must be an AWS region such as \"us-east-1\"") }
+    let audience = field_or(entry, path, "audience", "sts.amazonaws.com")?
+    if !valid_audience(audience) { fail refused("\"${path}.audience\" must be 1 to 2048 printable ASCII bytes without whitespace") }
+}
+
+/// A federated Google entry: its pool, account, scopes and how they combine.
+priv fn check_gcp(entry: std.json.Value, path: str) fails { AppError } {
+    check_fields(entry, path, ["binding", "provider", "workload_identity_provider", "service_account", "scopes", "subject", "target_url", "audience"])?
+    let wip = required_field(entry, path, "workload_identity_provider")?
+    if !valid_wip(wip) { fail refused("\"${path}.workload_identity_provider\" must be projects/<numeric-project>/locations/global/workloadIdentityPools/<pool>/providers/<provider>") }
+    let service_account = maybe_field(entry, path, "service_account")?
+    if service_account is .Some(email) && !valid_sa_email(email) {
+        fail refused("\"${path}.service_account\" must be a service account email ending in .gserviceaccount.com")
+    }
+    let subject = maybe_field(entry, path, "subject")?
+    let target_url = maybe_field(entry, path, "target_url")?
+    let scopes: Vec<str> = match entry.get_view("scopes") {
+        .None => [],
+        .Some(.List { items }) => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                let scope = items[i].as_str() ?? fail refused("\"${path}.scopes\" must be an array of strings")
+                if !valid_scope(scope) { fail refused("\"${path}.scopes\" entries must start with https://www.googleapis.com/auth/ and hold no whitespace") }
+                out.push(scope.clone())
+            }
+            out
+        },
+        .Some(_) => fail refused("\"${path}.scopes\" must be an array of strings"),
+    }
+    if target_url is .Some(url) {
+        if !valid_target_origin(url) { fail refused("\"${path}.target_url\" must be an HTTPS public DNS origin without a path, query, fragment, port or userinfo") }
+        if service_account is .None { fail refused("\"${path}.target_url\" requires \"service_account\"") }
+        if !scopes.is_empty() { fail refused("\"${path}.target_url\" cannot be combined with \"scopes\"") }
+        if subject is .Some(_) { fail refused("\"${path}.target_url\" cannot be combined with \"subject\"") }
+    } else {
+        if subject is .Some(email) && service_account is .None { fail refused("\"${path}.subject\" requires \"service_account\"") }
+        if subject is .Some(email) && scopes.is_empty() { fail refused("\"${path}.subject\" requires explicit \"scopes\"") }
+        if subject is .Some(email) && !valid_workspace_email(email) { fail refused("\"${path}.subject\" must be a Google Workspace user email") }
+        if scopes.len() > 20 { fail refused("\"${path}.scopes\" holds at most 20 entries") }
+    }
+    let audience = field_or(entry, path, "audience", "https://iam.googleapis.com/${wip}")?
+    if !valid_audience(audience) { fail refused("\"${path}.audience\" must be 1 to 2048 printable ASCII bytes without whitespace") }
+}
+
+/// A federated Anthropic entry: its organization, rule and optional workspace or service account.
+priv fn check_anthropic(entry: std.json.Value, path: str) fails { AppError } {
+    check_fields(entry, path, ["binding", "provider", "organization_id", "federation_rule_id", "workspace_id", "service_account_id", "audience"])?
+    let organization_id = required_field(entry, path, "organization_id")?
+    if !valid_uuid(organization_id) { fail refused("\"${path}.organization_id\" must be a lowercase UUID") }
+    let rule = required_field(entry, path, "federation_rule_id")?
+    if !valid_tagged(rule, "fdrl_") { fail refused("\"${path}.federation_rule_id\" must start with \"fdrl_\"") }
+    if maybe_field(entry, path, "workspace_id")? is .Some(id) && !valid_tagged(id, "wrkspc_") {
+        fail refused("\"${path}.workspace_id\" must start with \"wrkspc_\"")
+    }
+    if maybe_field(entry, path, "service_account_id")? is .Some(id) && !valid_tagged(id, "svac_") {
+        fail refused("\"${path}.service_account_id\" must start with \"svac_\"")
+    }
+    let audience = field_or(entry, path, "audience", "https://api.anthropic.com")?
+    if !valid_audience(audience) { fail refused("\"${path}.audience\" must be 1 to 2048 printable ASCII bytes without whitespace") }
+}
+
+/// A federated OpenAI entry: its identity provider and service account.
+priv fn check_openai(entry: std.json.Value, path: str) fails { AppError } {
+    check_fields(entry, path, ["binding", "provider", "identity_provider_id", "service_account_id", "audience"])?
+    let idp = required_field(entry, path, "identity_provider_id")?
+    if !valid_openai_id(idp) { fail refused("\"${path}.identity_provider_id\" must be 1 to 256 printable ASCII bytes without whitespace") }
+    let sa = required_field(entry, path, "service_account_id")?
+    if !valid_openai_id(sa) { fail refused("\"${path}.service_account_id\" must be 1 to 256 printable ASCII bytes without whitespace") }
+    let audience = field_or(entry, path, "audience", "https://api.openai.com/v1")?
+    if !valid_audience(audience) { fail refused("\"${path}.audience\" must be 1 to 2048 printable ASCII bytes without whitespace") }
 }
 
 /// Resolve tail edges separately from bindings. A producer gets no right to call its consumers.
