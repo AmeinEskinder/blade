@@ -159,3 +159,28 @@ for loop in spin spin-js spin-table; do
     check "wasm: an endless loop of calls ends: $loop" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "localhost:$port/$loop")" 500
 done
 check "wasm: the cells never got stuck" "$(grep -c 'is stuck' "$work/log")" 0
+
+echo "# Point-in-time recovery"
+fresh tests/apps/pitr
+a=$(get write/1)
+at=$(date +%s%3N)
+sleep .025
+b=$(get write/2)
+check "bookmarks sort by commit" "$([[ -n $a && $a < $b ]] && echo yes)" yes
+check "the latest commit at an earlier time" "$(get at/$at)" "$a"
+check "a restore returns the current point" "$(get schedule/$a)" "$b"
+check "the current session still has its writes" "$(get read)" '["2","2","2",4102444800002,2]'
+check "abort" "$(get reset)" aborted
+check "SQL, KV, facet and alarm restore without VM memory" "$(get read)" '["1","1","1",4102444800001,0]'
+check "undo followed by abort in the same turn" "$(get reset/$b)" aborted
+check "undo restored everything" "$(get read)" '["2","2","2",4102444800002,0]'
+get schedule/$a >/dev/null
+crash; start tests/apps/pitr
+check "a pending restore survives a crash" "$(get read)" '["1","1","1",4102444800001,0]'
+get schedule/$b >/dev/null
+get "schedule/$(get mark)" >/dev/null
+stop; start tests/apps/pitr
+check "the current bookmark cancels the restore" "$(get read)" '["1","1","1",4102444800001,0]'
+get schedule/$b >/dev/null
+sleep 12
+check "hibernation starts a fresh session at the selected point" "$(get read)" '["2","2","2",4102444800002,0]'

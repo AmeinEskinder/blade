@@ -29,6 +29,9 @@ export class Thing extends DurableObject {
 
   count() { return this.ctx.storage.sql.exec("SELECT count(*) AS n FROM log").one().n; }
   list() { return this.ctx.storage.sql.exec("SELECT what FROM log ORDER BY n").toArray().map((row) => row.what).join(); }
+  mark() { return this.ctx.storage.getCurrentBookmark(); }
+  restore(token) { return this.ctx.storage.onNextSessionRestoreBookmark(token); }
+  reset() { this.ctx.abort(); }
   remember() { return this.memory; }
   increment() { return ++this.memory; }
   async later() {

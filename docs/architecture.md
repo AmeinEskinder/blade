@@ -214,6 +214,25 @@ timers carry that counter across turns. A new request has its own counter, even 
 The service receives a new invocation at the same entrypoint with the same props. Relative redirects use the
 previous URL. When a redirect preserves the body, only a buffered body can be sent again.
 
+## Bookmarks
+
+The root keeps a short LTX chain in `_blade_history`. Before a commit the pager names the pages
+the turn wrote, including the pages of facets. The store records those pages before it adds the row
+itself. The row and the change reach the WAL together. The same row goes to the bucket and the voters
+in the usual LTX file. A merge can discard the file of an individual commit without losing its point.
+
+Each row has a serial, a wall time in milliseconds and the exact bookmark issued for that object.
+The serial orders commits even in one millisecond. A time names the last commit at or before it.
+The first row holds the live pages. After 128 points or when space runs low, a new base replaces
+the chain. The budget is the smaller of 8 MiB and a quarter of the object limit. Both object and disk
+limits count the journal. A database over 32 MiB or a frame that does not fit can lose its history.
+
+Row zero names the point chosen for restore. Choosing one leaves a wakeup. The session can still read and write. On the next
+open, before loading a VM, the store checks and replays the frames into a private copy. It rebuilds
+the live trees to reclaim the space the journal used, drops the VM snapshot and carries the old points
+over for undo. One WAL commit replaces the database and clears the choice. This change, too, has to
+reach the disk or be confirmed by the fleet before the object can answer.
+
 ## Tail Workers
 
 When linking the app, `config.resolve_tails` resolves every edge by service name and rejects cycles.

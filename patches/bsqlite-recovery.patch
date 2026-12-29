@@ -1,0 +1,93 @@
+Expose the live page set and install a rebuilt image through the pager, as VACUUM does.
+
+--- a/bsqlite/memory.blood
++++ b/bsqlite/memory.blood
+@@ -207,3 +207,88 @@
+         patch_header_12(mut p.memory.bytes, batch.to)
+     }
+ }
++
++pub fn Database.recovery_dirty(db: Database) -> bool {
++    let p = db.session.pager
++    p.edits.heads.count > 0 || current_head(p) != p.snap.head
++}
++
++/// The pages a commit can change, before the caller adds its own journal.
++/// The live header need not have a private page until seal.
++pub fn Database.recovery_pages(mut db: Database, all: bool) -> Vec<u32> needs { std.sys.Fs } fails { Error } {
++    db_idle(db)?
++    fts_flush(mut db.session)?
++    recovery_pages_in(mut db.session.pager, all)?
++}
++
++priv fn recovery_pages_in(mut p: Pager, all: bool) -> Vec<u32> needs { std.sys.Fs } fails { Error } {
++    let count = page_count(p)
++    let pages: Vec<u32> = [1]
++    if all {
++        let free = std.Vec.filled<bool>(count + 1, false)
++        for n in freelist_pages(mut p)? { free[n.to_u64()] = true }
++        for n in 2..=count { if !free[n] && n != lock_page(p.pool.geometry) { pages.push(n.to_u32()) } }
++    } else {
++        let d = p.edits.heads
++        let it = scan_dir(d)
++        while next_entry_raw(mut p.work, d, mut it)? is .Some((page, _)) {
++            if page.raw > 1 && page.raw.to_u64() <= count { pages.push(page.raw) }
++        }
++        pages.sort()
++    }
++    pages
++}
++
++pub fn Database.recovery_page(mut db: Database, n: u32) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
++    let t = fetch(mut db.session.pager, PageId { raw: n }, .Current, .Scan)?
++    let bytes = std.bytes.Bytes.new()
++    bytes.push_bytes(page_view(db.session.pager, t)?)
++    if n == 1 {
++        encode_head(current_head(db.session.pager), mut bytes)?
++    }
++    bytes.into_vec()
++}
++
++/// Only for a locally captured image. Unreachable journal pages have been
++/// omitted. Rebuild the live trees before allowing any other operation.
++pub fn Database.recovery_copy(image: [u8]) -> Database needs { std.sys.Fs } fails { Error } {
++    let p = acquire_memory(image, .Exclusive)?
++    let session = writer_session_in(move p, true, default_hash_key())?
++    session.boundary = .Statement
++    let db = Database { session, reads: [] }
++    if (try db.exec("VACUUM")) is .Err(e) { Database.close(move db); fail e }
++    db
++}
++
++/// Replace the writer's trees in one WAL transaction, including a change
++/// of extent. The caller has no live statements and owns the only writer.
++pub fn Database.restore_image(mut db: Database, image: [u8]) needs { std.sys.Fs } fails { Error } {
++    let _ = db.exec("BEGIN IMMEDIATE")?
++    errdefer { let _ = try db.exec("ROLLBACK") }
++    restore_pages(mut db.session.pager, image)?
++    db.session.catalog = .None
++    db.session.facts = empty_evidence_for(db.session.trusted)
++    let _ = db.exec("COMMIT")?
++}
++
++priv fn restore_pages(mut p: Pager, image: [u8]) needs { std.sys.Fs } fails { Error } {
++    let to = decode_head(image, image.len)?
++    let size = p.pool.geometry.size
++    let count = extent_pages(to)
++    if to.header.page_size != size || count * size != image.len || count == 0 { fail Error.Corrupt }
++    let space = BkSpace { next: 2, old: page_count(p), high: 1 }
++    overwrite_usable(mut p, PageId { raw: 1 }, image[0..size])?
++    while space.next <= count {
++        let id = bk_claim(mut p, mut space)?
++        let end = id.raw.to_u64() * size
++        overwrite_usable(mut p, id, image[end - size..end])?
++    }
++    set_extent(mut p, count)?
++    let h = to.header
++    let old = header(p)
++    h.change_counter = old.change_counter
++    h.schema_cookie = old.schema_cookie.wrapping_add(1)
++    h.read_version = old.read_version
++    h.write_version = old.write_version
++    edit_header(mut p, h)?
++}

@@ -342,8 +342,41 @@ export class Probe {
           infinity: Infinity, bigint: 5n, week: 604800000,
           overWeek: 604800001,
         })) out["timeout:" + name] = await timeout(value);
- // Bookmarks: what a local storage back-end reports, and the messages
- // the point-in-time-recovery methods refuse with.
+ // The bookmark is opaque. Both backends give the caller a string
+ // and a later write has a later bookmark.
+        const first = await s.getCurrentBookmark();
+        const second = await s.getCurrentBookmark();
+        await s.put("marker", 1);
+        const written = await s.getCurrentBookmark();
+        await s.deleteAll();
+        const deleted = await s.getCurrentBookmark();
+        out.bookmarks = {
+          strings: [first, second, written, deleted].every((v) => typeof v === "string" && v.length > 0),
+          ordered: first <= second && second < written,
+        };
+        out.bookmarkForTimeNaN = await attempt(() =>
+          s.getBookmarkForTime(NaN));
+        out.bookmarkForTimeInfinity = await attempt(() =>
+          s.getBookmarkForTime(Infinity));
+        out.bookmarkForTimeBigint = await attempt(() =>
+          s.getBookmarkForTime(5n));
+        out.bookmarkForTimeSymbol = await attempt(() =>
+          s.getBookmarkForTime(Symbol("s")));
+        out.bookmarkForTimeString = await attempt(() =>
+          s.getBookmarkForTime("today"));
+        out.bookmarkForTimeNone = await attempt(() => s.getBookmarkForTime());
+        out.bookmarkRestoreNone = await attempt(() =>
+          s.onNextSessionRestoreBookmark());
+        out.bookmarkRestoreSymbol = await attempt(() =>
+          s.onNextSessionRestoreBookmark(Symbol("s")));
+        return report(out);
+      },
+      async "/storage-bookmark-backend"() {
+ // Keep the raw observations separate. Local workerd numbers requests
+ // and refuses PITR. BLADE names committed states and can restore them.
+        const s = this.state.storage;
+        await s.deleteAll();
+        const out = {};
         out.bookmarkFirst = await attempt(() => s.getCurrentBookmark());
         out.bookmarkSecond = await attempt(() => s.getCurrentBookmark());
         out.bookmarkAfterWrite = await attempt(async () => {
@@ -361,23 +394,8 @@ export class Probe {
           s.getBookmarkForTime(-1));
         out.bookmarkForTimeDate = await attempt(() =>
           s.getBookmarkForTime(new Date(0)));
-        out.bookmarkForTimeNaN = await attempt(() =>
-          s.getBookmarkForTime(NaN));
-        out.bookmarkForTimeInfinity = await attempt(() =>
-          s.getBookmarkForTime(Infinity));
-        out.bookmarkForTimeBigint = await attempt(() =>
-          s.getBookmarkForTime(5n));
-        out.bookmarkForTimeSymbol = await attempt(() =>
-          s.getBookmarkForTime(Symbol("s")));
-        out.bookmarkForTimeString = await attempt(() =>
-          s.getBookmarkForTime("today"));
-        out.bookmarkForTimeNone = await attempt(() => s.getBookmarkForTime());
         out.bookmarkRestore = await attempt(() =>
           s.onNextSessionRestoreBookmark("abc"));
-        out.bookmarkRestoreNone = await attempt(() =>
-          s.onNextSessionRestoreBookmark());
-        out.bookmarkRestoreSymbol = await attempt(() =>
-          s.onNextSessionRestoreBookmark(Symbol("s")));
         return report(out);
       },
       async "/storage-options"() {
