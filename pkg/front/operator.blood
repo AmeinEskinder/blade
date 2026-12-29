@@ -3,6 +3,8 @@ namespace front
 /// Only fixed labels and bounded status codes can enter the exposition.
 priv const KINDS: [str; 5] = ["http", "egress", "object", "rpc", "event"]
 priv const BOUNDS_MS: [u64; 11] = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000]
+priv const STATUSES: u64 = 500
+priv const MAX_MS: u64 = 10000
 
 priv fn request_kind(from: u64, to: u64, cells: u64, frame: wire.Frame) -> u64 {
     if from >= FIRST_CLIENT { return 0 }
@@ -11,9 +13,11 @@ priv fn request_kind(from: u64, to: u64, cells: u64, frame: wire.Frame) -> u64 {
     if frame.text("kind") == .Some("rpc") { 3 } else { 4 }
 }
 
-pub struct Metrics {
-    requests: Map<u64, u64>
-    buckets: Vec<u64>
+pub struct Operator {
+    /// Kinds by status: no hashing, no allocation.
+    requests: [u64; 2500]
+    /// One counter per millisecond, added up only when asked.
+    lat: Vec<u64>
     count: u64 = 0
     sum_ms: u64 = 0
     restarts: u64 = 0
@@ -26,23 +30,21 @@ pub struct Metrics {
     pending: u64 = 0
 }
 
-pub fn Metrics.new() -> Metrics {
-    Metrics { requests: Map.new<u64, u64>(), buckets: [0u64 for _ in BOUNDS_MS] }
+pub fn Operator.new() -> Operator {
+    Operator { requests: [0u64; 2500], lat: [0u64 for _ in 0..MAX_MS + 1] }
 }
 
-pub fn Metrics.record(mut m: Metrics, req: Request, status: u64, now: u64) {
+pub fn Operator.record(mut m: Operator, req: Request, status: u64, now: u64) {
     let code = if status >= 100 && status <= 599 { status } else { 500 }
-    let key = req.kind * 1000 + code
-    let count = m.requests.lookup(key) ?? 0
-    m.requests.insert(key, count + 1)
+    m.requests[req.kind * STATUSES + code - 100] += 1
     let ms = std.u64.saturating_sub(now, req.started_ms)
     m.count += 1
     m.sum_ms += ms
-    for i in 0..BOUNDS_MS.len() { if ms <= BOUNDS_MS[i] { m.buckets[i] += 1 } }
+    m.lat[if ms > MAX_MS { MAX_MS } else { ms }] += 1
 }
 
 /// Pongs carry deltas, so replacing a process never resets its reported counters.
-pub fn Metrics.cell_report(mut m: Metrics, frame: wire.Frame) {
+pub fn Operator.cell_report(mut m: Operator, frame: wire.Frame) {
     m.hibernated = std.u64.saturating_add(m.hibernated, frame.number("hibernated") ?? 0)
     m.ok = std.u64.saturating_add(m.ok, frame.number("ok") ?? 0)
     m.failed = std.u64.saturating_add(m.failed, frame.number("failed") ?? 0)
@@ -57,17 +59,24 @@ priv fn seconds(amount: u64, scale: u64) -> str {
 }
 
 pub fn Front.exposition(f: Front) -> str {
-    let m = f.switch.metrics
+    let m = f.switch.operator
     let text = "# TYPE blade_requests_total counter\n"
-    let keys = m.requests.keys()
-    keys.sort()
-    for key in keys {
-        let count = m.requests.lookup(key) ?? 0
-        text.push("blade_requests_total{kind=\"${KINDS[key / 1000]}\",status=\"${key % 1000}\"} ${count}\n")
+    for kind in 0..KINDS.len() {
+        for s in 0..STATUSES {
+            let count = m.requests[kind * STATUSES + s]
+            if count > 0 { text.push("blade_requests_total{kind=\"${KINDS[kind]}\",status=\"${s + 100}\"} ${count}\n") }
+        }
     }
     text.push("# TYPE blade_request_duration_seconds histogram\n")
+    let shown: [u64; 11] = [0u64; 11]
+    let running: u64 = 0
+    let b: u64 = 0
+    for ms in 0..m.lat.len() {
+        running += m.lat[ms]
+        while b < BOUNDS_MS.len() && ms >= BOUNDS_MS[b] { shown[b] = running; b += 1 }
+    }
     for i in 0..BOUNDS_MS.len() {
-        text.push("blade_request_duration_seconds_bucket{le=\"${seconds(BOUNDS_MS[i], 1000)}\"} ${m.buckets[i]}\n")
+        text.push("blade_request_duration_seconds_bucket{le=\"${seconds(BOUNDS_MS[i], 1000)}\"} ${shown[i]}\n")
     }
     text.push("blade_request_duration_seconds_bucket{le=\"+Inf\"} ${m.count}\nblade_request_duration_seconds_count ${m.count}\nblade_request_duration_seconds_sum ${seconds(m.sum_ms, 1000)}\n")
     let up: u64 = 0

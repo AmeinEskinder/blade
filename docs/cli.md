@@ -8,17 +8,14 @@ order: 3
 ```sh
 blade serve [APP] [options]
 blade deploy [APP] [options]
-blade secret put NAME [options]
-blade secret list [options]
-blade secret delete NAME [options]
 ```
 
 `blade deploy` puts an app into a bucket, for [more than one machine](fleet.md).
 
 | Option | Default | |
 |---|---|---|
-| `--env NAME` | top level | Select the local app configuration and secret set. With a bucket-only app this selects just the secret set |
-| `--secret-key-file FILE` | `BLADE_SECRET_KEY` | Read the wrapping key from this file on `serve` or `secret` |
+| `--env NAME` | top level | Select a named configuration of a local app |
+| `--secrets FILE` | none | Dotenv file of secret bindings for the main Worker and its objects, on every node |
 | `--admin ADDR:PORT` | off | Separate plain HTTP listener for health checks and Prometheus |
 | `--max-cpu-ms N` | 1000 | Ceiling for a Worker's processor time per turn, 10 to 30000 ms |
 | `--max-subrequests N` | 10000 | Ceiling for calls per invocation, up to 10 million |
@@ -63,25 +60,19 @@ around an IPv6 address before adding the port. Choose an address the other nodes
 
 ## Secrets
 
-Generate a random 32-byte key once, store it separately and back it up securely.
-Use 64 hex digits or standard base64. A key file must be a regular file outside the
-data directory, app and service projects, including their bundler workspaces, with no other hard links.
+Put production values in a dotenv file outside the data directory, app and service
+projects, hand it out like any other credential, and name it on every node:
 
 ```sh
-umask 077
-openssl rand -base64 32 > /etc/blade/secret.key
-blade secret put TOKEN --data /var/lib/blade --secret-key-file /etc/blade/secret.key < token.txt
-blade secret list --data /var/lib/blade --secret-key-file /etc/blade/secret.key
-blade serve app --data /var/lib/blade --secret-key-file /etc/blade/secret.key
+printf 'TOKEN=opaque-value\n' > /etc/blade/secrets.env
+blade serve app --data /var/lib/blade --secrets /etc/blade/secrets.env
 ```
 
-`put` reads UTF-8 from standard input until EOF and removes one final line ending. It replaces
-an existing value. `list` prints names and update times in Unix milliseconds. `delete NAME`
-removes one binding. The commands use `.blade` in the current directory by default.
-Pass the same `--data` as the server, or use the [fleet options](fleet.md). Pass `--env NAME`
-on every command for a named set. Names allow letters, digits, dots, underscores and hyphens
-up to 128 ASCII bytes. The JSON-encoded bindings together may take up to 64 KiB.
-Restart the server after changes. See [local development](configuration.md) for dotenv files.
+The file must be a regular file with no other hard links, and is read once at startup.
+The main Worker and its Durable Objects receive the values as strings on `env`, overriding
+`vars`. Services do not inherit them. The values override `vars` and, locally, `.dev.vars`
+overrides the file. Together they may take up to 64 KiB. A changed file only takes effect
+after a restart, and objects wake without their snapshots then, with the new values.
 
 ## Health and metrics
 
@@ -89,12 +80,13 @@ With `--admin 127.0.0.1:9090`, scrape `http://127.0.0.1:9090/metrics` with Prome
 Keep this listener on a trusted network. It has no authentication or TLS, even when the public
 listener uses HTTPS. Only GET is supported. Requests on the public port still go to the app.
 
-- `/healthz` returns 200 and `ok` while all required child processes are alive, otherwise 503.
+- `/healthz` returns 200 and `ok` while front answers, through a cell restart and the shutdown drain.
 - `/readyz` returns 200 and `ready` after the app and all processes are ready. It returns 503
-  during startup, replacement and rolling deployment. A fleet node needs its lease and an active app.
-- `/metrics` returns Prometheus text format 0.0.4. Request counts by kind and status and a duration
-  histogram cover routed requests through response headers. Cell, object and WebSocket gauges show
-  current load. Counters track restarts, hibernations, turn outcomes and CPU seconds. Fleet nodes
+  during startup, replacement, rolling deployment and the shutdown drain. A fleet node needs its lease and an active app.
+- `/metrics` returns Prometheus text format 0.0.4. These are the node's own operator metrics,
+  separate from the analytics engine a Worker writes to. Request counts by kind and status and a
+  duration histogram cover routed requests through response headers. Cell, object and WebSocket
+  gauges show current load. Counters track restarts, hibernations, turn outcomes and CPU seconds. Fleet nodes
   also expose successful LTX uploads and the number of pending commits.
 
 ## HTTPS

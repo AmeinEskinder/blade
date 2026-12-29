@@ -23,14 +23,14 @@ def bucket(**change):
 
 
 class Node:
-    def __init__(self, number, data=None, app="tests/fleet", prefix="some/where", cells=2, peers=False, advertise="127.0.0.1"):
+    def __init__(self, number, data=None, app="tests/fleet", prefix="some/where", cells=2, peers=False, advertise="127.0.0.1", secrets=None):
         self.port = FIRST + number
         self.data = data or tempfile.mkdtemp(dir=work)
         directory = [f"{ROOT}/{app}"] if app else []
         self.process = subprocess.Popen(
             [f"{ROOT}/bin/blade", "serve", *directory, "--port", str(self.port), "--data", self.data, "--cells", str(cells),
              "--bucket", f"s3://{BUCKET}/{prefix}", "--endpoint", ENDPOINT or f"http://127.0.0.1:{S3_PORT}", "--advertise", f"{advertise}:{FIRST + 100 + number}",
-             "--confirm", "peers" if peers else "bucket"],
+             "--confirm", "peers" if peers else "bucket"] + (["--secrets", secrets] if secrets else []),
             stdout=log, stderr=log, env={"AWS_ACCESS_KEY_ID": "key", "AWS_SECRET_ACCESS_KEY": S3_SECRET, **os.environ})
         nodes.append(self)
         self.wait_until_up()

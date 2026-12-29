@@ -39,7 +39,7 @@ test "deploy needs an app and a bucket and takes only its own options" {
     }
 }
 
-test "a bucket node can select a secret environment and only serve sets host ceilings" {
+test "only a local app selects an environment and only serve sets host ceilings" {
     provide { std.sys.SystemEnv } {
         let .Some(s) = parse_options(["serve", "app", "--env", "prod", "--max-cpu-ms", "30000", "--max-subrequests", "10000"]) else { assert false; return }
         assert s.app.environment == "prod" && s.ceilings.cpu_ms == 30_000 && s.ceilings.subrequests == 10_000
@@ -47,7 +47,7 @@ test "a bucket node can select a secret environment and only serve sets host cei
         assert d.app.environment == "prod"
         assert parse_options(["serve", "app", "--env", ""]) is .None
         assert parse_options(["serve", "app", "--env", "a", "--env", "b"]) is .None
-        assert parse_options(["serve", "--env", "prod", "--bucket", "s3://test", "--endpoint", "http://localhost"]) is .Some(node) && node.app.environment == "prod"
+        assert parse_options(["serve", "--env", "prod", "--bucket", "s3://test", "--endpoint", "http://localhost"]) is .None
         assert parse_options(["serve", "app", "--max-cpu-ms", "30001"]) is .None
         assert parse_options(["serve", "app", "--max-subrequests", "0"]) is .None
         assert parse_options(["deploy", "app", "--max-cpu-ms", "2000", "--bucket", "s3://test", "--endpoint", "http://localhost"]) is .None
@@ -68,12 +68,13 @@ test "serve accepts literal addresses and advertises IPv6 with a port" {
     }
 }
 
-test "operator options do not reach deploy and secret paths have no traversal" {
+test "operator options do not reach deploy" {
     provide { std.sys.SystemEnv } {
         assert parse_options(["serve", "app", "--admin", "127.0.0.1:9090"]) is .Some(o) && o.admin.is_some()
         assert parse_options(["serve", "app", "--admin", "not-an-address"]) is .None
-        assert parse_options(["secret", "--env", "../app"]) is .None
-        assert parse_options(["deploy", "app", "--secret-key-file", "key", "--bucket", "s3://test", "--endpoint", "http://localhost"]) is .None
+        assert parse_options(["serve", "app", "--secrets", "secrets.env"]) is .Some(s) && s.secrets.is_some()
+        assert parse_options(["serve", "--secrets", "secrets.env", "--bucket", "s3://test", "--endpoint", "http://localhost"]) is .Some(b) && b.secrets.is_some()
+        assert parse_options(["deploy", "app", "--secrets", "secrets.env", "--bucket", "s3://test", "--endpoint", "http://localhost"]) is .None
     }
 }
 

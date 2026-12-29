@@ -41,7 +41,7 @@ pub struct Options {
     /// Certificates to trust instead of the system's.
     ca_file: Option<str>
     admin: Option<std.sys.SocketAddr> = .None
-    secret_key_file: Option<str> = .None
+    secrets: Option<str> = .None
     bindings: str = "{}"
     tls_cert: Option<str> = .None
     tls_key: Option<str> = .None

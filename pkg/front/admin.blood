@@ -42,7 +42,7 @@ pub fn Front.expire_probes(mut f: Front) needs { std.sys.Net } {
     }
 }
 
-pub fn Front.probe_event(mut f: Front, token: u64, readable: bool) -> bool needs { std.sys.Net, std.sys.Poll } {
+pub fn Front.probe_event(mut f: Front, token: u64, readable: bool) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     for i in 0..f.probes.len() {
         if f.probes[i].token != token { continue }
         if f.probes[i].socket.output.is_empty() {
@@ -58,7 +58,7 @@ pub fn Front.probe_event(mut f: Front, token: u64, readable: bool) -> bool needs
             let response = f.admin_response(text.split("\r\n")[0])
             f.probes[i].socket.output.push_str(response)
         }
-        f.probes[i].socket.flush()
+        if (try f.probes[i].socket.flush(f.fleet.lease)).is_err() { f.drop_probe(i); return true }
         if f.probes[i].socket.output.is_empty() || (try std.sys.Poll.modify_fd(mut f.poller, f.probes[i].socket.fd.borrow(), std.sys.Token { raw: token }, watch(false, true))).is_err() {
             f.drop_probe(i)
         }
@@ -80,13 +80,14 @@ priv fn Front.admin_response(f: Front, line: str) -> str {
         return "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
     }
     if parts[1] == "/healthz" {
-        for port in 0..=wire.fleet_port(f.cells) {
-            if f.wants(port) && f.place_of_process(port) is .None { return reply("503 Service Unavailable", "unhealthy\n") }
-        }
+        // Liveness is only whether front answers: 200 through a cell restart and the shutdown
+        // drain, so the orchestrator lets hibernation finish. Readiness carries the drain instead.
+        if !f.serving { return reply("503 Service Unavailable", "not ready\n") }
         return reply("200 OK", "ok\n")
     }
     if parts[1] == "/readyz" {
-        if f.serving && f.rollout is .Idle && f.all_ready() { return reply("200 OK", "ready\n") }
+        // From the start of a shutdown drain the node takes no more work, while healthz still answers.
+        if !f.switch.stopping && f.serving && f.rollout is .Idle && f.all_ready() { return reply("200 OK", "ready\n") }
         return reply("503 Service Unavailable", "not ready\n")
     }
     reply("404 Not Found", "not found\n")

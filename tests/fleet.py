@@ -919,6 +919,19 @@ def ipv6():
     for n in (a, b): n.stop()
 
 
+def secreted():
+    secrets = f"{work}/secrets.env"
+    with open(secrets, "w") as f:
+        f.write("TOKEN=fleet-secret-value\n")
+    a, b = (Node(i, prefix="secrets", secrets=secrets) for i in [1, 2])
+    [a.get("add/sleeper/x") for _ in range(3)]
+    time.sleep(12)
+    a.stop()
+    memory, seconds = took(lambda: b.get("remember/sleeper"))
+    check(f"an object of an app with secrets moves with its memory ({seconds:.1f} s)", (memory, seconds < 15), ("3", True))
+    b.stop()
+
+
 def everything():
     if not ENDPOINT:
         ipv6()
@@ -934,6 +947,7 @@ def everything():
     connecting()
     hydration()
     outages(merging(restarts(together())))
+    secreted()
     return not failed
 
 

@@ -111,7 +111,7 @@ priv fn Front.join_process(mut f: Front, port: u64, move link: std.os.Fd) needs 
     watched?
 }
 
-pub fn Front.place_of_process(f: Front, port: u64) -> Option<u64> {
+priv fn Front.place_of_process(f: Front, port: u64) -> Option<u64> {
     for i in 0..f.processes.len() { if f.processes[i].port == port { return .Some(i) } }
     .None
 }
@@ -122,7 +122,7 @@ priv fn Front.stop_process(mut f: Front, port: u64, why: str) needs { FrontServi
     // Without the lease that the fleet process held, another node may have every object already.
     if port == wire.fleet_port(f.cells) { fail StartError { message: "The fleet process ${why}, so this node owns nothing any more" } }
     let p = match move (try f.processes.swap_remove(i)) { .Ok(p) => p, .Err(_) => return }
-    if port < f.cells { f.switch.metrics.restarts += 1 }
+    if port < f.cells { f.switch.operator.restarts += 1 }
     let Process { socket, .. } = move p
     Socket.close(move socket)
     if f.switch.stopping {
@@ -172,11 +172,11 @@ priv fn Front.take_from_process(mut f: Front, i: u64, port: u64, frame: wire.Fra
     if t == "pong" {
         if port < f.cells && frame.number("awake") is .Some(awake) {
             f.processes[i].awake = awake
-            f.switch.metrics.cell_report(frame)
+            f.switch.operator.cell_report(frame)
         }
         if port == wire.fleet_port(f.cells) {
-            f.switch.metrics.uploads = frame.number("uploads") ?? 0
-            f.switch.metrics.pending = frame.number("pending") ?? 0
+            f.switch.operator.uploads = frame.number("uploads") ?? 0
+            f.switch.operator.pending = frame.number("pending") ?? 0
         }
         return true
     }
@@ -437,7 +437,7 @@ priv fn Front.run(mut f: Front) needs { FrontServices } fails { StartError, std.
             if port == LISTENER { f.accept_clients() }
             else if port == KEEPER {
                 if !f.hear_keeper()? {
-                    if !f.serving || !f.switch.replicated { return }
+                    if !f.serving { return }
                     stop_by = f.now.ms + DRAIN_MS
                     f.hibernate()?
                 }
@@ -469,7 +469,7 @@ priv fn Front.run(mut f: Front) needs { FrontServices } fails { StartError, std.
 }
 
 /// Whether there has to be a process at `port`.
-pub fn Front.wants(f: Front, port: u64) -> bool {
+priv fn Front.wants(f: Front, port: u64) -> bool {
     port < f.cells || (port == wire.egress_port(f.cells) && f.switch.egress) || (port == wire.fleet_port(f.cells) && f.switch.replicated)
 }
 

@@ -131,10 +131,11 @@ test "routed request counters and cumulative latency buckets follow answers and 
     let .Some(call) = s.out.pop_front() else { assert false; return }
     let id = call.frame.number("id") ?? 0
     s.accept(0, frame("{\"t\":\"res\",\"id\":${id},\"status\":201}"), 110)?
-    assert s.metrics.requests.lookup(201) == .Some(1)
-    assert s.metrics.buckets[0] == 0 && s.metrics.buckets[1] == 1
+    assert s.operator.requests[101] == 1
+    assert s.operator.lat[10] == 1
     s.accept(0, frame(r#"{"t":"req","kind":"http","to":"net","id":10}"#), 113)?
     s.drop_port(wire.egress_port(1), 129)
-    assert s.metrics.count == 2 && s.metrics.sum_ms == 26
-    assert s.metrics.requests.lookup(1503) == .Some(1)
+    assert s.operator.count == 2 && s.operator.sum_ms == 26
+    assert s.operator.lat[16] == 1
+    assert s.operator.requests[STATUSES + 403] == 1
 }

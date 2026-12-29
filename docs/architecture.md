@@ -53,17 +53,14 @@ nothing in JavaScript is a security boundary.
 
 ## Secrets and operator sockets
 
-At startup the privileged process reads the selected secret store from disk or S3. HKDF-SHA256
-derives a 256-bit wrapping key from the operator key. Each put generates a random 256-bit data
-key and two fresh 96-bit nonces. AES-256-GCM protects the data key and value separately with
-their purpose, environment, name and timestamp as associated data. A cell gets only decrypted
-bindings through its private startup environment. The main Worker receives them when linking,
-after bundling. Its objects skip VM snapshots because the heap includes the bindings.
-Tail requests redact authorization, cookie and set-cookie headers by default. When secrets
-are configured, the cell removes those headers' values and any header value matching a
-secret before delivery. Even `getUnredacted()` cannot recover these values. Without secret
-bindings, the explicit unredacted view retains workerd's behavior.
-Worker logs, URLs and application data may still contain anything the Worker puts there.
+At startup the privileged process reads the `--secrets` file once and the `.dev.vars` file
+of a local app, and passes the merged bindings to the cells through their private startup
+environment. The main Worker receives them when linking, after bundling. Its objects hibernate
+like all others, so a heap with secrets in it is written to the data directory and the bucket.
+A changed file only takes effect after a restart: with secrets the build carries their hash,
+and a snapshot loads only where they still hold. The hash travels only with snapshots, beside
+the heap that already holds the values. Worker logs,
+URLs, tails and application data may still contain anything the Worker puts there.
 
 Keeper passes the optional admin descriptor to front. The poller handles a bounded set of
 single-request connections outside the Worker switch. Readiness follows the existing startup

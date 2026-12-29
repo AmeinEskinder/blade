@@ -15,25 +15,17 @@ blade serve --host 0.0.0.0 --bucket s3://my-app --endpoint https://ACCOUNT.r2.cl
   --advertise 10.0.0.1:8788
 ```
 
-## Encrypted bindings
+## Secret bindings
 
-Give every node the same private `BLADE_SECRET_KEY` or [key file](cli.md).
-Use the same bucket prefix, region and secret environment for each node. For example,
+Give every node the same [`--secrets` file](cli.md). For example,
 
 ```sh
-blade secret put TOKEN --env prod --secret-key-file /etc/blade/secret.key \
-  --bucket s3://my-app --endpoint https://ACCOUNT.r2.cloudflarestorage.com < token.txt
-blade serve --env prod --secret-key-file /etc/blade/secret.key \
+blade serve --secrets /etc/blade/secrets.env \
   --bucket s3://my-app --endpoint https://ACCOUNT.r2.cloudflarestorage.com \
   --advertise 10.0.0.1:8788 --admin 127.0.0.1:9090
 ```
 
-The default set lives in `secrets.json`, and named sets in `secrets/NAME.json`.
-The bucket exposes names and update times. Each value and its data key are encrypted.
-Conditional writes reject concurrent changes. Retry the command after reviewing the new set.
-On bucket-only nodes `--env` selects bindings independently of the configuration already
-selected at deploy time. Restart nodes to pick up changes. A wrong key or a changed
-ciphertext prevents startup. Restrict write access to the bucket because a writer can
+Restart nodes to pick up changes. Restrict write access to the bucket because a writer can
 replace the Worker with code that reads its bindings.
 
 ## Deployments

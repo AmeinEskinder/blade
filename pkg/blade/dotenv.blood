@@ -49,16 +49,42 @@ priv fn dotenv(text: str) -> Map<str, str> {
     values
 }
 
-priv fn startup_bindings(o: keeper.Options, data: str) -> str needs { keeper.KeeperServices, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { keeper.StartError, std.sys.IoError } {
-    let values = secret_store(o, data, .Load)?
+priv const MAX_BINDINGS: u64 = 65_536
+
+/// Dots are only the separator before an environment: a name that could climb out of a directory is refused.
+priv fn safe_suffix(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 || name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn dotenv_file(path: str, what: str) -> Map<str, str> needs { std.sys.Fs } fails { keeper.StartError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_BINDINGS)?
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? fail keeper.StartError { message: "Expected UTF-8 in ${what}" }
+    dotenv(text)
+}
+
+/// The operator's `--secrets` file holds for every node, with development values on top of it locally.
+priv fn startup_bindings(o: keeper.Options) -> str needs { std.sys.Fs } fails { keeper.StartError, std.sys.IoError } {
+    let values = Map.new<str, str>()
+    if o.secrets is .Some(file) {
+        let given = keeper.protected_file(file, "--secrets", true, "")?
+        defer given.zeroize()
+        let text = std.text.from_utf8_slice(given.view_of()) ?? fail keeper.StartError { message: "Expected UTF-8 in --secrets" }
+        let file_values = dotenv(text)
+        for name in file_values.keys() {
+            if file_values.lookup(name) is .Some(value) { values.insert(name.clone(), value) }
+        }
+    }
     if o.bucket is .None {
         let base = "${o.app.code.dir}/.dev.vars"
         let named = "${base}.${o.app.environment}"
-        let path = if !o.app.environment.is_empty() && std.sys.Fs.exists(named)? { named } else { base }
+        let path = if !o.app.environment.is_empty() && safe_suffix(o.app.environment) && std.sys.Fs.exists(named)? { named } else { base }
         if std.sys.Fs.exists(path)? {
-            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_BINDINGS)?
-            let text = std.text.from_utf8_slice(bytes.view_of()) ?? fail keeper.StartError { message: "Expected UTF-8 in .dev.vars" }
-            let local = dotenv(text)
+            let local = dotenv_file(path, ".dev.vars")?
             for name in local.keys() {
                 if local.lookup(name) is .Some(value) { values.insert(name.clone(), value) }
             }
@@ -66,3 +92,16 @@ priv fn startup_bindings(o: keeper.Options, data: str) -> str needs { keeper.Kee
     }
     encode_bindings(values)?
 }
+
+priv fn encode_bindings(values: Map<str, str>) -> str fails { keeper.StartError } {
+    let result = std.json.object()
+    let names = values.keys()
+    names.sort()
+    for name in names {
+        if values.lookup(name) is .Some(value) { result.push(name.clone(), .Str { value }) }
+    }
+    let json = result.finish().encode()
+    if json.len() > MAX_BINDINGS { fail keeper.StartError { message: "Secret bindings exceed 64 KiB" } }
+    json
+}
+

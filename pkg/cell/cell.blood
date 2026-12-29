@@ -977,9 +977,7 @@ priv fn Cell.make_room(mut c: Cell) -> bool needs { std.sys.Clock, std.sys.Fs, s
 pub fn Cell.close_object(mut c: Cell, at: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     let workers = c.workers()
     if at < workers { return }
-    // A snapshot includes the binding values in the VM heap.
-    let sensitive = !c.app.secret_values.is_empty() && owner_of_class(c.app, c.vms[at].cls) == .Some(0)
-    let saved = !sensitive && c.vms[at].dead is .None && c.is_idle(at) && c.save_vm(at)
+    let saved = c.vms[at].dead is .None && c.is_idle(at) && c.save_vm(at)
     // Also what a VM committed before it was stopped.
     if c.replicated && c.file_of(c.vms[at].cls, c.vms[at].obj) is .Some(_) && c.has_changes(at) { let _ = c.capture(at) }
     if saved { c.hibernated += 1; std.sys.Stdio.eprintln("[blade] hibernated ${c.vms[at].name()}") }
@@ -1271,7 +1269,7 @@ priv fn Cell.run(mut c: Cell, mut poller: std.sys.Poller) needs { handover.Threa
                 c.turn_ns = 0
                 c.hibernated = 0
             } else if c.replicated && f.text("t") == .Some("drain") { draining = true }
-            else if c.replicated && f.text("t") == .Some("hibernate") {
+            else if f.text("t") == .Some("hibernate") {
                 draining = true
                 hibernating = true
             }
