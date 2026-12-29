@@ -55,10 +55,13 @@ await step.do("reserve", {}, async () => {
 });
 ```
 
-A permanent uncaught failure or `terminate()` runs registered handlers in reverse completion order.
-Use `terminate({ rollback: false })` to skip them. A handler receives `{ ctx, output, error, stepName }`.
-A failed rollback is logged and the remaining handlers still run. Make each one idempotent because a
-crash after an external effect can repeat it. Keep the same step names and registration order on replay.
+A permanent uncaught failure or `terminate({ rollback: true })` runs registered handlers in reverse
+step-start order, including steps that started but never finished — their output is `undefined`. A plain
+`terminate()` skips rollback entirely. Handlers share the step's retry rules through `rollbackConfig` and
+resume after a restart from their saved attempt and wake time; the first permanently failed handler stops the
+rollback, and the terminal status carries `rollback: { outcome, error }`. A handler receives
+`{ ctx, output, error, stepName }`; make each one idempotent because a crash after an external effect can
+repeat it. Keep the same step names and registration order on replay.
 
 Use `await instance.restart({ from: { name: "payment" } })` to repeat payment and all later steps with
 the original input. Earlier steps return their saved results. For a repeated name, use

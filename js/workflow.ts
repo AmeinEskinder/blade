@@ -20,18 +20,28 @@ class NonRetryableError extends Error {
 }
 
 type WorkflowState = "queued" | "running" | "paused" | "waitingForPause" | "waiting" | "terminated" | "complete" | "errored" | "unknown";
+interface WorkflowRollbackResult {
+  outcome: "complete" | "failed";
+  error: { name: string; message: string } | null;
+}
 interface WorkflowStatus {
   status: WorkflowState;
   error: { name: string; message: string } | undefined;
   output: unknown;
+  rollback?: WorkflowRollbackResult | null;
 }
 const _isWorkflowState = (s: unknown): s is WorkflowState =>
   s === "queued" || s === "running" || s === "paused" || s === "waitingForPause" ||
   s === "waiting" || s === "terminated" || s === "complete" || s === "errored" || s === "unknown";
+const _isWorkflowRollback = (v: unknown): v is WorkflowRollbackResult =>
+  typeof v === "object" && v !== null && "outcome" in v && (v.outcome === "complete" || v.outcome === "failed") &&
+  "error" in v && (v.error === null || (typeof v.error === "object" && v.error !== null &&
+    "name" in v.error && typeof v.error.name === "string" && "message" in v.error && typeof v.error.message === "string"));
 const _isWorkflowStatus = (v: unknown): v is WorkflowStatus =>
   typeof v === "object" && v !== null && "status" in v && _isWorkflowState(v.status) && "output" in v &&
   "error" in v && (v.error === undefined || (typeof v.error === "object" && v.error !== null &&
-    "name" in v.error && typeof v.error.name === "string" && "message" in v.error && typeof v.error.message === "string"));
+    "name" in v.error && typeof v.error.name === "string" && "message" in v.error && typeof v.error.message === "string")) &&
+  (!("rollback" in v) || v.rollback === null || v.rollback === undefined || _isWorkflowRollback(v.rollback));
 
 interface WorkflowOptions { id?: string; params?: unknown }
 interface WorkflowDeleteResult {
@@ -125,7 +135,7 @@ class WorkflowInstance {
   async restart(options: WorkflowRestart = {}): Promise<void> {
     await _workflowCall(this.#cls, this.id, "restart", options.from && JSON.stringify(options.from));
   }
-  async terminate({ rollback = true }: { rollback?: boolean } = {}): Promise<void> {
+  async terminate({ rollback = false }: { rollback?: boolean } = {}): Promise<void> {
     await _workflowCall(this.#cls, this.id, "terminate", rollback ? "rollback" : "skip");
   }
   async subscribe({ cursor = 0, filter }: { cursor?: number; filter?: string[] } = {}) {
@@ -186,8 +196,8 @@ _BINDINGS.workflow = _workflowBinding;
 let _workflowStore: DurableObjectStorage;
 const _workflowSql = (query: string, ...args: unknown[]): SqlRow[] => _workflowStore.sql.exec(query, ...args).toArray();
 const _workflowObservers = new Map<string, (value?: WorkflowStatus) => void>();
-const _workflowSet = (status: WorkflowState, output: unknown = null, error?: WorkflowStatus["error"]): void => {
-  const value = { status, error, output };
+const _workflowSet = (status: WorkflowState, output: unknown = null, error?: WorkflowStatus["error"], rollback?: WorkflowRollbackResult | null): void => {
+  const value = rollback === undefined || rollback === null ? { status, error, output } : { status, error, output, rollback };
   _workflowStore.kv.put("status", value);
   _workflowSql("INSERT INTO changes(stamp,value) VALUES(?,?)", Date.now(), _storeValue(value));
   // A cursor older than the kept tail resumes at the oldest kept row.
@@ -231,7 +241,8 @@ class WorkflowActor extends DurableObject {
     _workflowStore = ctx.storage;
     this.#flow = flow;
     _workflowSql("CREATE TABLE IF NOT EXISTS steps(k TEXT PRIMARY KEY, phase TEXT, attempt INTEGER, due INTEGER, result TEXT)");
-    _workflowSql("CREATE TABLE IF NOT EXISTS compensations(n INTEGER PRIMARY KEY, k TEXT UNIQUE)");
+    try { _workflowSql("SELECT rb FROM steps LIMIT 0"); }
+    catch { _workflowSql("ALTER TABLE steps ADD COLUMN rb INTEGER"); }
     _workflowSql("CREATE TABLE IF NOT EXISTS changes(n INTEGER PRIMARY KEY, stamp INTEGER, value TEXT)");
     _workflowSql("CREATE TABLE IF NOT EXISTS events(n INTEGER PRIMARY KEY, type TEXT, sent INTEGER, payload TEXT)");
     _workflowSql("CREATE INDEX IF NOT EXISTS by_type ON events(type,n)");
@@ -276,7 +287,6 @@ class WorkflowActor extends DurableObject {
         const at = action === "restart" && arg ? _restartAt(arg) : 0;
         this.#stop();
         _workflowStore.kv.delete("unwind");
-        _workflowSql("DELETE FROM compensations WHERE k IN (SELECT k FROM steps WHERE rowid>=?)", at);
         _workflowSql("DELETE FROM steps WHERE rowid>=?", at);
         _workflowSql("DELETE FROM events");
         if (action === "restart") this.#queue();
@@ -305,7 +315,8 @@ class WorkflowActor extends DurableObject {
       case "terminate":
         if (terminal) throw _workflowError("(instance.cannot_terminate) Cannot terminate instance since its on a finite state");
         this.#stop();
-        if (arg === "rollback" && _workflowSql("SELECT k FROM compensations LIMIT 1").length) {
+        if (arg === "rollback" && _workflowSql("SELECT k FROM steps WHERE rb IS NOT NULL LIMIT 1").length) {
+          _workflowSql("UPDATE steps SET due=0 WHERE rb IS NOT NULL");
           _workflowStore.kv.put("unwind", { status: "terminated", output: null, error: undefined });
           return this.alarm();
         }
@@ -321,10 +332,17 @@ class WorkflowActor extends DurableObject {
 
   async #compensate(run: WorkflowRun, end: WorkflowStatus): Promise<void> {
     const error = end.error ? _makeError(end.error.name, end.error.message) : new Error("Workflow terminated");
-    await run.compensate(error);
-    if (this.#run !== run) return;
+    const result = await run.compensate(error);
+    if (result.stopped || this.#run !== run) return;
+    if (result.wake !== null) {
+      // A retry is pending: stay running and keep the unwind for its wake.
+      __blade_alarm("set", result.wake);
+      return;
+    }
     _workflowStore.kv.delete("unwind");
-    _workflowSet(end.status, null, end.error);
+    _workflowSet(end.status, null, end.error, result.error
+      ? { outcome: "failed", error: _failure(result.error) }
+      : { outcome: "complete", error: null });
     __blade_alarm("delete");
   }
 
@@ -368,9 +386,15 @@ class WorkflowActor extends DurableObject {
     } catch (e) {
       if (this.#run !== run) return;
       if (unwind) throw e;
-      const failure: WorkflowStatus = { status: "errored", output: null, error: _failure(e) };
-      _workflowStore.kv.put("unwind", failure);
-      await this.#compensate(run, failure);
+      if (_workflowSql("SELECT k FROM steps WHERE rb IS NOT NULL LIMIT 1").length) {
+        const failure: WorkflowStatus = { status: "errored", output: null, error: _failure(e), rollback: null };
+        _workflowStore.kv.put("unwind", failure);
+        _workflowSql("UPDATE steps SET due=0 WHERE rb IS NOT NULL");
+        await this.#compensate(run, failure);
+      } else {
+        _workflowSet("errored", null, _failure(e));
+        __blade_alarm("delete");
+      }
     } finally {
       if (this.#run === run) { run.stop(); this.#run = null; }
     }

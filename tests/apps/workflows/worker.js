@@ -10,6 +10,12 @@ export class Counter extends DurableObject {
   calls() { return this.ctx.storage.kv.get("calls") ?? 0; }
   undo(entry) { this.ctx.storage.kv.put("log", [...this.log(), entry]); }
   log() { return this.ctx.storage.kv.get("log") ?? []; }
+  arm() { this.ctx.storage.kv.put("armed", 1); }
+  takeArmed() {
+    const armed = this.ctx.storage.kv.get("armed") ?? null;
+    this.ctx.storage.kv.delete("armed");
+    return armed;
+  }
 }
 
 export class Job extends WorkflowEntrypoint {
@@ -23,6 +29,43 @@ export class Job extends WorkflowEntrypoint {
       if (payload.kind === "terminate") return step.waitForEvent("hold", { type: "hold" });
       await step.sleep("between deliveries", 20);
       return step.do("fail", async () => { throw new NonRetryableError("permanent"); });
+    }
+    if (payload.kind === "failorder") {
+      const rollback = async ({ output, ctx, error }) => { await counter.undo([ctx.step.name, output ?? null, error.message]); };
+      await step.do("r1", () => counter.add(), { rollback });
+      await step.do("r2", async () => { throw new NonRetryableError("boom"); }, { rollback });
+    }
+    if (payload.kind === "exhaustrollback") {
+      const rollback = async () => { await counter.undo("tried"); throw new Error("still down"); };
+      await step.do("s", () => counter.add(), { rollback, rollbackConfig: { retries: { limit: 2, delay: 10 } } });
+      throw new Error("fail it");
+    }
+    if (payload.kind === "stoprollback") {
+      const ok = async ({ output, ctx, error }) => { await counter.undo([ctx.step.count, output, error.message]); };
+      await step.do("s1", () => counter.add(), { rollback: ok });
+      await step.do("s2", () => counter.add(), { rollback: async ({ error }) => { await counter.undo(["s2", error.message]); throw new NonRetryableError("stuck"); } });
+      return step.do("s3", async () => { throw new NonRetryableError("halt"); });
+    }
+    if (payload.kind === "retryrb") {
+      const rollback = async ({ output }) => {
+        const seen = await counter.log();
+        await counter.undo(["try", output]);
+        if (seen.length === 0) throw new Error("flaky");
+      };
+      await step.do("keeper", () => counter.add(), { rollback, rollbackConfig: { retries: { limit: 5, delay: "20 seconds" } } });
+      return step.do("ender", async () => { throw new NonRetryableError("done"); });
+    }
+    if (payload.kind === "orphan") {
+      const opts = (await counter.takeArmed()) ? { rollback: async ({ output }) => { await counter.undo(["orphan", output]); } } : undefined;
+      await step.do("r1", () => counter.add(), opts);
+      return step.waitForEvent("hold", { type: "hold" });
+    }
+    if (payload.kind === "hangrb") {
+      await step.do("r1", async () => {
+        await counter.add();
+        throw new Error("retry later");
+      }, { rollback: async ({ output }) => { await counter.undo(["hanging", output ?? null]); } });
+      return step.waitForEvent("hold", { type: "hold" });
     }
     if (payload.kind === "partial") {
       const first = await step.do("first", () => counter.add());
@@ -96,8 +139,19 @@ export default {
     if (path === "/after-restart") {
       await check("termination reconstructs the rollback handlers after a crash", async () => {
         const job = await env.JOBS.get("compensate");
-        await job.terminate();
+        await job.terminate({ rollback: true });
         equal(await env.COUNTS.getByName(job.id).log(), [[2, 2, "Workflow terminated"], [1, 1, "Workflow terminated"]]);
+      });
+      await check("a retrying rollback resumes after the crash", async () => {
+        const job = await env.JOBS.get("retryrb");
+        let status = await job.status();
+        for (let i = 0; i < 40 && status.status !== "errored"; i++) {
+          await scheduler.wait(1000);
+          status = await job.status();
+        }
+        equal(status.status, "errored");
+        equal([status.rollback.outcome, status.rollback.error], ["complete", null]);
+        equal(await env.COUNTS.getByName(job.id).log(), [["try", 1], ["try", 1]]);
       });
       await check("a crash keeps both step results, event order and original timestamp", async () => {
         const job = await ctx.exports.Job.get("cold");
@@ -114,13 +168,66 @@ export default {
         const job = await create(kind);
         if (kind === "terminate") {
           await until(job, "waiting");
-          await job.terminate();
+          await job.terminate({ rollback: true });
         }
+        const done = await until(job, kind === "terminate" ? "terminated" : "errored");
         const msg = kind === "terminate" ? "Workflow terminated" : "permanent";
-        await until(job, kind === "terminate" ? "terminated" : "errored");
         const counter = env.COUNTS.getByName(job.id);
         equal(await counter.log(), [[2, 2, msg], [1, 1, msg]]);
         equal(await counter.calls(), 2);
+        equal([done.rollback.outcome, done.rollback.error], ["complete", null]);
+      }
+    });
+    await check("terminate without options skips rollback", async () => {
+      const job = await create("terminate");
+      await until(job, "waiting");
+      await job.terminate();
+      equal(await env.COUNTS.getByName(job.id).log(), []);
+      equal((await until(job, "terminated")).rollback ?? null, null);
+    });
+    await check("rollback runs failed steps first in reverse start order", async () => {
+      const job = await create("failorder");
+      const done = await until(job, "errored");
+      equal(await env.COUNTS.getByName(job.id).log(), [["r2", null, "boom"], ["r1", 1, "boom"]]);
+      equal([done.rollback.outcome, done.rollback.error], ["complete", null]);
+    });
+    await check("a rollback that keeps failing runs once and as often again as its limit says", async () => {
+      const job = await create("exhaustrollback");
+      const done = await until(job, "errored");
+      equal([done.rollback.outcome, done.rollback.error.message], ["failed", "still down"]);
+      equal((await env.COUNTS.getByName(job.id).log()).length, 3);
+    });
+    await check("a permanently failed rollback stops the remaining handlers", async () => {
+      const job = await create("stoprollback");
+      const done = await until(job, "errored");
+      equal([done.error.name, done.error.message], ["NonRetryableError", "halt"]);
+      equal(await env.COUNTS.getByName(job.id).log(), [["s2", "halt"]]);
+      equal([done.rollback.outcome, done.rollback.error.name, done.rollback.error.message],
+        ["failed", "NonRetryableError", "stuck"]);
+    });
+    await check("an unfinished step takes part without running its callback again", async () => {
+      const job = await create("hangrb");
+      await until(job, "waiting");
+      await job.terminate({ rollback: true });
+      const done = await until(job, "terminated");
+      equal(await env.COUNTS.getByName(job.id).log(), [["hanging", null]]);
+      equal(await calls(job), 1);
+      equal([done.rollback.outcome, done.rollback.error], ["complete", null]);
+    });
+    await check("a missing rollback handler fails the rollback", async () => {
+      try { await (await env.JOBS.get("orphan")).delete(); } catch {}
+      await env.COUNTS.getByName("orphan").arm();
+      const [made] = await env.JOBS.createBatch([{ id: "orphan", params: { kind: "orphan" } }]);
+      const job = made ?? await env.JOBS.get("orphan");
+      if (made) {
+        await until(job, "waiting");
+        await job.terminate({ rollback: true });
+      }
+      const done = await until(job, "terminated");
+      equal(await env.COUNTS.getByName(job.id).log(), []);
+      equal(done.rollback.outcome, "failed");
+      if (!String(done.rollback.error?.message).includes("no rollback handler")) {
+        throw new Error("missing handler error: " + JSON.stringify(done.rollback));
       }
     });
     await check("partial restart and replayable status subscriptions", async () => {
@@ -196,6 +303,13 @@ export default {
       const job = created ?? await env.JOBS.get("sleeper");
       if (!created) await job.restart();
       await until(job, "waiting");
+    });
+    await check("a retrying rollback waits out a crash", async () => {
+      const [created] = await env.JOBS.createBatch([{ id: "retryrb", params: { kind: "retryrb" } }]);
+      const job = created ?? await env.JOBS.get("retryrb");
+      const counter = env.COUNTS.getByName(job.id);
+      for (let i = 0; i < 100 && (await counter.log()).length < 1; i++) await scheduler.wait(100);
+      equal((await counter.log()).length >= 1, true);
     });
     return Response.json(results);
   },
