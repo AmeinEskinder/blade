@@ -38,7 +38,6 @@ blade deploy [APP] [options]
 | `--region NAME` | `AWS_REGION`, or `auto` | |
 | `--advertise ADDR:PORT` | 127.0.0.1:8788 | Where the other nodes reach this one, for example `[::1]:8788` |
 
-
 ## Outbound client authentication and email
 
 ```sh
@@ -53,6 +52,9 @@ status. Redirects fail. This option grants no general fetch access.
 
 Configure `ratelimits`, `version_metadata` and `analytics_engine_datasets` in
 [`wrangler.json`](configuration.md). Analytics points use the existing `--data` directory and storage limits.
+
+## IPv6
+
 Use `--host ::1` for IPv6 loopback and open `http://[::1]:8787/`. The port is always a separate
 option. With `--host ::` the listener binds all IPv6 interfaces and accepts IPv4 too when the kernel
 allows IPv4-mapped connections (`net.ipv6.bindv6only=0`). For `--advertise`, put brackets

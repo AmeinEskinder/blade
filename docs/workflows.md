@@ -57,9 +57,9 @@ await step.do("reserve", {}, async () => {
 
 A permanent uncaught failure or `terminate({ rollback: true })` runs registered handlers in reverse
 step-start order, including steps that started but never finished — their output is `undefined`. A plain
-`terminate()` skips rollback entirely. Handlers share the step's retry rules through `rollbackConfig` and
-resume after a restart from their saved attempt and wake time; the first permanently failed handler stops the
-rollback, and the terminal status carries `rollback: { outcome, error }`. A handler receives
+`terminate()` skips rollback entirely. A handler that fails is tried again as a step is, or by the `retries` and
+`timeout` of a `rollbackConfig` beside `rollback`, also after a restart. The first handler that fails for good stops
+the rollback, and the status at the end has `rollback: { outcome, error }`. A handler receives
 `{ ctx, output, error, stepName }`; make each one idempotent because a crash after an external effect can
 repeat it. Keep the same step names and registration order on replay.
 

@@ -474,9 +474,9 @@ Consuming it and saving the result share a transaction. An event also wakes a wa
 paused one only queues it. A new run after termination, deletion or explicit restart cannot receive results
 from an old in-flight callback. A full restart clears the journal and queue. A partial restart retains the
 journal prefix before the selected occurrence. Updating a step preserves its row id across attempts.
-The compensation stack records successful steps in completion order. An interrupted unwind replays the
-journal to recover callbacks, then consumes the stack in reverse order. A status log provides subscription
-cursors. Pending observers wake on each transition without repeatedly polling the actor.
+The row of a step that has a rollback handler also counts the handler's attempts. An unwind replays the
+journal to recover the handlers, runs them in reverse order of the rows, and waits for a retry with the
+alarm, so it goes on where it was after a crash. A status log provides subscription cursors. Pending observers wake on each transition without repeatedly polling the actor.
 
 ## Outbound fetch, sockets and Workers AI
 
@@ -490,7 +490,6 @@ destination. For every other rule, including an exact DNS name, the resolver dro
 before dialing. It checks IPv4-mapped addresses against the IPv4 policy and excludes NAT64, transition,
 documentation, local and multicast ranges. A redirect repeats these checks at the new host and port.
 TLS verifies the original host against the system's certificates or those in `SSL_CERT_FILE`.
-process with neither the app nor its data. For those calls it connects only to the hosts that `--allow-fetch` and the hosts and ports that
 
 For `mtls_certificates`, keeper checks both canonical paths and opened inodes and validates the
 client chain, key and clientAuth usage. A dedicated Unix socket delivers the PEM bytes to egress
