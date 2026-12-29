@@ -38,12 +38,16 @@ class DurableObjectStub extends Fetcher {
   declare readonly id: DurableObjectId;
   constructor(to: ObjectAddress, id: DurableObjectId) {
     super(to);
-    Object.defineProperties(this, {
-      name: { value: id.name, enumerable: true, configurable: true },
-      id: { value: id, enumerable: true, configurable: true },
-    });
+    Object.defineProperty(this, "name", _ownField(id.name));
+    Object.defineProperty(this, "id", _ownField(id));
   }
 }
+// One descriptor for all, as it is read at once.
+const _OWN_FIELD: PropertyDescriptor = { value: undefined, enumerable: true, configurable: true };
+const _ownField = (value: unknown): PropertyDescriptor => {
+  _OWN_FIELD.value = value;
+  return _OWN_FIELD;
+};
 class LoopbackServiceStub extends Fetcher {}
 Object.defineProperty(DurableObjectStub, "name", { value: "DurableObject" });
 _bindingClass(Fetcher);

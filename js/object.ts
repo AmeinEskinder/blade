@@ -75,6 +75,7 @@ class DurableObjectId {
 
 // Handlers the runtime calls, which a stub must not.
 const _HANDLERS = ["constructor", "fetch", "connect", "alarm", "webSocketMessage", "webSocketClose", "webSocketError"];
+const _HANDLER_NAMES = new Set(_HANDLERS);
 
 // Facets only expose methods, and are invoked in this VM.
 const _rpcNames = (Class: ObjectClass): string[] | null => {
@@ -155,16 +156,21 @@ const _NO_DO_RPC =
   "The receiving Durable Object does not support RPC, because its class was not declared with `extends DurableObject`. " +
   "In order to enable RPC, make sure your class extends the special class `DurableObject`, which can be imported from the module \"cloudflare:workers\".";
 
-const _rpcProxy = <T extends object>(stub: T, property: (name: string) => unknown): T =>
-  new Proxy(stub, {
-    get(target, prop, receiver) {
-      if (prop === "connect" && target instanceof Fetcher) return (...args: Parameters<Fetcher["connect"]>) => target.connect(...args);
-      if (typeof prop === "symbol" || prop in target) return Reflect.get(target, prop, receiver);
-      if (prop === "dup" && target instanceof Fetcher) return () => receiver;
-      if (prop === "then" || prop === "toJSON") return undefined;
-      return property(prop);
-    },
-  });
+// What a stub does not have itself is a member of what it leads to.
+class RemoteMembers {
+  member: (name: string) => unknown;
+  constructor(member: (name: string) => unknown) { this.member = member; }
+  get(target: object, name: string | symbol, receiver: unknown): unknown {
+    if (typeof name === "symbol" || name in target) {
+      if (name === "connect" && target instanceof Fetcher) return (...args: Parameters<Fetcher["connect"]>) => target.connect(...args);
+      return Reflect.get(target, name, receiver);
+    }
+    if (name === "then" || name === "toJSON") return undefined;
+    if (name === "dup" && target instanceof Fetcher) return () => receiver;
+    return this.member(name);
+  }
+}
+const _rpcProxy = <T extends object>(stub: T, member: (name: string) => unknown): T => new Proxy(stub, new RemoteMembers(member) as ProxyHandler<T>);
 
 const _objectFetcher = (to: ObjectAddress, id: DurableObjectId) => Object.assign(new Fetcher(to), {
   id, name: id.name,
@@ -180,8 +186,8 @@ const _makeStub = (cls: string, id: DurableObjectId, supported = true): RpcStub 
     // Fetch-only objects still expose a callable property. Invoking it, or a
     // reserved handler, must fail synchronously, before scheduling a request.
     if (!supported) return () => { throw new TypeError(_NO_DO_RPC); };
-    if (_HANDLERS.includes(name)) return () => { throw _reservedRpcMember(name); };
-    return _rpcProperty(endpoint, [name]);
+    if (_HANDLER_NAMES.has(name)) return () => { throw _reservedRpcMember(name); };
+    return _rpcProperty(endpoint, name);
   }), to);
 };
 

@@ -17,8 +17,8 @@ interface FrameHead {
 
 let _lastId = 0;
 const _send = (head: FrameHead, payload?: Uint8Array | string | null): void => {
-  if (head.t === "req") head.since = _event()?.since;
-  __blade_send(payload ?? null, JSON.stringify(head));
+  if (head.t === "req" && !("since" in head)) head.since = _event()?.since;
+  __blade_send(payload ?? null, head);
 };
 
 // What belongs to the event that a program works on. It is the first pair of the async context, so
@@ -30,13 +30,13 @@ interface EventState {
   since?: unknown;
   /// Its trace, if a tail worker wants one.
   run?: Invocation;
-  /// Work that can still use the email reply capability after the handler returns.
-  emailWork?: Promise<unknown>[];
   /// Its `/tmp`, if the program has `node:fs`.
   files?: FsScope;
+  /// The handler, and what it gave to `waitUntil`, which can grow while one waits for it.
+  handler?: unknown;
+  waiting?: Promise<unknown>[];
   /// Intermediate RPC answers that have not been claimed by awaiting their promises.
-  rpc?: Set<RpcPending>;
-  pending?: number;
+  rpc?: RpcPending[];
 }
 const _EVENT = {};
 const _event = (): EventState | undefined => {
@@ -48,8 +48,7 @@ const _event = (): EventState | undefined => {
 let _turn = 0;
 
 let _subrequestLimit = 10_000;
-const _chargeSubrequest = (): void => {
-  const event = _event();
+const _chargeSubrequest = (event = _event()): void => {
   if (!event) return;
   if (event.remaining === 0) throw new Error("Too many subrequests.");
   event.remaining--;
@@ -75,22 +74,30 @@ const _remoteError = (failure: RemoteFailure, remote: boolean): unknown => {
   return error;
 };
 interface FrameCall {
+  /// What made the call, if it is known already.
+  event?: EventState;
+  /// The object's address in the stub that made the call.
   target?: object;
-  rpc: boolean;
+  rpc?: boolean;
   resolve: (answer: FrameAnswer) => void;
   reject: (reason: unknown) => void;
 }
 const _calls = new Map<number, FrameCall>();
 // `send` sends the request under the number it gets.
-const _call = (send: (id: number) => void, to?: unknown, rpc = false): Promise<FrameAnswer> => {
-  const target = to !== null && typeof to === "object" ? to : undefined;
-  const failure = target && _brokenStubs.get(target);
-  if (failure) return Promise.reject(_remoteError(failure, false));
-  _chargeSubrequest();
+const _ask = (call: FrameCall, send: (id: number) => void): void => {
+  const failure = call.target && _brokenStubs.get(call.target);
+  if (failure) return call.reject(_remoteError(failure, false));
+  _chargeSubrequest(call.event);
   const id = ++_lastId;
   send(id);
-  return new Promise((resolve, reject) => { _calls.set(id, { resolve, reject, target, rpc }); });
+  _calls.set(id, call);
 };
+const _call = (send: (id: number) => void, to?: unknown, rpc = false): Promise<FrameAnswer> => {
+  const { promise, resolve, reject } = Promise.withResolvers<FrameAnswer>();
+  _ask({ resolve, reject, target: _addressed(to), rpc }, send);
+  return promise;
+};
+const _addressed = (to: unknown): object | undefined => to !== null && typeof to === "object" ? to : undefined;
 const _answered = (head: FrameHead, payload: string): void => {
   const call = _calls.get(head.id as number);
   if (!call) return;

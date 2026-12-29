@@ -264,7 +264,7 @@ export const cases = [
     fixture: "do",
     path,
   })),
-  ...["/nested-hold-timers", "/nested-hold-fetch"].map((path) => ({
+  ...["/nested-hold-timers", "/nested-hold-fetch", "/hold-rpc"].map((path) => ({
     name: `do${path}`,
     fixture: "do",
     path,

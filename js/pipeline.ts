@@ -8,13 +8,6 @@ interface RpcPromise extends Promise<unknown>, Disposable {
   (...args: unknown[]): RpcPromise;
   dup(): RpcPromise;
 }
-interface RpcPath {
-  endpoint: RpcEndpoint;
-  parent?: RpcPending;
-  keys: string[];
-  canceled?: boolean;
-}
-
 // Each step starts on the receiver (-1) or an earlier step. References replace argument
 // slots with earlier results. An empty path duplicates the result of a previous step.
 type RpcOp = { op: "get"; key: string } | { op: "call"; method: string | null; args: unknown[] };
@@ -25,135 +18,202 @@ interface RpcStep {
   intermediate: boolean;
 }
 type RpcReply = { value: unknown; deferred?: boolean } | { error: ReturnType<typeof _failure> };
-const _rpcPaths = new WeakMap<object, RpcPath>();
 const _sameEndpoint = (a: RpcEndpoint, b: RpcEndpoint): boolean =>
   a === b || (typeof a.head !== "function" && typeof b.head !== "function" && JSON.stringify(a.head) === JSON.stringify(b.head));
 
-const _rpcProperty = (endpoint: RpcEndpoint, keys: string[], parent?: RpcPending): RpcPromise =>
-  _rpcProxyPath({ endpoint, keys, parent });
-const _rpcPromise = (endpoint: RpcEndpoint, keys: string[], args: unknown[], parent?: RpcPending): RpcPromise =>
-  _rpcCallProxy(new RpcPending({ endpoint, parent, keys }, args));
-const _rpcCallProxy = (parent: RpcPending): RpcPromise =>
-  _rpcProxyPath({ endpoint: parent.path.endpoint, keys: [], parent });
-
-const _rpcProxyPath = (path: RpcPath): RpcPromise => {
-  const { endpoint, parent, keys } = path;
-  const property = keys.length !== 0;
-  const tag = property ? "JsRpcProperty" : "JsRpcPromise";
-  let read: RpcPending | undefined;
-  const evaluate = (): RpcPending => property ? read = new RpcPending(path) : parent!;
-  const invoke = (...args: unknown[]) => _rpcCallProxy(new RpcPending(path, args));
-  const proxy = new Proxy(invoke, {
-    get(_, name) {
-      if (name === Symbol.toStringTag) return tag;
-      if (name === Symbol.dispose) return () => {
-        if (property && _rpcDisposeCancels()) path.canceled = true;
-        (property ? read : parent)?.dispose();
-      };
-      if (name === "toString") return () => "[object " + tag + "]";
-      if (name === "then" || name === "catch" || name === "finally") {
-        const promise = evaluate().read(true);
-        return promise[name].bind(promise);
-      }
-      if (name === "dup") return () => _rpcCallProxy(new RpcPending({ endpoint, keys: [], parent: evaluate() }));
-      if (typeof name !== "string" || name === "toJSON") return undefined;
-      return _rpcProxyPath({ ...path, keys: [...keys, name] });
-    },
-  });
-  _rpcPaths.set(proxy, path);
-  // The promise methods and disposer are supplied by the get trap.
-  return proxy as RpcPromise;
+// What stands behind a promise or a property is the handler of its proxy, so that a call costs no
+// closures: the call itself behind the promise of its answer, and a path behind a property.
+const _callable = (): void => {};
+const _rpcProxyOf = (handler: RpcPath | RpcPending): RpcPromise => new Proxy(_callable, handler) as unknown as RpcPromise;
+// Which handler a function has, if it is such a proxy: the trap answers for it.
+let _askedHandler: RpcPath | RpcPending | undefined;
+const _rpcHandlerOf = (value: object): RpcPath | RpcPending | undefined => {
+  _askedHandler = undefined;
+  Object.getPrototypeOf(value);
+  return _askedHandler;
 };
+const _rpcGet = (handler: RpcPath | RpcPending, tag: string, name: string | symbol): unknown => {
+  if (name === "then" || name === "catch" || name === "finally") {
+    const promise = _afterInput(handler.evaluate().read(true));
+    return promise[name].bind(promise);
+  }
+  if (name === Symbol.dispose) return () => handler.dispose();
+  if (name === Symbol.toStringTag) return tag;
+  if (typeof name !== "string" || name === "toJSON") return undefined;
+  if (name === "toString") return () => "[object " + tag + "]";
+  if (name === "dup") return () => {
+    const call = handler.evaluate();
+    return _rpcProxyOf(new RpcPending(new RpcPath(call.path.endpoint, [], call)));
+  };
+  return _rpcProxyOf(handler.member(name));
+};
+
+// The traps that both handlers have. All proxies have the one target, so nothing may change it. Both are
+// plain classes that assign in the constructor: a base class or field declarations would double their cost.
+const _RPC_TRAPS = {
+  getPrototypeOf(this: RpcPath | RpcPending): object {
+    _askedHandler = this;
+    return Function.prototype;
+  },
+  setPrototypeOf: () => false,
+  defineProperty: () => false,
+  deleteProperty: () => false,
+  preventExtensions: () => false,
+};
+class RpcPath {
+  declare endpoint: RpcEndpoint;
+  declare keys: string[];
+  /// The call whose answer the path starts from, if not at the endpoint itself.
+  declare parent: RpcPending | undefined;
+  declare canceled: boolean;
+  /// The last read of the property.
+  declare value?: RpcPending;
+  constructor(endpoint: RpcEndpoint, keys: string[], parent?: RpcPending, canceled = false) {
+    this.endpoint = endpoint;
+    this.keys = keys;
+    this.parent = parent;
+    this.canceled = canceled;
+  }
+  evaluate(): RpcPending { return this.value = new RpcPending(this); }
+  member(name: string): RpcPath { return new RpcPath(this.endpoint, [...this.keys, name], this.parent, this.canceled); }
+  dispose(): void {
+    if (_rpcDisposeCancels()) this.canceled = true;
+    this.value?.dispose();
+  }
+  get(_: unknown, name: string | symbol): unknown { return _rpcGet(this, "JsRpcProperty", name); }
+  apply(_: unknown, __: unknown, args: unknown[]): RpcPromise { return _rpcProxyOf(new RpcPending(this, args)); }
+}
+const _rpcProperty = (endpoint: RpcEndpoint, name: string): RpcPromise => _rpcProxyOf(new RpcPath(endpoint, [name]));
+const _rpcPromise = (endpoint: RpcEndpoint, args: unknown[]): RpcPromise => _rpcProxyOf(new RpcPending(new RpcPath(endpoint, []), args));
 
 // A later call can join several previously independent groups. Preserve the order
 // in which the user invoked their methods, regardless of the order of its arguments.
 let _rpcOrder = 0;
 class RpcPending {
-  order = 0;
-  path: RpcPath;
-  args?: unknown[];
-  inputs = new Map<number, RpcPending>();
-  batch: Set<RpcPending> | null = new Set();
-  answer = Promise.withResolvers<unknown>();
-  observed = false;
-  requested = false;
-  disposed = false;
-  settled = false;
-  held?: RemoteHandle;
-  result: unknown;
-  deferred = false;
+  declare order: number;
+  declare path: RpcPath;
+  declare args: unknown[] | undefined;
+  /// The calls that leave together with this one, until they have.
+  declare batch: RpcPending[] | null;
+  declare state: "waiting" | "deferred" | "answered" | "failed";
+  declare disposed: boolean;
+  /// Whether the program has the promise of the answer, and so has to dispose of it.
+  declare observed: boolean;
+  /// The answer or, if it has failed, the error.
+  declare result: unknown;
+  /// Made when somebody asks. The error of an answer that nobody asks for travels down the chain.
+  declare answer: PromiseWithResolvers<unknown> | undefined;
+  /// The event that made the call.
+  declare event: EventState | undefined;
+  // Most calls have neither, and an object with few fields is cheap.
+  /// The calls whose answers are arguments of this one, by position.
+  declare inputs?: Map<number, RpcPending>;
+  declare held?: RemoteHandle;
   constructor(path: RpcPath, args?: unknown[]) {
+    this.order = 0;
+    this.args = args;
+    this.batch = null;
+    this.state = "waiting";
+    this.disposed = this.observed = false;
+    this.result = this.answer = undefined;
+    this.event = _event();
     const previous = path.parent;
-    if (previous?.settled && !previous.disposed && path.keys.length) {
+    if (previous?.state === "answered" && !previous.disposed && path.keys.length) {
       const endpoint = _rpcDestination(previous.result);
-      if (endpoint) path = { endpoint, keys: path.keys, canceled: path.canceled };
+      if (endpoint) path = new RpcPath(endpoint, path.keys, undefined, path.canceled);
     }
     this.path = path;
-    this.args = args;
-    // Intermediate calls have no user rejection handler. Their errors travel down the chain.
-    this.answer.promise.catch(_disposesNothing);
     try {
       if (path.canceled) throw new DOMException(_rpcCanceled, "AbortError");
       if (path.parent?.disposed) throw new Error("RPC promise used after being disposed.");
-      if (!path.parent) this.held = path.endpoint.hold?.();
-      if (path.parent?.batch) this.batch = path.parent.batch;
+      if (!path.parent && path.endpoint.hold) this.held = path.endpoint.hold();
+      let batch = path.parent?.batch;
       for (let i = 0; args && i < args.length; i++) {
         const value = args[i];
-        const input = typeof value === "function" && _rpcPaths.get(value);
+        const input = typeof value === "function" && _rpcHandlerOf(value);
         if (!input) continue;
-        const source = input.keys.length ? new RpcPending(input) : input.parent!;
-        this.inputs.set(i, source);
+        const source = input.evaluate();
+        (this.inputs ??= new Map()).set(i, source);
         if (!source.batch || path.parent?.batch === null || source.path.parent?.batch === null || !_sameEndpoint(path.endpoint, source.path.endpoint)) continue;
-        if (source.batch !== this.batch) {
-          for (const other of this.batch!) {
-            source.batch.add(other);
+        if (batch && source.batch !== batch) {
+          for (const other of batch) {
+            source.batch.push(other);
             other.batch = source.batch;
           }
-          this.batch = source.batch;
         }
+        batch = source.batch;
       }
       this.order = ++_rpcOrder;
-      if (!this.batch!.size) queueMicrotask(() => { if (this.batch) _dispatchRpc(this.batch); });
-      this.batch!.add(this);
+      if (batch) batch.push(this);
+      else queueMicrotask(() => { if (this.batch) _dispatchRpc(this.batch); });
+      this.batch = batch ?? [this];
     } catch (e) {
-      this.batch = null;
       this.fail(e);
     }
   }
+  // As the handler of its promise.
+  evaluate(): RpcPending { return this; }
+  member(name: string): RpcPath { return new RpcPath(this.path.endpoint, [name], this); }
+  get(_: unknown, name: string | symbol): unknown { return _rpcGet(this, "JsRpcPromise", name); }
+  apply(_: unknown, __: unknown, args: unknown[]): RpcPromise {
+    return _rpcProxyOf(new RpcPending(new RpcPath(this.path.endpoint, [], this), args));
+  }
+  // As a call on the link.
+  get target(): object | undefined {
+    const { head } = this.path.endpoint;
+    return typeof head === "function" ? undefined : _addressed(head.to);
+  }
+  get rpc(): boolean { return true; }
+  resolve({ head, payload }: FrameAnswer): void {
+    this.held?.[Symbol.dispose]();
+    try {
+      const answer = _rpcDecode(head, payload);
+      if (answer instanceof Promise) answer.then((value) => this.finish(_rpcResult(value)), (error) => this.fail(error));
+      else this.finish(_rpcResult(answer));
+    } catch (e) { this.fail(e); }
+  }
+  reject(error: unknown): void {
+    this.held?.[Symbol.dispose]();
+    this.fail(error);
+  }
+
   read(claim = false): Promise<unknown> {
     this.observed ||= claim;
-    this.requested = true;
-    if (this.deferred) {
-      this.deferred = false;
+    const answer = this.answer ??= Promise.withResolvers();
+    if (this.state === "deferred") {
+      this.state = "waiting";
       const load = this.result as RemoteHandle;
       load().then((value) => this.finish(value), (error) => this.fail(error)).finally(() => load[Symbol.dispose]());
-    }
-    return this.answer.promise;
+    } else if (this.state === "answered") answer.resolve(this.result);
+    else if (this.state === "failed") answer.reject(this.result);
+    return answer.promise;
   }
   finish(value: unknown, deferred = false): void {
     if (this.settled) return _disposeResult(value);
     this.result = value;
     if (!this.observed && value !== null && (typeof value === "function" || typeof value === "object")) _keepRpcResult(this);
-    if (deferred) {
-      this.deferred = true;
-      if (this.requested) this.read();
-      return;
-    }
-    this.settled = true;
-    this.answer.resolve(value);
+    this.state = deferred ? "deferred" : "answered";
+    if (!deferred) this.answer?.resolve(value);
+    else if (this.answer) this.read();
   }
   fail(error: unknown): void {
-    this.settled = true;
-    this.answer.reject(error);
+    if (this.settled) return;
+    this.result = error;
+    this.state = "failed";
+    this.answer?.reject(error);
   }
+  get settled(): boolean { return this.state === "answered" || this.state === "failed"; }
   dispose(): void {
     if (this.disposed) return;
-    if (!this.settled && !this.deferred && !_rpcDisposeCancels()) return;
+    if (this.state === "waiting" && !_rpcDisposeCancels()) return;
     this.disposed = true;
-    _disposeResult(this.result);
-    if (!this.settled) this.fail(new DOMException(_rpcCanceled, "AbortError"));
+    if (this.state !== "failed") _disposeResult(this.result);
+    this.fail(new DOMException(_rpcCanceled, "AbortError"));
   }
 }
+
+Object.assign(RpcPath.prototype, _RPC_TRAPS);
+Object.assign(RpcPending.prototype, _RPC_TRAPS);
 
 const _rpcOps = (keys: string[], args?: unknown[]): RpcOp[] => {
   const path = args ? keys.slice(0, -1) : keys;
@@ -164,23 +224,18 @@ const _rpcOps = (keys: string[], args?: unknown[]): RpcOp[] => {
 
 // Only calls connected by a result travel together. Unrelated requests can still run
 // concurrently, even on the same connection.
-const _dispatchRpc = (batch: Set<RpcPending>): void => {
-  const calls = [...batch];
-  for (const call of calls) call.batch = null;
-  const single = calls.length === 1 ? calls[0] : undefined;
-  const solo = single && !single.disposed && !single.path.parent && !single.inputs.size &&
-    typeof single.path.endpoint.head !== "function" ? _rpcOps(single.path.keys, single.args) : [];
-  if (solo.length === 1) {
-    // A call nothing joined: the old wire format, without the pipeline machinery.
-    const only = solo[0];
-    const head = single!.path.endpoint.head as FrameHead;
-    const get = only.op === "get";
-    _rpcExchange({ ...head, method: get ? only.key : only.method, get }, get ? [] : only.args)
-      .then((value) => single!.finish(value), (error) => single!.fail(error))
-      .finally(() => single!.held?.[Symbol.dispose]());
+const _dispatchRpc = (batch: RpcPending[]): void => {
+  const call = batch[0], path = call.path, keys = path.keys, head = path.endpoint.head;
+  if (batch.length > 1 || path.parent || call.inputs || keys.length > 1 || typeof head === "function") {
+    for (const one of batch) one.batch = null;
+    _dispatchPipeline(batch);
     return;
   }
-  _dispatchPipeline(calls);
+  call.batch = null;
+  if (call.disposed) return;
+  // Nothing joined, as is usual: one call in the plain format.
+  const get = call.args ? undefined : true;
+  try { _ask(call, (id) => _rpcEncode({ ...head, id, since: call.event?.since, method: keys[0] ?? null, get }, call.args ?? [])); } catch (e) { call.reject(e); }
 };
 
 const _dispatchPipeline = async (calls: RpcPending[]): Promise<void> => {
@@ -195,7 +250,7 @@ const _dispatchPipeline = async (calls: RpcPending[]): Promise<void> => {
       const call = calls[i];
       if (!needed.has(call)) continue;
       if (call.path.parent) needed.add(call.path.parent);
-      for (const input of call.inputs.values()) needed.add(input);
+      for (const input of call.inputs?.values() ?? []) needed.add(input);
     }
     for (const call of calls) {
       if (!needed.has(call)) continue;
@@ -203,7 +258,7 @@ const _dispatchPipeline = async (calls: RpcPending[]): Promise<void> => {
       const on = parent ? indices.get(parent) : -1;
       const args = call.args?.slice();
       const refs: [number, number][] = [];
-      for (const [i, input] of call.inputs) {
+      for (const [i, input] of call.inputs ?? []) {
         const index = indices.get(input);
         if (index === undefined) args![i] = await input.read();
         else {
@@ -249,7 +304,7 @@ const _dispatchPipeline = async (calls: RpcPending[]): Promise<void> => {
       }
     }
   } catch (error) {
-    for (const call of calls) if (!call.settled) call.fail(error);
+    for (const call of calls) call.fail(error);
   } finally {
     for (const call of calls) call.held?.[Symbol.dispose]();
   }
@@ -258,6 +313,24 @@ const _dispatchPipeline = async (calls: RpcPending[]): Promise<void> => {
 const _noRpcMember = (name: string): TypeError => new TypeError('The RPC receiver does not implement the method "' + name + '".');
 
 const _reservedRpcMember = (name: string): TypeError => new TypeError("'" + name + "' is a reserved method and cannot be called over RPC.");
+
+// By prototype, the names that are methods of the program's class. Looking that up is most of what a short call does.
+const _rpcMethods = new WeakMap<object, Set<string>>();
+const _rpcMethod = (target: object, name: string): ObjectMethod => {
+  const proto = Object.getPrototypeOf(target);
+  let known = _rpcMethods.get(proto);
+  // Not from the instance, whose own fields are no methods.
+  if (known?.has(name)) return proto[name];
+  const method = _rpcMember(target, name);
+  if (typeof method !== "function") throw new TypeError('"' + name + '" is not a function.');
+  let owner = proto;
+  while (!Object.hasOwn(owner, name)) owner = Object.getPrototypeOf(owner);
+  if (Object.getOwnPropertyDescriptor(owner, name)!.value === method) {
+    if (!known) _rpcMethods.set(proto, known = new Set());
+    known.add(name);
+  }
+  return method as ObjectMethod;
+};
 
 // Only application prototypes expose a target's interface. In particular an instance
 // field (including ctx and env) cannot shadow or add a method. Data uses own keys only.
@@ -307,11 +380,11 @@ const _runRpcOps = async (target: unknown, ops: RpcOp[]): Promise<unknown> => {
       for (const step of ops.slice(i)) {
         if (step.op === "call") {
           if (step.method !== null) keys.push(step.method);
-          return new RpcPending({ endpoint: remote, keys }, step.args).read();
+          return new RpcPending(new RpcPath(remote, keys), step.args).read();
         }
         keys.push(step.key);
       }
-      return new RpcPending({ endpoint: remote, keys }).read();
+      return new RpcPending(new RpcPath(remote, keys)).read();
     }
     if (name !== null) path.push(name);
     const value = name === null ? target : _rpcMember(target, name);
@@ -344,6 +417,12 @@ const _rpcStep = (step: unknown, index: number): RpcStep => {
   return { on, ops, refs, intermediate };
 };
 
+// The method that a plain call of one method is for, without pipeline or property.
+const _simpleRpc = (target: object, head: FrameHead): ObjectMethod | undefined => {
+  const name = head.method;
+  if (head.pipeline || head.get || typeof name !== "string" || _capStubs.has(target)) return;
+  return _rpcMethod(target, name);
+};
 const _serveRpc = async (target: object, head: FrameHead, args: unknown[]): Promise<void> => {
   const response = { t: "res", id: head.id };
   const forwarded = _capStubs.get(target);
@@ -436,12 +515,15 @@ const _readRpcReplies = (text: string, received: Received): RpcReply[] => {
 // A promise can outlive its first dependent call. Keep unclaimed handles for the
 // invocation, including waitUntil, then give them back without relying on GC.
 const _keepRpcResult = (call: RpcPending): void => {
-  const event = _event();
-  if (event?.pending) (event.rpc ??= new Set()).add(call);
-  else _disposeResult(call.result);
+  const { event } = call;
+  if (!event) return _disposeResult(call.result);
+  if (event.rpc) return void event.rpc.push(call);
+  event.rpc = [call];
+  _releaseRpcResults(event, event.rpc);
 };
-const _releaseRpcResults = (event: EventState): void => {
-  if (--event.pending!) return;
-  for (const call of event.rpc ?? []) if (!call.observed) _disposeResult(call.result);
-  event.rpc?.clear();
+const _releaseRpcResults = async (event: EventState, calls: RpcPending[]): Promise<void> => {
+  try { await event.handler; } catch { /* Its caller has the error. */ }
+  for (const work of event.waiting ?? []) await work;
+  event.rpc = undefined;
+  for (const call of calls) if (!call.observed && call.state !== "failed") _disposeResult(call.result);
 };

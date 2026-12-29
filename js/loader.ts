@@ -153,7 +153,7 @@ const _workerLoader = (binding: string) => {
             const request = input instanceof Request && init === undefined ? input : new Request(input, init);
             return _fetch(await target(), request, service);
           },
-        }, (name) => _rpcProperty(endpoint, [name]));
+        }, (name) => _rpcProperty(endpoint, name));
       },
     };
   };

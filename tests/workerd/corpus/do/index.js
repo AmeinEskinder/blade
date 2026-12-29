@@ -156,6 +156,9 @@ export class Rpc extends DurableObject {
   async pong() {
     return "pong";
   }
+  get word() {
+    return "word";
+  }
   async viaRpc(name) {
     const stub = this.env.RPCDO.get(this.env.RPCDO.idFromName(name));
     try {
@@ -1249,6 +1252,24 @@ export class Probe {
           return "outer-value";
         });
         log.push("outer-awaited");
+        return report({ log });
+      },
+ // the answer of a call and of a property read comes while a section of
+ // another task is open: what follows each `await` runs after it.
+      async "/hold-rpc"() {
+        const log = [];
+        const target = this.env.RPCDO.getByName("hold-rpc-target");
+        await target.pong();
+        const calls = [
+          (async () => { log.push(`call:${await target.pong()}`); })(),
+          (async () => { log.push(`property:${await target.word}`); })(),
+        ];
+        await this.state.blockConcurrencyWhile(async () => {
+          log.push("section");
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          log.push("section-done");
+        });
+        await Promise.all(calls);
         return report({ log });
       },
       async "/nested-hold-pong"() {

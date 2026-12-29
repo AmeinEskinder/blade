@@ -116,10 +116,10 @@ export default {
     }
     if (url.pathname === "/probe-unbound") {
       // Nor can it give itself what a stub would.
-      __blade_send("[]", JSON.stringify({ t: "req", id: 900002, to: "service:auth", kind: "rpc", entrypoint: "Admin", method: "kept", grants: ["class:Order"] }));
+      __blade_send("[]", { t: "req", id: 900002, to: "service:auth", kind: "rpc", entrypoint: "Admin", method: "kept", grants: ["class:Order"] });
       await scheduler.wait(100);
-      __blade_send("[]", JSON.stringify({ t: "req", id: 900001, to: { cls: "Order", obj: url.searchParams.get("id") }, kind: "rpc", method: "ping" }));
-      __blade_send(null, JSON.stringify({ t: "req", id: 900003, to: { cls: "Order", obj: url.searchParams.get("id") }, kind: "connect", host: "x", port: 80, body: 900004 }));
+      __blade_send("[]", { t: "req", id: 900001, to: { cls: "Order", obj: url.searchParams.get("id") }, kind: "rpc", method: "ping" });
+      __blade_send(null, { t: "req", id: 900003, to: { cls: "Order", obj: url.searchParams.get("id") }, kind: "connect", host: "x", port: 80, body: 900004 });
       return new Response("sent");
     }
     if (url.pathname === "/echo-stream") {

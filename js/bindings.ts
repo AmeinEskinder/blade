@@ -48,7 +48,7 @@ const _makeServiceStub = (to: string, entrypoint: string, props?: unknown) => {
     Object.assign(stub, { queue });
   }
   const endpoint = { head: { t: "req", kind: "rpc", to, ...service } };
-  return _bindingProxy(_rpcProxy(stub, (name) => _rpcProperty(endpoint, [name])), binding);
+  return _bindingProxy(_rpcProxy(stub, (name) => _rpcProperty(endpoint, name)), binding);
 };
 
 const _mtlsFetcher = (certificateId: string) => ({

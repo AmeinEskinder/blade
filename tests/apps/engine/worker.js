@@ -167,7 +167,7 @@ export class Probe extends DurableObject {
   // looks for files that should not be there.
   forgedFrames() {
     const id = "0".repeat(64);
-    const forge = (head) => { __blade_send("[]", JSON.stringify(head)); return null; };
+    const forge = (head) => { __blade_send("[]", head); return null; };
     return [
       ...["../../etc/passwd", "a".repeat(63) + "/", "A".repeat(64), ""].map((obj) =>
         forge({ t: "req", id: 900001, to: { cls: "Probe", obj }, kind: "rpc", method: "ping" })),
@@ -175,12 +175,12 @@ export class Probe extends DurableObject {
       forge({ t: "req", id: 900003, to: "worker", kind: "event", method: "queue" }),
       forge({ t: "req", id: 900004 }), forge({ t: "req", id: 900005, to: 7, kind: [], body: "x" }),
       ...[1, 2].map(() => forge({ t: "req", id: 900006, to: { cls: "Other", obj: id }, kind: "http", url: 1, method: {}, headers: 5, body: 77 })),
-      ...Array.from({ length: 8 }, () => { __blade_send(new Uint8Array(65536), JSON.stringify({ t: "data", sid: 77 })); return null; }),
+      ...Array.from({ length: 8 }, () => { __blade_send(new Uint8Array(65536), { t: "data", sid: 77 }); return null; }),
       forge({ t: "end", sid: 77, error: {} }),
       forge({ t: "res", id: 1 }), forge({ t: "data", sid: 1 }), forge({ t: "credit", sid: -1, bytes: 1e300 }),
-      forge({ t: "ws-msg", ws: "Other/" + id + "/1", text: true }), forge({ t: "ready" }), forge([]), forge(null),
-      refused("a frame that is not JSON", () => __blade_send("", "{")),
-      refused("a 2 MiB frame", () => __blade_send("x".repeat(2097152), "{}")),
+      forge({ t: "ws-msg", ws: "Other/" + id + "/1", text: true }), forge({ t: "ready" }),
+      ...[[], null, "{}", undefined].map((head) => refused("a frame that is no object", () => forge(head))),
+      refused("a 2 MiB frame", () => __blade_send("x".repeat(2097152), {})),
     ];
   }
 

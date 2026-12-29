@@ -151,6 +151,7 @@ do/block-refusals
 do/facets
 do/facets-alarm
 do/facets-clone
+do/hold-rpc
 do/ids
 do/jurisdiction
 do/nested-block-drain

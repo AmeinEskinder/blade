@@ -221,10 +221,8 @@ const _start = (modules: ModuleTable, main: string, config: AppConfig, to: strin
 
 const _handle = (event: EventState, head: FrameHead, payload: string, traced: boolean): unknown => {
   if (!_HANDLED.has(head.t)) return _DELIVER[head.t](head, payload);
-  event.pending = 1;
-  const work = head.t !== "req" ? _DELIVER[head.t](head, payload)
+  return event.handler = head.t !== "req" ? _DELIVER[head.t](head, payload)
     : traced || head.kind === "event" ? _request(event, head, payload, traced) : _serve(head, payload);
-  return Promise.resolve(work).finally(() => _releaseRpcResults(event));
 };
 
 // Delivery must finish this turn so that the cell can send any I/O the handler awaits. The
@@ -489,7 +487,6 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
   const owner = head.kind === "cap-rpc" && typeof head.cap === "number" ? _capExports.get(head.cap) : undefined;
   if (owner) owner.refs++;
   const email = head.kind === "email" ? _event() : undefined;
-  if (email) email.emailWork = [];
   let rpc: RpcValue | undefined;
   let socket: Socket | undefined;
   try {
@@ -503,6 +500,8 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
     if (rpc && !Array.isArray(args)) throw new TypeError("Invalid RPC arguments");
     if (head.kind === "cap-rpc") {
       if (!owner || !Array.isArray(args)) throw new Error("The RPC target is gone");
+      const method = _simpleRpc(owner.value, head);
+      if (method) return _rpcEncode({ t: "res", id: head.id }, await Reflect.apply(method, owner.value, args));
       return await _serveRpc(owner.value, head, args);
     }
     if (_object !== null) {
@@ -516,8 +515,9 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
         return await _serveHttp(head, payload, (request) => object.fetch(request) as Promise<Response>);
       }
       if (!(_object instanceof DurableObject)) throw new TypeError(_NO_DO_RPC);
-      if (!(_object instanceof DurableObject)) throw new TypeError(_NO_DO_RPC);
       if (!Array.isArray(args)) throw new TypeError("Invalid RPC arguments");
+      const method = _simpleRpc(_object, head);
+      if (method) return _rpcEncode({ t: "res", id: head.id }, await Reflect.apply(method, _object, args));
       return await _serveRpc(_object, head, args);
     }
 
@@ -545,6 +545,8 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
         throw new TypeError(`The RPC receiver does not implement the method "${head.method as string}".`);
       }
       const instance = new (exported as new (ctx: WorkerContext, env: Env) => WorkerEntrypoint)(ctx, _env);
+      const method = _simpleRpc(instance, head);
+      if (method) return _rpcEncode({ t: "res", id: head.id }, await Reflect.apply(method, instance, args));
       return await _serveRpc(instance, head, args);
     }
     const who = name ? "Entrypoint " + name : "The main module";
@@ -587,8 +589,7 @@ const _serve = async (head: FrameHead, payload: string): Promise<void> => {
     _send({ t: "res", id: head.id, error: _handlerFailure(e) });
   } finally {
     // The response is already on its way. Background replies can register more work as they settle.
-    while (email?.emailWork?.length) await Promise.allSettled(email.emailWork.splice(0));
-    if (email) delete email.emailWork;
+    for (const work of email?.waiting ?? []) await work;
     rpc?.dispose();
     if (owner) _dropRef(owner);
   }

@@ -181,13 +181,18 @@ priv fn Host.post(mut h: Host, move what: Posted, size: u64) -> str fails { Host
     "null"
 }
 
-priv fn Host.send(mut h: Host, args: [std.json.Value], lent: Option<Vec<u8>>) -> str fails { HostError } {
-    let payload: Vec<u8> = match lent { .Some(bytes) => bytes.clone(), .None => std.bytes.of_str(arg_text(args, 0) ?? "") }
-    let text = arg_text(args, 1) ?? ""
-    if payload.len() > wire.MAX_PAYLOAD || text.len() > wire.MAX_HEAD / 2 {
+/// The arguments are the payload, unless it was lent, and the head. `size` is that of both as text.
+priv fn Host.send(mut h: Host, move args: buf<std.json.Value>, move lent: Option<Vec<u8>>, size: u64) -> str fails { HostError } {
+    if h.global { fail HostError { message: GLOBAL_SCOPE } }
+    if args.len() != 2 || !args[1].is_object() { fail HostError { message: "Bad frame" } }
+    let head = std.buf.pop(mut args)
+    let is_lent = lent.is_some()
+    let payload: Vec<u8> = match move lent { .Some(bytes) => bytes, .None => std.bytes.of_str(args[0].as_str() ?? "") }
+    let least = if is_lent { 0 } else { payload.len() }
+    // Writing it out again only where the escapes of the payload leave a doubt.
+    if payload.len() > wire.MAX_PAYLOAD || (size > least + wire.MAX_HEAD / 2 && head.encode().len() > wire.MAX_HEAD / 2) {
         fail HostError { message: "The message is too large: 1 MiB, and 32 KiB of headers, is the most" }
     }
-    let head = try { std.json.Value.parse(text)? } catch { _ => fail HostError { message: "Bad frame" } }
     // The JS counter spans awaits. Enforce the ceiling here too, even for raw host calls.
     if head_text(head, "t") == "req" {
         if h.subrequests_left == 0 { fail HostError { message: "Too many subrequests." } }
@@ -206,8 +211,8 @@ priv fn Host.send(mut h: Host, args: [std.json.Value], lent: Option<Vec<u8>>) ->
             fail HostError { message: "Bad RPC body" }
         }
     }
-    let size = payload.len() + text.len()
-    h.post(.Send { head, payload }, size)?
+    let total = if is_lent { size + payload.len() } else { size }
+    h.post(.Send { head, payload }, total)?
 }
 
 /// Snapshot a large buffer before fetch returns to the program. A second 32 MiB array
@@ -272,11 +277,9 @@ priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec
         h.give_sql_time(at)
         return h.stores[at].call(kind, args)?
     }
-    if h.global && (op == FN_SEND || op == FN_UPLOAD || op == FN_TIMER || op == FN_HOLD || op == FN_RANDOM || op == FN_ASSET) { fail HostError { message: GLOBAL_SCOPE } }
+    if h.global && (op == FN_UPLOAD || op == FN_TIMER || op == FN_HOLD || op == FN_RANDOM || op == FN_ASSET) { fail HostError { message: GLOBAL_SCOPE } }
     let text = if op == FN_ASSET {
         if h.assets is .Some(i) { asset(h.mounts[i], args) ?? "null" } else { "null" }
-    } else if op == FN_SEND {
-        h.send(args, lent)?
     } else if op == FN_UPLOAD {
         let at = h.codecs_for(h.vm_serial)
         h.codecs[at].upload(args, lent)?
@@ -344,15 +347,18 @@ priv enum Answer {
     Failed { message: str },
 }
 
-priv fn Host.answer(mut h: Host, op: u64, args_json: [u8], lent: Option<Vec<u8>>, room: u64) -> Answer needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, handover.ThreadTime } {
+priv fn Host.answer(mut h: Host, op: u64, args_json: [u8], move lent: Option<Vec<u8>>, room: u64) -> Answer needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, handover.ThreadTime } {
     let parsed = try { std.json.Value.parse_bytes(args_json)? } catch {
         std.json.Bad { .. } => return Answer.Failed { message: "Bad host call" }
     }
-    let args: Vec<std.json.Value> = []
-    for i in 0..parsed.len() {
-        if parsed.at_view(i) is .Some(v) { args.push(v.to_owned()) }
+    let .List { items } = move parsed else { return Answer.Failed { message: "Bad host call" } }
+    if op == FN_SEND {
+        return match try h.send(move items, move lent, args_json.len()) {
+            .Ok(text) => .Json { text: std.bytes.Bytes.from_vec(std.bytes.of_str(text)) },
+            .Err(HostError { message }) => .Failed { message },
+        }
     }
-    let answer = try { h.call(op, args, lent)? } catch {
+    let answer = try { h.call(op, items.view_of(), lent)? } catch {
         HostError { message } => return Answer.Failed { message },
         storage.Error { message } => return Answer.Failed { message },
     }
@@ -369,7 +375,7 @@ priv layer HostOs(state: std.sync.Shared<std.sync.Mutex<Host>>): bless.OsAbi nee
         let room = out_buf.len()
         let answer = std.sync.Shared.with_mutex<Host, Answer>(state, |mut h: Host| -> Answer {
             let bytes: Option<Vec<u8>> = if kind == LENT_NOTHING { .None } else { .Some(lent.to_vec()) }
-            h.answer(user_data, args_json, bytes, room)
+            h.answer(user_data, args_json, move bytes, room)
         })
         match answer {
             .Code(code) => code,

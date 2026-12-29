@@ -25,9 +25,9 @@ export default class extends WorkerEntrypoint {
     if (path === "spoof") {
       // The VM may try to talk directly to the host, even to its own permitted address.
       if (typeof __blade_send === "function") {
-        __blade_send('{"scriptName":"impostor","event":null,"diagnosticsChannelEvents":[]}', JSON.stringify({
+        __blade_send('{"scriptName":"impostor","event":null,"diagnosticsChannelEvents":[]}', {
           t: "req", to: "worker", kind: "event", method: "tail", id: 2,
-        }));
+        });
       }
       return new Response("sent");
     }

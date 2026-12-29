@@ -69,7 +69,7 @@ const _capStub = (cap: number): RemoteHandle => {
       }
     };
     const endpoint: RpcEndpoint = { head: { t: "req", to: "cap", kind: "cap-rpc", cap }, hold: dup };
-    const handle = Object.assign((...args: unknown[]) => _rpcPromise(endpoint, [], args), { dup, [Symbol.dispose]: dispose });
+    const handle = Object.assign((...args: unknown[]) => _rpcPromise(endpoint, args), { dup, [Symbol.dispose]: dispose });
     const stub = new Proxy(handle, {
       get(target, name) {
         if (name === Symbol.dispose) return target[Symbol.dispose];
@@ -77,7 +77,7 @@ const _capStub = (cap: number): RemoteHandle => {
         if (name === Symbol.toStringTag) return "JsRpcStub";
         if (name === "toString") return () => "[object JsRpcStub]";
         if (typeof name !== "string" || name === "then" || name === "toJSON") return undefined;
-        return _rpcProperty(endpoint, [name]);
+        return _rpcProperty(endpoint, name);
       },
     });
     _capStubs.set(stub, { endpoint, dup, dispose });

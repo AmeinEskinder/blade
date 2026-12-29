@@ -48,7 +48,7 @@ const checkObjectStub: Pick<CF.DurableObjectStub, "id" | "name"> = objectStub;
 type RpcSurface = Pick<Promise<unknown>, "then" | "catch" | "finally"> & Disposable;
 declare const remoteHandle: RemoteHandle;
 const checkRpcPromise: RpcSurface = remoteHandle();
-const checkRpcProperty: RpcSurface = _rpcProperty({ head: { t: "req" } }, ["value"]);
+const checkRpcProperty: RpcSurface = _rpcProperty({ head: { t: "req" } }, "value");
 const checkRpcHandle: Disposable = remoteHandle.dup();
 declare const r2Object: R2Object;
 const checkR2Checksums: CF.R2Checksums = r2Object.checksums;
