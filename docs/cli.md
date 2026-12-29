@@ -103,6 +103,39 @@ structured clone as base64.
 Send each `lease_id` once in `acks` or `retries`. A retry waits `delay_seconds` (default 0).
 A lease left out expires and the message counts as a failed delivery. Late answers have no effect.
 
+## Operator data plane
+
+Set `BLADE_DATA_TOKEN` in the environment of `blade serve` or in `--secrets` on each node.
+The file wins. Front keeps this token out of Worker bindings. It grants reads and writes to
+D1, KV and R2 and the cell listing on the public listener, under `/_blade/admin/v1/`. Use HTTPS
+off loopback. Without a token these paths fall through to the app; a missing or wrong bearer
+token gets 401.
+
+All calls take POST with a JSON body, except the R2 put, whose body is the object itself:
+
+```sh
+curl -H "Authorization: Bearer $BLADE_DATA_TOKEN" \
+  --json '{"sql":"SELECT * FROM t","params":[]}' \
+  http://127.0.0.1:8787/_blade/admin/v1/d1/main/query
+curl -H "Authorization: Bearer $BLADE_DATA_TOKEN" \
+  --json '{"key":"k","value":"v"}' \
+  http://127.0.0.1:8787/_blade/admin/v1/kv/session/put
+printf 'bytes' | curl -H "Authorization: Bearer $BLADE_DATA_TOKEN" --data-binary @- \
+  'http://127.0.0.1:8787/_blade/admin/v1/r2/files/put?key=a'
+curl -H "Authorization: Bearer $BLADE_DATA_TOKEN" \
+  --json '{}' 'http://127.0.0.1:8787/_blade/admin/v1/cells?limit=100'
+```
+
+The store rides the path: `d1/<database>/<query|execute|batch|schema|export|size>` and
+`d1/<database>/migrations/<pending|apply>`, `kv/<namespace>/<get|put|delete|list|info|bulk-put|bulk-delete>`,
+`r2/<bucket>/<get|head|put|delete|list>`. D1 and KV run on the owning object, so a call sees
+what the binding sees; R2 streams bodies both ways without holding them whole. The R2 put
+takes its key and optional `httpMetadata`/`customMetadata` JSON from the query string and
+fails past 5 GiB. The export answers the database as SQL text without the `_blade_` tables;
+migrations apply in order against a ledger table (default `d1_migrations`, a plain identifier).
+The listing walks the fleet bucket's claimed objects and needs one: without a bucket it
+answers 503.
+
 ## Health and metrics
 
 With `--admin 127.0.0.1:9090`, scrape `http://127.0.0.1:9090/metrics` with Prometheus.

@@ -71,12 +71,14 @@ priv fn dotenv_file(path: str, what: str) -> Map<str, str> needs { std.sys.Fs } 
 priv fn startup_bindings(mut o: keeper.Options) needs { std.sys.Env, std.sys.Fs } fails { keeper.StartError, std.sys.IoError } {
     let values = Map.new<str, str>()
     o.queue_token = std.sys.Env.var("BLADE_QUEUE_TOKEN") ?? ""
+    o.data_token = std.sys.Env.var("BLADE_DATA_TOKEN") ?? ""
     if o.secrets is .Some(file) {
         let given = keeper.protected_file(file, "--secrets", true, "")?
         defer given.zeroize()
         let text = std.text.from_utf8_slice(given.view_of()) ?? fail keeper.StartError { message: "Expected UTF-8 in --secrets" }
         let file_values = dotenv(text)
         if file_values.remove("BLADE_QUEUE_TOKEN") is .Some(token) { o.queue_token = token }
+        if file_values.remove("BLADE_DATA_TOKEN") is .Some(token) { o.data_token = token }
         for name in file_values.keys() {
             if file_values.lookup(name) is .Some(value) { values.insert(name.clone(), value) }
         }

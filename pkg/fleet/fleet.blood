@@ -59,6 +59,10 @@ pub fn pause(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Dur
 /// A failure means `front` is gone, which ends `Fleet.read_link`.
 priv fn send_frame(link: std.os.Fd, head: str) needs { std.sys.Net } { let _ = try std.sys.Net.send(link, wire.encode(head, [])) }
 
+priv fn send_frame_page(link: std.os.Fd, head: str, body: str) needs { std.sys.Net } {
+    let _ = try std.sys.Net.send(link, wire.encode(head, std.bytes.of_str(body).view_of().to_vec()))
+}
+
 pub fn Fleet.send(f: Fleet, head: str) needs { std.sys.Net } { f.sending.with(|mut _held: ()| { send_frame(f.link, head) }) }
 
 /// Reads until the link closes, which ends the process.
@@ -106,6 +110,8 @@ priv fn Fleet.receive(f: Fleet, frame: wire.Frame) needs { FleetServices } {
         if ObjectId.from_frame(frame) is .Some(o) { f.enqueue(o, .Forget) }
     } else if t == "forget" {
         f.forget_shard(frame.number("shard") ?? 0)
+    } else if t == "req" && frame.text("kind") == .Some("http") {
+        f.serve_cells(frame)
     } else if t == "res" {
         f.answered(frame)
     }
