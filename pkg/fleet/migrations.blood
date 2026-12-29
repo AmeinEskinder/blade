@@ -210,8 +210,7 @@ priv fn apply_steps(b: bucket.Bucket, plan: config.Plan, progress: config.Progre
     }
 }
 
-priv fn publish_app(b: bucket.Bucket, d: Deployment, plan: config.Plan, local: bool) needs { DeployServices } fails { bucket.Unavailable, config.AppError } {
-    let next = if local { LOCAL_APP.clone() } else { d.encode() }
+priv fn publish_app(b: bucket.Bucket, d: Deployment, bytes: [u8], plan: config.Plan, local: bool) needs { DeployServices } fails { bucket.Unavailable, config.AppError } {
     for _ in 0..MAX_TRIES {
         let old = b.get(APP_KEY)?
         let retry = old is .Some(o) && migrating(o)
@@ -226,11 +225,25 @@ priv fn publish_app(b: bucket.Bucket, d: Deployment, plan: config.Plan, local: b
                 fail bucket.Unavailable { why: "A migration is in progress. Repeat that deployment after the writer expires" }
             }
         } else if local && old is .Some(o) && o.body != std.bytes.of_str(LOCAL_APP) { return }
+        // A replacement writer inherits the pointer saved in the fence.
+        let next = if local { LOCAL_APP.clone() } else {
+            let app = d.clone()
+            if previous != LOCAL_APP {
+                let prior = Deployment.parse(std.bytes.of_str(previous)) ?? fail bucket.Unavailable { why: "Bad app.json" }
+                if prior.sweeping_until > wall_ms() { pause(RETRY_MS); continue }
+                app.previous = if prior.sha == d.sha { prior.previous.clone() } else { prior.sha.clone() }
+                app.revision = prior.revision + 1
+            }
+            app.encode()
+        }
         let ledger = b.get(HISTORY)?
         let progress = match ledger {
             .Some(record) => plan.progress(record.body)?,
             .None => config.Progress { done: 0, pending: false },
         }
+        // Upload after reading the pointer, on every attempt. A sweep that won the
+        // race for app.json may have deleted even a bundle with the same ETag.
+        if !local { let _ = b.put(d.key(), bytes, .Any)? }
         if !retry && progress.done == plan.steps.len() {
             if local || b.put(APP_KEY, next, condition(old))? is .Stored(_) { return }
             continue

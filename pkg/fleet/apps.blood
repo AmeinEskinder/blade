@@ -4,31 +4,43 @@ namespace fleet
 priv const APP_KEY: str = "app.json"
 priv const POLL_MS: u64 = 1500
 
-pub struct Deployment { sha: str, services: u64 }
+pub struct Deployment {
+    sha: str
+    services: u64
+    previous: str = ""
+    revision: u64 = 0
+    sweeping_until: u64 = 0
+}
 
-priv fn Deployment.key(d: Deployment) -> str { "apps/${d.sha}.bundle" }
+pub fn Deployment.key(d: Deployment) -> str { "apps/${d.sha}.bundle" }
 
-pub fn Deployment.encode(d: Deployment) -> str { "{\"format\":1,\"sha256\":\"${d.sha}\",\"services\":${d.services}}" }
+pub fn Deployment.encode(d: Deployment) -> str {
+    let sweep = if d.sweeping_until == 0 { "" } else { ",\"sweeping_until\":${d.sweeping_until}" }
+    "{\"format\":1,\"sha256\":\"${d.sha}\",\"services\":${d.services},\"previous\":\"${d.previous}\",\"revision\":${d.revision}${sweep}}"
+}
 
-priv fn Deployment.parse(bytes: [u8]) -> Option<Deployment> {
+pub fn Deployment.parse(bytes: [u8]) -> Option<Deployment> {
     if bytes.len() > 1024 { return .None }
     let v = (try std.json.Value.parse_bytes(bytes)).ok()?
     if v.get_view("format")?.as_u64()? != 1 { return .None }
     let sha = v.get_view("sha256")?.as_str()?
     let services = v.get_view("services")?.as_u64()?
     if !wire.valid_object_id(sha) || services > config.MAX_SERVICES { return .None }
-    .Some(Deployment { sha, services })
+    let previous = match v.get_view("previous") { .Some(x) => x.as_str()?, .None => "" }
+    if !previous.is_empty() && !wire.valid_object_id(previous) { return .None }
+    let revision = match v.get_view("revision") { .Some(x) => x.as_u64()?, .None => 0 }
+    let sweeping_until = match v.get_view("sweeping_until") { .Some(x) => x.as_u64()?, .None => 0 }
+    .Some(Deployment { sha, services, previous, revision, sweeping_until })
 }
 
 /// The command has already checked and packed all the Workers.
 pub fn publish(s: Settings, bytes: [u8], services: u64, migrations: config.Plan) -> str needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { config.AppError, std.sys.IoError } {
     let b = bucket.Bucket.new(s.url, s.endpoint, s.zone, s.access_key, s.secret, s.token)
         ?? fail config.AppError { message: "The bucket's address or its credentials make no sense" }
-    let d = Deployment { sha: bucket.sha256_hex(bytes), services }
+    let d = Deployment { sha: bucket.sha256_hex(bytes), services, revision: 1 }
     provide { http.DnsLookup, http.HostLookup.Cached(ADDRESS_NS), http.Client.Reactor(bucket.client_config()) } {
         try {
-            if !s.local { let _ = b.put(d.key(), bytes, .Any)? }
-            publish_app(b, d, migrations, s.local)?
+            publish_app(b, d, bytes, migrations, s.local)?
         } catch {
             bucket.Unavailable { why } => fail config.AppError { message: "Cannot deploy: ${why}" },
             config.AppError { message } => fail config.AppError { message },
@@ -114,6 +126,7 @@ pub fn Fleet.watch_app(f: Fleet) needs { FleetServices } {
         let .Some(d) = next else { continue }
         f.send("{\"t\":\"deployed\",\"sha256\":\"${d.sha}\"}")
         if f.applied.recv() ?? false {
+            f.lease.with(|mut h: Held| { h.app = .Some(d.sha.clone()) })
             if active is .Some(a) { retire("${dir}/${a.sha}") }
             active = .Some(d)
             refused = ""

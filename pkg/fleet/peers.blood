@@ -45,12 +45,15 @@ priv struct Peers {
     loads: Map<str, Load>
     moving: Option<Transfer> = .None
     next_move: u64 = 0
-    turns: u64
+    recent: Activity
+    previous: Activity
+    /// Until when to leave a newly arrived or busy object in place.
+    rest: Map<str, u64>
 }
 
 pub fn Peers.new() -> Peers {
     Peers { others: [], voters: "", fresh: 0, votes: Map.new<str, Votes>(), closed: Map.new<str, u64>(),
-        reading: Map.new<str, Recovery>(), loads: Map.new<str, Load>(), turns: 0 }
+        reading: Map.new<str, Recovery>(), loads: Map.new<str, Load>(), recent: Activity.empty(), previous: Activity.empty(), rest: Map.new<str, u64>() }
 }
 
 pub fn Fleet.margin(f: Fleet) -> bool needs { std.sys.Clock } {
@@ -121,8 +124,9 @@ pub fn Fleet.voters(f: Fleet) -> str needs { std.sys.Clock } {
     f.peers.with(|mut p: Peers| -> str { if p.fresh > mono_ms() { p.voters.clone() } else { "" } })
 }
 
-pub fn Fleet.arm(f: Fleet, o: ObjectId, mine: Owned) {
+pub fn Fleet.arm(f: Fleet, o: ObjectId, mine: Owned) needs { std.sys.Clock } {
     f.peers.with(|mut p: Peers| {
+        if mine.epoch > 1 { p.rest.insert(o.key(), mono_ms() + REST_MS) }
         p.votes.insert(o.key(), Votes { epoch: mine.epoch, voters: mine.voters.clone(), through: mine.last(), heard: Set.new<str>() })
     })
 }
@@ -130,6 +134,9 @@ pub fn Fleet.arm(f: Fleet, o: ObjectId, mine: Owned) {
 pub fn Fleet.disarm(f: Fleet, o: ObjectId) {
     f.peers.with(|mut p: Peers| {
         let _ = p.votes.remove(o.key())
+        let _ = p.rest.remove(o.key())
+        let _ = p.recent.objects.remove(o.key())
+        let _ = p.previous.objects.remove(o.key())
         if p.moving is .Some(m) && m.key == o.key() { p.moving = .None }
     })
 }

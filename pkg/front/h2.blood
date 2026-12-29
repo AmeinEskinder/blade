@@ -30,10 +30,20 @@ priv struct Exchange {
 pub struct Multiplex {
     conn: http.H2Conn
     streams: Vec<Exchange> = []
+    accepted: u32 = 0
     closed: bool = false
     period_ms: u64
     controls: u64 = 0
     idle_ms: u64
+}
+
+/// H2Conn keeps decoding HPACK and accounting for DATA above the cut without opening
+/// another stream. Its last request can include one it refused at the stream limit.
+pub fn Multiplex.go_away(mut h: Multiplex, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    h.conn.drain(mut out)
+    if out.len() > start { out.put_u32_be(start + 9, h.accepted) }
+    if h.streams.is_empty() { h.closed = true }
 }
 
 pub fn Multiplex.new(mut out: std.bytes.Bytes, now: u64) -> Multiplex {
@@ -153,6 +163,7 @@ priv fn Multiplex.request(mut h: Multiplex, id: u32, fields: Vec<http.H2Field>, 
         h.conn.reset(id, .EnhanceYourCalm, mut out)
         return
     }
+    h.accepted = id
     h.streams.push(Exchange { id, head_only: method == "HEAD", ended: end, active_ms: now })
     emit(mut frames, head, [])
 }
@@ -184,7 +195,7 @@ pub fn Multiplex.ingest(mut h: Multiplex, src: [u8], mut out: std.bytes.Bytes, m
                 },
                 .Trailers { stream, .. } => { h.upload(stream, [], true, mut out, mut frames, now) },
                 .Reset { stream, .. } => h.forget(stream, mut frames),
-                .GoAway { .. } => h.conn.drain(mut out),
+                .GoAway { .. } => h.go_away(mut out),
                 .Informational { .. } => (),
             },
         }

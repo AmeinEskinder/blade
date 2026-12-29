@@ -1,8 +1,31 @@
-/// Once a round each node tells the others how many objects it has. Move only one at
-/// a time, and only from a node that has at least two more than the recipient.
+/// Once a round each node tells the others how many objects it has and how busy they are.
+/// Move one at a time. Only the owner sees which objects did the work.
 namespace fleet
 
 priv const SETTLE_MS: u64 = 3000
+priv const REST_MS: u64 = 10 * ROUND_MS
+
+priv struct Activity { turns: u64, objects: Map<str, u64>, at: u64 }
+
+pub fn Activity.empty() -> Activity { Activity { turns: 0, objects: Map.new<str, u64>(), at: 0 } }
+
+pub fn Activity.read(frame: wire.Frame, now: u64) -> Activity {
+    let objects = Map.new<str, u64>()
+    if (try std.json.Value.parse_bytes(frame.payload)) is .Ok(.Object { keys, values }) {
+        for i in 0..keys.len() { objects.insert(keys[i].clone(), values[i].as_u64() ?? 0) }
+    }
+    Activity { turns: frame.number("turns") ?? 0, objects, at: now }
+}
+
+/// Use the last two pings. Discovery and the front's clock need not tick together.
+priv fn rate_of(p: Peers, now: u64) -> u64 {
+    if p.previous.at == 0 || p.previous.at + FRESH_MS <= now { return 0 }
+    (p.previous.turns + p.recent.turns) / 2
+}
+
+priv fn share(p: Peers, key: str) -> u64 {
+    (p.previous.objects.lookup(key) ?? 0) + (p.recent.objects.lookup(key) ?? 0)
+}
 
 priv struct Transfer { key: str, epoch: u64, target: Lease }
 
@@ -32,6 +55,55 @@ priv fn lightest(mine: u64, others: [Lease], loads: Map<str, Load>, now: u64) ->
     best
 }
 
+priv fn quiet_peer(p: Peers, mine: u64, others: [Lease], now: u64) -> Option<Lease> {
+    let rate = rate_of(p, now)
+    if rate < 32 { return .None }
+    let best: Option<Lease> = .None
+    // rate > 2 * peer + 16, without multiplying a peer's number.
+    let limit = (rate - 17) / 2
+    for l in others {
+        let load = p.loads.lookup(l.node) ?? continue
+        if load.moving || load.at + FRESH_MS <= now || load.turns > limit { continue }
+        if load.objects < mine - 1 || load.objects > mine + 1 { continue }
+        best = .Some(l.clone())
+        if load.turns == 0 { break }
+        limit = load.turns - 1
+    }
+    best
+}
+
+/// Repair a count difference with the coldest object, so it need not undo a move
+/// made for traffic. Otherwise send at most half the work of the objects still here.
+priv fn pick(p: Peers, keys: [str], others: [Lease], now: u64, turn: u64) -> Option<Transfer> {
+    if keys.len() < 2 || p.moving.is_some() || now < p.next_move { return .None }
+    let lighter = lightest(keys.len(), others, p.loads, now)
+    let target = match lighter { .Some(l) => l.clone(), .None => quiet_peer(p, keys.len(), others, now)? }
+    let total: u64 = 0
+    if lighter.is_none() {
+        let active: u64 = 0
+        for key in keys {
+            if !p.votes.contains(key) { continue }
+            if p.recent.objects.contains(key) { active += 1 }
+            total += share(p, key)
+        }
+        if active < 2 { return .None }
+    }
+    let chosen: Option<Transfer> = .None
+    let best: u64 = 0
+    for i in 0..keys.len() {
+        let key = keys[(i + turn) % keys.len()]
+        if (p.rest.lookup(key) ?? 0) > now { continue }
+        let v = p.votes.get_view(key) ?? continue
+        let n = share(p, key)
+        if lighter.is_some() {
+            if chosen.is_some() && n >= best { continue }
+        } else if n < 16 || n > total / 2 || n <= best || !p.recent.objects.contains(key) || !p.previous.objects.contains(key) { continue }
+        best = n
+        chosen = .Some(Transfer { key: key.clone(), epoch: v.epoch, target: target.clone() })
+    }
+    chosen
+}
+
 priv fn object_key(key: str) -> Option<ObjectId> {
     let slash = key.find("/") ?? return .None
     ObjectId.parse(key[0..slash].clone(), key[slash + 1..key.len()].clone())
@@ -43,7 +115,7 @@ pub fn Fleet.balance(f: Fleet, others: [Lease], since: u64, turn: u64) needs { F
         for node in p.loads.keys() {
             if p.loads.lookup(node) is .Some(l) && l.at + FRESH_MS <= now { let _ = p.loads.remove(node) }
         }
-        (p.votes.keys(), std.mem.replace(mut p.turns, 0), if p.moving is .None { 0 } else { 1 })
+        (p.votes.keys(), rate_of(p, now), if p.moving is .None { 0 } else { 1 })
     })
     for l in others {
         f.packet(l.node, l.address, "peer-load", "\"objects\":${keys.len()},\"turns\":${turns},\"moving\":${moving}", [])
@@ -57,17 +129,15 @@ pub fn Fleet.balance(f: Fleet, others: [Lease], since: u64, turn: u64) needs { F
         if epoch is .Some(e) && object_key(key) is .Some(o) { f.enqueue(o, .Enlist { epoch: e }) }
     }
     if now < since + SETTLE_MS || keys.len() < 2 || moving != 0 { return }
-    let key = keys[turn % keys.len()].clone()
-    let o = object_key(key) ?? return
-    let picked = f.peers.with(|mut p: Peers| -> Option<u64> {
-        if now < p.next_move { return .None }
-        let l = lightest(keys.len(), others, p.loads, now)?
-        let epoch = p.votes.get_view(key)?.epoch
-        p.moving = .Some(Transfer { key: key.clone(), epoch, target: l })
+    let picked = f.peers.with(|mut p: Peers| -> Option<Transfer> {
+        let m = pick(p, keys, others, now, turn)?
+        p.rest.insert(m.key.clone(), now + REST_MS)
+        p.moving = .Some(m.clone())
         p.next_move = now + 2 * ROUND_MS
-        .Some(epoch)
+        .Some(m)
     })
-    if picked is .Some(epoch) {
+    if picked is .Some(m) && object_key(m.key) is .Some(o) {
+        let epoch = m.epoch
         f.send("{\"t\":\"quiesce\",\"port\":0,${o.fields()},\"epoch\":${epoch}}")
     }
 }

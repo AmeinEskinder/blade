@@ -11,7 +11,7 @@ import hashlib, json, re, sys, time, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qsl, quote, unquote
 
-STORE, UPLOADS, COUNTS = {}, {}, {}
+STORE, UPLOADS, COUNTS, MODIFIED = {}, {}, {}, {}
 LTX = {"ranges": 0, "whole": 0, "bytes": 0}
 CONTROL = {"write_delay_ms": 0, "reject_ltx": False, "reject_wake": False, "delay_ms": 0, "fail": 0, "down": False, "rewrite": {}, "range_delay_ms": 0, "range_fail": 0, "ignore_range": 0}
 LOCK, SEQ = threading.Lock(), [0]
@@ -89,6 +89,9 @@ class H(BaseHTTPRequestHandler):
             for name in cmd.get("expire", []):
                 for key in list(STORE):
                     if key.endswith(f"/nodes/{name}.json"): del STORE[key]
+            for key in cmd.get("age", []):
+                MODIFIED[key] = time.time() - 2 * 86400
+            if "page_size" in cmd: CONTROL["page_size"] = cmd["page_size"]
             if "down" in cmd:
                 CONTROL["down"] = bool(cmd["down"])
             if "rewrite" in cmd:
@@ -103,7 +106,9 @@ class H(BaseHTTPRequestHandler):
             with LOCK:
                 data = STORE.get(src[1]) if len(src) > 1 else None
                 refused = data is not None and match is not None and match != etag(data)
-                if data is not None and not refused: STORE[key] = data
+                if data is not None and not refused:
+                    STORE[key] = data
+                    MODIFIED[key] = time.time()
             if data is None: return self.send(404, err("NoSuchKey", "missing"))
             if refused: return self.send(412, err("PreconditionFailed", "source changed"))
             return self.send(200, "<CopyObjectResult><ETag>%s</ETag></CopyObjectResult>" % etag(data))
@@ -119,7 +124,9 @@ class H(BaseHTTPRequestHandler):
         with LOCK:
             current = STORE.get(key)
             refused = (new and current is not None) or (match is not None and (current is None or match != etag(current)))
-            if not refused: STORE[key] = body
+            if not refused:
+                STORE[key] = body
+                MODIFIED[key] = time.time()
         if refused: return self.send(412, err("PreconditionFailed", "the condition does not hold"))
         self.send(200, "", {"ETag": etag(body)})
 
@@ -169,6 +176,7 @@ class H(BaseHTTPRequestHandler):
                 if match is not None and key in STORE and match != etag(STORE[key]):
                     return self.send(412, err("PreconditionFailed", "object changed"))
                 STORE.pop(key, None)
+                MODIFIED.pop(key, None)
         self.send(204, "")
 
     def list(self, q):
@@ -177,13 +185,15 @@ class H(BaseHTTPRequestHandler):
         try: maxn = min(int(q.get("max-keys", "1000")), 1000)
         except ValueError: maxn = 1000
         with LOCK:
-            names = sorted((k, len(v)) for k, v in STORE.items() if k.startswith(prefix) and k > start)
+            maxn = min(maxn, CONTROL.get("page_size", 1000))
+            names = sorted((k, len(v), MODIFIED[k]) for k, v in STORE.items() if k.startswith(prefix) and k > start)
         more, names = len(names) > maxn, names[:maxn]
         out = ['<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>',
                "<IsTruncated>%s</IsTruncated>" % ("true" if more else "false")]
-        for k, size in names:
+        for k, size, modified in names:
             shown = quote(k, safe="-_.~/") if urlenc else k.replace("&", "&amp;").replace("<", "&lt;")
-            out.append("<Contents><Key>%s</Key><Size>%d</Size></Contents>" % (shown, size))
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(modified))
+            out.append(f"<Contents><Key>{shown}</Key><Size>{size}</Size><LastModified>{stamp}</LastModified></Contents>")
         self.send(200, "".join(out) + "</ListBucketResult>")
 
     def post(self, key, q):
@@ -200,6 +210,7 @@ class H(BaseHTTPRequestHandler):
             data = b"".join(up[1][n] for n in nums)
             with LOCK:
                 STORE[key] = data
+                MODIFIED[key] = time.time()
             tag = '"%s-%d"' % (hashlib.md5(b"".join(hashlib.md5(up[1][n]).digest() for n in nums)).hexdigest(), len(nums))
             return self.send(200, "<CompleteMultipartUploadResult><ETag>%s</ETag></CompleteMultipartUploadResult>" % tag)
         return self.send(400, "no such post")

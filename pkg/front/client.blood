@@ -97,6 +97,12 @@ pub fn Client.expects_more(c: Client) -> bool { !(c.state is .Head) && !(c.state
 /// Whether there is nothing more to say.
 pub fn Client.is_finished(c: Client) -> bool { c.state is .Closing && c.output.is_empty() }
 
+pub fn Client.go_away(mut c: Client, now: u64) {
+    c.active_ms = now
+    c.h2[0].go_away(mut c.output)
+    if c.h2[0].closed { c.state = .Closing }
+}
+
 pub fn Client.expire_streams(mut c: Client, now: u64) {
     c.h2[0].expire(now, mut c.output, mut c.frames)
 }

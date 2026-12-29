@@ -67,7 +67,7 @@ cells=$(processes cell)
 NODE_EXTRA_CA_CERTS="$work/first.crt" timeout -k 2 50 node tests/tls/client.mjs "$port" "$front" "$work" || { cat "$work/log"; exit 1; }
 check "front survived" "$(processes front)" "$before"
 check "cells survived" "$(processes cell)" "$cells"
-kill "$front"
+timeout -k 2 15 node tests/tls/drain.mjs "$port" "$front" || { cat "$work/log"; exit 1; }
 timeout 16 tail --pid="$front" -f /dev/null
 wait "$front"
 front=""

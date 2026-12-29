@@ -79,15 +79,20 @@ pub fn Owner.parse(bytes: [u8]) -> Option<Owner> {
 
 /// A node's promise to be gone at `expires_ms` unless it renews it.
 @derive(Eq)
-pub struct Lease { node: str, address: str, expires_ms: u64 }
+pub struct Lease { node: str, address: str, expires_ms: u64, app: Option<str> = .None }
 
 pub fn lease_key(node: str) -> str { "nodes/${node}.json" }
 
-pub fn Lease.encode(l: Lease) -> str { "{\"node\":\"${l.node}\",\"address\":${std.json.encode<str>(l.address)},\"expires_ms\":${l.expires_ms}}" }
+pub fn Lease.encode(l: Lease) -> str {
+    let app = match l.app { .Some(sha) => ",\"app\":\"${sha}\"", .None => "" }
+    "{\"node\":\"${l.node}\",\"address\":${std.json.encode<str>(l.address)},\"expires_ms\":${l.expires_ms}${app}}"
+}
 
 pub fn Lease.parse(bytes: [u8]) -> Option<Lease> {
     let v = (try std.json.Value.parse_bytes(bytes)).ok()?
-    .Some(Lease { node: v.get_view("node")?.as_str()?, address: v.get_view("address")?.as_str()?, expires_ms: v.get_view("expires_ms")?.as_u64()? })
+    let app: Option<str> = match v.get_view("app") { .Some(x) => x.as_str(), .None => .None }
+    if app is .Some(sha) && !sha.is_empty() && !wire.valid_object_id(sha) { app = .None }
+    .Some(Lease { node: v.get_view("node")?.as_str()?, address: v.get_view("address")?.as_str()?, expires_ms: v.get_view("expires_ms")?.as_u64()?, app })
 }
 
 /// The note that an object has an alarm, for whichever node is alive then. The object's own
