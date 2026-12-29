@@ -385,6 +385,36 @@ test "federated_credentials bind one provider with its own rules" {
     assert reading("{\"federated_credentials\":[${sa}]}") == binding("federated_credentials", sa)
 }
 
+test "artifacts bind a namespace that Blade serves locally" {
+    assert reading("{\"artifacts\":[{\"binding\":\"B\",\"namespace\":\"acme\"}]}") == binding("artifacts", "{\"binding\":\"B\",\"namespace\":\"acme\"}")
+    assert reading("{\"artifacts\":[{\"binding\":\"B\",\"namespace\":\"acme\",\"remote\":false}]}") == binding("artifacts", "{\"binding\":\"B\",\"namespace\":\"acme\"}")
+    let cfg = read(std.json.Value.parse("{\"artifacts\":[{\"binding\":\"B\",\"namespace\":\"acme\"}]}")?)?
+    assert cfg.classes.contains("$$D1")
+    for bad in [
+        "{\"artifacts\":{}}",
+        "{\"artifacts\":[{\"namespace\":\"acme\"}]}",
+        "{\"artifacts\":[{\"binding\":\"bad-name\",\"namespace\":\"acme\"}]}",
+        "{\"artifacts\":[{\"binding\":\"A\"}]}",
+        "{\"artifacts\":[{\"binding\":\"A\",\"namespace\":7}]}",
+        "{\"artifacts\":[{\"binding\":\"A\",\"namespace\":\"\"}]}",
+        "{\"artifacts\":[{\"binding\":\"A\",\"namespace\":\"x\"}]}",
+        "{\"artifacts\":[{\"binding\":\"A\",\"namespace\":\"has space\"}]}",
+        "{\"artifacts\":[{\"binding\":\"A\",\"namespace\":\"acme\",\"remote\":true}]}",
+        "{\"artifacts\":[{\"binding\":\"A\",\"namespace\":\"acme\",\"remote\":\"https://artifacts.example.com\"}]}",
+        "{\"artifacts\":[{\"binding\":\"A\",\"namespace\":\"acme\",\"stray\":1}]}",
+    ] { assert reading(bad).starts_with("wrangler.json:") }
+    assert reading("{\"artifacts\":[{\"binding\":\"A\",\"namespace\":\"acme\",\"remote\":true}]}").contains("remote")
+}
+
+test "an environment selects its own artifact namespace" {
+    let source = "{\"artifacts\":[{\"binding\":\"A\",\"namespace\":\"top\"}],\"env\":{\"prod\":{\"artifacts\":[{\"binding\":\"A\",\"namespace\":\"prod\"}]}}}"
+    let .Ok(root) = try std.json.Value.parse(source) else { assert false; return }
+    let .Ok(prod) = try select(root, "prod") else { assert false; return }
+    assert prod.encode().contains("\"namespace\":\"prod\"") && !prod.encode().contains("\"namespace\":\"top\"")
+    let .Ok(base) = try select(root, "") else { assert false; return }
+    assert base.encode().contains("\"namespace\":\"top\"")
+}
+
 test "an environment selects its own token bindings" {
     let source = "{\"oidc_tokens\":[{\"binding\":\"T\",\"audience\":\"top\"}],\"federated_credentials\":[],\"env\":{\"prod\":{\"oidc_tokens\":[{\"binding\":\"T\",\"audience\":\"prod\"}]}}}"
     let .Ok(root) = try std.json.Value.parse(source) else { assert false; return }

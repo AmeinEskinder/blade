@@ -175,6 +175,31 @@ and forbidding scopes and subject). Its audience defaults to
 `env.TOKEN.getToken()` and `env.AWS.fetch(...)` are declared but not served yet: until minting
 lands they reject, so a declared binding never hands out a token or credential it did not mint.
 
+## Artifact bindings
+
+`artifacts` gives a Worker Cello's repository surface over one namespace: repository records,
+refs and content-addressed blobs, without the git protocol. The entries hold no secrets, so they
+are safe to keep in `wrangler.json`. A binding name follows the same rule as every other binding;
+the namespace is 2 to 63 bytes starting with a letter or digit, holding only letters, digits,
+`.`, `_` and `-`. Blade serves Artifacts locally, so `remote` stays absent or `false`.
+
+```json
+{
+  "artifacts": [{ "binding": "REPOS", "namespace": "acme" }]
+}
+```
+
+One namespace is one `$D1` object (`artifacts/<namespace>`), granted with the binding; every
+operation runs its statements in a single transaction. `env.REPOS` exposes `create(name, opts)`,
+`get(name)`, `list({ limit, cursor })`, `delete(name)` and `import(...)`, and each repository
+exposes `info()`, `log()`, `listRefs()`, `readCommit()`, `readTree()`, `readBlob()` and
+`readFile()`, with Cello's names, limits and error codes. Only `create`, `info`, `get`, `list`,
+`delete` and the content reads are served: repositories start empty and stay empty, so reads
+report absence (`readTree` returns `null`, `listRefs` lists no refs, `log` returns `[]`), while
+`import`, `fork`, `createToken`, `listTokens` and `revokeToken` reject until the host-API slice
+serves pushes, tokens and webhooks. `create` therefore answers without a token, and `remote` is
+the repository's path (`/git/<namespace>/<name>.git`) until smart HTTP serves it.
+
 ## Environments, constants and limits
 
 Both `blade serve app --env prod` and `blade deploy app --env prod --bucket … --endpoint …` select `env.prod`.

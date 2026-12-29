@@ -38,10 +38,10 @@ pub struct Config {
 }
 
 /// What BLADE reads at the top level.
-priv const TOP_LEVEL: [str; 28] = [
+priv const TOP_LEVEL: [str; 29] = [
     "mtls_certificates", "send_email", "ratelimits", "unsafe", "version_metadata", "analytics_engine_datasets",
     "main", "assets", "ai", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
-    "worker_loaders", "services", "workflows", "tail_consumers", "oidc_tokens", "federated_credentials",
+    "worker_loaders", "services", "workflows", "tail_consumers", "oidc_tokens", "federated_credentials", "artifacts",
     "compatibility_date", "compatibility_flags", "migrations", "rules", "define", "limits",
 ]
 /// Only about how Wrangler builds, deploys or serves a program: without them it does the same.
@@ -212,10 +212,10 @@ pub fn select(root: std.json.Value, name: str) -> std.json.Value fails { AppErro
         section.to_owned()
     }
     // What Wrangler does not let an environment inherit.
-    let scoped: [str; 20] = [
+    let scoped: [str; 21] = [
         "mtls_certificates", "send_email", "ratelimits", "unsafe", "version_metadata", "analytics_engine_datasets",
         "vars", "define", "durable_objects", "workflows", "kv_namespaces", "r2_buckets", "d1_databases", "queues", "services", "tail_consumers", "ai", "worker_loaders",
-        "oidc_tokens", "federated_credentials",
+        "oidc_tokens", "federated_credentials", "artifacts",
     ]
     let out = std.json.object()
     for i in 0..keys.len() {
@@ -551,6 +551,35 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
         else if provider == "anthropic" { check_anthropic(entry, path)? }
         else { check_openai(entry, path)? }
         bindings.push(binding_json("federated_credentials", name, entry))
+    }
+    // Namespaces, not credentials: what a repository is called and where Blade keeps it. Blade serves
+    // Artifacts locally, so `remote` stays absent or false the way Cello refuses anything else.
+    // The store is the `$D1` object of the namespace, granted with the binding; the host-API slice
+    // adds tokens, forks and webhooks on top of these rows.
+    let found_artifacts = list_of(config, "", "artifacts")?
+    for i in 0..found_artifacts.len() {
+        let path = "artifacts[${i}]"
+        check_fields(found_artifacts[i], path, ["binding", "namespace", "remote"])?
+        let name = text_of(found_artifacts[i], "binding")
+        if !is_identifier(name) { fail refused("\"${path}\" needs a binding") }
+        let ns = required_field(found_artifacts[i], path, "namespace")?
+        match artifact.validate_namespace(ns) {
+            .Some(why) => fail refused("\"${path}.namespace\" ${why}"),
+            .None => (),
+        }
+        match found_artifacts[i].get_view("remote") {
+            .None => (),
+            .Some(v) => if v.as_bool() != .Some(false) {
+                fail refused("\"${path}.remote\" must be absent or false: Blade serves Artifacts locally")
+            },
+        }
+        let val = std.json.object()
+        val.keys.push("binding")
+        val.values.push(.Str { value: name.clone() })
+        val.keys.push("namespace")
+        val.values.push(.Str { value: ns.clone() })
+        bindings.push(binding_json("artifacts", name, val.finish()))
+        if !classes.contains("$$D1") { classes.push("$$D1") }
     }
     let mail_targets: Vec<str> = []
     for entry in list_of(config, "", "send_email")? {
