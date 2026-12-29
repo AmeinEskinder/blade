@@ -92,6 +92,39 @@ const _artHmacHex = (secret: string, bytes: Uint8Array): string => {
 
 const _artRandomHex = (n: number): string => crypto.getRandomValues(new Uint8Array(n)).toHex();
 
+// Reads the request body up to `max` bytes, refusing past it without ever
+// holding more: a chunked POST with no declared length must not buffer the
+// whole push in the cell before the cap is checked. Returns `null` past the
+// cap, so the caller answers 413 having held at most one chunk over it.
+const _artReadCapped = async (request: Request, max: number): Promise<Uint8Array | null> => {
+  if (request.body === null) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value as Uint8Array;
+      size += chunk.length;
+      if (size > max) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(chunk);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.length;
+  }
+  return out;
+};
+
 // One synchronous transaction around `work`. Only the store moves here; hashing and
 // fetching stay outside, at the async edges.
 const _artTx = <T>(ctx: DurableObjectCtx, work: (sql: SqlStorage) => T): T => {
@@ -285,8 +318,8 @@ const _artServeGit = async (ctx: DurableObjectCtx, repo: string, action: string,
     return new Response("dumb HTTP is not served\n", { status: 400 });
   }
   if (request.method !== "POST") return new Response(null, { status: 405 });
-  const body = new Uint8Array(await request.arrayBuffer());
-  if (body.length > _ART_PUSH_MAX) return new Response(null, { status: 413 });
+  const body = await _artReadCapped(request, _ART_PUSH_MAX);
+  if (body === null) return new Response(null, { status: 413 });
   if (action === "upload-pack") {
     if (v2) return _artServeV2(ctx, refs, head, body);
     let ask;
@@ -803,8 +836,8 @@ const _artServeHost = async (ctx: DurableObjectCtx, rest: string, request: Reque
     return Response.json(_artRepoJson(created, namespace));
   }
   if (sub === "import-bundle" && method === "POST") {
-    const bytes = new Uint8Array(await request.arrayBuffer());
-    if (bytes.length > _ART_PUSH_MAX) return _artHostFail("memory_limit", "bundle is larger than 1 GiB");
+    const bytes = await _artReadCapped(request, _ART_PUSH_MAX);
+    if (bytes === null) return _artHostFail("memory_limit", "bundle is larger than 1 GiB");
     let bundle;
     try {
       bundle = _parseBundle(bytes);

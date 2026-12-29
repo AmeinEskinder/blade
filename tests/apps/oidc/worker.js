@@ -47,6 +47,12 @@ export default {
         return Response.json({ error: String((e && e.message) || e) }, { status: 500 });
       }
     }
+    if (url.pathname === "/forged") {
+      // The raw host function with a binding this worker never declared:
+      // the mint must refuse instead of signing as another worker.
+      const answer = __blade_oidc("getToken", "NOPE", "https://evil.example", "ES256", "victim", "1");
+      return Response.json(answer);
+    }
     if (url.pathname === "/token-rs") {
       try {
         return Response.json({ token: await env.TOKEN_RS.getToken() });

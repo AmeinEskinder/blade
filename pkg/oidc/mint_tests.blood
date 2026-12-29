@@ -42,9 +42,11 @@ priv fn jwks_once(dir: str) -> Result<(str, bool), Error> needs { std.sys.Fs, st
     out
 }
 
-priv fn call_once(global: bool, args: [std.json.Value]) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv const TOKEN_CONFIG: str = "{\"bindings\":[{\"type\":\"oidc_tokens\",\"name\":\"b\",\"value\":{\"binding\":\"b\",\"audience\":\"https://api.example.com\",\"alg\":\"ES256\",\"worker\":\"w\",\"version\":\"v\"}}]}"
+
+priv fn call_once(global: bool, config: str, args: [std.json.Value]) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let m = Mint.new("account", "https://h/_cello/oidc/accounts/account", "")
-    let out = m.call(global, args)
+    let out = m.call(global, config, args)
     Mint.close(move m)
     out
 }
@@ -181,21 +183,21 @@ test "RS256 mints nothing, in words" {
 test "the host call answers JSON, never a token it did not mint" {
     provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
         let no_args: Vec<std.json.Value> = []
-        let refused = call_once(true, no_args.view_of())
+        let refused = call_once(true, TOKEN_CONFIG, no_args.view_of())
         assert refused.contains("global scope")
-        let bad = call_once(false, no_args.view_of())
+        let bad = call_once(false, TOKEN_CONFIG, no_args.view_of())
         assert bad.contains("Bad OIDC host call")
         let rs_args: Vec<std.json.Value> = []
         for raw in ["\"getToken\"", "\"b\"", "\"https://api.example.com\"", "\"RS256\"", "\"w\"", "\"v\""] {
             rs_args.push(std.json.Value.parse(raw)?)
         }
-        let rs256 = call_once(false, rs_args.view_of())
+        let rs256 = call_once(false, "{\"bindings\":[{\"type\":\"oidc_tokens\",\"name\":\"b\",\"value\":{\"binding\":\"b\",\"audience\":\"https://api.example.com\",\"alg\":\"RS256\",\"worker\":\"w\",\"version\":\"v\"}}]}", rs_args.view_of())
         assert rs256.contains("RS256 is not served yet")
         let ok_args: Vec<std.json.Value> = []
         for raw in ["\"getToken\"", "\"b\"", "\"https://api.example.com\"", "\"ES256\"", "\"w\"", "\"v\""] {
             ok_args.push(std.json.Value.parse(raw)?)
         }
-        let out = std.json.Value.parse(call_once(false, ok_args.view_of()))?
+        let out = std.json.Value.parse(call_once(false, TOKEN_CONFIG, ok_args.view_of()))?
         let token = match out.get_view("token") {
             .Some(t) => match t.as_str() {
                 .Some(s) => s,
@@ -347,4 +349,120 @@ test "features name the bindings and the serve accepts only its own" {
     assert check_served(none_needed) is .None
     assert check_served(["oidc-tokens-v1", "federated-credentials-v1"]) is .None
     assert check_served(["artifact-push-v1"]) is .Some(_)
+}
+
+test "the host call refuses a binding the worker did not declare" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let args: Vec<std.json.Value> = []
+        for raw in ["\"getToken\"", "\"undeclared\"", "\"https://evil-aud\"", "\"ES256\"", "\"victim-worker\"", "\"1\""] {
+            args.push(std.json.Value.parse(raw)?)
+        }
+        // No bindings at all: a worker with no oidc_tokens binding mints nothing.
+        let bare = call_once(false, "{\"bindings\":[]}", args.view_of())
+        assert bare.contains("names no oidc_tokens binding")
+        // A binding of another type under the same name is not enough.
+        let fed = call_once(false, "{\"bindings\":[{\"type\":\"federated_credentials\",\"name\":\"undeclared\",\"value\":{}}]}", args.view_of())
+        assert fed.contains("names no oidc_tokens binding")
+        // A token binding under another name does not cover this one.
+        let other = call_once(false, TOKEN_CONFIG, args.view_of())
+        assert other.contains("names no oidc_tokens binding")
+        assert !other.contains("\"token\"")
+    }
+}
+
+test "the host call mints the configured audience and worker, not the guest's" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let args: Vec<std.json.Value> = []
+        for raw in ["\"getToken\"", "\"b\"", "\"https://evil-aud\"", "\"ES256\"", "\"victim-worker\"", "\"9\""] {
+            args.push(std.json.Value.parse(raw)?)
+        }
+        let out = std.json.Value.parse(call_once(false, TOKEN_CONFIG, args.view_of()))?
+        let token = match out.get_view("token") {
+            .Some(t) => match t.as_str() {
+                .Some(s) => s,
+                .None => { assert false; return }
+            },
+            .None => { assert false; return }
+        }
+        let parts = token.split(".")
+        assert parts.len() == 3u64
+        let pbytes = match b64u_decode(parts[1]) {
+            .Some(bytes) => bytes,
+            .None => { assert false; return }
+        }
+        let payload = std.json.Value.parse(std.text.from_utf8_lossy(pbytes.view_of()))?
+        assert payload.get_view("aud") is .Some(v) && v.as_str() == .Some("https://api.example.com")
+        assert payload.get_view("sub") is .Some(v) && v.as_str() == .Some("worker:${worker_id("account", "w")}")
+        assert payload.get_view("worker_id") is .Some(v) && v.as_str() == .Some("w")
+        assert payload.get_view("version_id") is .Some(v) && v.as_str() == .Some("v")
+    }
+}
+
+test "secret files are created readable only by the owner" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let at = scratch("blade-oidc-mode")?
+        defer { let _ = try std.sys.Fs.remove_tree(at.clone()) }
+        let _ = jwks_once(at.clone())?
+        let key_st = std.sys.Fs.stat("${at}/keys/es256.json")?
+        assert (key_st.mode & 0o777) == 0o600
+        let id = read_or_create_account(at.clone())?
+        assert validate_account_hex(id)
+        let acc_st = std.sys.Fs.stat("${at}/account_id")?
+        assert (acc_st.mode & 0o777) == 0o600
+    }
+}
+
+test "a world-readable secret file is tightened on read" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let at = scratch("blade-oidc-tighten")?
+        defer { let _ = try std.sys.Fs.remove_tree(at.clone()) }
+        std.sys.Fs.make_dir_all(at.clone())?
+        // What an older release wrote under a 022 umask: group- and
+        // world-readable. Repair keeps the account, not the mode.
+        std.sys.Fs.write("${at}/account_id", std.bytes.of_str("0123456789abcdef0123456789abcdef"))?
+        let before = std.sys.Fs.stat("${at}/account_id")?
+        if before.mode != 0 && before.mode & 0o077 != 0 {
+            let back = read_or_create_account(at.clone())?
+            assert back == "0123456789abcdef0123456789abcdef"
+            let after = std.sys.Fs.stat("${at}/account_id")?
+            assert (after.mode & 0o777) == 0o600
+        } else {
+            // A 077 umask already wrote it 0600: nothing to repair, and
+            // nothing must break.
+            let back = read_or_create_account(at.clone())?
+            assert back == "0123456789abcdef0123456789abcdef"
+        }
+    }
+}
+
+test "secret files refuse symlinks and hard links" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let at = scratch("blade-oidc-links")?
+        defer { let _ = try std.sys.Fs.remove_tree(at.clone()) }
+        std.sys.Fs.make_dir_all(at.clone())?
+        std.sys.Fs.write("${at}/target", std.bytes.of_str("0123456789abcdef0123456789abcdef"))?
+        // A symlink at the account path is refused, not followed, even
+        // when its target holds a well-formed account.
+        std.sys.Fs.symlink("${at}/target", "${at}/account_id")?
+        assert (try read_or_create_account(at.clone())) is .Err(_)
+        let _ = try std.sys.Fs.remove("${at}/account_id")
+        // A second hard link to the account is refused as well.
+        let id = read_or_create_account(at.clone())?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("${at}/account_id"), std.path.OsPath.from_str("${at}/account_alias"))?
+        assert (try read_or_create_account(at.clone())) is .Err(_)
+        let _ = try std.sys.Fs.remove("${at}/account_alias")
+        assert read_or_create_account(at.clone())? == id
+        // The key file gets the same refusal through the mint.
+        std.sys.Fs.make_dir_all("${at}/keys")?
+        let m = Mint.new("account", "https://h/_cello/oidc/accounts/account", at.clone())
+        let first = try m.token("https://api.example.com", "ES256", "worker:w", "w", "v")
+        Mint.close(move m)
+        assert first is .Ok(_)
+        let _ = try std.sys.Fs.remove("${at}/keys/es256.json")
+        std.sys.Fs.symlink("${at}/target", "${at}/keys/es256.json")?
+        let n = Mint.new("account", "https://h/_cello/oidc/accounts/account", at.clone())
+        let second = try n.token("https://api.example.com", "ES256", "worker:w", "w", "v")
+        Mint.close(move n)
+        assert second is .Err(_)
+    }
 }

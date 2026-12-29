@@ -212,23 +212,84 @@ pub fn issuer_for(account: str, listen_url: str) -> str needs { std.sys.Env } fa
     issuer
 }
 
+/// Stores `bytes` at `path` so only the owner can read them: a fresh file
+/// created with mode 0600, renamed over the old one. There is no chmod in
+/// `std.sys.Fs`, so creating the replacement with `open_mode_os` keeps a
+/// world-readable umask from exposing the node signing key or the account
+/// id on a multi-user host.
+priv fn store_secret(path: str, bytes: [u8]) -> () needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let nonce = try { std.sys.Random.bytes(8u64)? } catch { _ => fail Error { message: "No random source for the OIDC secret file" } }
+    let tmp = "${path}.tmp-${hex_of(nonce.view_of())}"
+    let fd = match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp.clone()), .CreateNew, 0o600)) {
+        .Ok(fd) => fd,
+        .Err(_) => fail Error { message: "Cannot write the OIDC secret file" },
+    }
+    errdefer {
+        let _ = try std.sys.Fs.remove(tmp.clone())
+    }
+    match move (try std.sys.Fs.write_all(fd, bytes)) {
+        .Ok(_) => (),
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error { message: "Cannot write the OIDC secret file" }
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.rename(tmp.clone(), path)? } catch { _ => fail Error { message: "Cannot store the OIDC secret file" } }
+}
+
+/// Reads `path` the way `keeper.protected_file` reads TLS secrets: the open
+/// refuses a final-component symlink (`O_NOFOLLOW`), and a file with more
+/// than one hard link is refused, so a swapped path cannot smuggle another
+/// file's bytes in. The buffer is wiped before it is returned.
+priv fn load_secret(path: str, what: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let bad = Error { message: "Cannot read ${what}" }
+    let fd = match move (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) { .Ok(fd) => fd, .Err(_) => fail bad }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { _ => fail bad }
+    if st.kind != .File || st.len == 0 || st.len > 1_048_576u64 { fail bad }
+    if st.nlink > 1 { fail Error { message: "${what} must have no other hard links" } }
+    let bytes = std.bytes.Bytes.with_capacity(st.len)
+    errdefer bytes.zeroize()
+    if (try { std.sys.Fs.read_at(fd, 0, st.len, mut bytes)? } catch { _ => fail bad }) != st.len { fail bad }
+    bytes
+}
+
+/// Repairs a secret file a previous release left world-readable: the mode
+/// word is real POSIX bits on host filesystems and zero on virtual layers,
+/// so a zero mode is left alone. Best-effort: a repair failure keeps the
+/// old file rather than refusing to serve.
+priv fn tighten_secret(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random } {
+    let st = try { std.sys.Fs.stat(path)? } catch { _ => return }
+    if st.mode == 0 || st.mode & 0o077 == 0 { return }
+    let _ = try store_secret(path, bytes)
+}
+
 /// Reads the account file the keeper maintains, or generates and stores one.
 /// The file holds 32 lowercase hex digits, like the derived account ids.
+/// Written 0600 and read with the link checks of `load_secret`: the account
+/// selects the node's issuer, so it is kept like the key.
 pub fn read_or_create_account(dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let path = "${dir}/account_id"
     if std.sys.Fs.exists(path) ?? false {
-        let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail Error { message: "Cannot read the OIDC account file" } }
+        let bytes = load_secret(path, "the OIDC account file")?
+        defer bytes.zeroize()
         let text = std.text.from_utf8_lossy(bytes.view_of()).trim().clone()
-        if validate_account_hex(text) { return text }
+        if validate_account_hex(text) {
+            tighten_secret(path, std.bytes.of_str(text))
+            return text
+        }
         fail Error { message: "The OIDC account file is corrupt" }
     }
     let raw = try { std.sys.Random.bytes(16u64)? } catch { _ => fail Error { message: "No random source for the OIDC account id" } }
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
     let text = hex_of(raw.view_of())
-    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch { _ => fail Error { message: "Cannot write the OIDC account file" } }
+    store_secret(path, std.bytes.of_str(text))?
     // Another keeper may have won the first-boot race: what is on disk is
     // the account, whoever wrote it.
     if std.sys.Fs.exists(path) ?? false {
-        let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail Error { message: "Cannot read the OIDC account file" } }
+        let bytes = load_secret(path, "the OIDC account file")?
+        defer bytes.zeroize()
         let back = std.text.from_utf8_lossy(bytes.view_of()).trim().clone()
         if validate_account_hex(back) { return back }
     }
@@ -431,18 +492,20 @@ priv fn Mint.load_or_generate(m: Mint) -> Key needs { std.sys.Fs, std.sys.Random
     try { std.sys.Fs.make_dir_all("${m.dir}/keys")? } catch { _ => fail Error { message: "Cannot make the OIDC key directory" } }
     let path = m.key_path()
     if std.sys.Fs.exists(path) ?? false {
-        let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail Error { message: "Cannot read the OIDC signing key" } }
-        return stored_decode(std.text.from_utf8_lossy(bytes.view_of()))?
+        let bytes = load_secret(path, "the OIDC signing key")?
+        defer bytes.zeroize()
+        let key = stored_decode(std.text.from_utf8_lossy(bytes.view_of()))?
+        tighten_secret(path, std.bytes.of_str(std.text.from_utf8_lossy(bytes.view_of())))
+        return key
     }
     let key = generate_key()?
     // Write aside and rename: a reader never sees half a key, and two
     // cells racing to generate converge on the renamed file, which both
-    // re-read below before using.
-    let nonce = try { std.sys.Random.bytes(8u64)? } catch { _ => fail Error { message: "No random source for the OIDC key file" } }
-    let tmp = "${path}.tmp-${hex_of(nonce.view_of())}"
-    try { std.sys.Fs.write(tmp, std.bytes.of_str(stored_encode(key)))? } catch { _ => fail Error { message: "Cannot write the OIDC signing key" } }
-    try { std.sys.Fs.rename(tmp, path)? } catch { _ => fail Error { message: "Cannot store the OIDC signing key" } }
-    let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail Error { message: "Cannot read the OIDC signing key" } }
+    // re-read below before using. The replacement is created 0600, so the
+    // scalar is never world-readable.
+    store_secret(path, std.bytes.of_str(stored_encode(key)))?
+    let bytes = load_secret(path, "the OIDC signing key")?
+    defer bytes.zeroize()
     stored_decode(std.text.from_utf8_lossy(bytes.view_of()))?
 }
 
@@ -615,12 +678,58 @@ pub fn Mint.answer(mut m: Mint, method: str, target: str) -> Option<Answer> need
     .Some(Answer { status: 200u64, body: m.discovery(federated), cache: "public, max-age=300" })
 }
 
+/// The `oidc_tokens` descriptor for `binding` in the calling Worker's own
+/// config, or nothing when the worker did not declare it. The audience,
+/// worker and version all come from here — trusted config stamped at build —
+/// never from the guest's arguments, mirroring the federated path, which
+/// re-derives its provider descriptor from the same config.
+priv fn bound_token(config: str, binding: str) -> Option<std.json.Value> {
+    let v = try { std.json.Value.parse(config)? } catch { _ => return .None }
+    let bindings = match v.get_view("bindings") {
+        .Some(bindings) => bindings,
+        .None => return .None,
+    }
+    let .List { items } = bindings else { return .None }
+    for i in 0..items.len() {
+        let is_token = match items[i].get_view("type") {
+            .Some(t) => t.as_str() ?? "",
+            .None => "",
+        } == "oidc_tokens"
+        let name = match items[i].get_view("name") {
+            .Some(n) => n.as_str() ?? "",
+            .None => "",
+        }
+        if is_token && name == binding {
+            return match items[i].get_view("value") {
+                .Some(descriptor) => .Some(descriptor.to_owned()),
+                .None => .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn token_field(descriptor: std.json.Value, key: str) -> str {
+    match descriptor.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
 /// The host call behind `env.BINDING.getToken()`: `__blade_oidc("getToken",
 /// binding, audience, alg, worker, version)`. Answers JSON the guest parses:
 /// `{"token"}` or `{"error"}`. A refusal in the guest's global scope keeps
 /// top-level evaluation deterministic across snapshots, like Cello's event
 /// context requirement.
-pub fn Mint.call(mut m: Mint, global: bool, args: [std.json.Value]) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+///
+/// `config` is the calling Worker's own `binding_config`, stashed by the
+/// cell before the turn: the named binding must exist there with type
+/// `oidc_tokens`, and the audience, alg, worker and version come from its
+/// descriptor, not from the guest's arguments. A worker with no such binding
+/// — or one naming a binding of another type — is refused, so nothing
+/// unguessable needs to stand in for a capability: `__blade_oidc` stays in
+/// the same JS realm as the other host functions.
+pub fn Mint.call(mut m: Mint, global: bool, config: str, args: [std.json.Value]) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if global { return "{\"error\":\"Disallowed operation called within global scope. getToken() needs a request or scheduled event.\"}" }
     if args.len() != 6u64 { return "{\"error\":\"Bad OIDC host call\"}" }
     let op = match args[0].as_str() {
@@ -632,25 +741,25 @@ pub fn Mint.call(mut m: Mint, global: bool, args: [std.json.Value]) -> str needs
         .Some(s) => s,
         .None => return "{\"error\":\"Bad OIDC host call\"}",
     }
-    let audience = match args[2].as_str() {
-        .Some(s) => s,
-        .None => return "{\"error\":\"Bad OIDC host call\"}",
+    if binding.is_empty() { return "{\"error\":\"Bad OIDC host call\"}" }
+    if args[2].as_str() is .None || args[3].as_str() is .None || args[4].as_str() is .None || args[5].as_str() is .None {
+        return "{\"error\":\"Bad OIDC host call\"}"
     }
-    let alg = match args[3].as_str() {
-        .Some(s) => s,
-        .None => return "{\"error\":\"Bad OIDC host call\"}",
+    let descriptor = match bound_token(config, binding) {
+        .Some(descriptor) => descriptor,
+        .None => return "{\"error\":${std.json.encode<str>("env.${binding}.getToken() names no oidc_tokens binding")}}",
     }
-    let worker = match args[4].as_str() {
-        .Some(s) => s,
-        .None => return "{\"error\":\"Bad OIDC host call\"}",
-    }
-    let version = match args[5].as_str() {
-        .Some(s) => s,
-        .None => return "{\"error\":\"Bad OIDC host call\"}",
-    }
-    if binding.is_empty() || audience.is_empty() || worker.is_empty() { return "{\"error\":\"Bad OIDC host call\"}" }
+    // The guest's audience, alg, worker and version ride along for shape
+    // only: what is minted is the descriptor's. Forging another audience or
+    // worker identity changes nothing.
+    let audience = token_field(descriptor, "audience")
+    let alg = token_field(descriptor, "alg")
+    let worker = token_field(descriptor, "worker")
+    let version = token_field(descriptor, "version")
+    if audience.is_empty() { return "{\"error\":\"The OIDC binding has no audience\"}" }
+    if worker.is_empty() { return "{\"error\":\"The OIDC binding has no worker\"}" }
     let subject = "worker:${worker_id(m.account, worker)}"
-    let token = try { m.token(audience, alg, subject, worker, version)? } catch { Error { message } => return "{\"error\":${std.json.encode<str>(message)}}" }
+    let token = try { m.token(audience, if alg.is_empty() { "ES256" } else { alg }, subject, worker, version)? } catch { Error { message } => return "{\"error\":${std.json.encode<str>(message)}}" }
     "{\"token\":${std.json.encode<str>(token)}}"
 }
 

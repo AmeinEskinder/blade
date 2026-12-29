@@ -216,6 +216,15 @@ pub fn Cell.activate(c: Cell, at: u64, processor_ns: u64) -> std.time.Timestamp 
         // The top level runs before any VM exists; streams it opens wait under serial zero.
         // They belong to no VM: the worker that runs the module keeps using them.
         h.vm_serial = if at < c.vms.len() { c.vms[at].serial } else { 0 }
+        // The calling Worker's own bindings, for the OIDC mint's check: the
+        // same owner the federated path re-derives its descriptor from, so a
+        // worker only mints for bindings it declared as `oidc_tokens`.
+        h.binding_config = if at < c.vms.len() {
+            match owner_of_class(c.app, c.vms[at].cls) {
+                .Some(owner) => c.app.programs[owner].binding_config.clone(),
+                .None => "",
+            }
+        } else { "" }
         // bsqlite's own clock is a constant unless it is set.
         if owner is .Some(root) {
             h.stores[root - workers].db.set_clock_wall_ns(now.ns)

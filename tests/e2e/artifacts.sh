@@ -1,6 +1,8 @@
 echo "# artifacts protocol pins"
 proto=$(node tests/e2e/artifacts-proto.mjs 2>&1) || failed=1
 check "protocol pins pass" "$(tail -1 <<<"$proto")" "artifacts-proto: all pinned"
+cap=$(node tests/e2e/artifacts-cap.mjs 2>&1) || failed=1
+check "streaming cap pins pass" "$(tail -1 <<<"$cap")" "artifacts-cap: all capped"
 
 echo "# artifacts git, host and webhooks"
 node tests/e2e/artifacts-hook.mjs "$work" $((port + 1)) &

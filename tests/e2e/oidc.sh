@@ -2,6 +2,7 @@ echo "# OIDC mint"
 fresh tests/apps/oidc --cells 1
 account=$(cat "$work/data/oidc/account_id")
 check "the account file holds 32 hex digits" "${#account}" 32
+check "the account file is owner-only" "$(stat -c %a "$work/data/oidc/account_id")" 600
 base="/_cello/oidc/accounts/$account"
 issuer="http://127.0.0.1:$port$base"
 
@@ -29,6 +30,7 @@ for (const [name, ok] of checks) if (!ok) throw new Error("claim " + name);
 console.log("claims ok");
 ' "http://127.0.0.1:$port" "$base" "$issuer" api.example.com "$token" 2>&1)
 check "Node verifies the token and its claims" "$out" "claims ok"
+check "the key file is owner-only" "$(stat -c %a "$work/data/oidc/keys/es256.json")" 600
 
 # The public documents: discovery, JWKS, HEAD and cache headers.
 check "discovery names the issuer" "$(curl -s "localhost:$port$base/.well-known/openid-configuration" | jq -r .issuer)" "$issuer"
@@ -44,6 +46,7 @@ check "another account is not this node" "$(curl -s -o /dev/null -w '%{http_code
 
 # The fail-closed halves.
 check "RS256 stays unserved" "$(get token-rs | jq -r .error)" "env.TOKEN_RS.getToken(): RS256 is not served yet: declare the OIDC binding with alg ES256"
+check "an undeclared binding mints nothing" "$(get forged | jq -r .error)" "env.NOPE.getToken() names no oidc_tokens binding"
 check "cross-provider fetch is refused" "$(get federated | jq -r .error)" "fetch failed: aws_host_not_allowed: api.openai.com is not an AWS service host"
 
 echo "# federated exchanges"
