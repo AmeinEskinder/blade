@@ -26,6 +26,7 @@ interface ConsumerConfig {
 interface AppConfig {
   assets?: AssetOptions;
   bindings: ConfigBinding[];
+  released?: string[];
   date?: string;
   flags?: string[];
   capabilities?: { name: string; stub: Binding }[];
@@ -212,6 +213,9 @@ const _start = (modules: ModuleTable, main: string, config: AppConfig, to: strin
     for (const flow of workflows) {
       _workflowClass(flow);
       _workflows.set(flow.actor, flow);
+    }
+    for (const name of config.released ?? []) {
+      if (_app && Object.hasOwn(_app, name)) throw new Error("The source Worker still exports the transferred class " + name);
     }
     for (const name of classes) if (!_workflows.has(name)) _exportedClass(name);
     return _exports;

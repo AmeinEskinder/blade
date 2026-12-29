@@ -146,7 +146,7 @@ pub fn run(link_fd: i32, data: str, cells: u64, settings: Settings) -> u8 needs 
 
 priv fn serve(link_fd: i32, data: str, cells: u64, settings: Settings) -> u8 needs { FleetServices } fails { std.sys.IoError } {
     let link = std.os.from_raw(link_fd)
-    let joined = try join(settings, data)
+    let joined = try join(settings, data, link)
     let member = match move joined {
         .Ok(m) => m,
         .Err(CannotJoin { why }) => {

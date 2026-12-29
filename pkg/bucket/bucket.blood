@@ -137,10 +137,18 @@ pub fn Bucket.delete(b: Bucket, key: str) needs { BucketServices } fails { Unava
     if reply.status != 404 { reply.expect_ok()? }
 }
 
+/// A late migration request must not remove or copy a newer object under the same name.
+pub fn Bucket.delete_version(b: Bucket, key: str, etag: str) needs { BucketServices } fails { Unavailable } {
+    let reply = b.call(Call { headers: [("if-match", etag.clone())], once: true, ..b.plain(.Delete, key) })?
+    if reply.status != 404 { reply.expect_ok()? }
+}
+
 /// Copies an object within the bucket.
-pub fn Bucket.copy_object(b: Bucket, from: str, to: str) needs { BucketServices } fails { Unavailable } {
+pub fn Bucket.copy_object(b: Bucket, from: str, to: str, version: Option<str>) needs { BucketServices } fails { Unavailable } {
     let source = "/${b.name}/${encode_path(b.full_key(from))}"
-    b.call(Call { headers: [("x-amz-copy-source", source)], ..b.plain(.Put, to) })?.expect_ok()?
+    let headers: Vec<(str, str)> = [("x-amz-copy-source", source)]
+    if version is .Some(etag) { headers.push(("x-amz-copy-source-if-match", etag.clone())) }
+    b.call(Call { headers, once: version.is_some(), ..b.plain(.Put, to) })?.expect_ok()?
 }
 
 /// The objects whose keys start with `prefix`, after the key `after` if it is given.

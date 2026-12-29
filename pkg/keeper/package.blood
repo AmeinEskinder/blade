@@ -3,6 +3,7 @@
 Package {
     name: "keeper"
     deps: [
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "keyless", caps: [.Fs] }
         Dep { name: "config", caps: [.Fs] }
         Dep { name: "wire", caps: [] }

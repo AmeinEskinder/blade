@@ -119,6 +119,16 @@ In a Durable Object binding, `script_name` names the Worker that exports the cla
 itself. Two Workers cannot own classes of the same name. Neither the name on disk nor a request for the object
 says which Worker it belongs to.
 
+Before a local start, the keeper locks the data directory and every partition. It checks the Workers in a cell
+without data. `DATA/migrations.json` holds the tags already applied and a digest of each step. After checking
+all destinations it records the next step as pending, by syncing a file, renaming it and syncing its directory.
+A retry can then find a class under either name. It moves the directory, clears the snapshots in `_blade_meta`
+and changes the `CLASS/` prefix of alarm keys. A deletion removes the directory and its alarm keys.
+Only after all partitions have been synced does the tag join the list.
+
+`idFromName` hashes the first name of a class through all its moves. Its snapshot build includes the last
+move too, so even a transfer to identical code cannot restore the old VM.
+
 An unscoped id keeps its original encoding. A namespace scoped by `jurisdiction()` puts a tag in the last
 16 hex digits of each id, leaving the partition digit distributed across cells. The tag survives conversion
 to a string, RPC and a restart. The supported names are `eu`, `us`, `fedramp` and `fedramp-high`. These
@@ -575,6 +585,8 @@ it may already count before that, once enough nodes have it on disk. The fleet p
 |---|---|
 | `app.json` | The format, SHA-256 of the deployed app and number of services |
 | `apps/SHA256.bundle` | That app and all its services |
+| `migrations.json` | Applied tags, their digests and any step in progress |
+| `retired/CLASS` | A disk returning with old votes may find that class gone |
 | `fleet.json` | The format, the current `secret`, and optionally `previous_secret` during rotation |
 | `journal-id` | The name of this fleet's directory under `peer-wal`, fixed across secret changes |
 | `nodes/NAME.json` | A node's lease, which it renews. Every start of a node makes a new name |
@@ -598,6 +610,19 @@ was to end. Of two cells that call each other the one that began first ends firs
 a waiting request gets its `own` first. Only the next cell's `ready` lets the change go on. If it cannot start,
 the cells tried go back to the previous app in reverse order. The fleet process keeps both directories until it
 hears how that ended, then looks for the next change.
+
+**A migration.** The deploy command conditionally replaces `app.json` with the target digest, a writer's
+name and a deadline. Nodes register their leases before reading that pointer. A node that sees the fence
+on joining withdraws its lease and waits. One already serving stops its cells, drains uploads and votes,
+then rejoins. The writer waits out the leases and checks the receipts of the last voters before moving a
+class. The same rule as for takeover tells it when every confirmed change is in the bucket.
+
+The fence also holds the old pointer and the ETag of `migrations.json`. While that ETag still matches,
+a refusal can restore the old app. The writer checks destinations, conditionally records the pending step
+and copies each key before deleting it. Both calls require the source ETag. It moves the `wake/` hints too.
+A repeat of the same deployment can replace an expired writer and finish what is left. Only the writer
+holding the current fence can publish the app. Nodes check its history against `migrations.json` before
+starting cells.
 
 **A write.** The turn commits to SQLite, whose log then holds the changed pages. The cell writes them to an LTX file,
 keeps the turn's frames and sends `commit`. What it kept leaves when the fleet process says `durable`. There are two

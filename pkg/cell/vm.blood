@@ -74,6 +74,7 @@ pub linear struct Host {
     /// Which objects may have an alarm due, by partition, so a restart need not open every file.
     /// Each object's own file has the truth.
     alarms: Vec<bsqlite.Database>
+    origins: Map<str, str>
     /// Streaming compression and decompression states by VM: each VM's first stream makes its
     /// own table, dropped with the VM, so one VM can never see or break another's streams.
     codecs: Vec<CodecTable>
@@ -102,10 +103,10 @@ priv struct CodecTable {
     uploads: Vec<BufferedUpload> = [],
 }
 
-pub fn Host.new(move alarms: Vec<bsqlite.Database>, cells: u64, disk: Disk, move mounts: Vec<AssetMount>) -> Host {
+pub fn Host.new(move alarms: Vec<bsqlite.Database>, cells: u64, disk: Disk, move mounts: Vec<AssetMount>, origins: Map<str, str>) -> Host {
     Host {
         stores: Vec.new_linear<storage.Store>(), active: .None, assets: .None, mounts: move mounts, global: false, outbox: [], outbox_bytes: 0, log_lines: 0,
-        reply: std.bytes.Bytes.new(), alarms: move alarms, codecs: Vec.new_linear<CodecTable>(), languages: intl.Tables.new(), vm_serial: 0, cells, disk,
+        reply: std.bytes.Bytes.new(), alarms: move alarms, origins: origins.clone(), codecs: Vec.new_linear<CodecTable>(), languages: intl.Tables.new(), vm_serial: 0, cells, disk,
     }
 }
 
@@ -325,7 +326,8 @@ priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec
     } else if op == FN_INTL {
         h.languages.answer(arg_text(args, 0) ?? "", arg_text(args, 1) ?? "", arg_text(args, 2) ?? "")
     } else if op == FN_ID {
-        std.json.encode<str>(name_id(arg_text(args, 0) ?? "", arg_text(args, 1) ?? ""))
+        let cls = arg_text(args, 0) ?? ""
+        std.json.encode<str>(name_id(h.origins.get(cls) ?? cls, arg_text(args, 1) ?? ""))
     } else if op == FN_RANDOM {
         std.json.encode<str>(random_base64(arg_number(args, 0) ?? 0)?)
     } else {

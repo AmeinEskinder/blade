@@ -39,3 +39,5 @@ check "alarm set before a crash fires after it" "$(get stats)" '{"stored":5,"inM
 
 echo "# flush"
 tests/flush.sh $((port + 3)) || failed=1
+
+. tests/e2e/migrations.inc

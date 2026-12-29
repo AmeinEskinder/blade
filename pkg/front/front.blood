@@ -181,6 +181,14 @@ priv fn Front.take_from_process(mut f: Front, i: u64, port: u64, frame: wire.Fra
         return true
     }
     let is_fleet = port == wire.fleet_port(f.cells)
+    if is_fleet && t == "migrating" {
+        if !f.switch.stopping { std.sys.Net.send(f.keeper, [handover.MIGRATING])? }
+        return true
+    }
+    if is_fleet && t == "waiting" && !f.processes[i].ready {
+        f.processes[i].started_ms = f.now.ms
+        return true
+    }
     if is_fleet && t == "lease" {
         check_lease(f.fleet.lease)?
         f.fleet.lease = read_deadline(frame)

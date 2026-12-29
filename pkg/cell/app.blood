@@ -34,6 +34,7 @@ priv struct WorkerProgram {
 priv struct App {
     /// Every Worker program: the main app first, then any `--service` Workers.
     programs: Vec<WorkerProgram>
+    migrations: config.Plan
     runtime: str
     /// The program of the built-in objects behind the other bindings.
     system: str
@@ -85,7 +86,11 @@ priv fn owner_of_class(app: App, cls: str) -> Option<u64> {
 priv fn build_of_class(app: App, cls: str) -> str {
     if is_system(cls) { return app.system_build.clone() }
     match owner_of_class(app, cls) {
-        .Some(i) => app.programs[i].build.clone(),
+        .Some(i) => {
+            let build = app.programs[i].build
+            if app.migrations.builds.get_view(cls) is .Some(tag) { return std.enc.hex_32(std.crypto.sha256("${build}\n${tag}")) }
+            build.clone()
+        },
         .None => app.programs[0].build.clone(),
     }
 }
@@ -105,7 +110,7 @@ pub fn Sources.add(mut s: Sources, at: u64, file: str, bytes: [u8]) fails { conf
 }
 
 /// Link exactly as a cell would, without running any of the program.
-pub fn sources(dir: str, services: [str], asset_dirs: [str], environment: str) -> (Vec<config.Source>, Vec<AssetMount>) needs { std.sys.Clock, std.sys.Fs } fails { config.AppError } {
+pub fn sources(dir: str, services: [str], asset_dirs: [str], environment: str) -> (Vec<config.Source>, Vec<AssetMount>, config.Plan) needs { std.sys.Clock, std.sys.Fs } fails { config.AppError } {
     let inputs = Sources.new(true)
     let app = load_app(dir, services, asset_dirs, environment, config.Limits {}, false, false, "{}", mut inputs)?
     for program in app.programs {
@@ -115,7 +120,7 @@ pub fn sources(dir: str, services: [str], asset_dirs: [str], environment: str) -
             if bless.rt_add_wasm_bytes(mut rt, w.bytes) is .Err(why) { fail config.AppError { message: "${w.name}: ${why}" } }
         }
     }
-    (inputs.workers, inputs.mounts)
+    (inputs.workers, inputs.mounts, app.migrations)
 }
 
 /// Before linking, another Worker may name a class this one does not bind itself.
@@ -128,6 +133,7 @@ priv struct WorkerSpec {
     config: config.Config
     rules: str
     workflows: Vec<config.Workflow>
+    released: Vec<str> = []
 }
 
 priv fn with_secrets(options: std.json.Value, secrets: std.json.Value) -> std.json.Value fails { config.AppError } {
@@ -242,7 +248,9 @@ priv fn link_worker(spec: WorkerSpec, at: u64, runtime: str, to: str, ai_rest: b
         let stat = std.sys.Fs.stat(file) ?? fail config.AppError { message: "Cannot stat ${file}" }
         ", \"${std.enc.hex_32(hash.finish())}\", ${stat.modified.ns / 1_000_000}"
     } else { "" }
-    bundle.finish(spec.main, spec.config.json, to, own, "${spec.config.limits.subrequests}, ${spec.rules}, [${std.text.join(flows, ",")}], ${!spec.config.tail_consumers.is_empty()}, ${ai_rest}, ${email_webhook}${metadata}")?
+    let json = spec.config.json
+    if !spec.released.is_empty() { json = "{\"released\":${std.json.encode<Vec<str>>(spec.released)},${json[1..json.len()]}" }
+    bundle.finish(spec.main, json, to, own, "${spec.config.limits.subrequests}, ${spec.rules}, [${std.text.join(flows, ",")}], ${!spec.config.tail_consumers.is_empty()}, ${ai_rest}, ${email_webhook}${metadata}")?
     WorkerProgram {
         limits: spec.config.limits, name: spec.name.clone(), source: bundle.source, spans: bundle.spans, wasms: bundle.wasms, loaders: spec.config.loaders.clone(), binding_config: spec.config.json.clone(),
         certificates: spec.config.certificates.clone(), mail_targets: spec.config.mail_targets.clone(),
@@ -276,6 +284,21 @@ priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], environment: 
         specs.push(spec)
     }
     let (allowed_classes, allowed_workers) = resolve_bindings(mut specs)?
+    let migrations = config.plan([s.name.clone() for s in specs], [s.config.migrations.clone() for s in specs])?
+    for i in 0..specs.len() {
+        let name = specs[i].name.clone()
+        specs[i].released = migrations.released.get(name) ?? []
+        for cls in specs[i].config.classes {
+            if config.removed(migrations.steps, cls) { fail config.AppError { message: "The migrations remove the bound class ${cls}" } }
+            if migrations.owners.get_view(cls) is .Some(owner) && owner != name {
+                fail config.AppError { message: "Worker ${name} still claims the migrated class ${cls}" }
+            }
+        }
+        // A transfer can leave a class without a binding. Its alarms still need its export.
+        for cls in migrations.owners.keys() {
+            if migrations.owners.lookup(cls) == .Some(name.clone()) && !specs[i].config.classes.contains(cls) { specs[i].config.classes.push(cls.clone()) }
+        }
+    }
     let tails = config.resolve_tails([s.name.clone() for s in specs], [s.config.tail_consumers.clone() for s in specs])?
     let programs: Vec<WorkerProgram> = []
     let classes: Vec<str> = [config.CACHE_CLASS.clone()]
@@ -317,5 +340,5 @@ priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], environment: 
         programs[i].build = if tag_builds { std.enc.hex_32(std.crypto.sha256("${plain}\n${bindings}")) } else { plain }
     }
     let system_build = std.enc.hex_32(std.crypto.sha256("${HOST_BUILD}\n${ENGINE_PIN}\n${intl.DATA_PIN}\n${system}"))
-    App { programs, runtime, system, classes, system_build }
+    App { programs, migrations, runtime, system, classes, system_build }
 }

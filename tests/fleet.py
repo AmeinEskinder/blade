@@ -899,6 +899,141 @@ export default class extends WorkerEntrypoint {
     for n in nodes: n.stop()
 
 
+def class_migrations():
+    app, service = Path(work, "move"), Path(work, "source")
+    app.mkdir()
+    service.mkdir()
+    template = Path(ROOT, "tests/migrations/worker.js").read_text()
+    base = f"http://127.0.0.1:{S3_PORT}"
+    env = dict(os.environ, AWS_ACCESS_KEY_ID="key", AWS_SECRET_ACCESS_KEY=S3_SECRET)
+    cmd = [f"{ROOT}/bin/blade", "deploy", app, "--service", service, "--bucket", "s3://test/move", "--endpoint", base]
+    source = [{"tag": "one", "new_sqlite_classes": ["Room"]}]
+    target = []
+
+    def prepare(version, cls, remote):
+        binding = {"name": "ROOMS", "class_name": cls}
+        if remote: binding["script_name"] = "svc"
+        config = {"migrations": target, "vars": {"VERSION": version}}
+        if cls: config["durable_objects"] = {"bindings": [binding]}
+        (app / "wrangler.json").write_text(json.dumps(config))
+        (service / "wrangler.json").write_text(json.dumps({"name": "svc", "migrations": source}))
+        worker = template.replace("Room", cls or "Unused")
+        (app / "worker.js").write_text(worker[worker.index("export default"):] if remote else worker)
+        (service / "worker.js").write_text(worker if remote else "export default {};")
+
+    def deploy(ok=True):
+        result = subprocess.run(cmd, env=env, capture_output=True, timeout=40)
+        if ok and result.returncode: raise RuntimeError(result.stderr.decode())
+        return result
+
+    def record(name):
+        with urllib.request.urlopen(f"{base}/test/move/{name}.json") as response:
+            return json.load(response)
+
+    def running(version):
+        try: return all(node.get("up", timeout=2) == version for node in nodes)
+        except OSError: return False
+
+    prepare("one", "Room", True)
+    deploy()
+    nodes = [Node(i, prefix="move", app=None, cells=1, peers=True) for i in [6, 7]]
+    a, b = nodes
+    saved = json.loads(a.get("write"))
+    check("the service wrote SQL, KV, an alarm and live memory", saved[1:3] == ["sql", "kv"] and saved[3] > 0 and saved[4] == 1)
+    saved[4] = 0
+    source.append({"tag": "two", "renamed_classes": [{"from": "Room", "to": "Hall"}]})
+    prepare("two", "Hall", True)
+    # Kill the writer before its first ledger write. A replacement must still be able
+    # to reopen the previous app when the destination turns out to be occupied.
+    prior = record("app")
+    occupied = f"{base}/test/move/cells/Hall/taken"
+    with urllib.request.urlopen(urllib.request.Request(occupied, b"existing", method="PUT")): pass
+    a.signal(signal.SIGSTOP)
+    try:
+        writer = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            check("the writer fenced the fleet before checking destinations", eventually(lambda: "migrating" in record("app")))
+        finally:
+            writer.kill()
+            writer.wait()
+        expired = record("app")
+        expired["until"] = 0
+        with urllib.request.urlopen(urllib.request.Request(
+                f"{base}/test/move/app.json", json.dumps(expired).encode(), method="PUT")): pass
+    finally:
+        a.signal(signal.SIGCONT)
+    conflict = deploy(False)
+    with urllib.request.urlopen(occupied) as response:
+        check("a conflicting rename after a crash reopens the old app and keeps both classes",
+              conflict.returncode == 1 and b"destination already has data" in conflict.stderr and response.read() == b"existing"
+              and record("app") == prior and record("migrations")["tags"] == ["one"] and eventually(lambda: running("one"), 20)
+              and json.loads(b.get("read"))[:4] == saved[:4])
+    with urllib.request.urlopen(urllib.request.Request(occupied, method="DELETE")): pass
+    key, = [k for k in bucket()["owners"] if k.startswith("move/cells/Room/")]
+    voters = {Path(n.data, "replicas/node").read_text() for n in nodes}
+    check("both disks can confirm before the rename", eventually(
+        lambda: set(bucket()["owners"][key]["voters"].split(",")) == voters))
+    rejected = bucket()["requests"].get("rejected", 0)
+    bucket(reject_ltx=True)
+    try:
+        saved[2] = "on peers"
+        change = json.loads(a.get("change", timeout=4))
+        check("both disks confirm a change while the bucket refuses it", change[:4] == saved[:4]
+              and eventually(lambda: bucket()["requests"].get("rejected", 0) > rejected))
+        thread, result = in_background(deploy)
+        check("a migration closes admission", eventually(lambda: "migrating" in record("app")))
+        rival = deploy(False)
+    finally:
+        bucket(reject_ltx=False)
+    thread.join(40)
+    check("only the holder of the deployment fence moves objects",
+          getattr(result.get("result"), "returncode", 1) == 0 and (rival.returncode == 0 or b"migration is in progress" in rival.stderr))
+    check("both nodes rejoin after the rename", eventually(lambda: running("two"), 20))
+    check("a peer reads the same named id, SQL, KV and alarm with a fresh heap", json.loads(b.get("read")), saved)
+    keys = [k for k in bucket()["keys"] if k.startswith("move/")]
+    check("the wake hint moved with the LTX files",
+          any("/cells/Hall/" in k and k.endswith(".ltx") for k in keys)
+          and any("/wake/" in k and "-Hall-" in k for k in keys)
+          and not any("/cells/Room/" in k or "-Room-" in k for k in keys))
+    deploy()
+    check("repeating the deploy preserves the data", json.loads(a.get("read")), saved)
+    target.append({"tag": "three", "transferred_classes": [{"from": "Hall", "from_script": "svc", "to": "Hall"}]})
+    prepare("three", "Hall", False)
+    deploy()
+    check("the main Worker owns the service's class", eventually(lambda: running("three"), 20))
+    check("a same-name transfer keeps its data", json.loads(a.get("read")), saved)
+    source[0]["tag"] = "changed"
+    prepare("bad", "Hall", False)
+    bad = deploy(False)
+    check("mutating an applied tag leaves the deployment alone",
+          bad.returncode == 1 and b"migrations.json" in bad.stderr and running("three"))
+    source[0]["tag"] = "one"
+    for node in nodes: node.stop()
+    target.append({"tag": "four", "renamed_classes": [{"from": "Hall", "to": "Meeting"}]})
+    prepare("four", "Meeting", False)
+    bucket(reject_wake=True)
+    try:
+        broken = deploy(False)
+    finally:
+        bucket(reject_wake=False)
+    keys = bucket()["keys"]
+    check("an interrupted move leaves the tag pending after copying the database",
+          broken.returncode == 1 and "pending" in record("migrations") and "migrating" in record("app")
+          and any(k.startswith("move/cells/Meeting/") and k.endswith(".ltx") for k in keys)
+          and any(k.startswith("move/wake/") and "-Hall-" in k for k in keys))
+    deploy()
+    nodes = [Node(i, prefix="move", app=None, cells=1, peers=True) for i in [6, 7]]
+    check("the interrupted move resumes with the same id and alarm", json.loads(nodes[0].get("read")), saved)
+    target.append({"tag": "five", "deleted_classes": ["Meeting"]})
+    prepare("five", "", False)
+    deploy()
+    check("the app runs after dropping the class", eventually(lambda: running("five"), 20))
+    check("no deleted objects or alarms remain", not any(
+        k.startswith("move/") and ("/cells/Meeting/" in k or "-Meeting-" in k or "-Hall-" in k) for k in bucket()["keys"]))
+    check("the shared ledger records each step once", record("migrations")["tags"], ["one", "two", "three", "four", "five"])
+    for node in nodes: node.stop()
+
+
 def deployed_tails():
     fixture = Path(ROOT) / "tests/services/tails"
     subprocess.run([f"{ROOT}/bin/blade", "deploy", fixture / "observer", "--service", fixture / "producer",
@@ -943,6 +1078,7 @@ def everything():
         ipv6()
         deployments()
         deployed_tails()
+        class_migrations()
     clean_hibernation()
     frozen_reads()
     bucket_blip()

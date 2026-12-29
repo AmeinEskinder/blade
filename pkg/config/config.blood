@@ -26,6 +26,7 @@ pub struct Config {
     rules: Vec<ModuleRule>
     loaders: Vec<str>
     classes: Vec<str>
+    migrations: Vec<Migration>
     services: Vec<BoundWorker>
     workflows: Vec<Workflow>
     tail_consumers: Vec<str>
@@ -80,8 +81,6 @@ priv const RUNTIME_FLAGS: [str; 34] = [
     "service_binding_extra_handlers", "websocket_standard_url_and_extensions", "websocket_legacy_url_and_extensions",
 ]
 priv const CONSUMER: [str; 7] = ["queue", "type", "max_batch_size", "max_batch_timeout", "max_retries", "retry_delay", "dead_letter_queue"]
-/// Without effect if the list is empty. Else BLADE would keep or lose data that the author did not mean to.
-priv const CLASS_CHANGES: [str; 3] = ["renamed_classes", "deleted_classes", "transferred_classes"]
 
 /// A kind of binding that a built-in class serves.
 priv struct Service {
@@ -443,12 +442,6 @@ priv fn check_config(config: std.json.Value) fails { AppError } {
     for flag in list_of(config, "", "compatibility_flags")? {
         if !holds(FLAGS, flag.as_str() ?? "") { fail refused("compatibility flag ${flag.encode()} is not supported") }
     }
-    let migrations = list_of(config, "", "migrations")?
-    for i in 0..migrations.len() {
-        let names: Vec<str> = ["tag", "new_classes", "new_sqlite_classes"]
-        for change in CLASS_CHANGES { if list_of(migrations[i], "", change)?.is_empty() { names.push(change.clone()) } }
-        check_fields(migrations[i], "migrations[${i}]", names)?
-    }
 }
 
 /// Whether `text` is a real date, as `YYYY-MM-DD`.
@@ -488,6 +481,7 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
     check_config(config)?
     let _ = assets_of(config)?
     let own_name = text_of(config, "name")
+    let migrations = migrations_of(config)?
     let bindings: Vec<str> = []
     let classes: Vec<str> = []
     let bound: Vec<BoundWorker> = []
@@ -577,6 +571,7 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
         check_fields(objects[i], "durable_objects.bindings[${i}]", ["name", "class_name", "script_name"])?
         let name = text_of(objects[i], "name")
         let class_name = text_of(objects[i], "class_name")
+        if removed(migrations, class_name) { fail refused("the migrations remove the bound class ${class_name}") }
         if name.is_empty() || !is_identifier(class_name) { fail AppError { message: "A Durable Object binding needs a name and a class_name" } }
         let script = text_of(objects[i], "script_name")
         if objects[i].get_view("script_name") is .Some(_) && script.is_empty() {
@@ -707,7 +702,7 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
     let mode = if node_of(config) == .AsyncContext { ",\"als\":true" } else if node_of(config) == .All && !v2 { ",\"legacyNode\":true" } else { "" }
     let registry = if modern_registry(config) { ",\"modern\":true" } else { "" }
     let json = "{\"bindings\":[${std.text.join(bindings, ",")}]${registry}${mode}${assets_json}${flags_json}${date_json}${node_json(config)}}"
-    Config { json, limits: limits_of(config)?, defines: defines_of(config)?, rules, loaders, classes, services: bound, workflows, tail_consumers, certificates, mail_targets, ai_egress, consumers, crons }
+    Config { json, limits: limits_of(config)?, defines: defines_of(config)?, rules, loaders, classes, migrations, services: bound, workflows, tail_consumers, certificates, mail_targets, ai_egress, consumers, crons }
 }
 
 priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
