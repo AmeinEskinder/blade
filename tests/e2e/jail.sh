@@ -5,7 +5,7 @@ tests/escape.py || failed=1
 echo "# engine limits and jail"
 fresh tests/apps/engine --cells 2
 get "" >/dev/null
-check "one directory per partition" "$(find "$work/data" -mindepth 1 -maxdepth 1 ! -name lock -printf '%f\n' | sort | tr '\n' ' ')" "part-0 part-1 part-2 part-3 part-4 part-5 part-6 part-7 part-8 part-9 part-a part-b part-c part-d part-e part-f "
+check "one directory per partition" "$(find "$work/data" -mindepth 1 -maxdepth 1 ! -name lock ! -name oidc -printf '%f\n' | sort | tr '\n' ' ')" "part-0 part-1 part-2 part-3 part-4 part-5 part-6 part-7 part-8 part-9 part-a part-b part-c part-d part-e part-f "
 misplaced=""
 for f in $(find "$work/data" -name '*.sqlite' ! -name 'alarms.sqlite' -printf '%P\n'); do
     id=$(basename "$f" | cut -d. -f1)
@@ -40,7 +40,7 @@ for cell in $(processes cell); do taskset -apc "0-$(($(nproc --all) - 1))" "$cel
 
 cell=$(processes cell | head -1); jail="/proc/$cell"
 check "jail: no network" "$(awk 'NR>2 && $1!="lo:"' "$jail/net/dev" | wc -l)" 0
-check "jail: no files of the system" "$(ls "$jail/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "app blade data dev "
+check "jail: no files of the system" "$(ls "$jail/root" | grep -vx 'lib\|lib64' | tr '\n' ' ')" "app blade data dev oidc "
 check "jail: no capabilities" "$(awk '/CapEff/{print $2}' "$jail/status")" 0000000000000000
 check "jail: a filter for system calls" "$(awk '/^Seccomp:/{print $2}' "$jail/status")" 2
 check "jail: no terminal" "$(ps -o tty= -p "$cell" | tr -d ' ')" "?"
