@@ -1,0 +1,100 @@
+/// The operator data-plane API: token-gated reads and writes to D1, KV and R2, and the cell
+/// listing, on the public listener. It reuses the queue pull shape: the paths live beside the
+/// app's own routes, the bearer token never reaches a cell, and the switch answers 404 when no
+/// token is configured, 401 on a bad one and 405 on anything but POST.
+///
+/// D1 and KV calls go to the owning object, the way queue pull goes to its queue: the identity
+/// rides the URL because front routes without reading bodies. R2 goes to its bucket's object.
+/// The cell listing goes to the fleet process, which owns the bucket the listing walks. What the
+/// object or the fleet answers goes back untouched: a cell's error mapping is the API's.
+namespace front
+
+/// The longest store name the URL carries. Long enough for any binding id, short enough that
+/// the rewritten head stays far below the head limit.
+priv const MAX_STORE_NAME: u64 = 512
+
+/// One data-plane call: the surface, the named store (empty for the cell listing), and the
+/// action on it. The query string is not part of this: it rides along for the object or the
+/// fleet to read.
+priv fn dataplane_path(f: wire.Frame) -> Option<(str, str, str)> {
+    let url = f.text("url")?
+    if !url.contains("/_blade/admin/v1/") { return .None }
+    let parsed = (try http.parse_url(url)).ok()?
+    let path = parsed.target.split("?")[0].split("/")
+    if path.len() < 5 || path[1] != "_blade" || path[2] != "admin" || path[3] != "v1" { return .None }
+    if path.len() == 5 && path[4] == "cells" { return .Some(("cells", "", "list")) }
+    if path.len() == 8 && path[4] == "d1" && path[6] == "migrations" && (path[7] == "pending" || path[7] == "apply") {
+        let name = path[5].clone()
+        if name.is_empty() || name.len() > MAX_STORE_NAME { return .None }
+        return .Some(("d1", name, "migrations/${path[7]}"))
+    }
+    if path.len() != 7 { return .None }
+    let surface = path[4].clone()
+    let name = path[5].clone()
+    let action = path[6].clone()
+    if name.is_empty() || name.len() > MAX_STORE_NAME { return .None }
+    if surface == "d1" {
+        if action == "query" || action == "execute" || action == "batch" || action == "schema" || action == "export" || action == "size" {
+            return .Some((surface, name, action))
+        }
+    } else if surface == "kv" {
+        if action == "get" || action == "put" || action == "delete" || action == "list" || action == "info" || action == "bulk-put" || action == "bulk-delete" {
+            return .Some((surface, name, action))
+        }
+    } else if surface == "r2" {
+        if action == "get" || action == "head" || action == "put" || action == "delete" || action == "list" {
+            return .Some((surface, name, action))
+        }
+    }
+    .None
+}
+
+/// The query string of the client's URL, with its `?`, or empty. The rewritten request keeps it
+/// so the object or the fleet reads the same parameters the operator sent.
+priv fn dataplane_query(f: wire.Frame) -> str {
+    let url = f.text("url") ?? ""
+    let halves = url.split("?")
+    if halves.len() < 2 { return "" }
+    let tail: Vec<str> = []
+    for i in 1..halves.len() { tail.push(halves[i].clone()) }
+    "?${std.text.join(tail, "?")}"
+}
+
+/// The class behind a surface's objects.
+priv fn dataplane_class(surface: str) -> str {
+    if surface == "d1" { "$$D1" } else if surface == "kv" { "$$KV" } else { "$$R2" }
+}
+
+/// A data-plane call as a request to its object. Neither the app nor the object gets the bearer
+/// token: the headers go out empty, and the internal URL names only the surface and the action.
+/// The body, when the client sent one, travels untouched, so a streamed R2 put never sits whole
+/// in front. The operator-ingress marker is the URL itself: only front writes it, and the
+/// object's data-plane branch only answers it.
+priv fn dataplane_request(f: wire.Frame, surface: str, name: str, action: str) -> std.json.Value {
+    let cls = dataplane_class(surface)
+    let to = std.json.object()
+    to.push("cls", .Str { value: cls.clone() })
+    to.push("obj", .Str { value: wire.name_id(cls, name) })
+    to.push("name", .Str { value: name.clone() })
+    let head = std.json.object()
+    for key in ["t", "id", "kind", "method", "body", "bodyLength"] {
+        if f.head.get_view(key) is .Some(v) { head.push(key.clone(), v.to_owned()) }
+    }
+    head.push("url", .Str { value: "http://admin/${surface}/${action}${dataplane_query(f)}" })
+    head.push("headers", .List { items: std.buf.new<std.json.Value>() })
+    head.push("to", to.finish())
+    head.finish()
+}
+
+/// The cell listing as a request to the fleet process. The fleet never reads bodies, so the
+/// filters ride the query string and the client's body, if any, is cancelled unread.
+priv fn dataplane_cells_request(f: wire.Frame) -> std.json.Value {
+    let head = std.json.object()
+    for key in ["t", "id", "kind", "method"] {
+        if f.head.get_view(key) is .Some(v) { head.push(key.clone(), v.to_owned()) }
+    }
+    head.push("url", .Str { value: "http://admin/cells${dataplane_query(f)}" })
+    head.push("headers", .List { items: std.buf.new<std.json.Value>() })
+    head.push("to", .Str { value: "fleet" })
+    head.finish()
+}

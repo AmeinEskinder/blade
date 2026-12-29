@@ -89,6 +89,7 @@ pub struct Switch {
     connect_ok: bool
     ai_ok: bool
     queue_token: str = ""
+    data_token: str = ""
     /// Objects can be on other nodes.
     replicated: bool
     stopping: bool = false
@@ -298,6 +299,9 @@ priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64)
     // Loader addresses are local to the originating cell. Keep the usual
     // request and stream numbering, credit and cancellation on this route.
     if from < s.cells && (target == "loader" || target.starts_with("dynamic:")) { return .Ok(from) }
+    // The operator cell listing goes to the fleet process, which owns the bucket the listing
+    // walks. Only front writes this target: clients address workers, loaders and objects.
+    if target == "fleet" { return .Ok(wire.fleet_port(s.cells)) }
     if target == "worker" || target.starts_with("service:") {
         for _ in 0..s.cells {
             s.turn = (s.turn + 1) % s.cells
@@ -334,6 +338,27 @@ priv fn Switch.request(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64
             return
         }
         f.head = queue_request(f, queue, action)
+    }
+    if port >= FIRST_CLIENT && dataplane_path(f) is .Some((surface, name, action)) {
+        let status: u64 = if s.data_token.is_empty() { 404 } else if !queue_authorized(f, s.data_token) { 401 } else if f.text("method") != .Some("POST") { 405 } else { 200 }
+        if status != 200 {
+            s.say(port, "{\"t\":\"res\",\"id\":${id},\"status\":${status},\"headers\":[]}", now_ms)
+            s.discard(port, f, now_ms)
+            return
+        }
+        if surface == "cells" {
+            // Without a bucket no fleet process runs, so nothing could answer the listing.
+            if !s.replicated {
+                s.say(port, "{\"t\":\"res\",\"id\":${id},\"status\":503,\"headers\":[]}", now_ms)
+                s.discard(port, f, now_ms)
+                return
+            }
+            let dropped = f.number("body")
+            f.head = dataplane_cells_request(f)
+            if dropped is .Some(sid) { s.say(port, "{\"t\":\"cancel\",\"sid\":${sid}}", now_ms) }
+        } else {
+            f.head = dataplane_request(f, surface, name, action)
+        }
     }
     if s.replicated && port >= FIRST_CLIENT { f.head = wire.with_number(f.head, "since", now_ms + s.day_ms) }
     match s.destination(port, f, now_ms) {

@@ -121,7 +121,7 @@ priv fn run_jailed(role: str, link: i32, args: Vec<str>) -> u8 needs { std.os.Li
     if (try handover.Descriptors.blade_lockdown()) is .Err(_) {
         fail front.StartError { message: "Cannot restrict the jailed process with seccomp" }
     }
-    if role == "front" && args.len() == 6 { return front.run(link, std.num.parse_u64(args[0]) ?? 1, args[1] == "fetch", args[2] == "connect", args[3] == "replicated", std.num.parse_u64(args[4]) ?? 1000, args[5] == "ai", std.sys.Env.var("BLADE_QUEUE_TOKEN") ?? "")? }
+    if role == "front" && args.len() == 6 { return front.run(link, std.num.parse_u64(args[0]) ?? 1, args[1] == "fetch", args[2] == "connect", args[3] == "replicated", std.num.parse_u64(args[4]) ?? 1000, args[5] == "ai", std.sys.Env.var("BLADE_QUEUE_TOKEN") ?? "", std.sys.Env.var("BLADE_DATA_TOKEN") ?? "")? }
     if role == "cell" && args.len() >= 12 {
         let max_object_bytes = std.num.parse_u64(args[5]) ?? DEFAULT_MAX_OBJECT_BYTES
         let max_data_bytes = std.num.parse_u64(args[6]) ?? DEFAULT_MAX_DATA_BYTES

@@ -59,4 +59,160 @@ _SYSTEM.$D1 = class $D1 extends DurableObject {
     if (!(image instanceof ArrayBuffer)) throw new Error("Invalid database image");
     return image;
   }
+
+  // One migration, applied and recorded in a single transaction, so a failure
+  // rolls back whole and a re-run starts clean.
+  async migrate(table: string, name: string, sqlText: string): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(sqlText);
+      this._wrote = true;
+      this.ctx.storage.sql.exec(`INSERT INTO "${table}" (name) VALUES (?)`, name);
+    });
+  }
+
+  // The operator data plane: POST http://admin/d1/<action> with a JSON body, behind
+  // front's bearer token. Only front writes these URLs, and this object is the database
+  // the path named, so no identity travels in the body. Answers stream nothing: batches
+  // run as one transaction, and only the export leaves as text.
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    // DurableObject defines no fetch: without an admin URL there is no handler, as before.
+    if (url.host !== "admin" || !url.pathname.startsWith("/d1/")) return new Response(null, { status: 404 });
+    try {
+      return await this._admin(url.pathname.slice("/d1/".length), request);
+    } catch (e) {
+      return _adminFail(e);
+    }
+  }
+
+  async _admin(op: string, request: Request): Promise<Response> {
+    const input = await _adminBody(request, 32 << 20);
+    _adminScope(input, "database", this.ctx);
+    const sql = this.ctx.storage.sql;
+    if (op === "query") {
+      const statement = _adminString(input, "sql");
+      const params = input.params === undefined ? [] : input.params;
+      if (!Array.isArray(params)) throw new Error('"params" must be an array');
+      return Response.json(await this.query([[statement, params]], null));
+    }
+    if (op === "execute") {
+      return Response.json(await this.script(_adminString(input, "sql")));
+    }
+    if (op === "batch") {
+      if (!Array.isArray(input.statements)) throw new Error('"statements" must be an array of {"sql", "params"}');
+      const statements = input.statements.map((item, index): [unknown, unknown[]] => {
+        if (!item || typeof item !== "object" || !("sql" in item) || typeof item.sql !== "string") {
+          throw new Error(`batch statement ${index} needs a "sql" string`);
+        }
+        const params = "params" in item ? item.params : [];
+        if (!Array.isArray(params)) throw new Error(`batch statement ${index} needs "params" to be an array`);
+        return [item.sql, params];
+      });
+      return Response.json(await this.query(statements, null));
+    }
+    if (op === "schema") {
+      return Response.json(await this.query([["SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid", []]], null));
+    }
+    if (op === "export") {
+      return new Response(this._adminExport(), { headers: { "content-type": "application/sql" } });
+    }
+    if (op === "size") {
+      return Response.json({ bytes: sql.databaseSize });
+    }
+    if (op === "migrations/pending" || op === "migrations/apply") {
+      const table = _adminTable(input.table);
+      this.ctx.storage.transactionSync(() => {
+        sql.exec(`CREATE TABLE IF NOT EXISTS "${table}" (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)`);
+      });
+      const applied = new Set(sql.exec(`SELECT name FROM "${table}"`).toArray().map((row) => String(row.name)));
+      if (!Array.isArray(input.migrations)) throw new Error('"migrations" must be an array of {"name", "sql"}');
+      const wanted = input.migrations.map((item, index): { name: string; sql: string } => {
+        if (!item || typeof item !== "object" || !("name" in item) || typeof item.name !== "string" || !("sql" in item) || typeof item.sql !== "string") {
+          throw new Error(`migration ${index} needs a "name" and a "sql" string`);
+        }
+        return { name: item.name, sql: item.sql };
+      });
+      const pending = wanted.filter(({ name }) => !applied.has(name));
+      if (op === "migrations/pending") return Response.json({ table, pending: pending.map(({ name }) => name) });
+      const done: string[] = [];
+      for (const { name, sql: text } of pending) {
+        await this.migrate(table, name, text);
+        done.push(name);
+      }
+      return Response.json({ table, applied: done });
+    }
+    return _adminFail(404, "not_found");
+  }
+
+  // The live database as SQL: schema beside data in creation order, one snapshot.
+  _adminExport(): string {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const parts: string[] = [];
+      const objects = sql.exec("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid").toArray();
+      for (const row of objects) {
+        if (typeof row.sql !== "string" || row.sql === "" || (typeof row.name === "string" && row.name.startsWith("_blade_"))) continue;
+        parts.push(row.sql + ";");
+      }
+      for (const row of objects) {
+        if (row.type !== "table" || typeof row.name !== "string" || row.name.startsWith("sqlite_") || row.name.startsWith("_blade_")) continue;
+        const quoted = '"' + row.name.replace(/"/g, '""') + '"';
+        for (const record of sql.exec(`SELECT * FROM ${quoted}`).toArray()) {
+          parts.push(`INSERT INTO ${quoted} VALUES (${Object.values(record).map(_adminD1Value).join(", ")});`);
+        }
+      }
+      return parts.join("\n");
+    });
+  }
+};
+
+// The operator data plane's shared request plumbing. Front gates the token and the method;
+// these only shape the JSON the object answers. System files share one scope, so every
+// name here carries the _admin prefix.
+const _adminFail = (e: unknown, message?: string): Response => {
+  if (typeof message === "string") return Response.json({ error: message }, { status: 404 });
+  let status = 400;
+  if (e && typeof e === "object" && "status" in e && typeof e.status === "number") status = e.status;
+  return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status });
+};
+
+// The JSON body of a data-plane call, bounded before it is parsed.
+const _adminBody = async (request: Request, maxBytes: number): Promise<Record<string, unknown>> => {
+  const text = await request.text();
+  if (text.length > maxBytes) throw new Error("the body is larger than the data-plane limit");
+  let json: unknown = {};
+  if (text.trim() !== "") json = JSON.parse(text);
+  if (!json || typeof json !== "object" || Array.isArray(json)) throw new Error("the body must be a JSON object");
+  return json as Record<string, unknown>;
+};
+
+const _adminString = (input: Record<string, unknown>, name: string): string => {
+  if (typeof input[name] !== "string") throw new Error(`"${name}" must be a string`);
+  return input[name] as string;
+};
+
+// The scope the caller's path named must be this object. Front routed by it; a body that
+// names another is a mistake, not a redirect.
+const _adminScope = (input: Record<string, unknown>, name: string, ctx: DurableObjectCtx): void => {
+  if (input[name] === undefined) return;
+  const own = typeof ctx.id === "string" ? ctx.id : ctx.id.name as string;
+  if (input[name] !== own) throw new Error(`"${name}" names another store`);
+};
+
+// A migrations ledger is a plain identifier: it reaches the SQL as one.
+const _adminTable = (table: unknown): string => {
+  const name = table === undefined ? "d1_migrations" : table;
+  if (typeof name !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+    throw new Error("the migrations table must be a plain identifier");
+  }
+  return name;
+};
+
+const _adminD1Value = (value: unknown): string => {
+  if (value === null || value === undefined) return "NULL";
+  if (typeof value === "number" || typeof value === "bigint") return String(value);
+  if (typeof value === "string") return "'" + value.replace(/'/g, "''") + "'";
+  const bytes = value instanceof ArrayBuffer ? new Uint8Array(value) : value instanceof Uint8Array ? value : null;
+  if (bytes !== null) return "X'" + bytes.toHex() + "'";
+  throw new Error("cannot export a value of type " + typeof value);
 };
