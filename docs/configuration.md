@@ -138,6 +138,43 @@ With `http_pull`, the client chooses the batch size. A lease lasts `visibility_t
 milliseconds (1 to 43,200,000, default 30,000). Either consumer retries a message `max_retries`
 times (0 to 100, default 3), then sends it to `dead_letter_queue` if given, else drops it.
 
+## Token and federated credential bindings
+
+`oidc_tokens` and `federated_credentials` declare what a Worker may mint, not the credentials
+themselves: the entries hold descriptors, so they are safe to keep in `wrangler.json`. A binding
+name follows the same rule as every other binding. The audience is 1 to 2048 printable ASCII bytes
+without whitespace; `alg` is `"ES256"` (the default) or `"RS256"`.
+
+```json
+{
+  "oidc_tokens": [{ "binding": "TOKEN", "audience": "api.example.com" }],
+  "federated_credentials": [
+    { "binding": "AWS", "provider": "aws", "role_arn": "arn:aws:iam::123456789012:role/app", "region": "eu-west-1" },
+    { "binding": "GCP", "provider": "gcp", "workload_identity_provider": "projects/123/locations/global/workloadIdentityPools/pool/providers/provider" }
+  ]
+}
+```
+
+Each provider has its own required fields. AWS takes a full IAM role ARN
+(`arn:aws:iam::<12-digit-account-id>:role/<role-name>`) and a region such as `eu-west-1`
+(China and GovCloud regions are not served); its audience defaults to `sts.amazonaws.com`.
+Google takes a workload identity provider of the form
+`projects/<numeric-project>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`,
+an optional service-account email ending in `.gserviceaccount.com`, up to 20 scopes starting with
+`https://www.googleapis.com/auth/` (defaulting to the `cloud-platform` scope), an optional subject
+(a Google Workspace user email, requiring the service account and explicit scopes), and an
+optional `target_url` (an HTTPS public DNS origin without a path, requiring the service account
+and forbidding scopes and subject). Its audience defaults to
+`https://iam.googleapis.com/<workload-identity-provider>`. Anthropic takes a lowercase-UUID
+`organization_id`, a `federation_rule_id` starting with `fdrl_`, and optional `workspace_id`
+(`wrkspc_`) and `service_account_id` (`svac_`); its audience defaults to
+`https://api.anthropic.com`. OpenAI takes `identity_provider_id` and `service_account_id` of 1 to
+256 printable ASCII bytes without whitespace; its audience defaults to
+`https://api.openai.com/v1`.
+
+`env.TOKEN.getToken()` and `env.AWS.fetch(...)` are declared but not served yet: until minting
+lands they reject, so a declared binding never hands out a token or credential it did not mint.
+
 ## Environments, constants and limits
 
 Both `blade serve app --env prod` and `blade deploy app --env prod --bucket … --endpoint …` select `env.prod`.
