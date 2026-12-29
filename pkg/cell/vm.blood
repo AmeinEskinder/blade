@@ -30,6 +30,8 @@ priv const FN_ASSET: u64 = 14
 priv const FN_HTML: u64 = 15
 priv const FN_UPLOAD: u64 = 16
 priv const FN_FACET: u64 = 17
+/// Minting OIDC tokens for the running Worker's declared bindings.
+priv const FN_OIDC: u64 = 18
 
 priv const CB_FAILED: i64 = -2
 priv const CB_REPLY: i64 = -102
@@ -74,6 +76,9 @@ pub linear struct Host {
     /// Which objects may have an alarm due, by partition, so a restart need not open every file.
     /// Each object's own file has the truth.
     alarms: Vec<bsqlite.Database>
+    /// This node's OIDC issuer: account, issuer URL and key cache, shared by
+    /// every VM of the process. The files keep the cells on the same key.
+    oidc: oidc.Mint
     origins: Map<str, str>
     /// Streaming compression and decompression states by VM: each VM's first stream makes its
     /// own table, dropped with the VM, so one VM can never see or break another's streams.
@@ -103,10 +108,11 @@ priv struct CodecTable {
     uploads: Vec<BufferedUpload> = [],
 }
 
-pub fn Host.new(move alarms: Vec<bsqlite.Database>, cells: u64, disk: Disk, move mounts: Vec<AssetMount>, origins: Map<str, str>) -> Host {
+pub fn Host.new(move alarms: Vec<bsqlite.Database>, cells: u64, disk: Disk, move mounts: Vec<AssetMount>, origins: Map<str, str>, move issuer: oidc.Mint) -> Host {
     Host {
         stores: Vec.new_linear<storage.Store>(), active: .None, assets: .None, mounts: move mounts, global: false, outbox: [], outbox_bytes: 0, log_lines: 0,
         reply: std.bytes.Bytes.new(), alarms: move alarms, origins: origins.clone(), codecs: Vec.new_linear<CodecTable>(), languages: intl.Tables.new(), vm_serial: 0, cells, disk,
+        oidc: move issuer,
     }
 }
 
@@ -150,7 +156,8 @@ pub fn Host.drop_codecs(mut h: Host, serial: u64) {
 }
 
 pub fn Host.close(move h: Host) needs { std.sys.Fs } {
-    let Host { stores, alarms, .. } = move h
+    let Host { stores, alarms, oidc: issuer, .. } = move h
+    oidc.Mint.close(move issuer)
     std.Vec.drain_with<storage.Store>(move stores) { move s => storage.Store.close(move s) }
     std.Vec.drain_with<bsqlite.Database>(move alarms) { move db => bsqlite.Database.close(move db) }
 }
@@ -319,6 +326,11 @@ priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec
     } else if op == FN_ID {
         let cls = arg_text(args, 0) ?? ""
         std.json.encode<str>(wire.name_id(h.origins.get(cls) ?? cls, arg_text(args, 1) ?? ""))
+    } else if op == FN_OIDC {
+        // The mint answers JSON itself, including its refusals: the guest
+        // parses `{"token"}` or throws `{"error"}`. Nothing leaves the host
+        // as a frame-level failure that the guest could mistake for a token.
+        oidc.Mint.call(mut h.oidc, h.global, args)
     } else if op == FN_RANDOM {
         std.json.encode<str>(random_base64(arg_number(args, 0) ?? 0)?)
     } else {
@@ -425,6 +437,7 @@ priv fn new_runtime(cpu_ms: u64) -> bless.Runtime needs { std.sys.Clock } {
     bless.rt_register_host_fn(mut rt, "__bless_compress", 4, sync, HOST_CB, FN_COMPRESS)
     bless.rt_register_host_fn(mut rt, "__bless_intl", 3, sync, HOST_CB, FN_INTL)
     bless.rt_register_host_fn(mut rt, "__blade_upload", 3, sync, HOST_CB, FN_UPLOAD)
+    bless.rt_register_host_fn(mut rt, "__blade_oidc", 6, sync, HOST_CB, FN_OIDC)
     rt
 }
 

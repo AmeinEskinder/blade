@@ -80,6 +80,7 @@ python3 tests/fleet/s3.py "$((port + 10))" >>"$work/log" 2>&1 & server=$!
 while ! curl -s -o /dev/null "localhost:$((port + 10))/_control"; do sleep 0.05; done
 check "blade deploy" "$(AWS_ACCESS_KEY_ID=key AWS_SECRET_ACCESS_KEY=secret ./bin/blade deploy "$app" --bucket s3://test/blood --endpoint "http://127.0.0.1:$((port + 10))" 2>&1 | grep -o "app.wasm\|blood.js\|worker.js\|main.blood" | sort -u | tr '\n' ' ')" "app.wasm blood.js worker.js "
 check "blade deploy applies the app's migrations" "$(curl -fsS "localhost:$((port + 10))/test/blood/migrations.json" | jq -c .tags)" '["v1"]'
+check "blade deploy --json prints no OIDC identity for an app without OIDC bindings" "$(AWS_ACCESS_KEY_ID=key AWS_SECRET_ACCESS_KEY=secret ./bin/blade deploy "$app" --bucket s3://test/blood --endpoint "http://127.0.0.1:$((port + 10))" --json 2>/dev/null | jq -c '{uses, identity}')" '{"uses":[],"identity":null}'
 
 check "blade build wants Blood" "$(./bin/blade build tests/apps/context --out "$work/no" 2>&1)" 'blade: blade build is for Workers in Blood, and "main" is no .blood file'
 check "a missing compiler" "$(BLADE_BLOOD=/none ./bin/blade build "$app" --out "$work/no" 2>&1 | grep -o "needs the compiler")" "needs the compiler"

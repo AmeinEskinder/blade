@@ -269,7 +269,21 @@ priv fn serve_node(move o: Options) -> u8 needs { KeeperServices } fails { Start
         let port = give_listener(k.link, handover.CLIENTS, address)?
         if k.options.admin is .Some(addr) { let _ = give_listener(k.link, handover.ADMIN, addr)? }
         if k.options.bucket is .Some(b) { let _ = give_listener(k.link, handover.NODES, b.advertise)? }
-        stopped = k.run(mut poller, signals, "${scheme}://${address.with_port(port).text()}")?
+        // This node's OIDC issuer: the stable account file, and the issuer URL from the
+        // explicit value, the public origin, or the listener just opened. The cells start
+        // below with both in their environment.
+        let oidc_url = "${scheme}://${address.with_port(port).text()}"
+        let account = match try oidc.read_or_create_account("${k.options.data}/oidc") {
+            .Ok(account) => account,
+            .Err(e) => fail StartError { message: e.message },
+        }
+        let issuer = match try oidc.issuer_for(account.clone(), oidc_url) {
+            .Ok(issuer) => issuer,
+            .Err(e) => fail StartError { message: e.message },
+        }
+        k.options.oidc_account = account
+        k.options.oidc_issuer = issuer
+        stopped = k.run(mut poller, signals, oidc_url)?
         Option<StartError>.None
     } catch {
         StartError { message } => .Some(StartError { message }),

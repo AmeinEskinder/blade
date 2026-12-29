@@ -465,6 +465,98 @@ priv fn binding_json(type_name: str, name: str, value: std.json.Value) -> str {
     "{\"type\":\"${type_name}\",\"name\":${std.json.encode<str>(name)},\"value\":${value.encode()}}"
 }
 
+/// The Worker's own identity on its OIDC descriptors: `worker` is the
+/// Worker's name, `version` its version metadata or empty. The mint reads
+/// both from the binding value, which is trusted config like the audience,
+/// never script input. Stamping keeps `read()` free of link-time knowledge.
+pub fn stamp_oidc(json: str, worker: str, version: str) -> str {
+    let parsed = try { std.json.Value.parse(json)? } catch { _ => return json.clone() }
+    let out = std.json.object()
+    let stamped = std.buf.new<std.json.Value>()
+    if parsed is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "bindings" {
+                out.keys.push(keys[i].clone())
+                out.values.push(values[i].clone())
+                continue
+            }
+            let .List { items } = values[i] else { continue }
+            for j in 0..items.len() { stamped.push(stamp_binding(move items[j].clone(), worker, version)) }
+        }
+    }
+    out.keys.push("bindings")
+    out.values.push(.List { items: stamped })
+    out.finish().encode()
+}
+
+/// One binding with the Worker's identity on its value, when it is an OIDC
+/// descriptor. Anything else rides through untouched.
+priv fn stamp_binding(move item: std.json.Value, worker: str, version: str) -> std.json.Value {
+    if !is_oidc_binding(item) { return item }
+    let entry = std.json.object()
+    if item is .Object { keys, values } {
+        for j in 0..keys.len() {
+            if keys[j] == "value" { continue }
+            entry.keys.push(keys[j].clone())
+            entry.values.push(values[j].clone())
+        }
+    }
+    let value = match binding_value(item) {
+        .Some(v) => v,
+        .None => return item,
+    }
+    let descriptor = std.json.object()
+    if value is .Object { keys, values } {
+        for j in 0..keys.len() {
+            descriptor.keys.push(keys[j].clone())
+            descriptor.values.push(values[j].clone())
+        }
+    }
+    descriptor.keys.push("worker")
+    descriptor.values.push(.Str { value: worker.clone() })
+    descriptor.keys.push("version")
+    descriptor.values.push(.Str { value: version.clone() })
+    entry.keys.push("value")
+    entry.values.push(descriptor.finish())
+    entry.finish()
+}
+
+/// The binding's configured value, if it has one. A separate call so the
+/// borrow of `item` ends before the rebuild borrows it again.
+priv fn binding_value(item: std.json.Value) -> Option<std.json.Value> {
+    match item.get_view("value") {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Whether the binding is an OIDC descriptor. A separate call so the
+/// borrow of `item` ends before the rebuild borrows it again.
+priv fn is_oidc_binding(item: std.json.Value) -> bool {
+    let kind = match item.get_view("type") {
+        .Some(t) => t.as_str() ?? "",
+        .None => return false,
+    }
+    kind == "oidc_tokens" || kind == "federated_credentials"
+}
+
+/// Whether the Worker's options declare OIDC minting or federated exchanges: the two halves of
+/// the identity `blade deploy --json` prints and the serve-time `oidc.check_served` gate in
+/// `cell.load_app` reads. A present but empty list uses nothing.
+pub fn binding_uses(options: std.json.Value) -> (bool, bool) {
+    (uses_list(options, "oidc_tokens"), uses_list(options, "federated_credentials"))
+}
+
+priv fn uses_list(options: std.json.Value, key: str) -> bool {
+    match options.get_view(key) {
+        .Some(list) => match list {
+            .List { items } => items.len() != 0u64,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
 /// `b` with what it binds in the field `service.target`.
 priv fn with_target(b: std.json.Value, service: Service) -> std.json.Value {
     if !text_of(b, service.target).is_empty() { return b.clone() }

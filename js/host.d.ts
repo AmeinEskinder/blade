@@ -63,6 +63,16 @@ declare function __blade_alarm(op: "delete"): null;
 declare function __blade_savepoint(op: "begin" | "release" | "rollback"): null;
 /// The id `idFromName` gives for `name` under class `cls`.
 declare function __blade_id(cls: string, name: string): string;
+/// Mints an OIDC token for the running Worker's declared binding: answers
+/// `{token}` or `{error}` as a value, which the guest binding returns or throws.
+declare function __blade_oidc(
+  op: "getToken",
+  binding: string,
+  audience: string,
+  alg: string,
+  worker: string,
+  version: string,
+): { token?: unknown; error?: unknown };
 /// Metadata, then at most 64 KiB of the same file, in base64.
 interface AssetFile { is_dir: false; tag: string; size: number }
 declare function __blade_asset(path: string): AssetFile | { is_dir: true } | null;

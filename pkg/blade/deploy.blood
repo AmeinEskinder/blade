@@ -70,6 +70,16 @@ priv fn describe_upload(workers: [config.Source], total_bytes: u64) needs { std.
 pub fn deploy(o: keeper.Options, data: str) -> u8 needs { keeper.KeeperServices, std.os.Libc, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { config.AppError, keeper.StartError, std.sys.IoError } {
     let .Some(b) = o.bucket else { return usage() }
     if o.services.len() > config.MAX_SERVICES { fail config.AppError { message: "Too many services" } }
+    // The OIDC descriptors before `prepare` moves the apps into the stage.
+    let app_options = config.select(config.read_file(o.app.code.dir)?, o.app.environment)?
+    let (uses_tokens, uses_federated) = config.binding_uses(app_options.clone())
+    let script = config.text_of(app_options, "name")
+    for i in 0..o.services.len() {
+        let service_options = config.select(config.read_file(o.services[i].code.dir)?, o.services[i].environment)?
+        let (tokens, federated) = config.binding_uses(service_options)
+        uses_tokens = uses_tokens || tokens
+        uses_federated = uses_federated || federated
+    }
     // A deploy beside a running blade must leave its bundled files alone.
     let nonce = std.sys.Random.bytes(16) ?? fail config.AppError { message: "No random source" }
     let stage = "${data}/deploy-${std.enc.hex_str(nonce)}"
@@ -105,5 +115,28 @@ pub fn deploy(o: keeper.Options, data: str) -> u8 needs { keeper.KeeperServices,
     }
     let sha = fleet.publish(settings, bytes, services.len(), migrations)?
     std.sys.Stdio.eprintln("[blade] deployed ${sha}")
+    if o.json {
+        // The workload identity of this deployment: whose tokens these are, for the
+        // federated exchanges to check. Null without OIDC bindings or an account.
+        let account = match try oidc.deploy_account(.Some(b.url.clone())) {
+            .Ok(account) => account,
+            .Err(e) => fail config.AppError { message: e.message },
+        }
+        let issuer = if account is .Some(id) {
+            match try oidc.deploy_issuer(id.clone()) {
+                .Ok(issuer) => issuer,
+                .Err(e) => fail config.AppError { message: e.message },
+            }
+        } else { Option<str>.None }
+        let uses: Vec<str> = []
+        if uses_tokens { uses.push(oidc.FEATURE_OIDC_TOKENS_V1.clone()) }
+        if uses_federated { uses.push(oidc.FEATURE_FEDERATED_CREDENTIALS_V1.clone()) }
+        let identity = match oidc.deploy_identity(uses_tokens, uses_federated, account, issuer, script) {
+            .Some(identity) => oidc.DeployIdentity.json(identity),
+            .None => "null",
+        }
+        std.sys.Stdio.eprintln("[blade] identity ${identity}")
+        std.sys.Stdio.write_out(std.bytes.of_str("{\"sha\":${std.json.encode<str>(sha)},\"uses\":${std.json.encode<Vec<str>>(uses)},\"identity\":${identity}}\n"))?
+    }
     0
 }

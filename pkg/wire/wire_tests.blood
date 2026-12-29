@@ -55,6 +55,17 @@ test "lengths that lie are refused before anything is buffered" {
     assert !refused(6, 2, "{}")
 }
 
+test "heads are retargeted and stripped without touching the rest" {
+    let head = std.json.Value.parse(r#"{"t":"req","id":3,"to":"worker","body":9}"#)?
+    let moved = with_target(head, "oidc")
+    assert moved.get_view("to") is .Some(to) && to.as_str() == .Some("oidc")
+    let stripped = without(moved, "body")
+    assert stripped.get_view("body") is .None
+    assert stripped.get_view("id") is .Some(id) && id.as_u64() == .Some(3u64)
+    assert without(stripped, "missing").encode() == stripped.encode()
+    assert with_target(stripped, "worker").get_view("to") is .Some(back) && back.as_str() == .Some("worker")
+}
+
 test "bounded RPC attachments use distinct numbers, in order" {
     let head = std.json.Value.parse(r#"{"body":5,"streams":[7,8],"caps":[7]}"#)?
     assert valid_attachments(head)

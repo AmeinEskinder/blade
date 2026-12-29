@@ -172,8 +172,32 @@ and forbidding scopes and subject). Its audience defaults to
 256 printable ASCII bytes without whitespace; its audience defaults to
 `https://api.openai.com/v1`.
 
-`env.TOKEN.getToken()` and `env.AWS.fetch(...)` are declared but not served yet: until minting
-lands they reject, so a declared binding never hands out a token or credential it did not mint.
+`env.TOKEN.getToken()` mints the node's ES256 token for the binding's audience: the JWT carries
+Cello's claims (`iss`, `sub`, `aud`, `iat`, `nbf`, `exp` five minutes out, `jti`, `execution`,
+`worker_id`, `version_id`), and the node's discovery documents and JWKS are public below
+`/_cello/oidc/accounts/<account-id>` of every origin the node serves: the account and federated
+discovery documents (the federated one names `{issuer}/federated`), and the JWKS at
+`.well-known/jwks.json` (or the extension-less `.well-known/jwks`). Only `GET` and `HEAD` answer;
+anything else on those paths is a 405. The account id lives in `<data>/oidc/account_id`
+(generated on first boot) and the signing key in `<data>/oidc/keys/es256.json`; the issuer is
+`BLADE_OIDC_ISSUER` when set, else `BLADE_PUBLIC_URL` joined with the issuer path, else the
+listener the keeper opened. The JWKS answers `cache-control: no-cache` while the set is
+incomplete; discovery answers `public, max-age=300`. An app naming a manifest feature this
+binary does not serve is refused at load, before any program starts.
+
+`alg: "RS256"` is accepted in configuration but not served: RSA key generation and signing do
+not exist in Blood, so `getToken()` on such a binding rejects with `RS256 is not served yet`,
+and the JWKS holds the ES256 key alone. `env.AWS.fetch(...)` is likewise declared but not
+served: the federated exchange slice lands separately, so it rejects instead of exchanging
+anything the node did not mint.
+
+`blade deploy --json` prints the deployment's workload identity beside its sha: `uses` lists
+the manifest features the app's bindings need (`oidc-tokens-v1`, `federated-credentials-v1`),
+and `identity` holds `{issuer, federated_issuer, subject}` — the issuer exactly when
+`oidc_tokens` bindings are present, the federated issuer (`{issuer}/federated`) exactly when
+`federated_credentials` bindings are present, and always `subject: "worker:<id>"` — or `null`
+without OIDC bindings or an account. The account is `BLADE_OIDC_ACCOUNT_ID` when set, else
+derived over the bucket URL; the issuer follows the same rules as for serving.
 
 ## Artifact bindings
 

@@ -1,0 +1,350 @@
+/// Tests for the OIDC mint: derivations, key files, vectors and the deploy
+/// identity rules.
+///
+/// Provenance: the fixed key, JWK, `kid`, JWT and derivations below come
+/// from two implementations that share no code with this one — an
+/// independent pure-Python RFC 6979/P-256 oracle (`/tmp/port-mint/
+/// deterministic.py`, same family as the P-256 spike's) and Node's
+/// `node:crypto` (`createPublicKey`/`verify` with `ieee-p1363`). The P-256
+/// signatures here are deterministic, so the whole JWT is byte-exact.
+namespace oidc
+
+priv const FIXED_PRIV_HEX: str = "c9afa9d845ba75166b5c215767b1d6934e08c127a2ffa8de3348b5c19d551122"
+priv const FIXED_PRIV_B64: str = "ya+p2EW6dRZrXCFXZ7HWk04IwSei/6jeM0i1wZ1VESI="
+priv const FIXED_X: str = "x3yh1ffJBayQ4jQ8gHy3HPtjPItn1-srDCucCGy47hM"
+priv const FIXED_Y: str = "lghHUbPkkCd6qPPJ4maSLMbnwnWGzv-haQQCFtiniCs"
+priv const FIXED_KID: str = "KwVABXVllnYOCXNoh1rsvcWbNDTTfu3lTKD-x79fV4Q"
+priv const FIXED_JWK: str = "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"x3yh1ffJBayQ4jQ8gHy3HPtjPItn1-srDCucCGy47hM\",\"y\":\"lghHUbPkkCd6qPPJ4maSLMbnwnWGzv-haQQCFtiniCs\",\"kid\":\"KwVABXVllnYOCXNoh1rsvcWbNDTTfu3lTKD-x79fV4Q\",\"use\":\"sig\",\"alg\":\"ES256\"}"
+priv const FIXED_ACCOUNT: str = "0123456789abcdef0123456789abcdef"
+priv const FIXED_ISSUER: str = "https://cello.example/_cello/oidc/accounts/0123456789abcdef0123456789abcdef"
+priv const FIXED_WORKER: str = "f2f50ddb04a72dd31954189fb3ad5cf1"
+priv const FIXED_NOW: u64 = 1800000000
+priv const FIXED_JTI: str = "123e4567-e89b-42d3-a456-426614174000"
+priv const FIXED_JWT: str = "eyJhbGciOiJFUzI1NiIsImtpZCI6Ikt3VkFCWFZsbG5ZT0NYTm9oMXJzdmNXYk5EVFRmdTNsVEtELXg3OWZWNFEiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2NlbGxvLmV4YW1wbGUvX2NlbGxvL29pZGMvYWNjb3VudHMvMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYiLCJzdWIiOiJ3b3JrZXI6ZjJmNTBkZGIwNGE3MmRkMzE5NTQxODlmYjNhZDVjZjEiLCJhdWQiOiJodHRwczovL2FwaS5leGFtcGxlLmNvbSIsImlhdCI6MTgwMDAwMDAwMCwibmJmIjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAzMDAsImp0aSI6IjEyM2U0NTY3LWU4OWItNDJkMy1hNDU2LTQyNjYxNDE3NDAwMCIsImV4ZWN1dGlvbiI6ImRlcGxveWVkIiwid29ya2VyX2lkIjoiZjJmNTBkZGIwNGE3MmRkMzE5NTQxODlmYjNhZDVjZjEiLCJ2ZXJzaW9uX2lkIjoidmVyc2lvbi0xIn0.MKUx0PbpiNiH6ToY2UcqsH_l1iZ4TfzJWEeTKaGMVsJDgOP0pcYdwDh8aw0cqliXXI4WYEgOmPSs2o3gDzSJTg"
+
+priv fn fixed_file() -> str {
+    "{\"version\":1,\"alg\":\"ES256\",\"kid\":\"${FIXED_KID}\",\"private_key\":\"${FIXED_PRIV_B64}\",\"public_jwk\":${FIXED_JWK}}"
+}
+
+/// One mint through a state that is closed before the assertion: linear
+/// states cannot outlive the call that made them.
+priv fn token_once(audience: str, alg: str, dir: str) -> Result<str, OidcError> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let m = Mint.new("account", "https://h/_cello/oidc/accounts/account", dir)
+    let out = try m.token(audience, alg, "worker:w", "w", "v")
+    Mint.close(move m)
+    out
+}
+
+priv fn jwks_once(dir: str) -> Result<(str, bool), OidcError> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let m = Mint.new("account", "https://h/_cello/oidc/accounts/account", dir)
+    let out = try m.jwks()
+    Mint.close(move m)
+    out
+}
+
+priv fn call_once(global: bool, args: [std.json.Value]) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let m = Mint.new("account", "https://h/_cello/oidc/accounts/account", "")
+    let out = m.call(global, args)
+    Mint.close(move m)
+    out
+}
+
+priv fn answer_once(method: str, target: str) -> Option<Answer> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let m = Mint.new(FIXED_ACCOUNT, FIXED_ISSUER, "")
+    let out = m.answer(method, target)
+    Mint.close(move m)
+    out
+}
+
+priv fn disco_once(federated: bool) -> str {
+    let m = Mint.new(FIXED_ACCOUNT, FIXED_ISSUER, "")
+    let out = m.discovery(federated)
+    Mint.close(move m)
+    out
+}
+
+test "base64url round trips and refuses the rest of the alphabet" {
+    assert b64u_encode(std.bytes.of_str("")) == ""
+    assert b64u_encode(std.bytes.of_str("f")) == "Zg"
+    assert b64u_encode(std.bytes.of_str("fo")) == "Zm8"
+    assert b64u_encode(std.bytes.of_str("foo")) == "Zm9v"
+    assert b64u_encode(std.bytes.of_str("foob")) == "Zm9vYg"
+    assert b64u_encode([251u8, 239u8, 254u8]) == "--_-"
+    for s in ["", "Zg", "Zm8", "Zm9v", "Zm9vYg", "--_-"] {
+        let back = match b64u_decode(s) {
+            .Some(bytes) => bytes,
+            .None => { assert false; return }
+        }
+        assert b64u_encode(back.view_of()) == s
+    }
+    assert b64u_decode("a") is .None
+    assert b64u_decode("ab!") is .None
+    assert b64u_decode("ab=") is .None
+    assert b64u_decode("ab/c") is .None
+}
+
+test "worker and account derivations match Cello byte for byte" {
+    assert worker_id(FIXED_ACCOUNT, "orders-worker") == FIXED_WORKER
+    assert account_for_identity("s3://name/prefix") == "410e1180aa520b0140d4d08bb303c84c"
+    // The NUL separator keeps ("ab", "c") and ("a", "bc") apart.
+    assert worker_id("ab", "c") != worker_id("a", "bc")
+    assert issuer_path(FIXED_ACCOUNT) == "/_cello/oidc/accounts/0123456789abcdef0123456789abcdef"
+}
+
+test "account and issuer validation follows Cello's rules" {
+    assert validate_account_id("a.b_c-d9") is .Some(_)
+    assert validate_account_id("") is .None
+    assert validate_account_id("a/b") is .None
+    assert validate_account_id(" dudas") is .None
+    let long: str = ""
+    for _ in 0..65u64 { long.push("a") }
+    assert validate_account_id(long) is .None
+    assert validate_issuer_url("https://h/_cello/oidc/accounts/a") is .Some(_)
+    assert validate_issuer_url("http://h:8787/_cello/oidc/accounts/a") is .Some(_)
+    assert validate_issuer_url("https://h") is .None
+    assert validate_issuer_url("https://h/") is .None
+    assert validate_issuer_url("https://h/_cello/oidc/accounts/a/") is .None
+    assert validate_issuer_url("https://h/_cello/oidc/accounts/a?x") is .None
+    assert validate_issuer_url("https://h/_cello/oidc/accounts/a#x") is .None
+    assert validate_issuer_url("https://u@h/_cello/oidc/accounts/a") is .None
+    assert validate_issuer_url("file:///h/_cello/oidc/accounts/a") is .None
+}
+
+test "a stored key file decodes to the published JWK" {
+    let key = stored_decode(fixed_file())?
+    assert key.kid == FIXED_KID
+    assert key.jwk() == FIXED_JWK
+    assert stored_encode(key) == fixed_file()
+}
+
+test "a stored key file fails closed on any mismatch" {
+    assert (try stored_decode("not json")) is .Err(_)
+    assert (try stored_decode("{\"version\":2,\"alg\":\"ES256\",\"kid\":\"${FIXED_KID}\",\"private_key\":\"${FIXED_PRIV_B64}\",\"public_jwk\":${FIXED_JWK}}")) is .Err(_)
+    assert (try stored_decode("{\"version\":1,\"alg\":\"RS256\",\"kid\":\"${FIXED_KID}\",\"private_key\":\"${FIXED_PRIV_B64}\",\"public_jwk\":${FIXED_JWK}}")) is .Err(_)
+    assert (try stored_decode("{\"version\":1,\"alg\":\"ES256\",\"kid\":\"other\",\"private_key\":\"${FIXED_PRIV_B64}\",\"public_jwk\":${FIXED_JWK}}")) is .Err(_)
+    assert (try stored_decode("{\"version\":1,\"alg\":\"ES256\",\"kid\":\"${FIXED_KID}\",\"private_key\":\"!!!\",\"public_jwk\":${FIXED_JWK}}")) is .Err(_)
+    assert (try stored_decode("{\"version\":1,\"alg\":\"ES256\",\"kid\":\"${FIXED_KID}\",\"private_key\":\"${FIXED_PRIV_B64}\",\"public_jwk\":{\"kty\":\"EC\"}}")) is .Err(_)
+}
+
+test "mint_at is byte-exact and verifies under the published JWK" {
+    let key = stored_decode(fixed_file())?
+    let token = mint_at(key, FIXED_ISSUER, "https://api.example.com", FIXED_NOW, FIXED_JTI, "worker:${FIXED_WORKER}", FIXED_WORKER, "version-1")
+    assert token == FIXED_JWT
+    let parts = token.split(".")
+    assert parts.len() == 3u64
+    let hbytes = match b64u_decode(parts[0]) {
+        .Some(bytes) => bytes,
+        .None => { assert false; return }
+    }
+    let header = std.json.Value.parse(std.text.from_utf8_lossy(hbytes.view_of()))?
+    assert header.get_view("alg") is .Some(v) && v.as_str() == .Some("ES256")
+    assert header.get_view("kid") is .Some(v) && v.as_str() == .Some(FIXED_KID)
+    assert header.get_view("typ") is .Some(v) && v.as_str() == .Some("JWT")
+    let pbytes = match b64u_decode(parts[1]) {
+        .Some(bytes) => bytes,
+        .None => { assert false; return }
+    }
+    let payload = std.json.Value.parse(std.text.from_utf8_lossy(pbytes.view_of()))?
+    assert payload.get_view("iss") is .Some(v) && v.as_str() == .Some(FIXED_ISSUER)
+    assert payload.get_view("sub") is .Some(v) && v.as_str() == .Some("worker:${FIXED_WORKER}")
+    assert payload.get_view("aud") is .Some(v) && v.as_str() == .Some("https://api.example.com")
+    assert payload.get_view("iat") is .Some(v) && v.as_u64() == .Some(FIXED_NOW)
+    assert payload.get_view("nbf") is .Some(v) && v.as_u64() == .Some(FIXED_NOW)
+    assert payload.get_view("exp") is .Some(v) && v.as_u64() == .Some(FIXED_NOW + 300u64)
+    assert payload.get_view("jti") is .Some(v) && v.as_str() == .Some(FIXED_JTI)
+    assert payload.get_view("execution") is .Some(v) && v.as_str() == .Some("deployed")
+    assert payload.get_view("worker_id") is .Some(v) && v.as_str() == .Some(FIXED_WORKER)
+    assert payload.get_view("version_id") is .Some(v) && v.as_str() == .Some("version-1")
+    // The signature verifies under the key the file decoded to.
+    let sig = match b64u_decode(parts[2]) {
+        .Some(bytes) => bytes,
+        .None => { assert false; return }
+    }
+    assert sig.len() == 64u64
+    let r = be_to_limbs(sig[0..32u64])
+    let s = be_to_limbs(sig[32..64u64])
+    let hash_bytes = std.crypto.sha256(std.bytes.of_str("${parts[0]}.${parts[1]}").view_of())
+    let hash = match to32(hash_bytes[0..32u64]) {
+        .Some(h) => h,
+        .None => { assert false; return }
+    }
+    let (qx, qy) = p256_pubkey(h32(FIXED_PRIV_HEX)?)
+    assert p256_verify(hash, r, s, qx, qy)
+}
+
+test "RS256 mints nothing, in words" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        assert token_once("https://api.example.com", "RS256", "") is .Err(OidcError { message }) && message.contains("RS256 is not served yet")
+    }
+}
+
+test "the host call answers JSON, never a token it did not mint" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let no_args: Vec<std.json.Value> = []
+        let refused = call_once(true, no_args.view_of())
+        assert refused.contains("global scope")
+        let bad = call_once(false, no_args.view_of())
+        assert bad.contains("Bad OIDC host call")
+        let rs_args: Vec<std.json.Value> = []
+        for raw in ["\"getToken\"", "\"b\"", "\"https://api.example.com\"", "\"RS256\"", "\"w\"", "\"v\""] {
+            rs_args.push(std.json.Value.parse(raw)?)
+        }
+        let rs256 = call_once(false, rs_args.view_of())
+        assert rs256.contains("RS256 is not served yet")
+        let ok_args: Vec<std.json.Value> = []
+        for raw in ["\"getToken\"", "\"b\"", "\"https://api.example.com\"", "\"ES256\"", "\"w\"", "\"v\""] {
+            ok_args.push(std.json.Value.parse(raw)?)
+        }
+        let out = std.json.Value.parse(call_once(false, ok_args.view_of()))?
+        let token = match out.get_view("token") {
+            .Some(t) => match t.as_str() {
+                .Some(s) => s,
+                .None => { assert false; return }
+            },
+            .None => { assert false; return }
+        }
+        assert token.split(".").len() == 3u64
+        assert out.get_view("error") is .None
+    }
+}
+
+test "the discovery documents name separate issuers and one JWKS" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let account = std.json.Value.parse(disco_once(false))?
+        assert account.get_view("issuer") is .Some(v) && v.as_str() == .Some(FIXED_ISSUER)
+        assert account.get_view("jwks_uri") is .Some(v) && v.as_str() == .Some("${FIXED_ISSUER}/.well-known/jwks.json")
+        let federated = std.json.Value.parse(disco_once(true))?
+        assert federated.get_view("issuer") is .Some(v) && v.as_str() == .Some("${FIXED_ISSUER}/federated")
+        assert federated.get_view("jwks_uri") is .Some(v) && v.as_str() == .Some("${FIXED_ISSUER}/.well-known/jwks.json")
+        for doc in [account, federated] {
+            assert doc.get_view("response_types_supported") is .Some(v) && v.encode() == "[\"id_token\"]"
+            assert doc.get_view("id_token_signing_alg_values_supported") is .Some(v) && v.encode() == "[\"ES256\"]"
+        }
+    }
+}
+
+test "the public answers route the four paths with GET and HEAD" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let base = "/_cello/oidc/accounts/0123456789abcdef0123456789abcdef"
+        let checker = Mint.new(FIXED_ACCOUNT, FIXED_ISSUER, "")
+        let ok = checker.is_public_path("${base}/.well-known/openid-configuration") && checker.is_public_path("${base}/federated/.well-known/openid-configuration") && checker.is_public_path("${base}/.well-known/jwks.json") && checker.is_public_path("${base}/.well-known/jwks")
+        let bad = checker.is_public_path("${base}/.well-known/openid-configuration?x") || checker.is_public_path("/_cello/oidc/accounts/other/.well-known/jwks.json") || checker.is_public_path("/up")
+        Mint.close(move checker)
+        assert ok && !bad
+        assert public_shape("${base}/.well-known/jwks")
+        assert public_shape("${base}/federated/.well-known/openid-configuration")
+        assert !public_shape("/up")
+        assert !public_shape("${base}/.well-known/jwks/")
+        assert !public_shape("/_cello/oidc/accounts/a b/.well-known/jwks")
+        for method in ["GET", "HEAD"] {
+            let disco = match answer_once(method, "${base}/.well-known/openid-configuration") {
+                .Some(a) => a,
+                .None => { assert false; return }
+            }
+            assert disco.status == 200u64 && disco.cache == "public, max-age=300"
+            let fed = match answer_once(method, "${base}/federated/.well-known/openid-configuration") {
+                .Some(a) => a,
+                .None => { assert false; return }
+            }
+            assert fed.status == 200u64 && fed.body.contains("/federated")
+            for path in ["${base}/.well-known/jwks.json", "${base}/.well-known/jwks"] {
+                let jwks = match answer_once(method, path) {
+                    .Some(a) => a,
+                    .None => { assert false; return }
+                }
+                // Memory-only keys differ per answer: check the shape, not
+                // the key. The fixed key's document is covered above.
+                assert jwks.status == 200u64 && jwks.cache == "no-cache" && jwks.body.contains("\"kty\":\"EC\"") && jwks.body.contains("\"alg\":\"ES256\"")
+            }
+        }
+        let denied = match answer_once("POST", "${base}/.well-known/jwks.json") {
+            .Some(a) => a,
+            .None => { assert false; return }
+        }
+        assert denied.status == 405u64 && denied.body.contains("method_not_allowed") && denied.cache == "no-store"
+        assert answer_once("GET", "/up") is .None
+        assert answer_once("GET", "${base}/.well-known/openid-configuration?refresh=true") is .Some(a) && a.status == 200u64
+    }
+}
+
+/// A scratch directory without `TempDir`: that needs `Env`, which the
+/// package does not take. The name carries 64 random bits.
+priv fn scratch(prefix: str) -> str needs { std.sys.Random } fails { OidcError } {
+    let nonce = try { std.sys.Random.bytes(8u64)? } catch { _ => fail OidcError { message: "No random source for the scratch directory" } }
+    "/tmp/${prefix}-${hex_of(nonce.view_of())}"
+}
+
+test "key files persist across Mint states in one directory" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let at = scratch("blade-oidc")?
+        defer { let _ = try std.sys.Fs.remove_tree(at.clone()) }
+        let (body, complete) = jwks_once(at.clone())?
+        assert !complete
+        let (again, _) = jwks_once(at.clone())?
+        assert body == again
+        assert std.sys.Fs.exists("${at}/keys/es256.json") ?? false
+    }
+}
+
+test "a corrupt key fails closed behind the backoff" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let at = scratch("blade-oidc-bad")?
+        defer { let _ = try std.sys.Fs.remove_tree(at.clone()) }
+        std.sys.Fs.make_dir_all("${at}/keys")?
+        std.sys.Fs.write("${at}/keys/es256.json", std.bytes.of_str("not a key"))?
+        let m = Mint.new("account", "https://h/_cello/oidc/accounts/account", at)
+        let first = try m.token("https://api.example.com", "ES256", "worker:w", "w", "v")
+        // The corrupt object is gone, but the backoff fails fast instead of
+        // minting a replacement key, mirroring Cello's cached failure.
+        let _ = try std.sys.Fs.remove("${at}/keys/es256.json")
+        let second = try m.token("https://api.example.com", "ES256", "worker:w", "w", "v")
+        Mint.close(move m)
+        assert first is .Err(_)
+        assert second is .Err(OidcError { message }) && message.contains("backoff")
+    }
+}
+
+test "deploy identity follows the null-vs-string rules" {
+    let worker = worker_id("account", "orders")
+    let with_both = match deploy_identity(true, true, .Some("account"), .Some("https://h/a"), "orders") {
+        .Some(d) => d,
+        .None => { assert false; return }
+    }
+    assert with_both.subject == "worker:${worker}"
+    assert with_both.issuer == .Some("https://h/a")
+    assert with_both.federated_issuer == .Some("https://h/a/federated")
+    let body = DeployIdentity.json(with_both)
+    assert body.contains("\"issuer\":\"https://h/a\"") && body.contains("\"federated_issuer\":\"https://h/a/federated\"")
+    let tokens_only = match deploy_identity(true, false, .Some("account"), .Some("https://h/a"), "orders") {
+        .Some(d) => d,
+        .None => { assert false; return }
+    }
+    assert tokens_only.issuer == .Some("https://h/a") && tokens_only.federated_issuer is .None
+    let fed_only = match deploy_identity(false, true, .Some("account"), .Some("https://h/a"), "orders") {
+        .Some(d) => d,
+        .None => { assert false; return }
+    }
+    assert fed_only.issuer is .None && fed_only.federated_issuer == .Some("https://h/a/federated")
+    let no_origin = match deploy_identity(true, true, .Some("account"), .None, "orders") {
+        .Some(d) => d,
+        .None => { assert false; return }
+    }
+    assert no_origin.issuer is .None && no_origin.federated_issuer is .None && no_origin.subject == "worker:${worker}"
+    let no_origin_json = DeployIdentity.json(no_origin)
+    assert no_origin_json.contains("\"issuer\":null") && no_origin_json.contains("\"federated_issuer\":null")
+    assert deploy_identity(false, false, .Some("account"), .Some("https://h/a"), "orders") is .None
+    assert deploy_identity(true, false, .None, .Some("https://h/a"), "orders") is .None
+}
+
+test "features name the bindings and the serve accepts only its own" {
+    let only_tokens = features_of("{\"bindings\":[{\"type\":\"oidc_tokens\"},{\"type\":\"kv\"}]}")
+    assert only_tokens.len() == 1u64 && only_tokens[0] == FEATURE_OIDC_TOKENS_V1
+    let only_fed = features_of("{\"bindings\":[{\"type\":\"federated_credentials\"},{\"type\":\"federated_credentials\"}]}")
+    assert only_fed.len() == 1u64 && only_fed[0] == FEATURE_FEDERATED_CREDENTIALS_V1
+    assert features_of("{\"bindings\":[]}").len() == 0u64
+    assert features_of("no json").len() == 0u64
+    let none_needed: [str] = []
+    assert check_served(none_needed) is .None
+    assert check_served(["oidc-tokens-v1", "federated-credentials-v1"]) is .None
+    assert check_served(["artifact-push-v1"]) is .Some(_)
+}

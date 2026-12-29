@@ -28,6 +28,22 @@ priv struct Routed { port: u64, frame: wire.Frame }
 @derive(Copy)
 priv struct Violation {}
 
+/// Whether the client's request targets the node's OIDC discovery or JWKS.
+/// Only the shape is checked here: the cell confirms the account before
+/// answering, the way Cello's public listener checks the installed issuer.
+priv fn oidc_public_path(f: wire.Frame) -> bool {
+    let url = match f.text("url") {
+        .Some(url) => url,
+        .None => return false,
+    }
+    if !url.contains(oidc.ISSUER_PATH_PREFIX) { return false }
+    let parsed = match (try http.parse_url(url)).ok() {
+        .Some(parsed) => parsed,
+        .None => return false,
+    }
+    oidc.public_shape(parsed.target.split("?")[0].clone())
+}
+
 /// `from` waits for `to` to answer.
 @derive(Copy)
 priv struct Request {
@@ -302,7 +318,7 @@ priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64)
     // The operator cell listing goes to the fleet process, which owns the bucket the listing
     // walks. Only front writes this target: clients address workers, loaders and objects.
     if target == "fleet" { return .Ok(wire.fleet_port(s.cells)) }
-    if target == "worker" || target.starts_with("service:") {
+    if target == "worker" || target.starts_with("service:") || target == "oidc" {
         for _ in 0..s.cells {
             s.turn = (s.turn + 1) % s.cells
             if s.links[s.turn].ready { break }
@@ -359,6 +375,15 @@ priv fn Switch.request(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64
         } else {
             f.head = dataplane_request(f, surface, name, action)
         }
+    }
+    if port >= FIRST_CLIENT && oidc_public_path(f) {
+        // The node's OIDC discovery and JWKS: public, served by the cells
+        // from the shared key files. Any method routes: the cell answers
+        // 405 where Cello does. A body would wait on nobody, so it is
+        // cancelled like the cell listing's.
+        let dropped = f.number("body")
+        f.head = wire.without(wire.with_target(f.head, "oidc"), "body")
+        if dropped is .Some(sid) { s.say(port, "{\"t\":\"cancel\",\"sid\":${sid}}", now_ms) }
     }
     if s.replicated && port >= FIRST_CLIENT { f.head = wire.with_number(f.head, "since", now_ms + s.day_ms) }
     match s.destination(port, f, now_ms) {

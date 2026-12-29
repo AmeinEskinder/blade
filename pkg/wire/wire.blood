@@ -77,6 +77,24 @@ pub fn renumber(head: std.json.Value, key: str, number: u64) -> std.json.Value {
     replace_field(head, key, std.json.Value.from_u64(number))
 }
 
+/// `head` addressed at `target` instead: the front listener rewrites an
+/// incoming request's target without touching anything else in it.
+pub fn with_target(head: std.json.Value, target: str) -> std.json.Value {
+    replace_field(head, "to", .Str { value: target.clone() })
+}
+
+/// `head` without field `key`: dropping `body` cancels a streamed upload the
+/// receiver never reads.
+pub fn without(head: std.json.Value, key: str) -> std.json.Value {
+    let .Object { keys, values } = head else { return head.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] == key { continue }
+        out.push(keys[i], values[i].clone())
+    }
+    out.finish()
+}
+
 /// `head` with field `key` as the program that wrote it may not decide.
 pub fn with_number(head: std.json.Value, key: str, number: u64) -> std.json.Value {
     if head.get_view(key) is .Some(_) { return renumber(head, key, number) }

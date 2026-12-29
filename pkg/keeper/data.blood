@@ -10,9 +10,13 @@ namespace keeper
 /// finish. A file that would be overwritten fails instead, so nothing is ever lost quietly.
 pub fn prepare_data(data: str, replicated: bool) needs { std.sys.Fs } fails { StartError } {
     for partition in 0..wire.PARTITIONS { own_dir(wire.part_dir(data, partition))? }
-    if replicated { return }
-    move_alarms(data)?
-    move_classes(data)?
+    if !replicated {
+        move_alarms(data)?
+        move_classes(data)?
+    }
+    // After the legacy moves: an empty OIDC directory is not an empty class directory,
+    // and `move_classes` removes those. Every cell jail binds this read-write.
+    own_dir("${data}/oidc")?
 }
 
 /// Keep the outer lock until shutdown. After a crash a cell may still hold a partition.
