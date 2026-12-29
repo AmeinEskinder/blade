@@ -1,0 +1,90 @@
+/// Pooled sessions stay on the same poller. An idle backend has no link stream, and a
+/// new owner cannot send queries until DISCARD ALL has succeeded and the server is idle.
+namespace egress
+
+priv const PG_IDLE_MS: u64 = 30_000
+priv const PG_PER_ID: u64 = 4
+priv const PG_IDLE_MAX: u64 = 32
+
+pub fn Reactor.checkout(mut r: Reactor, e: Egress, req: TcpOpen) -> bool needs { std.sys.Clock, std.sys.Net } {
+    for i in 0..r.conns.len() {
+        let c = r.conns[i]
+        if c.id != 0 || !(c.pg is .Some(pg) && pg.id == req.drive) { continue }
+        let token = c.token
+        let .Some(p) = std.mem.replace(mut r.conns[i].pg, .None) else { return false }
+        p.front = .Startup
+        p.token = req.password.clone()
+        r.conns[i].pg = .Some(p)
+        r.conns[i].id = req.id
+        r.conns[i].host = req.host.clone()
+        r.conns[i].tx_sid = req.tx_sid
+        r.conns[i].rx_sid = req.id
+        r.by_id.insert(req.id, token)
+        r.by_tx.insert(req.tx_sid, token)
+        r.by_rx.insert(req.id, token)
+        r.send_open(e, i, req.host)
+        return true
+    }
+    false
+}
+
+priv fn Reactor.room_for(r: Reactor, id: str) -> bool {
+    let count: u64 = 0
+    let total: u64 = 0
+    for i in 0..r.conns.len() {
+        if r.conns[i].id == 0 && r.conns[i].pg is .Some(p) {
+            total += 1
+            if p.id == id { count += 1 }
+        }
+    }
+    count < PG_PER_ID && total < PG_IDLE_MAX
+}
+
+pub fn Reactor.pg_finish(mut r: Reactor, e: Egress, idx: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let c = r.conns[idx]
+    if !c.rx_cancelled && !c.rx_ended { e.send("{\"t\":\"end\",\"sid\":${c.rx_sid}}", []) }
+    if !c.tx_ended { e.send("{\"t\":\"cancel\",\"sid\":${c.tx_sid}}", []) }
+    if !c.opened || c.peer_eof || c.tx_pending() != 0 || c.rx_len() != 0 || c.tls_uncredited != 0
+        || !(c.pg is .Some(pg) && pg.clean() && r.room_for(pg.id)) { return r.remove_conn(e, idx) }
+    r.unroute(e, idx)
+    let .Some(p) = std.mem.replace(mut r.conns[idx].pg, .None) else { return }
+    p.front = .Gone
+    p.back = .Discard
+    p.terminate = false
+    r.conns[idx].pg = .Some(p)
+    r.conns[idx].id = 0
+    r.conns[idx].tx_sid = 0
+    r.conns[idx].rx_sid = 0
+    r.conns[idx].tx_ended = false
+    r.conns[idx].rx_credit = wire.STREAM_CREDIT
+    r.conns[idx].answer_by = .Some(now_ms() + HANDSHAKE_TIMEOUT_MS)
+    pg_message(mut r.conns[idx].tx_buf, 'Q', "DISCARD ALL\0")
+    r.drive(e, idx)
+}
+
+pub fn Reactor.pg_send(mut r: Reactor, e: Egress, idx: u64, bytes: [u8]) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(p) = std.mem.replace(mut r.conns[idx].pg, .None) else { return }
+    if p.front != .Live { r.send_tx_credit(e, idx, bytes.len) }
+    if !p.client(bytes, mut r.conns[idx].tx_buf, mut r.conns[idx].rx_pending) { return r.fail_conn(e, idx, PG_ERROR) }
+    if p.front == .Live { r.conns[idx].answer_by = .None }
+    let end = p.terminate
+    r.conns[idx].pg = .Some(p)
+    if end { return r.pg_finish(e, idx) }
+    r.drive(e, idx)
+}
+
+/// Run only on freshly read bytes, never again when credit arrives for buffered output.
+pub fn TcpConn.pg_read(mut c: TcpConn) -> bool needs { std.sys.Clock, std.sys.Random } {
+    let .Some(p) = std.mem.replace(mut c.pg, .None) else { return true }
+    let input = std.mem.replace(mut c.rx_pending, std.bytes.Bytes.new())
+    if p.back == .Ssl {
+        if input.len() != 1 || input.view_of()[0] != 'S' { return false }
+        c.starttls_name = .Some(p.db.host.clone())
+        p.db.startup(mut c.post_tx)
+        p.back = .Login
+    } else if !p.server(input.view_of(), mut c.tx_buf, mut c.rx_pending) { return false }
+    if p.front == .Live { c.answer_by = .None }
+    if p.front == .Gone && p.back == .Idle { c.answer_by = .Some(now_ms() + PG_IDLE_MS) }
+    c.pg = .Some(p)
+    true
+}

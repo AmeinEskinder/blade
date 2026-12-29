@@ -14,7 +14,7 @@ Five kinds of process, all the same binary. They talk only through **links**: Un
 | `blade serve` | Starts and ends the others. Holds the TLS signing key and unwraps secret bindings | Everything the user can |
 | `front` | No program code. Serves HTTP, HTTPS and WebSockets, routes frames, watches the others | Its sockets. With a bucket, the network too, for the other nodes |
 | `cell` | Every VM of its shard | Its link, the app and its assets (read-only), its partitions' directories |
-| `egress` | Outbound `fetch`, sockets and Workers AI, when enabled | Its link, the network and the optional AI token |
+| `egress` | Outbound `fetch`, sockets and Workers AI, when enabled | Its link, the network and operator credentials for outbound calls |
 | `fleet` | Everything about the bucket, only when there is one | Its link, the data directory and the network |
 
 Each but the first runs in a jail that `bwrap` makes, as its only process: no files but the binary and what the table
@@ -509,6 +509,18 @@ destination. For every other rule, including an exact DNS name, the resolver dro
 before dialing. It checks IPv4-mapped addresses against the IPv4 policy and excludes NAT64, transition,
 documentation, local and multicast ranges. A redirect repeats these checks at the new host and port.
 TLS verifies the original host against the system's certificates or those in `SSL_CERT_FILE`.
+
+For Hyperdrive, keeper takes database URLs out of the secret bindings and sends them to `egress`
+over the same private startup socket as client certificates. The cell gets the database name and kind.
+Each invocation has its own synthetic host, IP and password. A socket opened by address and one
+opened with `connect()` take the same path. The cell checks the ID against the sending Worker's
+grants. Egress dials only the configured origin. The URL and its password stay out of VM snapshots.
+
+For PostgreSQL, egress checks the synthetic password and conducts a separate startup with the origin.
+It counts queries and Sync messages through ReadyForQuery, including across split reads. A close in
+a transaction, with an answer due or partway through a message drops the socket. Only after
+`DISCARD ALL` succeeds and the backend reports idle may another client use it. The reactor keeps
+up to four idle connections per ID, 32 in all, for 30 seconds.
 
 For `mtls_certificates`, keeper checks both canonical paths and opened inodes and validates the
 client chain, key and clientAuth usage. A dedicated Unix socket delivers the PEM bytes to egress

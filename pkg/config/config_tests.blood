@@ -520,3 +520,20 @@ test "class moves keep the original id namespace and applied operations cannot c
     assert (try changed.progress(p.record(2, false))).is_err()
     assert (try p.progress("{}")).is_err()
 }
+
+test "Hyperdrive grants are scoped and the resolved config never carries local credentials" {
+    let source = r#"{"hyperdrive":[{"binding":"DB","id":"hd-1","localConnectionString":"postgres://u:secret@db/app","caching":{"disabled":true}}],"env":{"prod":{},"test":{"hyperdrive":[{"binding":"OTHER","id":"hd-2"}]}}}"#
+    let root = std.json.Value.parse(source)?
+    let local = select(root, "")?
+    assert !local.encode().contains("localConnectionString")
+    assert !local.encode().contains("secret")
+    assert local.encode().contains("caching")
+    assert reading(local.encode()) == r#"{"bindings":[{"type":"hyperdrive","name":"DB","value":{"id":"hd-1"}}]}"#
+    let prod = select(root, "prod")?
+    assert reading(prod.encode()) == EMPTY
+    let named = select(root, "test")?
+    let c = read(named)?
+    assert c.hyperdrive.len() == 1 && c.hyperdrive[0] == "hd-2"
+    assert reading(r#"{"hyperdrive":[{"binding":"DB"}]}"#).contains("needs a binding and id")
+    assert reading(r#"{"hyperdrive":[{"binding":"DB","id":"x","localConnectionString":1}]}"#).contains("must be a string")
+}

@@ -1,0 +1,44 @@
+/// The target of a Hyperdrive grant. Neither the URL nor its credentials travel on the link.
+namespace egress
+
+pub struct Database {
+    pub mysql: bool
+    pub name: str
+    host: str
+    port: u16
+    user: str
+    password: str
+    tls: bool
+}
+
+priv fn component(text: str) -> Option<str> {
+    let out = ""
+    if (try std.url.decode_segment(text, mut out)).is_err() || out.contains("\0") { return .None }
+    .Some(out)
+}
+
+pub fn database(url: str) -> Option<Database> {
+    if url.len() > 8192 || url.contains("#") { return .None }
+    let u = (try std.url.parse(url)).ok()?
+    let mysql = u.scheme == "mysql"
+    if !mysql && u.scheme != "postgres" && u.scheme != "postgresql" { return .None }
+    let host = plain_host(u.host)
+    let port = u.port ?? if mysql { 3306u16 } else { 5432u16 }
+    if host.is_empty() || host.len() > 255 || host.contains("*") || host.contains("@") || port == 0 { return .None }
+    let at = u.userinfo.find(":") ?? u.userinfo.len()
+    let user = component(u.userinfo[0..at])?
+    let password = if at < u.userinfo.len() { component(u.userinfo[at + 1..u.userinfo.len()])? } else { "" }
+    if user.is_empty() { return .None }
+    let name = if u.path.len() <= 1 { user.clone() } else { component(u.path[1..u.path.len()])? }
+    let tls = false
+    for item in (u.query ?? "").split("&") {
+        if item.is_empty() { continue }
+        match item {
+            "sslmode=disable" => (),
+            "sslmode=require" | "sslmode=verify-ca" | "sslmode=verify-full" => { tls = true },
+            _ => return .None,
+        }
+    }
+    if mysql && tls { return .None }
+    .Some(Database { mysql, name, host, port, user, password, tls })
+}

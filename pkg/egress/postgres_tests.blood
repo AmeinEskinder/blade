@@ -1,0 +1,43 @@
+namespace egress
+
+test "a database URL decodes userinfo once and preserves a plus sign" {
+    let .Some(db) = database("postgresql://test%40app:a%3Ab+z%25@localhost:6543/a%20b?sslmode=verify-full") else { assert false; return }
+    assert db.user == "test@app" && db.password == "a:b+z%" && db.name == "a b"
+    assert db.port == 6543 && db.tls && !db.mysql
+    assert database("mysql://test@localhost/a") is .Some(m) && m.port == 3306 && m.mysql
+    assert database("postgres://u:p@db/name?sslmode=bogus") is .None
+    assert database("postgres://u:p%00@db/name") is .None
+}
+
+test "neither a partial message nor the first of two pipelined answers releases a session" {
+    let .Some(db) = database("postgres://test@localhost/a") else { assert false; return }
+    let p = Pg { id: "hd", db, token: "", front: .Live, back: .Session, idle: true }
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    assert p.clean()
+    assert p.client(['Q', 0], mut tx, mut rx) && !p.clean()
+    assert p.client([0, 0, 6, '1', 0, 'Q', 0, 0, 0, 6, '2', 0], mut tx, mut rx)
+    assert !p.clean()
+    provide { std.sys.Random.Live } {
+        assert p.server(['Z', 0, 0, 0, 5, 'I', 'Z', 0, 0, 0, 5], mut tx, mut rx)
+        assert !p.clean()
+        assert p.server(['I'], mut tx, mut rx) && p.clean()
+        assert p.client(['X', 0, 0, 0, 4], mut tx, mut rx) && p.clean()
+        assert tx.len() == 14 && p.terminate
+    }
+}
+
+test "neither an invalid token nor a failed reset admits a new client" {
+    let .Some(db) = database("postgres://test:secret@localhost/a") else { assert false; return }
+    let p = Pg { id: "hd", db, token: "right", front: .Password, back: .Idle }
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    assert !p.client(['p', 0, 0, 0, 6, 'x', 0], mut tx, mut rx)
+    assert tx.is_empty() && rx.is_empty()
+    p.front = .Accepted
+    p.back = .Discard
+    provide { std.sys.Random.Live } {
+        assert !p.server(['E', 0, 0, 0, 5, 0, 'Z', 0, 0, 0, 5, 'I'], mut tx, mut rx)
+    }
+    assert tx.is_empty() && rx.is_empty()
+}

@@ -36,7 +36,7 @@ pub fn local_plan(o: Options) -> config.Plan needs { std.sys.Fs } fails { config
     let histories: Vec<Vec<config.Migration>> = []
     for i in 0..=o.services.len() {
         let worker = if i == 0 { o.app } else { o.services[i - 1] }
-        let options = config.select(config.read_file(worker.code.dir)?, worker.environment)?
+        let options = config.select(config.read_file(worker.config_dir ?? worker.code.dir)?, worker.environment)?
         names.push(config.text_of(options, "name"))
         histories.push(config.migrations_of(options)?)
     }

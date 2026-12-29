@@ -49,7 +49,7 @@ priv fn Options.send_identities(o: Options, fd: std.os.Fd) needs { std.sys.Fs, s
 }
 
 priv fn start_egress(o: Options, binary: Binary, move jail: Jailed) -> (std.os.Fd, std.sys.IoChild) needs { KeeperServices } fails { StartError } {
-    let bad = StartError { message: "Cannot open --mtls-cert channel" }
+    let bad = StartError { message: "Cannot open egress startup channel" }
     let pair = match move (try std.sys.Unix.pair()) { .Ok(pair) => pair, .Err(_) => fail bad }
     let (writer, reader) = move pair
     defer std.sys.Net.close_quiet(move writer)
@@ -57,9 +57,20 @@ priv fn start_egress(o: Options, binary: Binary, move jail: Jailed) -> (std.os.F
     let fd = handover.inherit(reader) ?? fail bad
     jail.args.push("mtls-fd:${fd}")
     for cert in o.mtls { jail.args.push("mtls:${cert.id}") }
+    let drives = o.hyperdrive.keys()
+    for id in drives { jail.args.push("hyperdrive:${id}") }
     let (link, child) = start(jail, binary)?
     errdefer std.sys.Net.close_quiet(move link)
     errdefer std.sys.IoChild.abort(move child)
     o.send_identities(writer)?
+    for id in drives {
+        let url = o.hyperdrive.lookup(id) ?? fail bad
+        let size = std.bytes.Bytes.new()
+        size.push_u32_be(url.len().to_u32())
+        try {
+            std.sys.Net.send(writer, size.view_of())?
+            std.sys.Net.send(writer, std.bytes.of_str(url))?
+        } catch { _ => fail StartError { message: "Cannot give Hyperdrive to egress" } }
+    }
     (move link, move child)
 }

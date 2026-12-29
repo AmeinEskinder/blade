@@ -34,6 +34,7 @@ pub struct Egress {
     pub rules: Vec<str>
     pub connect_rules: Vec<str>
     identities: Map<str, keyless.ClientIdentity>
+    databases: Map<str, Database>
     email_endpoint: str
     ai_endpoint: str
     ai_token: str
@@ -113,6 +114,20 @@ priv fn Egress.open_tcp(e: Egress, f: wire.Frame, id: u64) needs { std.sys.Net }
         .Ok(r) => r,
         .Err(why) => return e.refuse_tcp(id, tx_opt, why),
     }
+    if f.text("hyperdrive") is .Some(drive) {
+        let .Some(db) = e.databases.get_view(drive) else { return e.refuse_tcp(id, tx_opt, "No --hyperdrive for this id") }
+        let password = f.text("token") ?? ""
+        if password.is_empty() || password.len() > 128 || req.secure == .On || req.port != (if db.mysql { 3306 } else { 5432 }) {
+            return e.refuse_tcp(id, tx_opt, CONNECT_REFUSED)
+        }
+        if !e.claim(req.tx_sid, id) { return e.refuse_tcp(id, tx_opt, "too many open sockets") }
+        req.drive = drive
+        req.password = password
+        req.secure = .Off
+        e.push_tcp(.Open { req, ws: .None, offers: .None, hello: std.bytes.Bytes.new() })
+        return
+    }
+    if plain_host(req.host).ends_with(".hyperdrive.local") { return e.refuse_tcp(id, tx_opt, CONNECT_REFUSED) }
     if !connect_allowed(req.host, req.port, e.connect_rules) {
         let h = plain_host(req.host)
         let hp = if h.contains(":") { "[${h}]:${req.port}" } else { "${h}:${req.port}" }
@@ -299,7 +314,7 @@ priv fn test_base() -> str needs { std.sys.Env } {
 }
 
 pub fn run(link_fd: i32, raw_rules: Vec<str>, ai_token: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.TlsRoots, std.sys.Random, std.tasks.Tasks } {
-    let identities = identities(raw_rules) ?? return 1
+    let (identities, databases) = credentials(raw_rules) ?? return 1
     let email_endpoint = for rule in raw_rules {
         if rule.starts_with("mail:") { break rule[5..rule.len()].clone() }
     } else { "" }
@@ -323,7 +338,7 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>, ai_token: str) -> u8 needs { std.s
     let ready = Vec.new_linear<std.sync.Channel<()>>()
     for _ in 0..MAX_UPLOADS { ready.push_linear(std.sync.Channel.new<()>(1)) }
     let e = Egress {
-        identities, email_endpoint, ai_endpoint, ai_token: ai_token.clone(), fed_test: test_base(),
+        identities, databases, email_endpoint, ai_endpoint, ai_token: ai_token.clone(), fed_test: test_base(),
         fed_cache: std.sync.Mutex.new<Map<str, oidc.Cached>>(Map.new<str, oidc.Cached>()),
         uploads: std.sync.Mutex.new<Vec<Upload>>([Upload {} for _ in 0..MAX_UPLOADS]), ready: move ready,
         link: move link, sending: std.sync.Mutex.new<()>(()), rules: fetch_rules.clone(), connect_rules, jobs: std.sync.Channel.new<Job>(MAX_WAITING),
@@ -343,7 +358,7 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>, ai_token: str) -> u8 needs { std.s
         },
     }
     // Only for the compiler: `read_link` has ended the process.
-    let Egress { link, sending, identities: _, email_endpoint: _, ai_endpoint: _, ai_token: _, rules: _, connect_rules: _, jobs, uploads, ready, serving, notes, tcp_cmds, tcp_waker, tcp_poller, tcp_tx, tcp_rx, fed_cache, fed_test: _ } = move e
+    let Egress { link, sending, identities: _, databases: _, email_endpoint: _, ai_endpoint: _, ai_token: _, rules: _, connect_rules: _, jobs, uploads, ready, serving, notes, tcp_cmds, tcp_waker, tcp_poller, tcp_tx, tcp_rx, fed_cache, fed_test: _ } = move e
     tcp_waker.release()
     let left_poller = std.sync.Mutex.into_inner(move tcp_poller)
     if move left_poller is .Some(p) { let _ = try std.sys.Poll.close(mut p) }

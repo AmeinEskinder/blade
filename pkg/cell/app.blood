@@ -25,6 +25,7 @@ priv struct WorkerProgram {
     allowed_workers: Vec<u64>
     tail_consumers: Vec<u64>
     certificates: Vec<str>
+    hyperdrive: Vec<str>
     mail_targets: Vec<str>
     ai_egress: bool
     build: str
@@ -112,7 +113,7 @@ pub fn Sources.add(mut s: Sources, at: u64, file: str, bytes: [u8]) fails { conf
 /// Link exactly as a cell would, without running any of the program.
 pub fn sources(dir: str, services: [str], asset_dirs: [str], environment: str) -> (Vec<config.Source>, Vec<AssetMount>, config.Plan) needs { std.sys.Clock, std.sys.Fs } fails { config.AppError } {
     let inputs = Sources.new(true)
-    let app = load_app(dir, services, asset_dirs, environment, config.Limits {}, false, false, "{}", mut inputs)?
+    let app = load_app(dir, services, asset_dirs, environment, config.Limits {}, false, false, "{}", "{}", mut inputs)?
     for program in app.programs {
         if program.source.len() > MAX_SOURCE_BYTES { fail config.AppError { message: "The program is too large" } }
         let rt = bless.rt_new()
@@ -154,7 +155,7 @@ priv fn with_secrets(options: std.json.Value, secrets: std.json.Value) -> std.js
     out.finish()
 }
 
-priv fn read_worker(dir: str, assets: str, environment: str, main: bool, secrets: std.json.Value, mut inputs: Sources) -> WorkerSpec needs { std.sys.Fs } fails { config.AppError } {
+priv fn read_worker(dir: str, assets: str, environment: str, main: bool, secrets: std.json.Value, databases: std.json.Value, mut inputs: Sources) -> WorkerSpec needs { std.sys.Fs } fails { config.AppError } {
     let options = config.select(config.read_file(dir)?, environment)?
     if inputs.keep {
         let file = config.config_file(dir)
@@ -178,7 +179,7 @@ priv fn read_worker(dir: str, assets: str, environment: str, main: bool, secrets
     WorkerSpec {
         rules,
         name: config.text_of(options, "name"), dir: dir.clone(), main: config.main_of(options),
-        node: config.node_of(options), config: config.read(options)?, options, workflows: [],
+        node: config.node_of(options), config: config.read_with_databases(options, databases)?, options, workflows: [],
     }
 }
 
@@ -261,7 +262,7 @@ priv fn link_worker(spec: WorkerSpec, at: u64, runtime: str, to: str, ai_rest: b
     bundle.finish(spec.main, stamped, to, own, "${spec.config.limits.subrequests}, ${spec.rules}, [${std.text.join(flows, ",")}], ${!spec.config.tail_consumers.is_empty()}, ${ai_rest}, ${email_webhook}${metadata}")?
     WorkerProgram {
         limits: spec.config.limits, name: spec.name.clone(), source: bundle.source, spans: bundle.spans, wasms: bundle.wasms, loaders: spec.config.loaders.clone(), binding_config: stamped.clone(),
-        certificates: spec.config.certificates.clone(), mail_targets: spec.config.mail_targets.clone(),
+        certificates: spec.config.certificates.clone(), hyperdrive: spec.config.hyperdrive.clone(), mail_targets: spec.config.mail_targets.clone(),
         classes: own, allowed_classes, allowed_workers, tail_consumers: [], ai_egress: spec.config.ai_egress, build: "",
     }
 }
@@ -269,7 +270,8 @@ priv fn link_worker(spec: WorkerSpec, at: u64, runtime: str, to: str, ai_rest: b
 /// Reads the app in `dir`, then the Workers in `service_dirs`. With secrets the build carries
 /// their hash, so a snapshot only loads where they still hold. It travels only with snapshots:
 /// whoever can read it can already read the heap beside it, secrets and all.
-priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], environment: str, ceilings: config.Limits, ai_rest: bool, email_webhook: bool, bindings: str, mut inputs: Sources) -> App needs { std.sys.Fs } fails { config.AppError } {
+priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], environment: str, ceilings: config.Limits, ai_rest: bool, email_webhook: bool, bindings: str, catalog: str, mut inputs: Sources) -> App needs { std.sys.Fs } fails { config.AppError } {
+    let databases = std.json.Value.parse(catalog) ?? fail config.AppError { message: "Invalid database bindings" }
     let secrets = std.json.Value.parse(bindings) ?? fail config.AppError { message: "Invalid secret bindings" }
     // Without secrets the plain build keeps snapshots moving between nodes, as on main.
     let tag_builds = true
@@ -283,7 +285,7 @@ priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], environment: 
     for at in 0..service_dirs.len() + 1 {
         let from = if at == 0 { dir } else { service_dirs[at - 1] }
         let assets = if inputs.keep { asset_dirs[at].clone() } else if at == 0 { "/assets" } else { "/service-assets/${at - 1}" }
-        let spec = match try read_worker(from, assets, if at == 0 { environment } else { "" }, at == 0, secrets, mut inputs) {
+        let spec = match try read_worker(from, assets, if at == 0 { environment } else { "" }, at == 0, secrets, databases, mut inputs) {
             .Ok(spec) => spec,
             .Err(config.AppError { message }) => fail config.AppError { message: if at == 0 { message } else { "--service number ${at}: ${message}" } },
         }

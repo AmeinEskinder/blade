@@ -13,14 +13,22 @@ priv fn read_exact(fd: std.os.Fd, n: u64) -> Option<std.bytes.Bytes> needs { std
     .Some(bytes)
 }
 
-priv fn identities(args: [str]) -> Option<Map<str, keyless.ClientIdentity>> needs { std.sys.Net } {
+priv fn credentials(args: [str]) -> Option<(Map<str, keyless.ClientIdentity>, Map<str, Database>)> needs { std.sys.Net } {
     let out = Map.new<str, keyless.ClientIdentity>()
+    let databases = Map.new<str, Database>()
     let raw = for arg in args {
         if arg.starts_with("mtls-fd:") { break std.num.parse_i32(arg[8..arg.len()]) ?? return .None }
-    } else { return .Some(out) }
+    } else { return .Some((out, databases)) }
     let fd = std.os.from_raw(raw)
     defer std.sys.Net.close_quiet(move fd)
     for arg in args {
+        if arg.starts_with("hyperdrive:") {
+            let size = read_exact(fd, 4)?
+            let url = read_exact(fd, std.bytes.load_u32_be(size.view_of(), 0).to_u64())?
+            defer url.zeroize()
+            databases.insert(arg[11..arg.len()].clone(), database((try std.text.from_utf8_slice(url.view_of())).ok()?)?)
+            continue
+        }
         if !arg.starts_with("mtls:") { continue }
         let sizes = read_exact(fd, 8)?
         let chain = read_exact(fd, std.bytes.load_u32_be(sizes.view_of(), 0).to_u64())?
@@ -29,5 +37,5 @@ priv fn identities(args: [str]) -> Option<Map<str, keyless.ClientIdentity>> need
         let identity = (try keyless.ClientIdentity.from_pem(chain.view_of(), key.view_of())).ok()?
         out.insert(arg[5..arg.len()].clone(), identity)
     }
-    .Some(out)
+    .Some((out, databases))
 }
