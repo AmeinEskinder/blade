@@ -288,7 +288,7 @@ const _rpcDestination = (value: unknown): RpcEndpoint | undefined => {
   if (!value || (typeof value !== "object" && typeof value !== "function")) return;
   const remote = _capStubs.get(value);
   if (remote) return remote.endpoint;
-  const to = _bindingProxies.get(value);
+  const to = _bindings.get(value);
   if (!to) return;
   if (!("$" in to)) return { head: { t: "req", kind: "rpc", to } };
   if (to.$ === "service") return { head: { t: "req", kind: "rpc", to: to.to, entrypoint: to.entrypoint, props: to.props } };
@@ -388,13 +388,13 @@ const _serveRpc = async (target: object, head: FrameHead, args: unknown[]): Prom
       const { value } = reply;
       // Fluent methods often return the same receiver dozens of times. Give the
       // caller independent shares of one handle instead of exhausting the frame.
-      if ((typeof value === "function" && !_bindingProxies.has(value)) || value instanceof RpcTarget) {
+      if ((typeof value === "function" && !_bindings.has(value)) || value instanceof RpcTarget) {
         const previous = handles.get(value);
         if (previous !== undefined) return { duplicate: previous };
         handles.set(value, i);
       }
       const deferred = !forwarded && !head.caps && steps[i].intermediate && value !== null &&
-        typeof value === "object" && !(value instanceof RpcTarget) && !_bindingProxies.has(value) && !(Symbol.dispose in value);
+        typeof value === "object" && !(value instanceof RpcTarget) && !_bindings.has(value) && !(Symbol.dispose in value);
       const text = _encode(deferred ? () => value : value, _rpcWrite);
       return { text, deferred: deferred || reply.deferred, caps: _attachments?.caps.length ?? 0, streams: _attachments?.streams.length ?? 0 };
     })));

@@ -219,12 +219,18 @@ priv fn Store.facet_call(mut s: Store, path: str, op: str, args: [std.json.Value
     let result = s.facets[at].call(kind, args[2..args.len()])?
     let action = arg_text(args, 2) ?? ""
     // The alarm is in the root directory, so it must follow the private
-    // connection's savepoint even if only metadata changed.
+    // connection's savepoint even if only metadata changed. The mirror keeps
+    // the root's open-transaction count, so `pending` sees a facet's saves.
     if kind == .Savepoint {
         let sql = if action == "begin" { "SAVEPOINT blade_facet" } else if action == "rollback" {
             "ROLLBACK TO blade_facet; RELEASE blade_facet"
         } else { "RELEASE blade_facet" }
         try { let _ = s.db.exec(sql)? } catch { e => fail store_fail("Facet savepoint", e) }
+        if action == "begin" {
+            s.savepoints += 1
+        } else if s.savepoints > 0 {
+            s.savepoints -= 1
+        }
     }
     if kind == .Kv && action == "deleteAll" {
         try {

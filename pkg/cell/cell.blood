@@ -392,12 +392,15 @@ priv fn Cell.break_gate(mut c: Cell, at: u64, head: std.json.Value) needs { std.
     }
     c.stop_vm(at, why)
     let workers = c.workers()
+    // A sender writes into its owner's store, so the owner's transaction is what resets.
+    let root = c.storage_owner(at) ?? at
     let clean = std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool {
-        (try h.stores[at - workers].reset()).is_ok()
+        (try h.stores[root - workers].reset()).is_ok()
     })
     // Only keep the module when nothing on the link can reach the old actor.
+    // A loaded sender never restarts here; the loader makes a new one.
     let vm = c.vms[at]
-    if clean && !vm.starting && !vm.alarm && vm.sockets.is_empty() && !c.waits(at) {
+    if root == at && clean && !vm.starting && !vm.alarm && vm.sockets.is_empty() && !c.waits(at) {
         c.vms[at].dead = .None
         c.vms[at].restart = true
     }
@@ -992,10 +995,12 @@ priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u6
     match c.vms[at].dead { .Some(why) => .Err(why.clone()), .None => .Ok(at) }
 }
 
-/// Whether the VM can be saved or dropped without anyone noticing.
+/// Whether the VM can be saved or dropped without anyone noticing. An open transaction is never idle:
+/// its uncommitted writes must not be snapshotted, moved or closed, and its answers are still gated.
 pub fn Cell.is_idle(c: Cell, at: u64) -> bool {
     let vm = c.vms[at]
     if vm.alarm || c.waits(at) { return false }
+    if at >= c.workers() && c.store_pending(at) { return false }
     for serial in c.owed.values_view() { if serial == vm.serial { return false } }
     true
 }
@@ -1017,8 +1022,8 @@ pub fn Cell.close_object(mut c: Cell, at: u64) needs { std.sys.Clock, std.sys.Fs
     let workers = c.workers()
     if at < workers { return }
     let saved = c.vms[at].dead is .None && !c.vms[at].restart && c.is_idle(at) && c.save_vm(at)
-    // Also what a VM committed before it was stopped.
-    if c.replicated && c.file_of(c.vms[at].cls, c.vms[at].obj) is .Some(_) && c.has_changes(at) { let _ = c.capture(at) }
+    // Also what a VM committed before it was stopped. Never half a transaction.
+    if c.replicated && c.file_of(c.vms[at].cls, c.vms[at].obj) is .Some(_) && !c.store_pending(at) && c.has_changes(at) { let _ = c.capture(at) }
     if saved { c.hibernated += 1; std.sys.Stdio.eprintln("[blade] hibernated ${c.vms[at].name()}") }
     // Hibernation keeps no codec state: the snapshot never holds it, so an old handle that a
     // woken VM still has fails as a closed stream instead of reading fresh state.

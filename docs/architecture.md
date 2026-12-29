@@ -124,9 +124,8 @@ An unscoped id keeps its original encoding. A namespace scoped by `jurisdiction(
 to a string, RPC and a restart. The supported names are `eu`, `us`, `fedramp` and `fedramp-high`. These
 separate identities on the same hosts. They provide no placement or regulatory guarantee. Standalone
 workerd refuses all named jurisdictions, so the differential covers its default scope and unknown names.
-Workers can create named scopes. An object can use a scoped id but cannot request a new named scope.
-The VM remembers the namespace of the last 4,096 ids it minted so it can reject a known foreign id.
-Older digests carry no class tag, so this check does not establish ownership of an arbitrary string.
+Workers and objects can create named scopes. An id is an opaque digest: its class namespace cannot be
+told from the id alone.
 
 ### Facets
 

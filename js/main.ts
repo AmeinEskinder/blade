@@ -179,7 +179,6 @@ const _start = (modules: ModuleTable, main: string, config: AppConfig, to: strin
     const { type, name, value } = binding;
     const instance = _BINDINGS[type](value as never);
     if (instance && typeof instance === "object" && ["kv", "d1", "r2", "queue", "object"].includes(type)) {
-      if (type === "kv" || type === "r2" || type === "queue") _bindingMethods(instance);
       _configured.set(instance, binding);
     }
     bind(name, instance);
@@ -422,9 +421,15 @@ class DurableObjectState<Id extends DurableObjectId | string = DurableObjectId> 
   }
   getHibernatableWebSocketEventTimeout(): number | null { return _hibWsTimeout; }
 }
-_bindingClass(DurableObjectState);
-_bindingMethods(Cache.prototype);
-_bindingMethods(CacheStorage.prototype);
+Object.defineProperty(DurableObjectState.prototype, Symbol.toStringTag, { value: "DurableObjectState", writable: true, enumerable: false, configurable: true });
+for (const name of [
+  "abort", "acceptWebSocket", "blockConcurrencyWhile", "getHibernatableWebSocketEventTimeout",
+  "getTags", "getWebSocketAutoResponse", "getWebSocketAutoResponseTimestamp", "getWebSockets",
+  "setHibernatableWebSocketEventTimeout", "setWebSocketAutoResponse", "waitUntil",
+]) {
+  const desc = Object.getOwnPropertyDescriptor(DurableObjectState.prototype, name);
+  if (desc) Object.defineProperty(DurableObjectState.prototype, name, { ...desc, enumerable: true });
+}
 
 const _boot = async ({ cls, obj, name }: FrameHead): Promise<void> => {
   _self = (cls as string) + "/" + (obj as string);

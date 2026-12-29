@@ -96,13 +96,13 @@ order: 2
   `sql.exec`, `kv` and async storage, `transaction` and `transactionSync`; alarms; hibernating WebSockets with tags,
   attachments and automatic answers. SQL cursors support early `close()` and `using`.
   A failed `blockConcurrencyWhile` breaks pending calls and rolls back open transactions. Get a fresh
-  stub to reach the next instance. `getCurrentBookmark()` records a sequence in the store. Point-in-time
-  recovery is unavailable.
+  stub to reach the next instance. Point-in-time recovery is unavailable.
   `ctx.facets.get(name, () => ({ class: ctx.exports.Child }))` opens a child with its own SQL and KV storage.
   `abort(name, error)` resets it and keeps its data. `delete(name)` removes its data and descendants.
   `clone(source, target)` copies a subtree. Exported facet classes can set independent storage alarms.
   `env.NS.jurisdiction("eu")` scopes object ids. BLADE preserves the jurisdiction on the id and does
-  not enforce geographic placement or compliance requirements.
+  not enforce geographic placement or compliance requirements. The class namespace of an id cannot
+  be told from the id alone.
 - **KV:** metadata, expiry, listing by prefix. **R2:** ranges, conditions, multipart uploads, MD5,
   SHA-1, SHA-256, SHA-384, SHA-512 and `ssecKey` (AES-256-GCM). **D1:** `batch`, `exec`, causal sessions with commit
   bookmarks, and `dump()` for databases up to 8 MiB including internal storage. A dump contains the user database

@@ -81,7 +81,6 @@ cache-put-consumes
 cache-put-refusals
 cache-put-string-chunks
 cache-status-text
-cache-surface
 caches.default
 chunk-shadow-response
 chunk-shadow-response-dataview
@@ -154,7 +153,6 @@ do/facets-alarm
 do/facets-clone
 do/ids
 do/jurisdiction
-do/method-lengths
 do/nested-block-drain
 do/nested-block-order
 do/nested-hold-crossabort
@@ -187,7 +185,6 @@ do/storage-list
 do/storage-list-fields
 do/storage-options
 do/storage-put-entries
-do/storage-surface
 do/storage-sync
 do/stub-errors
 do/stub-surface

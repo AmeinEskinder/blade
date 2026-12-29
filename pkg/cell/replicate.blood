@@ -66,11 +66,30 @@ pub fn Cell.complete(mut c: Cell, f: wire.Frame) {
 
 /// The change that has to be safe before `vms[at]` may say anything, if one does. Starts sending what is not on its
 /// way yet. Without a bucket `Cell.flush` follows, and one number does for all changes.
+/// Whether the object's transaction is still open across turns. Its answers wait for the commit.
+pub fn Cell.store_pending(c: Cell, at: u64) -> bool {
+    let workers = c.workers()
+    std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool { h.stores[at - workers].pending() })
+}
+
 pub fn Cell.replicate(mut c: Cell, at: u64) -> Option<u64> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     let workers = c.workers()
     if at < workers { return .None }
+    // An open savepoint may hold uncommitted writes: say nothing until it closes. The commit at the
+    // end of that turn runs the usual path below, and the answers wait in `gated` meanwhile. With
+    // nothing new in the log there is nothing to protect, so those answers go out at once.
+    if c.store_pending(at) && c.has_changes(at) {
+        // Answers wait for the commit; nothing is queued, so an object with a long transaction
+        // neither spins the cell nor delays the flush of others. The closing turn queues below.
+        if c.replicated {
+            let key = c.vms[at].name()
+            let r = c.replicas.lookup(key) ?? return .None
+            return .Some(r.captured + 1)
+        }
+        return .Some(0)
+    }
     if !c.replicated {
-        if !std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool { h.stores[at - workers].unflushed }) { return .None }
+        if !std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool { h.stores[at - workers].unflushed }) && c.vms[at].gated.is_empty() { return .None }
         let serial = c.vms[at].serial
         if c.unflushed.is_empty() { c.unflushed_ms = mono_ms() }
         if !c.unflushed.contains(serial) { c.unflushed.push(serial) }
@@ -78,8 +97,18 @@ pub fn Cell.replicate(mut c: Cell, at: u64) -> Option<u64> needs { std.sys.Clock
     }
     let key = c.vms[at].name()
     let Replica { captured, stored, durable, .. } = c.replicas.lookup(key) ?? return .None
-    if !c.has_changes(at) { return if durable < captured { .Some(captured) } else { .None } }
-    if std.num.max(stored, durable) == captured && captured < stored + 16 && !c.vms[at].starting && !c.capture(at) { return .None }
+    if !c.has_changes(at) {
+        if durable < captured { return .Some(captured) }
+        // Answers gated for a transaction that left nothing new still wait: capture, even with
+        // nothing new, so the bucket's acknowledgement releases them.
+        if c.vms[at].gated.is_empty() { return .None }
+        if !c.capture(at) { return .None }
+        let now = c.replicas.lookup(key) ?? return .None
+        return .Some(now.captured)
+    }
+    // A capture only sees committed pages. While a savepoint is open the log may hold uncommitted
+    // writes, so wait for the turn whose commit closes it; its answers are gated above meanwhile.
+    if std.num.max(stored, durable) == captured && captured < stored + 16 && !c.vms[at].starting && !c.store_pending(at) && !c.capture(at) { return .None }
     .Some(captured + 1)
 }
 
@@ -89,6 +118,8 @@ pub fn Cell.flush(mut c: Cell) needs { CellServices } {
     for serial in std.mem.replace(mut c.unflushed, []) {
         let at = c.by_serial(serial) ?? continue
         if c.vms[at].dead is .Some(_) { continue }
+        // Answers gated for an open savepoint wait for its commit, not for the disk.
+        if c.store_pending(at) { continue }
         if std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool { (try h.stores[at - workers].flush()).is_ok() }) {
             c.let_out(at, 0)
         } else { c.stop_vm(at, "Storage could not be saved") }

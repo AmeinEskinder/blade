@@ -31,13 +31,6 @@ _SYSTEM.$Queue = class $Queue extends DurableObject {
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS messages_due ON messages(due)");
   }
 
-  metrics(): QueueMetrics {
-    const [row] = this._sql("SELECT count(*) AS backlogCount, coalesce(sum(length(cast(body AS blob))), 0) AS backlogBytes, min(sent) AS oldest FROM messages");
-    const metrics: QueueMetrics = { backlogCount: Number(row.backlogCount), backlogBytes: Number(row.backlogBytes) };
-    if (row.oldest !== null) metrics.oldestMessageTimestamp = new Date(Number(row.oldest));
-    return metrics;
-  }
-
   async push(messages: PackedMessage[]): Promise<void> {
     const now = Date.now();
     this._sql("DELETE FROM messages WHERE sent < ?", now - _RETENTION_MS);

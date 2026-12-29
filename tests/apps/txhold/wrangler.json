@@ -1,0 +1,7 @@
+{
+  "name": "txhold",
+  "main": "worker.js",
+  "durable_objects": {
+    "bindings": [{ "name": "HOLD", "class_name": "Hold" }]
+  }
+}

@@ -5,9 +5,10 @@
 interface Binding { $: string; to?: string; cls?: string; [key: string]: unknown }
 class Fetcher {
   constructor(to: Binding | ObjectAddress) { _bindings.set(this, to); }
-  async fetch(input: string | Request, init?: RequestInit): Promise<Response> {
+  async fetch(...args: [input: string | Request, init?: RequestInit]): Promise<Response> {
     const to = _bindings.get(this);
     if (!to) throw _illegalInvocation();
+    const [input, init] = args;
     if (!("$" in to)) return _fetch(to, _fetchRequest(input, init));
     const { to: service, entrypoint, props } = to as unknown as ServiceOptions & { to: string };
     return _fetch(service, _fetchRequest(input, init), { entrypoint, props });
