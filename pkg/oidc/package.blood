@@ -1,0 +1,6 @@
+/// `oidc`: the OIDC pieces of Blade that need no fleet: P-256 ECDSA for the
+/// tokens and federated exchanges. Pure computation, no capabilities.
+Package {
+    name: "oidc"
+    caps: []
+}
