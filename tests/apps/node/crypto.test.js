@@ -7,6 +7,37 @@ const { CryptoKey } = globalThis;
 import { assert, check, eq, same, throws, throwsCode } from "./helpers.js";
 
 export const checks = [
+  ["encrypted private keys", async () => {
+    const data = Buffer.from("encrypted key round trip");
+    for (const [kind, opts, hash] of [
+      ["rsa", { modulusLength: 2048 }, "sha256"],
+      ["ec", { namedCurve: "prime256v1" }, "sha256"],
+      ["ed25519", {}, null],
+    ]) {
+      const { publicKey, privateKey } = crypto.generateKeyPairSync(kind, opts);
+      for (const format of ["pem", "der"]) {
+        const key = privateKey.export({ format, type: "pkcs8", cipher: "aes-256-cbc", passphrase: "secret" });
+        const restored = crypto.createPrivateKey({ key, format, type: "pkcs8", passphrase: "secret" });
+        check(verify(hash, data, publicKey, sign(hash, data, restored)));
+        await throws(() => crypto.createPrivateKey({ key, format, type: "pkcs8", passphrase: "wrong" }), Error);
+        await throws(() => crypto.createPrivateKey({ key, format, type: "pkcs8" }), Error);
+      }
+      if (kind === "rsa") {
+        const type = "pkcs1";
+        const key = privateKey.export({ format: "pem", type, cipher: "aes-128-cbc", passphrase: "secret" });
+        const restored = crypto.createPrivateKey({ key, passphrase: "secret" });
+        check(verify(hash, data, publicKey, sign(hash, data, restored)));
+        await throws(() => crypto.createPrivateKey({ key, passphrase: "wrong" }), Error);
+      }
+      if (kind === "ed25519") {
+        const encoding = { format: "pem", type: "pkcs8", cipher: "aes-128-cbc", passphrase: "secret" };
+        const generated = await new Promise((resolve, reject) => crypto.generateKeyPair(kind,
+          { privateKeyEncoding: encoding }, (error, publicKey, privateKey) => error ? reject(error) : resolve({ publicKey, privateKey })));
+        const restored = crypto.createPrivateKey({ key: generated.privateKey, passphrase: "secret" });
+        check(verify(hash, data, generated.publicKey, sign(hash, data, restored)));
+      }
+    }
+  }],
   ["asymmetric keys, encodings and signatures", async () => {
     for (const [kind, opts, hash] of [
       ["rsa", { modulusLength: 2048 }, "sha256"], ["ec", { namedCurve: "prime256v1" }, "sha256"],
@@ -17,6 +48,10 @@ export const checks = [
       check(publicKey instanceof KeyObject && privateKey instanceof KeyObject);
       check(publicKey.type === "public" && privateKey.type === "private" && publicKey.asymmetricKeyType === kind);
       const priv = crypto.createPrivateKey({ key: privateKey.export({ format: "jwk" }), format: "jwk" });
+      if (kind === "rsa") {
+        const hinted = { ...privateKey.export({ format: "jwk" }), alg: "PS256" };
+        check(crypto.createPrivateKey({ key: hinted, format: "jwk" }).asymmetricKeyType === "rsa");
+      }
       const pub = crypto.createPublicKey(priv);
       check(publicKey.equals(pub) && privateKey.equals(priv));
       const data = Buffer.from("sign this");
