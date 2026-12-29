@@ -46,6 +46,9 @@ pub struct Options {
     history: str = ""
     queue_token: str = ""
     data_token: str = ""
+    artifacts_max_push: str = ""
+    webhook_url: str = ""
+    webhook_secret: str = ""
     tls_cert: Option<str> = .None
     tls_key: Option<str> = .None
     /// This node's OIDC issuer identity, resolved in `serve_node` once the listener URL is known.
@@ -151,7 +154,7 @@ priv fn front_jail(o: Options) -> Jailed {
         if nodes { "replicated" } else { "local" }, "${o.ceilings.cpu_ms}",
         if o.ai_endpoint.is_empty() { "no-ai" } else { "ai" },
     ]
-    Jailed { role: .Front { nodes }, memory: NETWORK_MEMORY_BYTES, max_file: 0, binds, args, env: ["BLADE_QUEUE_TOKEN=${o.queue_token}", "BLADE_DATA_TOKEN=${o.data_token}"] }
+    Jailed { role: .Front { nodes }, memory: NETWORK_MEMORY_BYTES, max_file: 0, binds, args, env: ["BLADE_QUEUE_TOKEN=${o.queue_token}", "BLADE_DATA_TOKEN=${o.data_token}", "BLADE_ARTIFACTS_MAX_PUSH_BYTES=${o.artifacts_max_push}", "BLADE_ARTIFACTS_WEBHOOK_URL=${o.webhook_url}", "BLADE_ARTIFACTS_WEBHOOK_SECRET=${o.webhook_secret}"] }
 }
 
 priv fn Directory.bind(d: Directory, mut binds: Vec<str>, target: str) {

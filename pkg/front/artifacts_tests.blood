@@ -1,0 +1,100 @@
+namespace front
+
+priv fn art_frame(head: str) -> wire.Frame {
+    wire.Frame { head: std.json.Value.parse(head) ?? std.json.object().finish(), payload: [] }
+}
+
+test "git routes name the namespace, the repo and the endpoint" {
+    let route = git_route("http://h/git/acme/demo.git/info/refs?service=git-upload-pack") ?? { assert false; return }
+    assert route.ns == "acme" && route.repo == "demo" && route.action == "info-refs"
+    let route = git_route("http://h/git/acme/demo/git-receive-pack") ?? { assert false; return }
+    assert route.ns == "acme" && route.repo == "demo" && route.action == "receive-pack"
+    let route = git_route("http://h/git/acme/demo.git/git-upload-pack") ?? { assert false; return }
+    assert route.action == "upload-pack" && route.repo == "demo"
+}
+
+test "only two-segment repos with a smart endpoint route to git" {
+    assert git_route("http://h/git/acme/demo.git/dumb") is .None
+    assert git_route("http://h/git/acme/info/refs") is .None
+    assert git_route("http://h/git/demo.git/info/refs") is .None
+    assert git_route("http://h/git/a/b/c/info/refs") is .None
+    assert git_route("http://h/git//demo/info/refs") is .None
+    assert git_route("http://h/app/route") is .None
+    assert git_route("http://h/git/acme/demo.git/info/refs/") is .None
+}
+
+test "the host API routes everything after its version prefix" {
+    assert host_rest("http://h/_cello/artifacts/v1/namespaces/acme/repos") == .Some("namespaces/acme/repos")
+    assert host_rest("http://h/_cello/artifacts/v1/namespaces/acme/repos/demo/tokens?x=1") == .Some("namespaces/acme/repos/demo/tokens")
+    assert host_rest("http://h/_cello/artifacts/v1/") is .None
+    assert host_rest("http://h/_cello/artifacts/v1") is .None
+    assert host_rest("http://h/_cello/oidc/accounts/x") is .None
+    assert host_rest("http://h/app") is .None
+}
+
+test "the operator token admits Bearer and any Basic username" {
+    let bearer = art_frame(r#"{"headers":[["authorization","Bearer op-token"]]}"#)
+    assert artifacts_operator(bearer, "op-token")
+    assert !artifacts_operator(bearer, "other")
+    // Not base64 at all.
+    let basic = art_frame(r#"{"headers":[["authorization","Basic eGit:b3AtdG9rZW4="]]}"#)
+    assert !artifacts_operator(basic, "op-token")
+    // "x:not-it" in base64.
+    let basic = art_frame(r#"{"headers":[["authorization","Basic eDpub3QtaXQ="]]}"#)
+    assert !artifacts_operator(basic, "op-token")
+    // "x:op-token" in base64.
+    let basic = art_frame(r#"{"headers":[["authorization","Basic eDpvcC10b2tlbg=="]]}"#)
+    assert artifacts_operator(basic, "op-token")
+    // "anything:op-token" in base64: the username is ignored.
+    let basic = art_frame(r#"{"headers":[["authorization","Basic YW55dGhpbmc6b3AtdG9rZW4="]]}"#)
+    assert artifacts_operator(basic, "op-token")
+    let two = art_frame(r#"{"headers":[["authorization","Bearer op-token"],["authorization","Bearer op-token"]]}"#)
+    assert !artifacts_operator(two, "op-token")
+    let none = art_frame(r#"{"headers":[]}"#)
+    assert !artifacts_operator(none, "op-token")
+}
+
+test "a git request names the namespace object and keeps only what the object needs" {
+    let f = art_frame(r#"{"t":"req","id":9,"kind":"http","to":"worker","method":"POST","url":"http://h/git/acme/demo.git/git-receive-pack","body":7,"headers":[["authorization","Bearer art_v2_x_s"],["x-artifacts-push-policy","any"],["cookie","c=1"]]}"#)
+    let route = git_route("http://h/git/acme/demo.git/git-receive-pack") ?? { assert false; return }
+    let head = git_request(route, f, false, "", "")
+    let url = match head.get_view("url") { .Some(u) => u.as_str() ?? "", .None => "" }
+    assert url == "http://artifacts/git/demo/receive-pack"
+    let method = match head.get_view("method") { .Some(u) => u.as_str() ?? "", .None => "" }
+    let body = match head.get_view("body") { .Some(u) => u.as_u64() ?? 0, .None => 0 }
+    assert method == "POST" && body == 7
+    let to = match head.get_view("to") { .Some(to) => to, .None => { assert false; return } }
+    assert to.as_str() is .None
+    let encoded = head.encode()
+    assert encoded.contains("art_v2_x_s") && encoded.contains("any") && !encoded.contains("c=1")
+    assert !encoded.contains("x-blade-artifacts-operator")
+    let head = git_request(route, f, true, "https://hooks.example/batch", "s3cr3t")
+    let encoded = head.encode()
+    assert encoded.contains("x-blade-artifacts-operator") && !encoded.contains("art_v2_x_s")
+    assert encoded.contains("https://hooks.example/batch") && encoded.contains("s3cr3t")
+}
+
+test "a host request names the namespace object and drops the token" {
+    let f = art_frame(r#"{"t":"req","id":9,"kind":"http","to":"worker","method":"POST","url":"http://h/_cello/artifacts/v1/namespaces/acme/repos","body":7,"headers":[["authorization","Bearer op-token"]]}"#)
+    let rest = host_rest("http://h/_cello/artifacts/v1/namespaces/acme/repos") ?? { assert false; return }
+    let head = host_request("acme", rest, f)
+    let url = match head.get_view("url") { .Some(u) => u.as_str() ?? "", .None => "" }
+    assert url == "http://artifacts/host/namespaces/acme/repos"
+    assert !head.encode().contains("op-token")
+}
+
+test "a declared push body past the cap is refused before it is buffered" {
+    let s = Switch.new(1, false, false, false, false)
+    s.set_ready(0)
+    s.artifacts_max_push = 8
+    s.accept(FIRST_CLIENT, art_frame(r#"{"t":"req","id":9,"kind":"http","to":"worker","method":"POST","url":"http://h/git/acme/demo.git/git-receive-pack","body":7,"bodyLength":9,"headers":[]}"#), 0)?
+    let .Some(answer) = s.out.pop_front() else { assert false; return }
+    assert answer.port == FIRST_CLIENT && answer.frame.number("status") == .Some(413)
+}
+
+test "an over-cap boot value and a half webhook pair fail, empties pass" {
+    assert artifact.parse_push_cap(.Some("1")) == .Err("BLADE_ARTIFACTS_MAX_PUSH_BYTES=1 is outside 1048576..=1073741824")
+    assert artifact.parse_push_cap(.Some("1073741825")).is_err()
+    assert artifact.parse_push_cap(.Some("nope")).is_err()
+    assert artifact.parse_push_cap(.None) == .Ok(33554432)
+}
