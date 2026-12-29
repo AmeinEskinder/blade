@@ -28,14 +28,14 @@ priv fn fixed_file() -> str {
 
 /// One mint through a state that is closed before the assertion: linear
 /// states cannot outlive the call that made them.
-priv fn token_once(audience: str, alg: str, dir: str) -> Result<str, OidcError> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv fn token_once(audience: str, alg: str, dir: str) -> Result<str, Error> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let m = Mint.new("account", "https://h/_cello/oidc/accounts/account", dir)
     let out = try m.token(audience, alg, "worker:w", "w", "v")
     Mint.close(move m)
     out
 }
 
-priv fn jwks_once(dir: str) -> Result<(str, bool), OidcError> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv fn jwks_once(dir: str) -> Result<(str, bool), Error> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let m = Mint.new("account", "https://h/_cello/oidc/accounts/account", dir)
     let out = try m.jwks()
     Mint.close(move m)
@@ -174,7 +174,7 @@ test "mint_at is byte-exact and verifies under the published JWK" {
 
 test "RS256 mints nothing, in words" {
     provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
-        assert token_once("https://api.example.com", "RS256", "") is .Err(OidcError { message }) && message.contains("RS256 is not served yet")
+        assert token_once("https://api.example.com", "RS256", "") is .Err(Error { message }) && message.contains("RS256 is not served yet")
     }
 }
 
@@ -269,8 +269,8 @@ test "the public answers route the four paths with GET and HEAD" {
 
 /// A scratch directory without `TempDir`: that needs `Env`, which the
 /// package does not take. The name carries 64 random bits.
-priv fn scratch(prefix: str) -> str needs { std.sys.Random } fails { OidcError } {
-    let nonce = try { std.sys.Random.bytes(8u64)? } catch { _ => fail OidcError { message: "No random source for the scratch directory" } }
+priv fn scratch(prefix: str) -> str needs { std.sys.Random } fails { Error } {
+    let nonce = try { std.sys.Random.bytes(8u64)? } catch { _ => fail Error { message: "No random source for the scratch directory" } }
     "/tmp/${prefix}-${hex_of(nonce.view_of())}"
 }
 
@@ -300,7 +300,7 @@ test "a corrupt key fails closed behind the backoff" {
         let second = try m.token("https://api.example.com", "ES256", "worker:w", "w", "v")
         Mint.close(move m)
         assert first is .Err(_)
-        assert second is .Err(OidcError { message }) && message.contains("backoff")
+        assert second is .Err(Error { message }) && message.contains("backoff")
     }
 }
 
