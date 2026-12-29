@@ -191,19 +191,6 @@ export default {
       client8.send("hi");
     });
 
- // The handler receiver is the global object, as workerd's C++ handler
- // attributes invoke their callable (not the socket).
-    const [client9, server9] = acceptedPair();
-    let handlerReceiver = "unset";
-    await new Promise((resolve) => {
-      server9.onmessage = function () {
-        handlerReceiver = this === globalThis ? "global"
-          : this === server9 ? "socket" : "other";
-      };
-      server9.addEventListener("message", () => resolve());
-      client9.send("hi");
-    });
-
  // The same event-handler machinery backs AbortSignal.onabort.
     const controller = new AbortController();
     const abortLog = [];
@@ -214,20 +201,6 @@ export default {
     controller.signal.onabort = () => abortLog.push("H");
     controller.signal.addEventListener("abort", () => abortLog.push("L2"));
     controller.abort();
-    const controller2 = new AbortController();
-    let abortReceiver = "unset";
-    controller2.signal.onabort = function () {
-      abortReceiver = this === globalThis ? "global"
-        : this === controller2.signal ? "signal" : "other";
-    };
-    controller2.abort();
-
-    const { inspect } = await import("node:util");
-    const inspectSocket = new WebSocketPair()[0];
-    const inspectLines = inspect(inspectSocket)
-      .split("\n")
-      .map((line) => line.trim().replace(/,$/, ""))
-      .filter((line) => /^on(open|message|close|error):/.test(line));
 
     return report({
       defaults,
@@ -241,10 +214,7 @@ export default {
       swapMid,
       removeMid,
       ownProp,
-      handlerReceiver,
       abortClear: abortLog,
-      abortReceiver,
-      inspectLines,
     });
   },
 };

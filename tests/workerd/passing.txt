@@ -75,16 +75,12 @@ cache-body-and-url
 cache-delete
 cache-freshness
 cache-http
-cache-match-options
 cache-match-twice
 cache-open
 cache-put-consumes
 cache-put-refusals
 cache-put-string-chunks
 cache-status-text
-cache-surface
-cache-variant-replacement
-cache-variants
 caches.default
 chunk-shadow-response
 chunk-shadow-response-dataview
@@ -125,14 +121,11 @@ console methods
 ctx.exports, ctx.props
 d1-batch
 d1-bind-types
-d1-bookmark-format
 d1-causal
 d1-drizzle
-d1-dump
 d1-exec-errors
 d1-exec-lines
 d1-exec-unicode
-d1-invalid-bookmark
 d1-joins
 d1-meta
 d1-meta-fresh
@@ -240,12 +233,9 @@ generators
 getters and setters
 globalThis
 globals-compat
-globals-compat-date
 gzip-large
 gzip-member-names
 gzip-roundtrip
-header-non-ascii-bytes
-header-octet-forwarding
 headers-basics
 headers-forbidden-request-names
 headers-immutable-redirect
@@ -281,7 +271,6 @@ issue-blob-body-content-type
 issue-fetch-errors-legacy
 issue-file-last-modified
 issue-get-with-body
-issue-header-latin1
 issue-incoming-body
 issue-incoming-headers-mutation
 issue-incoming-redirect
@@ -395,8 +384,6 @@ r2-multipart
 r2-options
 r2-ranges
 r2-ssec
-r2-ssec-access
-r2-ssec-multipart
 randomUUID
 ratelimit-keys
 ratelimit-window
@@ -491,7 +478,6 @@ tee-basic
 tee-cancel-branch
 tee-cancel-reason
 tee-of-tee
-temporal-now
 text-decoder-stream
 text-encoder-stream
 thenable await
@@ -536,6 +522,8 @@ writable-ready-queued-close
 writable-release-before-start
 writable-write-states
 writer-released
+ws-close-auto
+ws-close-manual
 ws-do-released-close
 ws-handlers
 ws-handoff-close

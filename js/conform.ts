@@ -54,8 +54,8 @@ const checkR2Checksums: CF.R2Checksums = r2Object.checksums;
 const checkR2Object: CF.R2Object = r2Object;
 declare const bucket: ReturnType<typeof _r2Bucket>;
 const checkR2Bucket: Omit<CF.R2Bucket, "get" | "put"> = bucket;
-declare const headers: InstanceType<typeof _WorkerHeaders>;
-const checkHeaders: CF.Headers = headers;
+declare const headers: Headers;
+const checkHeaders: Omit<CF.Headers, "getAll" | "forEach"> = headers;
 declare const request: Request;
 const checkRequest: Pick<CF.Request, "url" | "method" | "integrity" | "keepalive" | "bodyUsed"> = request;
 declare const response: Response;
@@ -118,7 +118,10 @@ export const conformance: unknown[] = [
   checkHeaders, checkRequest, checkResponse, checkSetInterval, checkSetTimeout, checkStructuredClone, checkTrace,
   checkHTMLTokens, checkStubConnect, checkServiceConnect, checkWebSocket, checkWorkflowDelete, checkWorkflowInstance,
   checkWorkflowCreate, checkWorkflowBatch, checkWorkflowGet, checkWorkflowSleep, checkAi, checkNamespace,
-  checkCursor, checkFacetGet, checkLoaderCode, checkDigestStream, checkWithEnv,
+  checkCursor, checkFacetGet, checkLoaderCode, checkLoaderClass, checkLoaderTails, checkWorkflowSubscribe,
+  checkRpcPromise, checkRpcProperty, checkRpcHandle,
+  checkEmailMessage, checkSendEmail, checkRateLimit, checkVersion, checkAnalytics, checkMtls,
+  checkDigestStream, checkWithEnv,
 ];
 
 // What does not conform yet, sorted: names with what is missing.
@@ -143,6 +146,7 @@ export const conformance: unknown[] = [
 // ExecutionContext: no mapVirtualHost, tracing or abort.
 // fetch: Request, URL and Response have BLADE’s own types.
 // Fetcher: the assets binding has fetch with BLADE's Request and Response, and no connect.
+// Headers: forEach passes the local Headers type, which lacks the legacy getAll method.
 // File: name/lastModified are loosely typed.
 // FormData: names/values are unknown; no other methods differ.
 // HTMLRewriter: transform and the content accepted by Element, EndTag and TextChunk use BLADE's

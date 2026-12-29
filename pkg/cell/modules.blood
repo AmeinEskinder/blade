@@ -126,10 +126,9 @@ pub struct Bundle {
 priv fn bundle_start(runtime: str, options: std.json.Value) -> Bundle {
     let modern = config.modern_registry(options)
     let named_wasm = config.enabled(options, "wasm_source_url_support", "no_wasm_source_url_support", "2026-12-01")
-    let temporal = if config.enabled(options, "temporal", "no_temporal", "2026-12-01") { TEMPORAL_JS } else { "" }
     let builtins: Vec<str> = []
     if config.node_of(options) == .All { builtins = NODE_CORE.to_vec() }
-    Bundle { source: "return (${runtime})(()=>{\n${temporal}\n},[\n", modern, named_wasm, builtins }
+    Bundle { source: "return (${runtime})([\n", modern, named_wasm, builtins }
 }
 
 pub fn Bundle.asset(mut b: Bundle, name: str, kind: str, encoded: str) {
@@ -139,7 +138,26 @@ pub fn Bundle.asset(mut b: Bundle, name: str, kind: str, encoded: str) {
 pub fn Bundle.wasm(mut b: Bundle, name: str, move bytes: Vec<u8>) fails { config.AppError } {
     if b.wasms.len() >= MAX_WASM_MODULES { fail config.AppError { message: "Too many WebAssembly modules" } }
     b.asset(name, "wasm", "${b.wasms.len()}")
-    b.wasms.push(WasmAsset { name: wasm_url(name, bytes, b.modern, b.named_wasm), bytes })
+    b.wasms.push(WasmAsset { name: wasm_bundle_url(name, b.modern, b.named_wasm), bytes })
+}
+
+/// The source name of an imported WebAssembly module: with source URL support the
+/// new module registry reaches it at a percent-encoded `file:///bundle/` URL, as
+/// workerd names it. Without the flag the name stays what it was.
+priv fn wasm_bundle_url(name: str, modern: bool, named: bool) -> str {
+    if !modern { return name.clone() }
+    if !named { return "file:///bundle/${name}" }
+    let hex = "0123456789ABCDEF"
+    let url = "file:///bundle/"
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 33 || c >= 127 || "\"#%<>?`{}".contains(name[i..i+1]) {
+            let hi = (c >> 4u8).to_u64()
+            let lo = (c & 15u8).to_u64()
+            url.push("%${hex[hi..hi+1]}${hex[lo..lo+1]}")
+        } else { url.push(name[i..i+1]) }
+    }
+    url
 }
 
 pub fn Bundle.script(mut b: Bundle, name: str, text: str, kind: str, ts: bool, defines: Map<str, str>) -> Vec<bless.EsmDep> fails { config.AppError } {

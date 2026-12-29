@@ -75,4 +75,3 @@ directory was inside the app. Service bindings are his too.
 
 [Apache-2.0](LICENSE). The build fetches Bless, which has parts of PsychoScript and follows Node, web-streams-polyfill and urlpattern-polyfill
 (all MIT), and Blood packages under their own licenses. It changes Bless, `http` and `bsqlite` with [these patches](patches).
-See the [third-party notices](THIRD_PARTY_NOTICES) for the Temporal polyfill and the rapidhash algorithm used in Wasm stack traces.

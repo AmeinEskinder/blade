@@ -522,7 +522,7 @@ const _fetchHops = async (to: ObjectAddress | string, service: FetchService | un
                           body: BodyData, snapshot?: number): Promise<Response> => {
   const { redirect, signal } = s;
   let { url, method } = s;
-  let headers = _wireHeaders(s.headers);
+  let headers = [...s.headers];
   const visited: string[] = [];
   for (;;) {
     signal?.throwIfAborted();
@@ -597,7 +597,7 @@ const _responseOf = (head: FrameHead, payload: string): Response => {
     ? (head.ws.startsWith("net/") ? _outboundSocket(head.ws, head.url as string ?? "", head.protocol as string ?? "") : new _RemoteSocket(head.ws))
     : null;
   const response = new Response(_bodyOf(head, payload), {
-    status: head.status as number, headers: _receivedHeaders(head.headers as [string, string][]), webSocket: ws,
+    status: head.status as number, headers: head.headers as HeadersInit, webSocket: ws,
     encodeBody: head.encoded ? "manual" : "automatic",
   });
   const s = _resStateOf(response);
@@ -662,7 +662,7 @@ const _automaticEncoding = (headers: Headers): boolean => /^(gzip|deflate|br|zst
 // Answers an `http` request with what `handle` makes of it.
 const _serveHttp = async (head: FrameHead, payload: string, handle: (request: Request) => Promise<Response> | Response): Promise<void> => {
   const body = _bodyOf(head, payload);
-  const reqHeaders = _receivedHeaders(head.headers as [string, string][]);
+  const reqHeaders = new Headers(head.headers as HeadersInit);
   // A local HTTP hop has no socket to add framing. Derive it from the actual body.
   if (head.redirect !== undefined) {
     reqHeaders.delete("content-length");
@@ -680,7 +680,7 @@ const _serveHttp = async (head: FrameHead, payload: string, handle: (request: Re
     if (!(response instanceof Response)) throw new TypeError("The handler did not return a Response");
     const rs = _resStateOf(response);
     const bs = _bodyStateOf(response);
-    let headers = _wireHeaders(rs.headers);
+    let headers: [string, string][] = [...rs.headers];
     // workerd compresses such a body here. Without the header it is as right, and nothing is compressed.
     if (_object === null && !rs.encoded && bs.data !== null && _automaticEncoding(rs.headers)) headers = headers.filter(([name]) => name !== "content-encoding");
     const answer: { t: string; id: unknown; status: number; headers: [string, string][]; encoded: boolean; ws?: unknown; length?: number } = { t: "res", id: head.id, status: rs.status, headers, encoded: rs.encoded };

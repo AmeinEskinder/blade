@@ -52,24 +52,26 @@ const _sockets = new Map<number, WebSocket>();
 const _remoteSockets = new Map<string, WebSocket>();
 const _wsStates = new WeakMap<WebSocket, SocketState>();
 
-// Keep the native listener record and its position, but invoke IDL handlers
-// with the global receiver used by Workers. Reads expose the assigned value.
-const _assignedHandlers = new WeakMap<object, unknown>();
-const _readHandler = (target: EventTarget, type: string): unknown => {
-  const listener = _getHandler(target, type);
-  return typeof listener === "function" ? _assignedHandlers.get(listener) ?? listener : listener;
-};
+// One listener per handler slot: assignment swaps the value the listener calls,
+// so the handler keeps its listener-list position. Clearing removes the listener
+// and the next assignment takes a fresh position at the end.
+const _handlerSlots = new WeakMap<EventTarget, Map<string, { current: unknown }>>();
+const _readHandler = (target: EventTarget, type: string): unknown =>
+  _handlerSlots.get(target)?.get(type)?.current ?? _getHandler(target, type);
 const _writeHandler = (target: EventTarget, type: string, value: unknown): void => {
-  if (typeof value !== "function") return _setHandler(target, type, value);
-  const listener = (event: Event) => Reflect.apply(value, _globalThis, [event]);
-  _assignedHandlers.set(listener, value);
-  _setHandler(target, type, listener);
+  if (typeof value !== "function") {
+    _handlerSlots.get(target)?.delete(type);
+    _setHandler(target, type, value);
+    return;
+  }
+  let slots = _handlerSlots.get(target);
+  if (!slots) _handlerSlots.set(target, slots = new Map());
+  const slot = slots.get(type);
+  if (slot) { slot.current = value; return; }
+  const fresh = { current: value };
+  slots.set(type, fresh);
+  _setHandler(target, type, (event: Event) => Reflect.apply(fresh.current as (event: Event) => unknown, target, [event]));
 };
-Object.defineProperty(AbortSignal.prototype, "onabort", {
-  get(this: AbortSignal) { return _readHandler(this, "abort"); },
-  set(this: AbortSignal, value: unknown) { _writeHandler(this, "abort", value); },
-  enumerable: true, configurable: true,
-});
 
 const _defaultBinaryType = (): WsBinaryType => (_compatDate !== "" && _compatDate < "2026-03-17") ? "arraybuffer" : "blob";
 
@@ -268,7 +270,8 @@ const _drainPeer = (ws: WebSocket, s: SocketState): void => {
     return;
   }
   s.receivedClose = true;
-  const autoReply = s.mode === "events" && !s.allowHalfOpen && !s.sentClose;
+  const autoReply = s.mode === "events" && !s.allowHalfOpen && !s.sentClose &&
+    (_compatibilityFlags.web_socket_auto_reply_to_close || !_compatDate);
   if (autoReply || s.sentClose) {
     s.readyState = WebSocket.CLOSED;
     _sockets.delete(s.number);
@@ -411,10 +414,6 @@ class WebSocket extends EventTarget {
   set onclose(fn: unknown) { _writeHandler(this, "close", fn); }
   get onerror(): unknown { return _readHandler(this, "error"); }
   set onerror(fn: unknown) { _writeHandler(this, "error", fn); }
-  [Symbol.for("nodejs.util.inspect.custom")](_depth: number, options: object, inspect: (value: unknown, options: object) => string): string {
-    const { readyState, bufferedAmount, url, protocol, extensions, binaryType, onopen, onmessage, onclose, onerror } = this;
-    return "WebSocket " + inspect({ readyState, bufferedAmount, url, protocol, extensions, binaryType, onopen, onmessage, onclose, onerror }, options);
-  }
   accept(options?: { allowHalfOpen?: unknown }): void {
     const s = _wsState(this);
     if (s.constructed) {
@@ -475,12 +474,10 @@ class WebSocket extends EventTarget {
     const s = _wsState(this);
     const closing = _validateClose(code, reason);
     if (s.mode === "sent" || s.released) return;
-    if (s.constructed && !s.dialing) {
-      // 1005 denotes a close frame with no status, never a status sent on the wire.
-      if (code === undefined) closing.code = 1005;
-      else if (closing.code !== 1000 && closing.code < 3000) {
-        throw new DOMException(`Invalid WebSocket close code: ${closing.code}.`, "InvalidAccessError");
-      }
+    // 1005 denotes a close frame with no status, never a status sent on the wire.
+    if (code === undefined) closing.code = 1005;
+    else if (s.constructed && !s.dialing && closing.code !== 1000 && closing.code < 3000) {
+      throw new DOMException(`Invalid WebSocket close code: ${closing.code}.`, "InvalidAccessError");
     }
     if (s.dialing) {
       // Closing a dialing socket enters workerd's Released state until the handshake settles.

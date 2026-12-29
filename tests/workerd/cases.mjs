@@ -35,11 +35,6 @@ export const cases = [
   { name: "shape-bindings", fixture: "shape", path: "/bindings" },
   { name: "shape-websocket", fixture: "shape", path: "/websocket" },
   {
-    name: "header-octet-forwarding",
-    fixture: "header-bytes",
-    requests: [{ path: "/forward", headers: { "X-Raw": { bytes: [0x61, 0x80, 0xff, 0xc3, 0xa9, 0x7a] } } }],
-  },
-  {
     name: "header-non-ascii-bytes",
     fixture: "header-bytes",
     requests: [
@@ -192,8 +187,8 @@ export const cases = [
   { name: "codegen-wasm-import", fixture: "codegen", path: "/wasm-import" },
   { name: "kv-get-types", fixture: "kvbindings", path: "/get-types" },
   { name: "kv-keys", fixture: "kvbindings", path: "/keys" },
-  // This route writes and reads back the full 25 MiB KV value limit.
-  { name: "kv-validation", fixture: "kvbindings", path: "/validation", timeoutMs: 30_000 },
+  // The size boundary check writes and reads back a 25 MiB value.
+  { name: "kv-validation", fixture: "kvbindings", path: "/validation", timeoutMs: 20_000 },
   { name: "kv-list", fixture: "kvbindings", path: "/list" },
   { name: "kv-bulk", fixture: "kvbindings", path: "/bulk" },
   { name: "kv-options", fixture: "kvbindings", path: "/options" },
@@ -208,7 +203,6 @@ export const cases = [
   { name: "r2-checksums", fixture: "r2", path: "/checksums" },
   { name: "r2-ssec", fixture: "r2", path: "/ssec" },
   { name: "r2-ssec-access", fixture: "r2", path: "/ssec-access" },
-  { name: "r2-ssec-multipart", fixture: "r2", path: "/ssec-multipart" },
   { name: "d1-shape", fixture: "d1", path: "/shape" },
   { name: "d1-bind-types", fixture: "d1", path: "/bind-types" },
   { name: "d1-exec-errors", fixture: "d1", path: "/exec-errors" },
@@ -222,7 +216,6 @@ export const cases = [
   { name: "d1-joins", fixture: "d1", path: "/joins" },
   { name: "d1-drizzle", fixture: "d1", path: "/drizzle" },
   { name: "d1-dump", fixture: "d1", path: "/dump" },
-  { name: "d1-bookmark-format", fixture: "d1", path: "/bookmark-format" },
   { name: "d1-invalid-bookmark", fixture: "d1", path: "/invalid-bookmark" },
   { name: "cache-put-refusals", fixture: "cache", path: "/put-refusals" },
   { name: "cache-match-options", fixture: "cache", path: "/match-options" },
@@ -234,7 +227,6 @@ export const cases = [
   { name: "cache-http", fixture: "cache", path: "/http" },
   { name: "cache-freshness", fixture: "cache", path: "/freshness" },
   { name: "cache-variants", fixture: "cache", path: "/variants" },
-  { name: "cache-variant-replacement", fixture: "cache", path: "/variant-replacement" },
   { name: "cache-body-and-url", fixture: "cache", path: "/body-and-url" },
   { name: "crypto-usages", fixture: "crypto", path: "/usages" },
   { name: "crypto-operations", fixture: "crypto", path: "/ops" },
@@ -373,6 +365,8 @@ export const cases = [
   { name: "ws-handoff-close", fixture: "ws", websocket: "/ws-handoff-close" },
   { name: "ws-do-released-close", fixture: "ws-do", path: "/released-close" },
   { name: "ws-handlers", fixture: "ws-handlers", path: "/handlers" },
+  { name: "ws-close-auto", fixture: "ws-close-auto", path: "/close" },
+  { name: "ws-close-manual", fixture: "ws-close-manual", path: "/close" },
   { name: "ws-standard-urls", fixture: "ws-url-standard", path: "/urls" },
   { name: "ws-legacy-urls", fixture: "ws-url-legacy", path: "/urls" },
   { name: "ws-upgrade", fixture: "ws", websocket: "/ws" },
@@ -523,7 +517,6 @@ export const cases = [
   { name: "iterator-surface", fixture: "missing-apis", path: "/iterator-surface" },
   { name: "report-error", fixture: "missing-apis", path: "/report-error" },
   { name: "globals-compat", fixture: "globals-compat", path: "/compat" },
-  { name: "temporal-now", fixture: "globals-compat", path: "/temporal-now" },
   { name: "globals-compat-date", fixture: "globals-compat-date", path: "/compat" },
   {
     name: "wasm-source-url-new",

@@ -13,8 +13,8 @@ priv const MIN_STORAGE_LIMIT_BYTES: u64 = 65_536
 priv const MAX_STORAGE_LIMIT_BYTES: u64 = 1_099_511_627_776
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: blade serve [APP_DIR] [--env NAME] [--storage blade|workerd-local] [--header-encoding latin1|utf8] [--port N] [--host ADDR] [--data DIR] [--cells N] [--max-object-bytes N] [--max-data-bytes N]")
-    std.sys.Stdio.eprintln("                   [--tls-cert FILE --tls-key FILE] [--max-cpu-ms N] [--max-subrequests N]")
+    std.sys.Stdio.eprintln("usage: blade serve [APP_DIR] [--env NAME] [--port N] [--host ADDR] [--data DIR] [--cells N] [--max-object-bytes N] [--max-data-bytes N]")
+    std.sys.Stdio.eprintln("                   [--tls-cert FILE --tls-key FILE] [--mtls-cert ID=CERT,KEY]... [--email-endpoint URL] [--max-cpu-ms N] [--max-subrequests N]")
     std.sys.Stdio.eprintln("                   [--service DIR]... [--allow-fetch HOST]... [--allow-connect HOST:PORT]... [--ai-endpoint URL]")
     std.sys.Stdio.eprintln("                   [--bucket s3://NAME --endpoint URL [--region NAME] [--advertise ADDR:PORT] [--confirm bucket|peers]]")
     std.sys.Stdio.eprintln("       blade deploy APP_DIR [--env NAME] [--service DIR]... --bucket s3://NAME[/PREFIX] --endpoint URL [--region NAME]")
@@ -66,14 +66,6 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
         else if args[i] == "--tls-cert" { o.tls_cert = .Some(value.clone()) }
         else if args[i] == "--tls-key" { o.tls_key = .Some(value.clone()) }
         else if args[i] == "--data" { o.data = value.clone() }
-        else if args[i] == "--storage" {
-            if value != "blade" && value != "workerd-local" { return .None }
-            o.workerd_storage = value == "workerd-local"
-        }
-        else if args[i] == "--header-encoding" {
-            if value != "latin1" && value != "utf8" { return .None }
-            o.utf8_headers = value == "utf8"
-        }
         else if args[i] == "--cells" { o.cells = number(value, 1, wire.PARTITIONS) ?? return .None }
         else if args[i] == "--max-object-bytes" { o.max_object_bytes = number(value, MIN_STORAGE_LIMIT_BYTES, MAX_STORAGE_LIMIT_BYTES) ?? return .None }
         else if args[i] == "--max-data-bytes" { o.max_data_bytes = number(value, MIN_STORAGE_LIMIT_BYTES, MAX_STORAGE_LIMIT_BYTES) ?? return .None }
@@ -106,7 +98,6 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
     if b.url.is_empty() != b.endpoint.is_empty() { return .None }
     if (deploy || !local) && b.url.is_empty() { return .None }
     if !local && !o.services.is_empty() { return .None }
-    if o.workerd_storage && !b.url.is_empty() { return .None }
     if !b.url.is_empty() { o.bucket = .Some(b) }
     .Some(o)
 }
@@ -114,11 +105,11 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
 /// Runs the process `role`, over `link`.
 priv fn run_jailed(role: str, link: i32, args: Vec<str>) -> u8 needs { std.os.Libc, handover.Descriptors, handover.ThreadTime, front.FrontServices, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks } fails { front.StartError, std.sys.IoError } {
     if role == "front" && args.len() == 6 { return front.run(link, std.num.parse_u64(args[0]) ?? 1, args[1] == "fetch", args[2] == "connect", args[3] == "replicated", std.num.parse_u64(args[4]) ?? 1000, args[5] == "ai")? }
-    if role == "cell" && args.len() >= 13 {
+    if role == "cell" && args.len() >= 12 {
         let max_object_bytes = std.num.parse_u64(args[5]) ?? DEFAULT_MAX_OBJECT_BYTES
         let max_data_bytes = std.num.parse_u64(args[6]) ?? DEFAULT_MAX_DATA_BYTES
         let ceilings = config.Limits { cpu_ms: std.num.parse_u64(args[7]) ?? 1000, subrequests: std.num.parse_u64(args[8]) ?? 10_000 }
-        return cell.run(link, args[0], args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 1, args[4] == "replicated", max_object_bytes, max_data_bytes, ceilings, args[9], cell.RuntimeOptions { ai_rest: args[10] == "rest", workerd_storage: args[11] == "workerd-local", utf8_headers: args[12] == "utf8" }, args[13..args.len()].to_vec())
+        return cell.run(link, args[0], args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 1, args[4] == "replicated", max_object_bytes, max_data_bytes, ceilings, args[9], args[10] == "rest", args[11] == "webhook", args[12..args.len()].to_vec())
     }
     if role == "egress" {
         if (try handover.limit_threads(egress.MAX_THREADS)) is .Err(_) { fail front.StartError { message: "Cannot limit threads" } }
@@ -174,11 +165,6 @@ priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, handover.ThreadTime, fron
         for i in 0..o.services.len() {
             services.push(prepare(o.services[i], data, "${data}/.bundle-service-${i}", false)?)
         }
-    }
-    if o.workerd_storage {
-        std.sys.Stdio.eprintln("blade: workerd-local storage is for testing only. R2 validates SSE-C key syntax but does not encrypt data.")
-        data = std.path.join(data, "workerd-local")
-        keeper.own_dir(data)?
     }
     // A directory of its own: the copies there are deleted at every start.
     if o.bucket is .Some(_) {

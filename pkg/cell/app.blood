@@ -34,7 +34,6 @@ priv struct WorkerProgram {
 priv struct App {
     /// Every Worker program: the main app first, then any `--service` Workers.
     programs: Vec<WorkerProgram>
-    options: RuntimeOptions
     runtime: str
     /// The program of the built-in objects behind the other bindings.
     system: str
@@ -108,7 +107,7 @@ pub fn Sources.add(mut s: Sources, at: u64, file: str, bytes: [u8]) fails { conf
 /// Link exactly as a cell would, without running any of the program.
 pub fn sources(dir: str, services: [str], asset_dirs: [str], environment: str) -> (Vec<config.Source>, Vec<AssetMount>) needs { std.sys.Clock, std.sys.Fs } fails { config.AppError } {
     let inputs = Sources.new(true)
-    let app = load_app(dir, services, asset_dirs, environment, config.Limits {}, RuntimeOptions {}, mut inputs)?
+    let app = load_app(dir, services, asset_dirs, environment, config.Limits {}, false, false, mut inputs)?
     for program in app.programs {
         if program.source.len() > MAX_SOURCE_BYTES { fail config.AppError { message: "The program is too large" } }
         let rt = bless.rt_new()
@@ -205,15 +204,8 @@ priv fn resolve_bindings(mut specs: Vec<WorkerSpec>) -> (Vec<Vec<str>>, Vec<Vec<
     (allowed_classes, allowed_workers)
 }
 
-@derive(Copy)
-pub struct RuntimeOptions {
-    ai_rest: bool = false
-    workerd_storage: bool = false
-    utf8_headers: bool = false
-}
-
 /// Every class is known now, including those named only in another Worker's config.
-priv fn link_worker(spec: WorkerSpec, at: u64, runtime: str, to: str, options: RuntimeOptions, move allowed_classes: Vec<str>, move allowed_workers: Vec<u64>, mut inputs: Sources) -> WorkerProgram needs { std.sys.Fs } fails { config.AppError } {
+priv fn link_worker(spec: WorkerSpec, at: u64, runtime: str, to: str, ai_rest: bool, email_webhook: bool, move allowed_classes: Vec<str>, move allowed_workers: Vec<u64>, mut inputs: Sources) -> WorkerProgram needs { std.sys.Fs } fails { config.AppError } {
     let own: Vec<str> = [cls.clone() for cls in spec.config.classes if !is_system(cls)]
     let bundle = bundle_start(runtime, spec.options)
     link_modules(mut bundle, spec, at, mut inputs)?
@@ -222,7 +214,16 @@ priv fn link_worker(spec: WorkerSpec, at: u64, runtime: str, to: str, options: R
         let exported = allowed_classes.contains(flow.actor)
         flows.push("{actor:${std.json.encode<str>(flow.actor)},name:${std.json.encode<str>(flow.name)},className:${std.json.encode<str>(flow.class_name)},exported:${exported}}")
     }
-    bundle.finish(spec.main, spec.config.json, to, own, "${spec.config.limits.subrequests}, ${spec.rules}, [${std.text.join(flows, ",")}], ${!spec.config.tail_consumers.is_empty()}, ${options.ai_rest}, ${options.workerd_storage}, ${options.utf8_headers}")?
+    let metadata = if spec.options.get_view("version_metadata").is_some() {
+        let hash = std.crypto.Sha256.new()
+        hash.update(bundle.source)
+        hash.update(spec.options.encode())
+        for wasm in bundle.wasms { hash.update(wasm.bytes) }
+        let file = std.path.join(spec.dir, config.config_file(spec.dir))
+        let stat = std.sys.Fs.stat(file) ?? fail config.AppError { message: "Cannot stat ${file}" }
+        ", \"${std.enc.hex_32(hash.finish())}\", ${stat.modified.ns / 1_000_000}"
+    } else { "" }
+    bundle.finish(spec.main, spec.config.json, to, own, "${spec.config.limits.subrequests}, ${spec.rules}, [${std.text.join(flows, ",")}], ${!spec.config.tail_consumers.is_empty()}, ${ai_rest}, ${email_webhook}${metadata}")?
     WorkerProgram {
         limits: spec.config.limits, name: spec.name.clone(), source: bundle.source, spans: bundle.spans, wasms: bundle.wasms, loaders: spec.config.loaders.clone(), binding_config: spec.config.json.clone(),
         certificates: spec.config.certificates.clone(), mail_targets: spec.config.mail_targets.clone(),
@@ -231,7 +232,7 @@ priv fn link_worker(spec: WorkerSpec, at: u64, runtime: str, to: str, options: R
 }
 
 /// Reads the app in `dir`, then the Workers in `service_dirs`.
-priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], environment: str, ceilings: config.Limits, options: RuntimeOptions, mut inputs: Sources) -> App needs { std.sys.Fs } fails { config.AppError } {
+priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], environment: str, ceilings: config.Limits, ai_rest: bool, email_webhook: bool, mut inputs: Sources) -> App needs { std.sys.Fs } fails { config.AppError } {
     let runtime = strip_runtime(RUNTIME_JS, "the runtime")?
     let builtin = strip_runtime(SYSTEM_JS, "the built-in objects")?
     let specs: Vec<WorkerSpec> = []
@@ -270,14 +271,14 @@ priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], environment: 
             if !classes.contains(cls) { classes.push(cls.clone()) }
             else if !is_system(cls) { fail config.AppError { message: "two Workers have the Durable Object class \"${cls}\"" } }
         }
-        let program = match try link_worker(spec, at, runtime, to, options, move allowed_classes[at].clone(), move allowed_workers[at].clone(), mut inputs) {
+        let program = match try link_worker(spec, at, runtime, to, ai_rest, email_webhook, move allowed_classes[at].clone(), move allowed_workers[at].clone(), mut inputs) {
             .Ok(program) => program,
             .Err(config.AppError { message }) => fail config.AppError { message: if at == 0 { message } else { "--service number ${at}: ${message}" } },
         }
         program.tail_consumers = tails[at].clone()
         programs.push(program)
     }
-    let system = "${builtin}return _startSystem({workerdStorage:${options.workerd_storage},consumers:[${std.text.join(consumers, ",")}],crons:[${std.text.join(crons, ",")}]});\n"
+    let system = "${builtin}return _startSystem({consumers:[${std.text.join(consumers, ",")}],crons:[${std.text.join(crons, ",")}]});\n"
     for i in 0..programs.len() {
         let h = std.crypto.Sha256.new()
         h.update("${HOST_BUILD}\n${ENGINE_PIN}\n${intl.DATA_PIN}\n${programs[i].limits.cpu_ms}\n${programs[i].source}${system}")
@@ -290,5 +291,5 @@ priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], environment: 
         programs[i].build = std.enc.hex_32(h.finish())
     }
     let system_build = std.enc.hex_32(std.crypto.sha256("${HOST_BUILD}\n${ENGINE_PIN}\n${intl.DATA_PIN}\n${system}"))
-    App { programs, runtime, system, classes, system_build, options }
+    App { programs, runtime, system, classes, system_build }
 }

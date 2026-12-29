@@ -89,7 +89,7 @@ const _d1InitialBookmark = (constraint: unknown): string | null => {
   if (typeof constraint !== "string") throw new TypeError("constraintOrBookmark?.trim is not a function");
   const value = constraint.trim();
   if (!value || value === "first-primary" || value === "first-unconstrained") return null;
-  if (!_workerdStorage && !/^00000001-[0-9a-f]{16}$/.test(value)) throw _d1Error("D1_ERROR", "Invalid bookmark");
+  if (!/^00000001-[0-9a-f]{16}$/.test(value)) throw _d1Error("D1_ERROR", "Invalid bookmark");
   return value;
 };
 
@@ -149,7 +149,6 @@ _BINDINGS.d1 = ({ database_id }: { database_id: string }): unknown => {
     prepare: (sql: unknown): D1PreparedStatement => new D1PreparedStatement(query, sql, []),
     batch: async (statements: D1PreparedStatement[]): Promise<D1Result[]> => (await query(statements)).map((answer) => answer._result()),
     async dump(): Promise<ArrayBuffer> {
-      if (_workerdStorage) throw new Error("D1_DUMP_ERROR: Status + 404", { cause: new Error("Status 404") });
       const image = await reported(stub.dump(), "D1_DUMP_ERROR");
       if (!(image instanceof ArrayBuffer)) throw _d1Error("D1_DUMP_ERROR", "Invalid database image");
       return image;

@@ -78,31 +78,6 @@ const routes = {
     });
   },
 
-  async "/variant-replacement"() {
-    const cache = caches.default;
-    const url = "https://cache.test/vary";
-    const request = (lang, other = {}, method = "GET") =>
-      new Request(url, { method, headers: { "x-lang": lang, "x-theme": "dark", ...other } });
-    for (const lang of ["en", "de"]) {
-      await cache.put(request(lang), new Response(lang, {
-        headers: { vary: "X-Lang, x-THEME", etag: '"' + lang + '"', "cache-control": "max-age=90" },
-      }));
-    }
-    const hit = async (req, options) => {
-      const response = await cache.match(req, options);
-      return response && [response.status, await response.text()];
-    };
-    return report({
-      first: await hit(request("en")),
-      second: await hit(request("de")),
-      conditional: await hit(request("de", { "if-none-match": '"de"' })),
-      head: await hit(request("de", {}, "HEAD"), { ignoreMethod: true }),
-      post: await hit(request("de", {}, "POST"), { ignoreMethod: true }),
-      refused: await attempt(() => cache.delete(url, { ignoreSearch: false })),
-      deleted: await cache.delete(request("de", {}, "POST"), { ignoreMethod: true }),
-    });
-  },
-
   async "/body-and-url"() {
     const url = "https://cache.test/clone";
     const response = new Response("abc", { headers: { "cache-control": "max-age=60" } });

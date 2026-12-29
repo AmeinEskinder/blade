@@ -407,9 +407,7 @@ async function bootBlade(dir) {
   if (process.env.TMPDIR) env.TMPDIR = process.env.TMPDIR;
   const child = spawn(
     bladeBin,
-    // Match workerd's UTF-8 header conversion and its experimental local
-    // storage services. BLADE defaults to ByteString headers and encrypted SSE-C.
-    ["serve", dir, "--storage", "workerd-local", "--header-encoding", "utf8", "--port", "0", "--data", join(dir, ".blade-data"), "--cells", "1",
+    ["serve", dir, "--port", "0", "--data", join(dir, ".blade-data"), "--cells", "1",
       "--allow-fetch", "127.0.0.1", "--allow-fetch", "localhost",
       ...(existsSync(join(dir, "service/wrangler.json")) ? ["--service", join(dir, "service")] : [])],
     { cwd: dir, env, stdio: ["ignore", "ignore", "pipe"] },

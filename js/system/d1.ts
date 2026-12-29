@@ -11,11 +11,6 @@ _SYSTEM.$D1 = class $D1 extends DurableObject {
   _sequence(changed: boolean, minimum: string | null): string {
     const sequence = __blade_sql("sequence", changed);
     if (!Number.isSafeInteger(sequence)) throw new Error("Invalid D1 sequence");
-    if (_config.workerdStorage) {
-      // The local D1 service timestamps each query, including read-only batches.
-      // Its client keeps the greater of this token and any opaque initial token.
-      return Date.now().toString(16).padStart(12, "0") + "-" + sequence.toString(16).padStart(8, "0");
-    }
     const bookmark = "00000001-" + sequence.toString(16).padStart(16, "0");
     if (minimum !== null && minimum > bookmark) throw new Error("Bookmark is ahead of the database");
     return bookmark;
@@ -26,7 +21,7 @@ _SYSTEM.$D1 = class $D1 extends DurableObject {
     return this.ctx.storage.transactionSync(() => {
       // Only this object writes the primary. A future bookmark cannot be
       // satisfied by waiting for a replica, so reject it before executing SQL.
-      const current = _config.workerdStorage ? null : this._sequence(false, minimum);
+      const current = this._sequence(false, minimum);
       const answers = statements.map(([text, params]) => {
         const start = performance.now();
         const cursor = sql.exec(text, ...params.map((v) => v !== null && typeof v === "object" ? Uint8Array.fromBase64((v as { b: string }).b) : v));
@@ -44,7 +39,7 @@ _SYSTEM.$D1 = class $D1 extends DurableObject {
         return { columns: cursor.columnNames, rows, meta };
       });
       const changed = answers.some((answer) => answer.meta.changed_db);
-      return { answers, bookmark: changed || current === null ? this._sequence(true, null) : current };
+      return { answers, bookmark: changed ? this._sequence(true, null) : current };
     });
   }
 

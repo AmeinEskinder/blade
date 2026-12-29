@@ -89,21 +89,6 @@ const routes = {
     }));
   },
 
-  async "/bookmark-format"() {
-    const session = DB.withSession("first-primary");
-    await session.prepare("SELECT 1").first();
-    const first = session.getBookmark();
-    const resumed = DB.withSession(first);
-    await resumed.prepare("SELECT 2").first();
-    const opaque = DB.withSession(" not-a-bookmark ");
-    await opaque.prepare("SELECT 3").first();
-    return report({
-      format: /^[a-f0-9]{12}-[a-f0-9]{8}$/.test(first),
-      advanced: resumed.getBookmark() > first,
-      opaque: opaque.getBookmark(),
-    });
-  },
-
   async "/invalid-bookmark"() {
     return report({
       malformed: await attempt(() => DB.withSession("not-a-bookmark").getBookmark()),

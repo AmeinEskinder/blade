@@ -98,8 +98,7 @@ _SYSTEM.$Cache = class $Cache extends _BlobStore {
     headers.set("cf-cache-status", "HIT");
     headers.set("content-length", String(blob.size));
     meta.headers = [...headers];
-    // The local service keys entries solely by URL, replacing the last response.
-    const fields = _config.workerdStorage ? "[]" : JSON.stringify(variant);
+    const fields = JSON.stringify(variant);
     this.ctx.storage.transactionSync(() => {
       this._forget("url = ? AND (variant = ? OR variant = '[]' OR ? = '[]')", url, fields, fields);
       this._sql("INSERT INTO entries VALUES (?, ?, ?, ?, ?, ?, ?)", blob.id, url, url.split("?")[0], fields, JSON.stringify(meta), blob.size, expires);

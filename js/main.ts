@@ -7,7 +7,6 @@ const { moduleAt: _moduleAt } = __ps_lib("wasm") as { moduleAt(index: number): o
 let _self: string | null = null;
 let _app: Record<string, unknown> | null = null;
 let _object: DurableObject | null = null;
-let _workerdStorage = false;
 
 /// A binding from `wrangler.json`: its `type` picks how the worker sees `value`.
 interface ConfigBinding {
@@ -54,7 +53,7 @@ const _installNavigator = (language: boolean): void => {
     Object.defineProperty(navigator, key, { value: Reflect.get(_navigator, key), enumerable: true, configurable: true });
   }
   Object.defineProperty(Navigator.prototype, "sendBeacon", { enumerable: true });
-  if (_compatibilityFlags.set_tostring_tag) _setTag(Navigator.prototype, "Navigator");
+  _setTag(Navigator.prototype, "Navigator");
   _defineGlobals({ Navigator, navigator });
 };
 
@@ -138,14 +137,9 @@ const _defineNodeGlobals = (require: ModuleRequire, node: NonNullable<AppConfig[
   _defineLazily(timers, () => require("node:timers") as Record<string, unknown>);
 };
 
-const _start = (installTemporal: () => void, modules: ModuleTable, main: string, config: AppConfig, to: string, classes: string[], subrequests: number, rules: AssetRules | null, workflows: WorkflowDefinition[], tracing: boolean, aiRest: boolean, workerdStorage: boolean, utf8Headers: boolean): typeof _exports | Promise<typeof _exports> => {
+const _start = (modules: ModuleTable, main: string, config: AppConfig, to: string, classes: string[], subrequests: number, rules: AssetRules | null, workflows: WorkflowDefinition[], tracing: boolean, aiRest: boolean, emailWebhook = false, version = "", timestamp = 0): typeof _exports | Promise<typeof _exports> => {
   if (tracing) __ps_lib("base/trace", undefined, _observe);
   _localWorker = to;
-  _workerdStorage = workerdStorage;
-  if (utf8Headers) {
-    _defineGlobals({ Headers: _WorkerHeaders });
-    Object.setPrototypeOf(_frozenHeaders, _WorkerHeaders.prototype);
-  }
   _subrequestLimit = subrequests;
   _BINDINGS.version = (tag: string) => _versionMetadata(version, tag, timestamp);
   _BINDINGS.email = (options: MailOptions) => _sendEmail(options, emailWebhook);
@@ -160,8 +154,6 @@ const _start = (installTemporal: () => void, modules: ModuleTable, main: string,
   flag("wasm_source_url_support", "2026-12-01");
   flag("nodejs_process_version_24", "2026-11-24");
   flag("web_socket_auto_reply_to_close", "2026-04-07", "web_socket_manual_reply_to_close");
-  const temporal = flag("temporal", "2026-12-01");
-  flag("set_tostring_tag", "2024-09-26", "do_not_set_tostring_tag");
   const globalNavigator = flag("global_navigator", "2022-03-21");
   const language = flag("enable_navigator_language", "2025-05-19", "disable_navigator_language");
   if (globalNavigator || (!_compatDate && !_flags.has("no_global_navigator"))) {
@@ -210,7 +202,6 @@ const _start = (installTemporal: () => void, modules: ModuleTable, main: string,
   if (!_compatDate) _env = _importedEnv;
   const registry = _moduleRegistry(modules, main, config);
   _defineIntl();
-  if (temporal) installTemporal();
   if (config.node && (_ownApp() || !config.legacyNode)) _defineNodeGlobals(registry.node, config.node);
   const root = main ? registry.main() : null;
   _app = root?.namespace ?? {};

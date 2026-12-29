@@ -143,12 +143,16 @@ class RpcTarget {}
 
 // Static imports retain the proxy. Resolve each access in the caller's context,
 // including enumeration (e.g. spreading env to override a single binding).
+// Until the first withEnv call in this VM, reads answer the plain bindings: asking
+// AsyncLocalStorage on every read is an order of magnitude slower than a plain read.
+let _envScoped = false;
 const _currentEnv = (): object => {
+  if (!_envScoped) return _baseEnv;
   const scoped = _envScope.getStore();
   return scoped !== null && (typeof scoped === "object" || typeof scoped === "function") ? scoped : _baseEnv;
 };
 const _importedEnv = new Proxy({}, {
-  get: (_, key) => Reflect.get(_currentEnv(), key),
+  get: (_, key) => Reflect.get(_envScoped ? _currentEnv() : _baseEnv, key),
   has: (_, key) => Reflect.has(_currentEnv(), key),
   ownKeys: () => Reflect.ownKeys(_currentEnv()),
   getOwnPropertyDescriptor(_, key) {
@@ -162,6 +166,7 @@ const _importedEnv = new Proxy({}, {
 });
 const withEnv = (newEnv: unknown, fn: () => unknown): unknown => {
   if (typeof fn !== "function") throw new TypeError("Failed to execute 'withEnv' on 'EnvModule': parameter 2 is not of type 'function'.");
+  _envScoped = true;
   return _envScope.run(newEnv === _importedEnv ? _currentEnv() : newEnv, fn);
 };
 const _WORKERS_MODULE = { DurableObject, WorkerEntrypoint, WorkflowEntrypoint, RpcTarget, env: _importedEnv, withEnv, waitUntil: _waitUntil };

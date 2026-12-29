@@ -36,13 +36,11 @@ const _r2Checksum = (options: R2Options): R2Checksum | null => {
 // The key crosses the call in base64. Only its fingerprint belongs to the stored object.
 const _r2Ssec = (value: unknown): string | null => {
   if (value === undefined) return null;
-  if (value === null || (typeof value === "string" && !/^[0-9a-f]*$/i.test(value))) throw new Error("SSE-C Key has invalid format");
+  if (typeof value === "string" && !/^[0-9a-f]*$/i.test(value)) throw new Error("SSE-C Key has invalid format");
   const bytes = typeof value === "string" && value.length === 64 ? _hexToBytes(value)
     : value instanceof ArrayBuffer || ArrayBuffer.isView(value) ? _view(value) : null;
   if (bytes?.length !== 32) throw new Error("SSE-C Key must be 32 bytes in length");
-  // The experimental local workerd service validates the format at the
-  // binding and sends no key to storage. Only the operator can select it.
-  return _workerdStorage ? null : bytes.toBase64();
+  return bytes.toBase64();
 };
 
 const _checkR2Key = (key: unknown, op: string): string => {
@@ -246,7 +244,7 @@ const _r2Bucket = ({ bucket_name }: { bucket_name: string }) => {
     abort: async (): Promise<void> => { await stub.abort(key, uploadId); },
   });
   return {
-    head: async (key: unknown, options?: R2Options): Promise<R2Object | null> => orNull(await stub.head(_checkR2Key(key, "head"), _workerdStorage ? null : _r2Ssec(options?.ssecKey))),
+    head: async (key: unknown, options?: R2Options): Promise<R2Object | null> => orNull(await stub.head(_checkR2Key(key, "head"), _r2Ssec(options?.ssecKey))),
     async get(key: unknown, rawOptions?: unknown): Promise<R2Object | R2ObjectBody | null> {
       const options = _checkDict(rawOptions, "get", "R2Bucket", 2, "GetOptions");
       const { result, response } = await _callStore(stub, "read", [_checkR2Key(key, "get"), _r2Condition(options.onlyIf), _r2Range(options.range), _r2Ssec(options.ssecKey)]);
@@ -286,7 +284,7 @@ const _r2Bucket = ({ bucket_name }: { bucket_name: string }) => {
       return upload(checked, String(await stub.begin(checked, http, custom, _r2Checksum(options), secret)), secret);
     },
     resumeMultipartUpload: (key: unknown, uploadId: unknown, options?: R2Options): R2MultipartUpload =>
-      upload(_checkR2Key(key, "resumeMultipartUpload"), String(uploadId), _workerdStorage ? null : _r2Ssec(options?.ssecKey)),
+      upload(_checkR2Key(key, "resumeMultipartUpload"), String(uploadId), _r2Ssec(options?.ssecKey)),
   };
 };
 _BINDINGS.r2 = _r2Bucket;
