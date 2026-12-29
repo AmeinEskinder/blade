@@ -1,0 +1,127 @@
+/// Tests for the P-256 ECDSA spike: curve sanity, field spots, RFC 6979
+/// signatures, and verification rejects.
+///
+/// Provenance: the `fixed-N` vectors come from an independent pure-Python
+/// RFC 6979 + P-256 implementation (hashlib/HMAC only, no EC library),
+/// written only for this spike and cross-checked with Node
+/// `crypto.verify` over the original messages — see
+/// `blade-wt/port-p256.handoff.md`. The Python side and this Blood side
+/// share no code: a matching signature means two implementations agree.
+namespace oidc
+
+/// 32 bytes from hex. Fails `Malformed` on a bad digit or a short input,
+/// so a truncated vector can never sign as a shifted key.
+priv fn h32(s: str) -> [u8; 32] fails { std.Malformed } {
+    let out: [u8; 32] = [0u8; 32]
+    if std.enc.hex_decode(s, mut out)? != 32u64 {
+        fail std.Malformed { at: s.len }
+    }
+    out
+}
+
+priv fn same4(a: [u64; 4], b: [u64; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+priv fn same_bytes(a: [u8; 32], b: [u8; 32]) -> bool {
+    let eq = true
+    for i in 0..32u64 {
+        if a[i] != b[i] {
+            eq = false
+        }
+    }
+    eq
+}
+
+test "the base point is on the curve and has order n" {
+    assert on_curve(P256_GX, P256_GY)
+    let two: [u64; 4] = [2u64, 0u64, 0u64, 0u64]
+    let g = Pt { x: P256_GX, y: P256_GY, z: [1u64, 0u64, 0u64, 0u64] }
+    let (x2, y2) = to_affine(pmult(two, g))
+    assert same4(x2, be_to_limbs(h32("7CF27B188D034F7E8A52380304B51AC3C08969E277F21B35A60B48FC47669978")?))
+    assert same4(y2, be_to_limbs(h32("07775510DB8ED040293D9AC69F7430DBBA7DADE63CE982299E04B79D227873D1")?))
+    // `n * G` is infinity, `(n - 1) * G` is `-G`.
+    let ng = pmult(P256_N, g)
+    assert is_zero4(ng.z)
+    let (nm1, _) = sub4(P256_N, [1u64, 0u64, 0u64, 0u64])
+    let (nx, ny) = to_affine(pmult(nm1, g))
+    assert same4(nx, P256_GX)
+    assert same4(ny, fsub(P256_P, P256_GY))
+}
+
+test "field and scalar multiplication match the oracle" {
+    let a: [u64; 4] = [0x123456789ABCDEF0u64, 0x123456789ABCDEF0u64, 0x123456789ABCDEF0u64, 0x123456789ABCDEF0u64]
+    let b: [u64; 4] = [0xFEDCBA9876543210u64, 0xFEDCBA9876543210u64, 0xFEDCBA9876543210u64, 0xFEDCBA9876543210u64]
+    assert same4(fmul(a, b), be_to_limbs(h32("5E0FB4E6BE38A5482F1809043CD2B48A801BD52502492164D2810A05C7A84117")?))
+    assert same4(fadd(a, b), be_to_limbs(h32("1111111211111100111111111111110111111110111111011111111111111101")?))
+    assert same4(fsub(a, b), be_to_limbs(h32("13579BDF2468ACE013579BE02468ACDF13579BE12468ACDF13579BE02468ACDF")?))
+    assert same4(nmul(a, b), be_to_limbs(h32("533A1D511863C176969ADB91A2E056EBE4B64105A77FDA145BED83DBF085D9F8")?))
+}
+
+test "signing matches RFC 6979 byte for byte" {
+    // fixed-0: sha256("sample"), key `01..20`.
+    let (r, s) = p256_sign(h32("0102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F20")?, h32("AF2BDBE1AA9B6EC1E2ADE1D694F41FC71A831D0268E9891562113D8A62ADD1BF")?)
+    assert same4(r, be_to_limbs(h32("DCA15BBF5D9F20960D6AA8212517CC04E5C4ED9235DB2714AB5D9EC0E2334245")?))
+    assert same4(s, be_to_limbs(h32("24035A4C665120CD512BC695FA9B278720987B33376BDE604267305338C4A7DD")?))
+    // fixed-1: d = 1, sha256("abc"); the public key is the base point itself.
+    let (qx, qy) = p256_pubkey(h32("0000000000000000000000000000000000000000000000000000000000000001")?)
+    assert same4(qx, P256_GX)
+    assert same4(qy, P256_GY)
+    let (r, s) = p256_sign(h32("0000000000000000000000000000000000000000000000000000000000000001")?, h32("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")?)
+    assert same4(r, be_to_limbs(h32("DEEB0097A6B273EDA8182351E37E192A89FE85295B46293C7F2ECE0BF368964F")?))
+    assert same4(s, be_to_limbs(h32("7F800C6926419D244CE222F3129825D4EB190F2DCDA7C5221A34DA3CFE22A16E")?))
+    // fixed-2: sha256("hello world"), with its public key.
+    let (qx, qy) = p256_pubkey(h32("177D7DC5F71EC68D684A84BAA7EA4B4A3A7CBB7E5D7C3A0E5D9E3B7B4B1C8D92")?)
+    assert same4(qx, be_to_limbs(h32("69C024693E0C9E8A861E82431F67CBB68D94E29C7F87149ABA042EA13E54DAA0")?))
+    assert same4(qy, be_to_limbs(h32("CD422A4EB712FC406E181C4003B6138107135F0DD56C4FF96FE08C4B4D2B8A54")?))
+    let (r, s) = p256_sign(h32("177D7DC5F71EC68D684A84BAA7EA4B4A3A7CBB7E5D7C3A0E5D9E3B7B4B1C8D92")?, h32("B94D27B9934D3E08A52E52D7DA7DABFAC484EFE37A5380EE9088F7ACE2EFCDE9")?)
+    assert same4(r, be_to_limbs(h32("9309C9D01AFB90748C088CAD67B266617D2558B12D96BE002DC7C4191881A961")?))
+    assert same4(s, be_to_limbs(h32("11DE8003564EE99AEF6B4D705885AC40542351374667B67B5E0DDEE0C44F710C")?))
+    // fixed-3: sha256("") with a key near `n`.
+    let (r, s) = p256_sign(h32("FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC63254F")?, h32("E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855")?)
+    assert same4(r, be_to_limbs(h32("9973BDD8ED900D7BB2D3B7E0B0B65792F5B5155B3C983B5F5AAA1F93F0902AF5")?))
+    assert same4(s, be_to_limbs(h32("B6664A816E325C70429080C202B0055068AFB8B2B6B964E107253EB7D1F1B879")?))
+}
+
+test "a signature verifies under its key" {
+    let privkey = h32("177D7DC5F71EC68D684A84BAA7EA4B4A3A7CBB7E5D7C3A0E5D9E3B7B4B1C8D92")?
+    let hash = h32("B94D27B9934D3E08A52E52D7DA7DABFAC484EFE37A5380EE9088F7ACE2EFCDE9")?
+    let (qx, qy) = p256_pubkey(privkey)
+    let (r, s) = p256_sign(privkey, hash)
+    assert p256_verify(hash, r, s, qx, qy)
+    // Cross-key and cross-message checks fail.
+    let (ox, oy) = p256_pubkey(h32("0000000000000000000000000000000000000000000000000000000000000001")?)
+    assert !p256_verify(hash, r, s, ox, oy)
+    let bad = h32("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")?
+    assert !p256_verify(bad, r, s, qx, qy)
+}
+
+test "verification rejects forgeries and bad inputs" {
+    let qx = be_to_limbs(h32("6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296")?)
+    let qy = be_to_limbs(h32("4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5")?)
+    let hash = h32("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")?
+    let r = be_to_limbs(h32("DEEB0097A6B273EDA8182351E37E192A89FE85295B46293C7F2ECE0BF368964F")?)
+    let s = be_to_limbs(h32("7F800C6926419D244CE222F3129825D4EB190F2DCDA7C5221A34DA3CFE22A16E")?)
+    assert p256_verify(hash, r, s, qx, qy)
+    let zero: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let (r1, _) = add4(r, [1u64, 0u64, 0u64, 0u64])
+    let (s1, _) = add4(s, [1u64, 0u64, 0u64, 0u64])
+    assert !p256_verify(hash, r1, s, qx, qy)
+    assert !p256_verify(hash, r, s1, qx, qy)
+    assert !p256_verify(hash, zero, s, qx, qy)
+    assert !p256_verify(hash, r, zero, qx, qy)
+    assert !p256_verify(hash, P256_N, s, qx, qy)
+    assert !p256_verify(hash, r, P256_N, qx, qy)
+    // A point off the curve is not a key.
+    let (ox, _) = add4(qx, [1u64, 0u64, 0u64, 0u64])
+    assert !p256_verify(hash, r, s, ox, qy)
+}
+
+test "bytes convert to limbs and back" {
+    let x = h32("6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296")?
+    let limbs = be_to_limbs(x[0..32])
+    assert same4(limbs, P256_GX)
+    let back: [u8; 32] = [0u8; 32]
+    limbs_to_be(limbs, mut back)
+    assert same_bytes(back, x)
+}
