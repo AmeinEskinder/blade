@@ -110,10 +110,10 @@ const _BINDINGS: Record<string, (value: never) => unknown> = {
   },
 };
 
-// Artifacts: Cello's Workers repository surface over Blade's own store. One namespace is one `$D1`
+// Artifacts: the Workers repository surface over the node's own store. One namespace is one `$D1`
 // object (`artifacts/<namespace>`, granted with the binding), and every operation below runs its
-// statements in a single D1 batch: one transaction, which is the compare-and-swap that Cello's
-// bucket manifests give each repository. Pushes land through the smart-HTTP the object serves
+// statements in a single D1 batch: one transaction, the compare-and-swap that keeps concurrent
+// writers from interleaving. Pushes land through the smart-HTTP the object serves
 // (js/system/artifacts.ts); reads resolve the pushed `artifact_objects` here. Tokens mint rows
 // the object checks per repo, forks copy ref pointers over shared content-addressed bytes, and
 // imports cross to the object, where the protocol engine owns pack parsing.

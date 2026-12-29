@@ -50,7 +50,7 @@ during a move, repeat it with the same files after 30 seconds. Nodes wait while 
 With `--confirm peers`, bring missing disks back if too few have finished uploading their votes.
 If the app is local on each node, give them all the same migration history before restarting them.
 
-Any node answers any request. It works as [Cello](https://github.com/ryuzcorp/cello) does with a bucket:
+Any node answers any request. With a bucket:
 
 - **One owner:** every object runs on one node, and the others pass its requests on. Nodes find each other through the
   bucket. A node with more objects than another gives it some, one at a time.

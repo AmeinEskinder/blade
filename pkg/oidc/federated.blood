@@ -1,13 +1,12 @@
-/// Federated credential exchanges: the host-side half of Cello's
-/// `federated_credentials` bindings (`crates/cello/src/oidc/providers.rs`),
-/// without the network. URL/host allowlists, header/query stripping, SigV4
+/// Federated credential exchanges: the host side of `federated_credentials`
+/// bindings, without the network. URL/host allowlists, header/query stripping, SigV4
 /// signing, exchange request building and response parsing are pure, so the
 /// cell (which mints the JWT) and the egress process (which owns the only
 /// network) share them. The egress process holds the credential cache and
 /// performs the HTTP calls with its own client; the JWT and the exchanged
 /// credentials never cross into a guest.
 ///
-/// Errors carry a machine-readable `code` (Cello's `ProviderError` codes,
+/// Errors carry a machine-readable `code` (provider error codes,
 /// e.g. `aws_host_not_allowed`) and a message that never holds provider
 /// bodies, tokens or the JWT: providers may echo the submitted JWT in an
 /// error, so only the status and static text are ever returned.
@@ -19,7 +18,7 @@ pub struct ProviderError { pub code: str, pub message: str }
 /// The guest-visible text of a refusal: the code, then what happened.
 pub fn ProviderError.text(e: ProviderError) -> str { "${e.code}: ${e.message}" }
 
-/// The exchange transport rules from Cello: one HTTPS POST per step, five
+/// The exchange transport rules: one HTTPS POST per step, five
 /// seconds end to end, never a redirect, at most a megabyte back.
 pub const EXCHANGE_TIMEOUT_MS: u64 = 5000
 pub const EXCHANGE_BODY_LIMIT: u64 = 1048576
@@ -70,7 +69,7 @@ pub struct Cached {
 }
 
 /// One exchange POST: the path below the provider base, with headers and
-/// body. The base is Cello's production endpoint, or the loopback test base
+/// body. The base is the provider's production endpoint, or the loopback test base
 /// the egress process was given.
 pub struct ExchangeCall { pub path: str, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
 
@@ -98,7 +97,7 @@ priv fn body_bytes(s: str) -> Vec<u8> {
 pub fn provider_scopes(provider: std.json.Value) -> Vec<str> { field_list(provider, "scopes") }
 
 /// The audience the federated JWT is minted for: the binding's, or the
-/// provider default Cello's config fills in.
+/// provider default the config fills in.
 pub fn provider_audience(provider: std.json.Value) -> str {
     let configured = field(provider, "audience")
     if !configured.is_empty() { return configured }
@@ -147,7 +146,7 @@ priv fn percent_decode(raw: str) -> Option<Vec<u8>> {
 }
 
 /// Splits `url` into host, port, path and query. Only `https` on the
-/// default port without userinfo passes, like Cello's `valid_https_url`.
+/// default port without userinfo passes.
 /// `code` is the provider's host refusal code for the error.
 priv fn split_url(url: str, code: str) -> (str, u16, str, str) fails { ProviderError } {
     let scheme = url[0..std.num.min(8, url.len())].clone()
@@ -205,8 +204,8 @@ priv fn is_forbidden_header(name: str) -> bool {
     name == "host" || name == "connection" || name == "keep-alive" || name == "proxy-authenticate" || name == "proxy-authorization" || name == "te" || name == "trailer" || name == "transfer-encoding" || name == "upgrade" || name == "content-length"
 }
 
-/// `headers` without the connection headers and those `drop` names, like
-/// Cello's `strip_headers`: a `Connection`-nominated header goes too.
+/// `headers` without the connection headers and those `drop` names.
+/// A `Connection`-nominated header goes too.
 priv fn strip_headers(headers: [(str, str)], drop: [str]) -> Vec<(str, str)> {
     let nominated: Vec<str> = []
     for i in 0..headers.len() {
@@ -310,9 +309,9 @@ priv fn looks_like_region(label: str) -> bool {
     true
 }
 
-/// The service and region for `host`, which ends in `.amazonaws.com`: a
-/// region-looking label decides, like Cello's `derive_aws_target`, and a
-/// region-free host (a global endpoint) takes the binding's region.
+/// The service and region for `host`, which ends in `.amazonaws.com`:
+/// region-looking labels decide, and a region-free host (a global
+/// endpoint) takes the binding's region.
 priv fn aws_target(host: str, rgn: str) -> (str, str, bool) fails { ProviderError } {
     let prefix = host[0..host.len() - 14].clone()
     let labels: Vec<str> = prefix.split(".")
@@ -350,7 +349,7 @@ priv fn aws_target(host: str, rgn: str) -> (str, str, bool) fails { ProviderErro
     (service, rgn, is_s3)
 }
 
-/// Whether `url` may be fetched with `provider`: Cello's
+/// Whether `url` may be fetched with `provider`: the allowlist
 /// `authorize_request`, byte for byte in policy. Answers the cleaned URL
 /// and headers plus the signing target.
 pub fn authorize(provider: std.json.Value, method: str, url: str, headers: [(str, str)]) -> Authorized fails { ProviderError } {
@@ -429,7 +428,7 @@ pub fn authorize(provider: std.json.Value, method: str, url: str, headers: [(str
 }
 
 /// The cache key for one binding, identity and audience: the sha256 of the
-/// descriptor and the identity fields, like Cello's `credential_cache_key`.
+/// descriptor and the identity fields.
 pub fn cache_key(provider_json: str, audience: str, worker_id: str, subject: str, version: str) -> str {
     let input = "{\"audience\":${std.json.encode<str>(audience)},\"binding\":${provider_json},\"subject\":${std.json.encode<str>(subject)},\"version_id\":${std.json.encode<str>(version)},\"worker_id\":${std.json.encode<str>(worker_id)}}"
     hex_of(std.crypto.sha256(std.bytes.of_str(input).view_of()))
@@ -444,7 +443,7 @@ pub fn attach(provider: std.json.Value, jwt: str, audience: str, key: str, subje
 
 /// The refresh/expiry windows for a credential that lives `lifetime_s`
 /// seconds from `now_ms`: a third of the lifetime, at most five minutes,
-/// early, like Cello's `lifetime_credential`.
+/// early, bound to the credential's lifetime.
 pub fn credential_window(lifetime_s: u64, now_ms: u64) -> (u64, u64) fails { ProviderError } {
     if lifetime_s == 0 || lifetime_s > MAX_LIFETIME_S {
         fail ProviderError { code: "unavailable", message: "token response carried an invalid lifetime" }
@@ -457,7 +456,7 @@ pub fn credential_window(lifetime_s: u64, now_ms: u64) -> (u64, u64) fails { Pro
 pub fn cache_live(c: Cached, now_ms: u64) -> bool { now_ms < c.refresh_ms }
 
 /// Whether a 401 keeps the cached credential: only one in use for sixty
-/// seconds is dropped, matching Cello's eviction boundary.
+/// seconds is dropped at the eviction boundary.
 pub fn cache_keep_after_401(c: Cached, issued_ms: u64, now_ms: u64) -> bool {
     if c.issued_ms != issued_ms { return true }
     now_ms.saturating_sub(c.issued_ms) < EVICT_AFTER_401_MS
@@ -687,7 +686,7 @@ pub fn parse_gcp_access(status: u16, body: [u8], now_s: u64) -> ParsedCred fails
     ParsedCred { kind: .Bearer { token: token.clone() }, lifetime_s: end - now_s }
 }
 
-/// The IAM `generateIdToken` answer: the token, with Cello's fixed hour.
+/// The IAM `generateIdToken` answer: the token, with a fixed hour.
 pub fn parse_gcp_idtoken(status: u16, body: [u8]) -> ParsedCred fails { ProviderError } {
     if !(status >= 200 && status < 300) { fail parse_gcp_iam_error(status, body) }
     let parsed = parse_json(body) ?? fail ProviderError { code: "gcp_unavailable", message: "IAM Credentials returned no ID token" }
@@ -946,7 +945,7 @@ priv fn canonical_query(query: str) -> str {
 }
 
 /// The SigV4 `Authorization` header for an authorized AWS request, after
-/// Cello's `sign_aws_request`. `headers` are the cleaned guest headers; the
+/// The SigV4 signer. `headers` are the cleaned guest headers; the
 /// credential headers join them, and the returned list is what is sent.
 /// `amz`/`stamp` come from `amz_dates`: the signer stays pure.
 pub fn sign_aws(service: str, rgn: str, is_s3: bool, url: str, method: str, headers: [(str, str)], has_body: bool, access_id: str, secret: str, session: str, amz: str, stamp: str) -> Vec<(str, str)> fails { ProviderError } {

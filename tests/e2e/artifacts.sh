@@ -12,12 +12,12 @@ printf 'BLADE_DATA_TOKEN=e2e-operator\nBLADE_ARTIFACTS_WEBHOOK_URL=%s\nBLADE_ART
 fresh tests/apps/artifacts --secrets "$work/secrets" --allow-fetch 127.0.0.1
 op() { curl -s -m 20 -H "Authorization: Bearer e2e-operator" "$@"; }
 
-check "create repo" "$(op -X POST "localhost:$port/_cello/artifacts/v1/namespaces/acme/repos" --json '{"name":"demo"}' | jq -r .name)" demo
-check "create answers a token" "$(op -X POST "localhost:$port/_cello/artifacts/v1/namespaces/acme/repos" --json '{"name":"probe"}' | jq -r .token | grep -c '^art_v2_')" 1
-check "list repos" "$(op "localhost:$port/_cello/artifacts/v1/namespaces/acme/repos" | jq -r .total)" 2
-check "empty refs" "$(op "localhost:$port/_cello/artifacts/v1/namespaces/acme/repos/demo/refs" | jq -r '.refs | length')" 0
-check "unknown repo" "$(op "localhost:$port/_cello/artifacts/v1/namespaces/acme/repos/nope" | jq -r .code)" NOT_FOUND
-check "host needs operator" "$(curl -s -o /dev/null -m 20 -w '%{http_code}' "localhost:$port/_cello/artifacts/v1/namespaces/acme/repos")" 401
+check "create repo" "$(op -X POST "localhost:$port/_blade/artifacts/v1/namespaces/acme/repos" --json '{"name":"demo"}' | jq -r .name)" demo
+check "create answers a token" "$(op -X POST "localhost:$port/_blade/artifacts/v1/namespaces/acme/repos" --json '{"name":"probe"}' | jq -r .token | grep -c '^art_v2_')" 1
+check "list repos" "$(op "localhost:$port/_blade/artifacts/v1/namespaces/acme/repos" | jq -r .total)" 2
+check "empty refs" "$(op "localhost:$port/_blade/artifacts/v1/namespaces/acme/repos/demo/refs" | jq -r '.refs | length')" 0
+check "unknown repo" "$(op "localhost:$port/_blade/artifacts/v1/namespaces/acme/repos/nope" | jq -r .code)" NOT_FOUND
+check "host needs operator" "$(curl -s -o /dev/null -m 20 -w '%{http_code}' "localhost:$port/_blade/artifacts/v1/namespaces/acme/repos")" 401
 
 scr="$work/scr"
 git init -q -b main "$scr" && git -C "$scr" config user.email t@t.t && git -C "$scr" config user.name t
@@ -30,9 +30,9 @@ check "clone checks out main" "$(git -C "$work/c1" branch --show-current)" main
 check "clone log" "$(git -C "$work/c1" log --format=%s | head -1)" init
 echo world >>"$scr/hello.txt" && git -C "$scr" commit -qam second
 check "fast-forward push" "$(cd "$scr" && timeout 60 git push origin main 2>&1 | tail -1 | grep -c 'main -> main')" 1
-check "log follows the push" "$(op "localhost:$port/_cello/artifacts/v1/namespaces/acme/repos/demo/log" | jq -r '.commits[0].message')" second
-check "pushed tree reads" "$(op "localhost:$port/_cello/artifacts/v1/namespaces/acme/repos/demo/tree?ref=main" | jq -r '.entries[0].name')" hello.txt
-check "pushed file reads" "$(op "localhost:$port/_cello/artifacts/v1/namespaces/acme/repos/demo/file?ref=main&path=hello.txt" | jq -r .size)" 12
+check "log follows the push" "$(op "localhost:$port/_blade/artifacts/v1/namespaces/acme/repos/demo/log" | jq -r '.commits[0].message')" second
+check "pushed tree reads" "$(op "localhost:$port/_blade/artifacts/v1/namespaces/acme/repos/demo/tree?ref=main" | jq -r '.entries[0].name')" hello.txt
+check "pushed file reads" "$(op "localhost:$port/_blade/artifacts/v1/namespaces/acme/repos/demo/file?ref=main&path=hello.txt" | jq -r .size)" 12
 
 git -C "$scr" reset -q --hard HEAD~1 && echo divergent >"$scr/hello.txt" && git -C "$scr" commit -qam divergent
 check "force refused" "$(cd "$scr" && timeout 60 git push --force origin main 2>&1 | grep -c 'remote rejected.*non-fast-forward')" 1
@@ -42,18 +42,18 @@ check "policy any force-pushes" "$(cd "$scr" && timeout 60 git -c http.extraHead
 check "policy any deletes" "$(cd "$scr" && timeout 60 git -c http.extraHeader='X-Artifacts-Push-Policy: any' push origin :main 2>&1 | tail -1 | grep -c 'deleted')" 1
 check "recreate after delete" "$(cd "$scr" && timeout 60 git push origin main 2>&1 | tail -1 | grep -c 'new branch')" 1
 
-minted=$(op -X POST "localhost:$port/_cello/artifacts/v1/namespaces/acme/repos/demo/tokens" --json '{"scope":"write"}')
+minted=$(op -X POST "localhost:$port/_blade/artifacts/v1/namespaces/acme/repos/demo/tokens" --json '{"scope":"write"}')
 token=$(jq -r .token <<<"$minted")
 check "token mints" "$(grep -c '^art_v2_' <<<"$token")" 1
 git clone -q "http://anything:${token//\?/%3F}@127.0.0.1:$port/git/acme/demo.git" "$work/c2" 2>/dev/null
 echo token >>"$work/c2/hello.txt" && git -C "$work/c2" commit -qam via-token
 check "token pushes" "$(cd "$work/c2" && timeout 60 git push origin main 2>&1 | tail -1 | grep -c 'main -> main')" 1
 id=$(jq -r .id <<<"$minted")
-check "token revokes" "$(op -X DELETE "localhost:$port/_cello/artifacts/v1/namespaces/acme/repos/demo/tokens/$id" | jq -r .revoked)" true
+check "token revokes" "$(op -X DELETE "localhost:$port/_blade/artifacts/v1/namespaces/acme/repos/demo/tokens/$id" | jq -r .revoked)" true
 echo stale >>"$work/c2/hello.txt" && git -C "$work/c2" commit -qam stale
 check "revoked token fails" "$(cd "$work/c2" && timeout 60 git push origin main 2>&1 | grep -c 'Authentication failed')" 1
 
-readtoken=$(op -X POST "localhost:$port/_cello/artifacts/v1/namespaces/acme/repos/demo/tokens" --json '{"scope":"read"}' | jq -r .token)
+readtoken=$(op -X POST "localhost:$port/_blade/artifacts/v1/namespaces/acme/repos/demo/tokens" --json '{"scope":"read"}' | jq -r .token)
 check "read token clones" "$(timeout 60 git clone -q "http://anything:${readtoken//\?/%3F}@127.0.0.1:$port/git/acme/demo.git" "$work/c3" 2>&1 | wc -l)" 0
 echo ro >>"$work/c3/hello.txt" && git -C "$work/c3" commit -qam ro
 check "read token cannot push" "$(cd "$work/c3" && timeout 60 git push origin main 2>&1 | grep -c 'HTTP 401')" 1
@@ -62,10 +62,10 @@ check "v0 clone works" "$(GIT_PROTOCOL=0 timeout 60 git clone -q "http://anythin
 check "v0 log matches" "$(git -C "$work/c0" log --format=%s | head -1)" via-token
 
 git -C "$scr" bundle create "$work/demo.bundle" main 2>/dev/null
-check "bundle imports" "$(op -X POST "localhost:$port/_cello/artifacts/v1/namespaces/acme/repos/probe/import-bundle" --data-binary "@$work/demo.bundle" | jq -r .imported)" 1
+check "bundle imports" "$(op -X POST "localhost:$port/_blade/artifacts/v1/namespaces/acme/repos/probe/import-bundle" --data-binary "@$work/demo.bundle" | jq -r .imported)" 1
 check "import clones" "$(timeout 60 git clone -q "http://anything:e2e-operator@127.0.0.1:$port/git/acme/probe.git" "$work/c4" 2>&1 | wc -l)" 0
 check "import log matches" "$(git -C "$work/c4" log --format=%s | head -1)" divergent
-check "fork copies" "$(op -X POST "localhost:$port/_cello/artifacts/v1/namespaces/acme/repos/demo/fork" --json '{"name":"demo-fork"}' | jq -r .name)" demo-fork
+check "fork copies" "$(op -X POST "localhost:$port/_blade/artifacts/v1/namespaces/acme/repos/demo/fork" --json '{"name":"demo-fork"}' | jq -r .name)" demo-fork
 check "fork clones" "$(timeout 60 git clone -q "http://anything:e2e-operator@127.0.0.1:$port/git/acme/demo-fork.git" "$work/c5" 2>&1 | wc -l)" 0
 check "fork log matches" "$(git -C "$work/c5" log --format=%s | head -1)" via-token
 

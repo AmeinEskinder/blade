@@ -29,8 +29,8 @@ priv struct Routed { port: u64, frame: wire.Frame }
 priv struct Violation {}
 
 /// Whether the client's request targets the node's OIDC discovery or JWKS.
-/// Only the shape is checked here: the cell confirms the account before
-/// answering, the way Cello's public listener checks the installed issuer.
+/// Only the shape is checked here: the cell confirms the account itself
+/// before answering.
 priv fn oidc_public_path(f: wire.Frame) -> bool {
     let url = match f.text("url") {
         .Some(url) => url,
@@ -106,7 +106,7 @@ pub struct Switch {
     ai_ok: bool
     queue_token: str = ""
     data_token: str = ""
-    /// The largest smart-HTTP git request body the switch forwards: Cello's 32 MiB default,
+    /// The largest smart-HTTP git request body the switch forwards: 32 MiB default,
     /// `BLADE_ARTIFACTS_MAX_PUSH_BYTES` at boot, refusing the boot outside 1 MiB to 1 GiB.
     artifacts_max_push: u64 = 33554432
     /// The webhook endpoint and its HMAC secret, when the operator configured both.
@@ -425,7 +425,7 @@ priv fn Switch.request(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64
     if port >= FIRST_CLIENT && oidc_public_path(f) {
         // The node's OIDC discovery and JWKS: public, served by the cells
         // from the shared key files. Any method routes: the cell answers
-        // 405 where Cello does. A body would wait on nobody, so it is
+        // 405 on anything else. A body would wait on nobody, so it is
         // cancelled like the cell listing's.
         let dropped = f.number("body")
         f.head = wire.without(wire.with_target(f.head, "oidc"), "body")

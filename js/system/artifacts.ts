@@ -9,8 +9,8 @@
 // SHA-256 and HMAC, which stay async at the edges while every store touch runs inside
 // one synchronous transaction.
 //
-// Error shapes mirror Cello: git answers a uniform 401 with the `Basic realm="git"`
-// challenge pre-metadata, host answers `{code,message,numericCode}` with Cello's status
+// Error shapes: git answers a uniform 401 with the `Basic realm="git"`
+// challenge pre-metadata, host answers `{code,message,numericCode}` with the status
 // map, and pushes answer per-ref `ok`/`ng` lines under report-status.
 
 const _ART_GIT_REALM = 'Basic realm="git"';
@@ -20,7 +20,7 @@ const _ART_POLICY = "x-artifacts-push-policy";
 const _ART_HOOK_URL = "x-blade-webhook-url";
 const _ART_HOOK_SECRET = "x-blade-webhook-secret";
 
-// Cello's numbers, as in pkg/artifact plus the two host-slice codes the handoff names.
+// The numbers from pkg/artifact, plus the two host codes.
 const _ART_CODES: Record<string, { code: string; numeric: number; status: number }> = {
   invalid_input: { code: "INVALID_INPUT", numeric: 10100, status: 400 },
   invalid_repo_name: { code: "INVALID_REPO_NAME", numeric: 10101, status: 400 },
@@ -964,8 +964,8 @@ const _artServeHost = async (ctx: DurableObjectCtx, rest: string, request: Reque
 };
 
 const _artResolveRef = (ctx: DurableObjectCtx, repo: _ArtRepo, ref: string): string | null => {
-  // Cello resolves through `git rev-parse`, so short branch and tag names work the way
-  // they do for git itself: `main` means `refs/heads/main`.
+  // Short branch and tag names resolve the way they do for git itself (`git rev-parse`):
+  // `main` means `refs/heads/main`.
   const refs = _artRefs(ctx, repo.id);
   if (/^[0-9a-f]{40}$/.test(ref)) return _artObject(ctx, ref) === null ? null : ref;
   if (ref === "HEAD") ref = `refs/heads/${repo.default_branch}`;
