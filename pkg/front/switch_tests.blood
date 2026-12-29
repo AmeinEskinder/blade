@@ -139,3 +139,19 @@ test "routed request counters and cumulative latency buckets follow answers and 
     assert s.operator.lat[16] == 1
     assert s.operator.requests[STATUSES + 403] == 1
 }
+
+test "only one bearer header admits a queue request and no token leaves front" {
+    let s = Switch.new(1, false, false, false, false)
+    s.set_ready(0)
+    s.queue_token = "test-token"
+    let request = r#"{"t":"req","id":9,"kind":"http","to":"worker","method":"POST","url":"https://example.org/queues/jobs/messages/pull","body":4,"headers":"#
+    let bearer = r#"["authorization","Bearer test-token"]"#
+    s.accept(FIRST_CLIENT, frame("${request}[${bearer},${bearer}]}"), 0)?
+    assert s.out.pop_front() is .Some(r) && r.port == FIRST_CLIENT && r.frame.number("status") == .Some(401)
+    assert s.out.pop_front() is .Some(r) && r.frame.text("t") == .Some("cancel")
+    s.accept(FIRST_CLIENT, frame("${request}[${bearer}]}"), 1)?
+    let .Some(call) = s.out.pop_front() else { assert false; return }
+    assert call.port == 0 && call.frame.text("url") == .Some("http://queue/pull")
+    assert !call.frame.head.encode().contains("test-token") && call.frame.number("body").is_some()
+    assert call.frame.head.encode().contains(wire.name_id("$$Queue", "jobs"))
+}

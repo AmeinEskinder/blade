@@ -7,70 +7,76 @@ const _MAX_BATCH_COUNT = 100;
 const _MAX_DELAY = 86400;
 
 const _delaySeconds = (delay: unknown): number => {
-  if (!Number.isInteger(delay) || (delay as number) < 0 || (delay as number) > _MAX_DELAY) {
+  if (typeof delay !== "number" || !Number.isInteger(delay) || delay < 0 || delay > _MAX_DELAY) {
     throw new RangeError("delaySeconds must be a whole number from 0 to " + _MAX_DELAY);
   }
-  return delay as number;
+  return delay;
 };
 
-/// A message ready to send: its content type, its body as text, its size, and its delay.
+type QueueContentType = "json" | "text" | "bytes" | "v8";
+interface QueueMetrics {
+  backlogCount: number;
+  backlogBytes: number;
+  oldestMessageTimestamp?: Date;
+}
+interface QueueRetryOptions { delaySeconds?: number }
+interface QueueSendOptions extends QueueRetryOptions { contentType?: QueueContentType }
+interface QueueMessageInput extends QueueSendOptions { body: unknown }
+
+/// The size is that of the message, before base64.
 interface PackedMessage {
-  type: unknown;
+  type: QueueContentType;
   body: string;
   size: number;
-  delay: unknown;
+  delay: number;
 }
-const _packMessage = (value: unknown, type: unknown, delay: unknown): PackedMessage => {
+const _packMessage = (value: unknown, type: QueueContentType, delay: number): PackedMessage => {
   _delaySeconds(delay);
   if (type === "bytes") {
-    if (!(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value)) throw new TypeError("A \"bytes\" message must be a buffer");
+    if (!(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value)) throw new TypeError('A "bytes" message must be a buffer');
     const bytes = _view(value);
     return { type, body: bytes.toBase64(), size: bytes.length, delay };
   }
-  if (type === "text" && typeof value !== "string") throw new TypeError("A \"text\" message must be a string");
+  if (type === "text" && typeof value !== "string") throw new TypeError('A "text" message must be a string');
   const body = type === "text" ? value : type === "json" ? JSON.stringify(value) : type === "v8" ? _encode(value) : undefined;
   if (typeof body !== "string") throw new TypeError("Cannot send this body as contentType " + type);
-  return { type, body, size: new TextEncoder().encode(body).length, delay };
+  return { type, body, size: _utf8(body).length, delay };
 };
-const _unpackMessage = ({ type, body }: { type: unknown; body: string }): unknown =>
+const _unpackMessage = ({ type, body }: QueueMessage): unknown =>
   type === "bytes" ? Uint8Array.fromBase64(body).buffer : type === "text" ? body : type === "json" ? JSON.parse(body) : _decode(body);
 
-interface QueueSendOptions {
-  contentType?: unknown;
-  delaySeconds?: unknown;
-}
-interface QueueMessageInput {
-  body: unknown;
-  contentType?: unknown;
-  delaySeconds?: unknown;
-}
-_BINDINGS.queue = ({ queue, delivery_delay = 0 }: { queue: string; delivery_delay?: unknown }): unknown => {
-  const stub = _systemStub("$Queue", queue, ["push"]);
+const _queue = ({ queue, delivery_delay = 0 }: { queue: string; delivery_delay?: number }) => {
+  const stub = _systemStub("$Queue", queue, ["push", "metrics"]);
   _delaySeconds(delivery_delay);
-  const send = async (messages: PackedMessage[]): Promise<void> => {
+  const metrics = async (): Promise<QueueMetrics> => await stub.metrics() as QueueMetrics;
+  const sendBatch = async (messages: Iterable<QueueMessageInput>, { delaySeconds = delivery_delay }: QueueRetryOptions = {}) => {
+    const packed: PackedMessage[] = [];
     let total = 0;
-    for (const { size } of messages) {
-      if (size > _MAX_MESSAGE) throw new RangeError("A queue message holds at most 128 KB");
-      total += size;
+    for (const { body, contentType = "json", delaySeconds: delay = delaySeconds } of messages) {
+      if (packed.length === _MAX_BATCH_COUNT) throw new RangeError("sendBatch() takes at most 100 messages");
+      const message = _packMessage(body, contentType, delay);
+      if (message.size > _MAX_MESSAGE) throw new RangeError("A queue message holds at most 128 KiB");
+      total += message.size;
+      if (total > _MAX_BATCH) throw new RangeError("sendBatch() takes at most 256 KiB");
+      packed.push(message);
     }
-    if (messages.length > _MAX_BATCH_COUNT) throw new RangeError("sendBatch() takes at most 100 messages");
-    if (total > _MAX_BATCH) throw new RangeError("sendBatch() takes at most 256 KB");
-    if (messages.length > 0) await stub.push(messages);
+    const result = packed.length ? await stub.push(packed) as QueueMetrics : await metrics();
+    return { metadata: { metrics: result } };
   };
   return {
-    send: async (body: unknown, { contentType = "json", delaySeconds = delivery_delay }: QueueSendOptions = {}): Promise<void> =>
-      await send([_packMessage(body, contentType, delaySeconds)]),
-    sendBatch: async (messages: unknown, options: QueueSendOptions = {}): Promise<void> => await send(Array.from(messages as QueueMessageInput[], (m) =>
-      _packMessage(m.body, m.contentType ?? "json", m.delaySeconds ?? options.delaySeconds ?? delivery_delay))),
+    metrics, sendBatch,
+    send: async (body: unknown, { contentType, delaySeconds }: QueueSendOptions = {}) =>
+      await sendBatch([{ body, contentType, delaySeconds }]),
   };
 };
+_BINDINGS.queue = _queue;
 
 /// A message a queue consumer gets: its id, when it was sent, its attempts, and its body.
 interface QueueMessage {
-  id: unknown;
-  sent: string | number;
-  attempts: unknown;
-  type: unknown;
+  id: string;
+  sent: number;
+  attempts: number;
+  type: QueueContentType;
   body: string;
 }
 // A direct call through a service binding has no queue to store the messages in.
@@ -89,12 +95,12 @@ const _queueArgs = (name: unknown, messages: unknown): [string, QueueMessage[]] 
 type QueueDecision = number | null;
 const _queueDecide = new WeakMap<object, (outcome: QueueDecision) => void>();
 const _queueDecideAll = new WeakMap<object, (outcome: QueueDecision) => void>();
-const _queueDelayOf = (options?: QueueSendOptions): number => options?.delaySeconds === undefined ? -1 : _delaySeconds(options.delaySeconds);
+const _queueDelayOf = (options?: QueueRetryOptions): number => options?.delaySeconds === undefined ? -1 : _delaySeconds(options.delaySeconds);
 
 class _QueueMessage {
-  declare id: unknown;
+  declare id: string;
   declare timestamp: Date;
-  declare attempts: unknown;
+  declare attempts: number;
   declare body: unknown;
   constructor(message: QueueMessage, decide: (outcome: QueueDecision) => void) {
     this.id = message.id;
@@ -104,33 +110,32 @@ class _QueueMessage {
     _queueDecide.set(this, decide);
   }
   ack(): void { _queueDecide.get(this)?.(null); }
-  retry(options?: QueueSendOptions): void { _queueDecide.get(this)?.(_queueDelayOf(options)); }
+  retry(options?: QueueRetryOptions): void { _queueDecide.get(this)?.(_queueDelayOf(options)); }
 }
 
 class _QueueBatch {
-  declare queue: unknown;
+  declare queue: string;
   declare messages: _QueueMessage[];
-  declare metadata: { metrics: { backlogCount: number; backlogBytes: number; oldestMessageTimestamp: Date } };
-  constructor(queue: unknown, messages: _QueueMessage[], decideAll: (outcome: QueueDecision) => void) {
+  declare metadata: { metrics: QueueMetrics };
+  constructor(queue: string, messages: _QueueMessage[], metrics: QueueMetrics, decideAll: (outcome: QueueDecision) => void) {
     this.queue = queue;
     this.messages = messages;
-    const oldest = messages.length > 0 ? messages[0].timestamp : new Date(0);
-    this.metadata = { metrics: { backlogCount: 0, backlogBytes: 0, oldestMessageTimestamp: oldest } };
+    this.metadata = { metrics };
     _queueDecideAll.set(this, decideAll);
   }
   ackAll(): void { _queueDecideAll.get(this)?.(null); }
-  retryAll(options?: QueueSendOptions): void { _queueDecideAll.get(this)?.(_queueDelayOf(options)); }
+  retryAll(options?: QueueRetryOptions): void { _queueDecideAll.get(this)?.(_queueDelayOf(options)); }
 }
 
 // The first decision about a message stands. One with none follows the handler's outcome.
-const _deliverQueue = async (target: WorkerHandlers | null | undefined, ctx: WorkerContext, who: string, queue: unknown, sent: QueueMessage[]) => {
+const _deliverQueue = async (target: WorkerHandlers | null | undefined, ctx: WorkerContext, who: string, queue: string, sent: QueueMessage[], metrics: QueueMetrics = { backlogCount: 0, backlogBytes: 0 }) => {
   if (typeof target?.queue !== "function") throw new Error(who + " has no queue handler");
   const decisions: (QueueDecision | undefined)[] = sent.map(() => undefined);
   let all: QueueDecision | undefined;
   const messages = sent.map((message, i) => new _QueueMessage(message, (outcome) => {
     if (all === undefined && decisions[i] === undefined) decisions[i] = outcome;
   }));
-  const batch = new _QueueBatch(queue, messages, (outcome) => { if (all === undefined) all = outcome; });
+  const batch = new _QueueBatch(queue, messages, metrics, (outcome) => { if (all === undefined) all = outcome; });
   let failed = false;
   const fail = (error: unknown) => {
     _uncaught("Uncaught in queue", error);
@@ -145,8 +150,8 @@ const _deliverQueue = async (target: WorkerHandlers | null | undefined, ctx: Wor
 };
 
 // The built-in queue needs one delay per message, null when done and -1 for its own delay.
-_WORKER_EVENTS.queue = async (target, ctx, queue, sent) => {
-  const { decisions, all, failed } = await _deliverQueue(target, ctx, "The main module", queue, sent as QueueMessage[]);
+_WORKER_EVENTS.queue = async (target, ctx, queue, sent, metrics) => {
+  const { decisions, all, failed } = await _deliverQueue(target, ctx, "The main module", String(queue), sent as QueueMessage[], metrics as QueueMetrics);
   const fallback = all === undefined ? (failed ? -1 : null) : all;
   return decisions.map((decision) => decision === undefined ? fallback : decision);
 };

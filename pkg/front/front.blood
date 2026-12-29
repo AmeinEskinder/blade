@@ -493,7 +493,7 @@ pub fn Front.all_ready(f: Front) -> bool {
 
 /// The `blade front` process, over the link `keeper`. `fetch_ok`, `connect_ok`, `replicated` and `ai_ok`
 /// say whether those capabilities are active.
-pub fn run(keeper: i32, cells: u64, fetch_ok: bool, connect_ok: bool, replicated: bool, max_cpu_ms: u64, ai_ok: bool) -> u8 needs { FrontServices } fails { StartError, std.sys.IoError } requires cells > 0 && cells <= wire.PARTITIONS {
+pub fn run(keeper: i32, cells: u64, fetch_ok: bool, connect_ok: bool, replicated: bool, max_cpu_ms: u64, ai_ok: bool, queue_token: str) -> u8 needs { FrontServices } fails { StartError, std.sys.IoError } requires cells > 0 && cells <= wire.PARTITIONS {
     let date = http.DateCache.new()
     let now = date.now()
     let f = Front {
@@ -502,6 +502,7 @@ pub fn run(keeper: i32, cells: u64, fetch_ok: bool, connect_ok: bool, replicated
         signer: Vec.new_linear<Socket>(), servers: Vec.new_linear<keyless.TlsServer>(), generation: 0,
         places: Map.new<u64, u64>(), next_client: FIRST_CLIENT, now, pinged_ms: 0, serving: false, rollout: .Idle,
     }
+    f.switch.queue_token = queue_token.clone()
     let failure: Option<StartError> = try {
         f.run()?
         Option<StartError>.None

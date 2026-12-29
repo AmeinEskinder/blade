@@ -3,10 +3,17 @@
   "queues": {
     "producers": [
       { "binding": "JOBS", "queue": "jobs" },
+      { "binding": "FORWARD", "queue": "forward" },
+      { "binding": "PARALLEL", "queue": "parallel" },
+      { "binding": "PULL", "queue": "pull" },
       { "binding": "UNREAD", "queue": "unread" }
     ],
     "consumers": [
       { "queue": "jobs", "max_batch_size": 5, "max_batch_timeout": 0.3, "max_retries": 2, "dead_letter_queue": "dead" },
+      { "queue": "forward", "max_batch_size": 4, "max_retries": 0, "dead_letter_queue": "dead" },
+      { "queue": "parallel", "type": "worker", "max_batch_size": 2, "max_concurrency": 4, "max_batch_timeout": 0, "max_retries": 1, "dead_letter_queue": "dead" },
+      { "queue": "pull", "type": "http_pull", "visibility_timeout_ms": 1000, "max_retries": 1, "dead_letter_queue": "expired" },
+      { "queue": "expired", "type": "http_pull" },
       { "queue": "dead", "max_batch_timeout": 0 }
     ]
   },

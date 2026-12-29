@@ -34,8 +34,6 @@ test "what blade does not do is refused by name" {
     assert reading("{\"site\": {}}") == "wrangler.json: \"site\" is not supported"
     assert reading("{\"main\": 7}") == "wrangler.json: \"main\" must be a string"
     assert reading("{\"queues\": {\"other\": []}}") == "wrangler.json: \"queues.other\" is not supported"
-    assert reading("{\"queues\": {\"consumers\": [{\"queue\": \"q\", \"max_concurrency\": 1}]}}") == "wrangler.json: \"queues.consumers[0].max_concurrency\" is not supported"
-    assert reading("{\"queues\": {\"consumers\": [{\"queue\": \"q\", \"type\": \"http_pull\"}]}}") == "wrangler.json: \"queues.consumers[0].type\" is not supported"
     assert reading("{\"kv_namespaces\": [{\"binding\": \"B\"}, {\"binding\": \"C\", \"other\": 1}]}") == "wrangler.json: \"kv_namespaces[1].other\" is not supported"
     assert reading("{\"compatibility_date\": \"2026-02-30\"}") == "wrangler.json: \"compatibility_date\" \"2026-02-30\" is not a real date (YYYY-MM-DD)"
     assert reading("{\"compatibility_flags\": [\"nodejs_compat\", \"later\"]}") == "wrangler.json: compatibility flag \"later\" is not supported"
@@ -44,6 +42,21 @@ test "what blade does not do is refused by name" {
     assert reading("{\"services\": [{\"service\": \"s\"}]}") == "wrangler.json: every entry of services needs a binding"
     assert reading("{\"services\": [{\"binding\": \"B\"}]}") == "wrangler.json: every entry of services needs a service"
     assert reading("{\"services\": [{\"binding\": \"B\", \"service\": \"s\", \"entrypoint\": \"bad-name\"}]}") == "wrangler.json: \"services[0].entrypoint\" must be a class name"
+}
+
+test "queue delivery settings belong to the consumer that uses them" {
+    let cfg = read(std.json.Value.parse(r#"{"queues":{"consumers":[{"queue":"a","type":"worker","max_concurrency":32},{"queue":"b","type":"http_pull","visibility_timeout_ms":30000,"max_retries":0,"dead_letter_queue":"dead"}]}}"#)?)?
+    assert cfg.consumers.len() == 2 && cfg.classes.contains(QUEUE_CLASS)
+    assert reading(r#"{"queues":{"consumers":[{"queue":"q","max_concurrency":1,"max_batch_timeout":0.3}]}}"#) == EMPTY
+    for bad in ["0", "33", "1.5", "null", "\"4\""] {
+        assert reading("{\"queues\":{\"consumers\":[{\"queue\":\"q\",\"max_concurrency\":${bad}}]}}").contains("queues.consumers[0].max_concurrency")
+    }
+    for bad in ["0", "43200001", "-1", "true"] {
+        assert reading("{\"queues\":{\"consumers\":[{\"queue\":\"q\",\"type\":\"http_pull\",\"visibility_timeout_ms\":${bad}}]}}").contains("queues.consumers[0].visibility_timeout_ms")
+    }
+    for fields in [r#""type":"other""#, r#""type":"http_pull","max_concurrency":2"#, r#""visibility_timeout_ms":1"#, r#""max_batch_size":0"#, r#""max_retries":-1"#, r#""dead_letter_queue":"q""#] {
+        assert reading("{\"queues\":{\"consumers\":[{\"queue\":\"q\",${fields}}]}}").contains("queues.consumers[0]")
+    }
 }
 
 test "a loader is a named binding even when other routes do not need it" {

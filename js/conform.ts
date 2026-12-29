@@ -94,6 +94,13 @@ const checkWorkflowGet: (id: string) => Promise<typeof checkWorkflowInstance> = 
 const checkWorkflowSubscribe: CF.WorkflowInstance["subscribe"] = workflowInstance.subscribe;
 const checkWorkflowSleep: Pick<CF.CloudflareWorkersModule.WorkflowStep, "sleep" | "sleepUntil"> = workflowStep;
 
+declare const queue: ReturnType<typeof _queue>;
+declare const batch: _QueueBatch;
+declare const message: _QueueMessage;
+const checkQueue: CF.Queue = queue;
+const checkMessageBatch: CF.MessageBatch = batch;
+const checkMessage: CF.Message = message;
+
 declare const mail: EmailMessage;
 declare const sender: ReturnType<typeof _sendEmail>;
 declare const limiter: ReturnType<typeof _rateLimit>;
@@ -122,7 +129,7 @@ export const conformance: unknown[] = [
   checkCursor, checkFacetGet, checkLoaderCode, checkLoaderClass, checkLoaderTails, checkWorkflowSubscribe,
   checkRpcPromise, checkRpcProperty, checkRpcHandle,
   checkEmailMessage, checkSendEmail, checkRateLimit, checkVersion, checkAnalytics, checkMtls,
-  checkDigestStream, checkWithEnv,
+  checkDigestStream, checkWithEnv, checkQueue, checkMessageBatch, checkMessage,
 ];
 
 // What does not conform yet, sorted: names with what is missing.
@@ -155,7 +162,6 @@ export const conformance: unknown[] = [
 // KVNamespace: get answers unknown, not string | null; keys and options are loosely typed.
 // MessageEvent: data/origin/ports are unknown or loosely typed.
 // performance: only timeOrigin/now; Cloudflare also has toJSON and the rest.
-// Queue: no metrics; send/sendBatch take unknown bodies and loose options.
 // R2Bucket: get and put lack the overloads for unconditional requests.
 // R2ObjectBody: body and json have the types of BLADE’s Response.
 // Request: cf is unknown, the signal and body use the runtime’s own types.

@@ -113,7 +113,11 @@ order: 2
   Steps can register rollback handlers. Instances support partial restarts and status subscriptions.
 - **Worker Loaders:** each child has its own CPU and subrequest ceilings. A parent can delegate tail consumers
   and use `getDurableObjectClass` to start a class as a facet in the child's VM.
-- **Queues:** batches, delays, retries, dead letter queues. At least once. A bound service may consume a queue too.
+- **Queues:** at least once, with concurrent [Worker batches](configuration.md#queues) or [HTTP pull](cli.md#pulling-messages).
+  `send` and `sendBatch` take `json` (default), `text`, `bytes` or `v8` as `contentType`. BLADE uses its own
+  structured clone for `v8`. A message holds up to 128 KiB, a send batch up to 100 messages and 256 KiB.
+  Both return `metadata.metrics`. The binding also has `metrics()`. The first `ack` or `retry` stands,
+  including one from `ackAll` or `retryAll`. A failed handler retries the undecided messages.
 - **Cron triggers:** on the app and its services. A run that was due while BLADE was down happens once, at the next start.
 
 ## Compatibility dates

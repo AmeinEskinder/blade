@@ -112,6 +112,32 @@ Use at most one string index (96 UTF-8 bytes), 20 finite doubles and 20 blobs to
 A blob can be a string, an ArrayBuffer or a view. Invalid input throws synchronously.
 The dataset defaults to the binding name and retains the latest 10,000 points.
 
+## Queues
+
+A queue has one consumer across the app and its services. For example, a Worker consumes
+`jobs` and an [HTTP client](cli.md#pulling-messages) reads what failed.
+
+```json
+{
+  "queues": {
+    "producers": [{ "binding": "JOBS", "queue": "jobs" }],
+    "consumers": [
+      { "queue": "jobs", "type": "worker", "max_batch_size": 10, "max_concurrency": 4,
+        "max_retries": 3, "dead_letter_queue": "failed" },
+      { "queue": "failed", "type": "http_pull", "visibility_timeout_ms": 30000 }
+    ]
+  }
+}
+```
+
+`worker` is the default. A batch goes when it has `max_batch_size` messages (1 to 100, default 10)
+or the first has waited `max_batch_timeout` seconds (0 to 60, default 5). Up to `max_concurrency`
+batches run at once (1 to 32, default 1). `retry_delay` defaults to zero seconds.
+
+With `http_pull`, the client chooses the batch size. A lease lasts `visibility_timeout_ms`
+milliseconds (1 to 43,200,000, default 30,000). Either consumer retries a message `max_retries`
+times (0 to 100, default 3), then sends it to `dead_letter_queue` if given, else drops it.
+
 ## Environments, constants and limits
 
 Both `blade serve app --env prod` and `blade deploy app --env prod --bucket … --endpoint …` select `env.prod`.

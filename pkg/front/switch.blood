@@ -88,6 +88,7 @@ pub struct Switch {
     fetch_ok: bool
     connect_ok: bool
     ai_ok: bool
+    queue_token: str = ""
     /// Objects can be on other nodes.
     replicated: bool
     stopping: bool = false
@@ -325,6 +326,15 @@ priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64)
 
 priv fn Switch.request(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) fails { Violation } {
     let .Some(id) = f.number("id") else { fail Violation {} }
+    if port >= FIRST_CLIENT && queue_path(f) is .Some((queue, action)) {
+        let status: u64 = if s.queue_token.is_empty() { 404 } else if !queue_authorized(f, s.queue_token) { 401 } else if f.text("method") != .Some("POST") { 405 } else { 200 }
+        if status != 200 {
+            s.say(port, "{\"t\":\"res\",\"id\":${id},\"status\":${status},\"headers\":[]}", now_ms)
+            s.discard(port, f, now_ms)
+            return
+        }
+        f.head = queue_request(f, queue, action)
+    }
     if s.replicated && port >= FIRST_CLIENT { f.head = wire.with_number(f.head, "since", now_ms + s.day_ms) }
     match s.destination(port, f, now_ms) {
         .Ok(to) => {
