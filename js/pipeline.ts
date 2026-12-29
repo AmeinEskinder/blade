@@ -164,9 +164,27 @@ const _rpcOps = (keys: string[], args?: unknown[]): RpcOp[] => {
 
 // Only calls connected by a result travel together. Unrelated requests can still run
 // concurrently, even on the same connection.
-const _dispatchRpc = async (batch: Set<RpcPending>): Promise<void> => {
-  const calls = [...batch].sort((a, b) => a.order - b.order);
+const _dispatchRpc = (batch: Set<RpcPending>): void => {
+  const calls = [...batch];
   for (const call of calls) call.batch = null;
+  const single = calls.length === 1 ? calls[0] : undefined;
+  const solo = single && !single.disposed && !single.path.parent && !single.inputs.size &&
+    typeof single.path.endpoint.head !== "function" ? _rpcOps(single.path.keys, single.args) : [];
+  if (solo.length === 1) {
+    // A call nothing joined: the old wire format, without the pipeline machinery.
+    const only = solo[0];
+    const head = single!.path.endpoint.head as FrameHead;
+    const get = only.op === "get";
+    _rpcExchange({ ...head, method: get ? only.key : only.method, get }, get ? [] : only.args)
+      .then((value) => single!.finish(value), (error) => single!.fail(error))
+      .finally(() => single!.held?.[Symbol.dispose]());
+    return;
+  }
+  _dispatchPipeline(calls);
+};
+
+const _dispatchPipeline = async (calls: RpcPending[]): Promise<void> => {
+  calls.sort((a, b) => a.order - b.order);
   try {
     const indices = new Map<RpcPending, number>();
     const steps: RpcStep[] = [];
@@ -307,10 +325,10 @@ const _runRpcOps = async (target: unknown, ops: RpcOp[]): Promise<unknown> => {
   }
 };
 
-const _rpcStep = (step: unknown, count: number): RpcStep => {
+const _rpcStep = (step: unknown, index: number): RpcStep => {
   const invalid = () => new TypeError("Invalid RPC pipeline");
   if (!step || typeof step !== "object" || !("on" in step && typeof step.on === "number" && Number.isInteger(step.on) &&
-      step.on >= -1 && step.on < count && "ops" in step && Array.isArray(step.ops) && "refs" in step &&
+      step.on >= -1 && step.on < index && "ops" in step && Array.isArray(step.ops) && "refs" in step &&
       Array.isArray(step.refs) && "intermediate" in step && typeof step.intermediate === "boolean")) throw invalid();
   const { on, ops, refs, intermediate } = step;
   if (!ops.length && on === -1) throw invalid();
@@ -321,7 +339,7 @@ const _rpcStep = (step: unknown, count: number): RpcStep => {
   const last = ops.at(-1);
   for (const ref of refs) {
     if (!Array.isArray(ref) || ref.length !== 2 || !Number.isInteger(ref[0]) || !Number.isInteger(ref[1]) ||
-        ref[0] < 0 || last?.op !== "call" || ref[0] >= last.args.length || ref[1] < 0 || ref[1] >= count) throw invalid();
+        ref[0] < 0 || last?.op !== "call" || ref[0] >= last.args.length || ref[1] < 0 || ref[1] >= index) throw invalid();
   }
   return { on, ops, refs, intermediate };
 };
@@ -337,6 +355,7 @@ const _serveRpc = async (target: object, head: FrameHead, args: unknown[]): Prom
     finally { if (forwarded) _disposeResult(result); }
     return;
   }
+  // Array.map supplies each step with its index, which bounds its backward references.
   const steps = args.map(_rpcStep);
   const replies: RpcReply[] = [];
   const at = (index: number): unknown => {
