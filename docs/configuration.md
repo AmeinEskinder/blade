@@ -36,6 +36,36 @@ It can ask for one itself with `env.ASSETS.fetch(request)`. For just the files, 
 { "assets": { "directory": "./public" } }
 ```
 
+## Durable Object migrations
+
+Append a step to `migrations` when a class changes. Keep the old tags and what they did, in order.
+Each tag must be non-empty and unique in the app. A class name can occur only once in a step.
+
+```json
+{
+  "durable_objects": { "bindings": [{ "name": "ROOMS", "class_name": "Hall" }] },
+  "migrations": [
+    { "tag": "one", "new_sqlite_classes": ["Room", "Draft"] },
+    { "tag": "two", "renamed_classes": [{ "from": "Room", "to": "Hall" }] },
+    { "tag": "three", "deleted_classes": ["Draft"] }
+  ]
+}
+```
+
+`new_classes` and `new_sqlite_classes` both give a class SQLite storage. A rename keeps the ids,
+SQL, KV and alarms. Its objects run their constructors again. A deletion removes all their data.
+Remove the old binding too, or create the class again in a later step.
+
+To take a class from another Worker in this app, put the step in the receiving Worker.
+
+```json
+{ "tag": "four", "transferred_classes": [{ "from": "Inbox", "from_script": "mail", "to": "Inbox" }] }
+```
+
+Give `mail` with `--service`. It must give up the class and its export. The receiving Worker must
+export `Inbox`. A different `to` renames it too. BLADE reads service histories by Worker name,
+then the main Worker's. Together they must keep the steps already applied as their prefix.
+
 ## Client certificates and mail
 
 Use `env.MY_CERT.fetch(url, init)` for HTTPS. The operator supplies `cert-1` with

@@ -1430,7 +1430,7 @@ priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>
     let disk = Disk { max_object_bytes, max_bytes: 0, used: 0 }
     let opened = try {
         for partition in 0..wire.PARTITIONS {
-            if partition % cells != shard { continue }
+            if data.is_empty() || partition % cells != shard { continue }
             // Objects are spread evenly over the partitions, so each gets the same share.
             disk.max_bytes += max_data_bytes / wire.PARTITIONS
             disk.used += bytes_below(wire.part_dir(data, partition))
@@ -1441,7 +1441,7 @@ priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>
             index.push_linear(move db)
         }
     }
-    let host = std.sync.Shared.new_mutex<Host>(Host.new(move index, cells, disk, inputs.mounts))
+    let host = std.sync.Shared.new_mutex<Host>(Host.new(move index, cells, disk, inputs.mounts, app.migrations.origins))
     let ran = try {
         opened?
         provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs } {
@@ -1471,8 +1471,10 @@ priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>
                     c.vms.push(move slot)
                 }
                 c.send("{\"t\":\"ready\"}", [])
-                c.start_cron()
-                c.serve()?
+                if !data.is_empty() {
+                    c.start_cron()
+                    c.serve()?
+                }
             }
         }
     }

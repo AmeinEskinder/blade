@@ -43,6 +43,7 @@ pub struct Options {
     admin: Option<std.sys.SocketAddr> = .None
     secrets: Option<str> = .None
     bindings: str = "{}"
+    history: str = ""
     tls_cert: Option<str> = .None
     tls_key: Option<str> = .None
     /// Original code and data roots, even if bundling or replication changes the binds.
@@ -153,7 +154,7 @@ priv fn Directory.bind(d: Directory, mut binds: Vec<str>, target: str) {
 
 /// A cell sees only the partitions it owns: one bind per partition, and nothing else of the data
 /// directory, not even its names. That holds for `/app` too, where the data is by default.
-priv fn cell_jail(o: Options, shard: u64) -> Jailed {
+priv fn cell_jail(o: Options, shard: u64, checking: bool) -> Jailed {
     let binds: Vec<str> = []
     o.app.code.bind(mut binds, "/app")
     if o.app.assets is .Some(d) { d.bind(mut binds, "/assets") }
@@ -166,10 +167,29 @@ priv fn cell_jail(o: Options, shard: u64) -> Jailed {
         args.push("/services/${i}")
     }
     for partition in 0..wire.PARTITIONS {
-        if partition % o.cells != shard { continue }
+        if checking || partition % o.cells != shard { continue }
         binds.append_move(["--bind", wire.part_dir(o.data, partition), wire.part_dir("/data", partition)])
     }
+    if checking { args[1] = "" }
     Jailed { role: .Cell, memory: CELL_MEMORY_BYTES, max_file: o.max_object_bytes + FILE_MARGIN_BYTES, binds, args, env: ["BLADE_BINDINGS=${o.bindings}"] }
+}
+
+/// Before changing data, check the actual exports, including re-exports and top-level await.
+/// This cell has no partitions and ends as soon as the Workers have started.
+pub fn check_workers(o: Options) needs { KeeperServices } fails { StartError } {
+    let (link, child) = start(cell_jail(o, 0, true), Binary.find()?)?
+    defer std.sys.Net.close_quiet(move link)
+    defer std.sys.IoChild.abort(move child)
+    let ended = child.wait_within(30_000_000_000) ?? Option<std.sys.Exit>.None
+    if ended == .Some(.Code { code: 0 }) { return }
+    if ended.is_some() {
+        let input = std.bytes.Bytes.new()
+        let _ = try std.sys.Net.recv_upto(link, mut input, 1_048_576)
+        if (try wire.next(mut input)) is .Ok(.Some(frame)) && frame.text("message") is .Some(message) {
+            fail StartError { message }
+        }
+    }
+    fail StartError { message: "Cannot start the Workers before the migration" }
 }
 
 /// The network, with what name resolution and certificates need.
@@ -203,7 +223,7 @@ priv fn egress_jail(o: Options) -> Jailed needs { std.sys.Env } {
 priv fn fleet_jail(o: Options, b: BucketOptions) -> Jailed {
     let binds = network()
     binds.append_move(["--bind", o.data.clone(), "/data"])
-    let args: Vec<str> = ["/data", "${o.cells}", b.url.clone(), b.endpoint.clone(), b.zone.clone(), b.advertise.text(), if o.app.code.dir.is_empty() { "bucket" } else { "local" }, if b.peers { "peers" } else { "alone" }]
+    let args: Vec<str> = ["/data", "${o.cells}", b.url.clone(), b.endpoint.clone(), b.zone.clone(), b.advertise.text(), if o.app.code.dir.is_empty() { "bucket" } else { "local" }, if b.peers { "peers" } else { "alone" }, o.history.clone()]
     let env: Vec<str> = ["AWS_ACCESS_KEY_ID=${b.access_key}", "AWS_SECRET_ACCESS_KEY=${b.secret}"]
     if b.token is .Some(token) { env.push("AWS_SESSION_TOKEN=${token}") }
     Jailed { role: .Fleet, memory: NETWORK_MEMORY_BYTES, max_file: o.max_object_bytes + FILE_MARGIN_BYTES, binds, args, env }
@@ -211,7 +231,7 @@ priv fn fleet_jail(o: Options, b: BucketOptions) -> Jailed {
 
 /// The jail of the process at `port` of the switch.
 priv fn jail_of(o: Options, port: u64) -> Jailed needs { std.sys.Env } {
-    if port < o.cells { return cell_jail(o, port) }
+    if port < o.cells { return cell_jail(o, port, false) }
     match o.bucket { .Some(b) => if port == wire.fleet_port(o.cells) { fleet_jail(o, b) } else { egress_jail(o) }, .None => egress_jail(o) }
 }
 

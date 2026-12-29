@@ -1,0 +1,99 @@
+/// A tag starts only after all of its destinations have been checked. Until it is
+/// complete a directory under the new name belongs to that move, even after a crash.
+namespace keeper
+
+priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+priv fn record(data: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${data}/migrations.next"
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.rename(path, "${data}/migrations.json")?
+    sync_dir(data)?
+}
+
+priv fn class_dir(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, StartError } {
+    if !std.sys.Fs.exists(path)? { return false }
+    if !is_dir(path) { fail StartError { message: "Expected a class directory without links at ${path}" } }
+    true
+}
+
+priv fn check_destination(dir: str, change: config.ClassMove) needs { std.sys.Fs } fails { std.sys.IoError, StartError } {
+    if change.from == change.to { return }
+    let path = "${dir}/${change.to}"
+    if class_dir(path)? && !std.sys.Fs.list(path)?.is_empty() {
+        fail StartError { message: "Cannot migrate ${change.from} to ${change.to}: ${path} already has data" }
+    }
+}
+
+/// SQLite recovers the WAL on open. The alarm index holds `CLASS/ID`, with the due time beside it.
+priv fn update_database(path: str, sql: str) needs { std.sys.Fs } fails { StartError, std.sys.IoError } {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let file = "${path}${suffix}"
+        if !std.sys.Fs.exists(file)? { continue }
+        let stat = std.sys.Fs.stat(file)?
+        if stat.kind != .File || stat.nlink != 1 { fail StartError { message: "Expected a regular file without links at ${file}" } }
+    }
+    let result = try {
+        let db = bsqlite.Database.open_writer(path, std.path.parent(path) ?? ".")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec(sql)?
+    }
+    if result is .Err(e) { fail StartError { message: "Cannot migrate ${path}: ${bsqlite.error_text(e)}" } }
+}
+
+priv fn alarms(dir: str, from: str, to: str) needs { std.sys.Fs } fails { StartError, std.sys.IoError } {
+    let path = "${dir}/alarms.sqlite"
+    if from == to || !std.sys.Fs.exists(path)? { return }
+    // Both names are identifiers. LIKE would also match a different case, or any byte for '_'.
+    let filter = "WHERE substr(k, 1, ${from.len() + 1}) = '${from}/'"
+    let sql = if to.is_empty() { "DELETE FROM alarms" } else { "UPDATE alarms SET k = '${to}' || substr(k, ${from.len() + 1})" }
+    update_database(path, "${sql} ${filter}")?
+}
+
+priv fn move_class(dir: str, change: config.ClassMove) needs { std.sys.Fs } fails { StartError, std.sys.IoError } {
+    let source = "${dir}/${change.from}"
+    let dest = "${dir}/${change.to}"
+    if source != dest && class_dir(source)? {
+        check_destination(dir, change)?
+        std.sys.Fs.rename(source, dest)?
+    }
+    if class_dir(dest)? {
+        for entry in std.sys.Fs.list(dest)? {
+            if !entry.name.ends_with(".sqlite") { continue }
+            update_database("${dest}/${entry.name}", "UPDATE _blade_meta SET build = NULL, snapshot = NULL WHERE build IS NOT NULL")?
+        }
+        sync_dir(dest)?
+    }
+    alarms(dir, change.from, change.to)?
+}
+
+priv fn migrate(data: str, plan: config.Plan, progress: config.Progress) needs { std.sys.Fs } fails { StartError, std.sys.IoError } {
+    for i in progress.done..plan.steps.len() {
+        let step = plan.steps[i]
+        if !step.moves.is_empty() || !step.deleted.is_empty() {
+            if i != progress.done || !progress.pending {
+                for partition in 0..wire.PARTITIONS {
+                    for change in step.moves { check_destination(wire.part_dir(data, partition), change)? }
+                }
+                record(data, plan.record(i, true))?
+            }
+            for partition in 0..wire.PARTITIONS {
+                let dir = wire.part_dir(data, partition)
+                for change in step.moves { move_class(dir, change)? }
+                for name in step.deleted {
+                    let path = "${dir}/${name}"
+                    if class_dir(path)? { std.sys.Fs.remove_tree(path)? }
+                    alarms(dir, name, "")?
+                }
+                sync_dir(dir)?
+            }
+        }
+        record(data, plan.record(i + 1, false))?
+    }
+}

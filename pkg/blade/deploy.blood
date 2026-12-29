@@ -67,7 +67,7 @@ priv fn describe_upload(workers: [config.Source], total_bytes: u64) needs { std.
     std.sys.Stdio.eprintln("[blade] uploading ${count} files (${total_bytes} bytes)")
 }
 
-pub fn deploy(o: keeper.Options, data: str) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } fails { config.AppError, keeper.StartError, std.sys.IoError } {
+pub fn deploy(o: keeper.Options, data: str) -> u8 needs { keeper.KeeperServices, std.os.Libc, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { config.AppError, keeper.StartError, std.sys.IoError } {
     let .Some(b) = o.bucket else { return usage() }
     if o.services.len() > config.MAX_SERVICES { fail config.AppError { message: "Too many services" } }
     // A deploy beside a running blade must leave its bundled files alone.
@@ -77,14 +77,16 @@ pub fn deploy(o: keeper.Options, data: str) -> u8 needs { std.os.Libc, std.sys.C
     defer { let _ = try std.sys.Fs.remove_tree(stage) }
     let app = prepare(o.app, data, "${stage}/app", true)?
     let services: Vec<str> = []
+    let prepared: Vec<keeper.ServiceApp> = []
     let assets: Vec<Option<keeper.Directory>> = [app.assets.clone()]
     for i in 0..o.services.len() {
         let service = prepare(o.services[i], data, "${stage}/${i}", true)?
+        prepared.push(service.clone())
         services.push(service.code.dir)
         assets.push(service.assets)
     }
     let dirs = [match a { .Some(d) => d.dir.clone(), .None => "" } for a in assets]
-    let (files, mounts) = cell.sources(app.code.dir, services, dirs, app.environment)?
+    let (files, mounts, migrations) = cell.sources(app.code.dir, services, dirs, app.environment)?
     for i in 0..files.len() {
         if assets[i] is .Some(dir) {
             let options = config.read_file(if i == 0 { app.code.dir } else { services[i - 1] })?
@@ -92,13 +94,16 @@ pub fn deploy(o: keeper.Options, data: str) -> u8 needs { std.os.Libc, std.sys.C
             add_assets(dir, relative, "", mounts[i].ignore, mut files[i])?
         }
     }
+    if migrations.steps.any(|s: config.Migration| -> bool { !s.moves.is_empty() || !s.deleted.is_empty() }) {
+        keeper.check_workers(keeper.Options { app, services: prepared, ..o.clone() })?
+    }
     let bytes = fleet.pack(files)?
     describe_upload(files, bytes.len())?
     let settings = fleet.Settings {
         url: b.url.clone(), endpoint: b.endpoint.clone(), zone: b.zone.clone(), access_key: b.access_key.clone(),
         secret: b.secret.clone(), token: b.token.clone(), address: "", local: false, peers: false,
     }
-    let sha = fleet.publish(settings, bytes, services.len())?
+    let sha = fleet.publish(settings, bytes, services.len(), migrations)?
     std.sys.Stdio.eprintln("[blade] deployed ${sha}")
     0
 }

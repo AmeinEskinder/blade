@@ -20,7 +20,7 @@ priv const FRONT_TOKEN: u64 = 0
 priv const SIGNAL_TOKEN: u64 = 1
 
 @derive(Copy, Eq)
-priv enum StopReason { FrontEnded, Signal }
+priv enum StopReason { FrontEnded, Signal, Migration }
 
 /// Why nothing can be served.
 pub struct StartError { pub message: str }
@@ -164,6 +164,7 @@ priv fn Keeper.run(mut k: Keeper, mut poller: std.sys.Poller, signals: view std.
         if !saw_front { continue }
         if (std.sys.Net.recv_upto(k.link, mut said, MAX_SAID) ?? 0) == 0 { return .FrontEnded }
         for word in said.view_of().to_vec() {
+            if word == handover.MIGRATING && k.options.bucket.is_some() { return .Migration }
             if word == handover.SERVING {
                 if !is_serving { std.sys.Stdio.eprintln("[blade] listening on ${url}") }
                 is_serving = true
@@ -217,7 +218,23 @@ priv fn wait_or_abort(move running: Vec<Running>, signals: std.sys.SignalWatcher
 
 /// Serves `o.app`. It only returns when that has ended.
 pub fn serve(move o: Options) -> u8 needs { KeeperServices } fails { StartError, std.sys.IoError } requires o.cells > 0 && o.cells <= wire.PARTITIONS {
-    prepare_data(o.data, o.bucket is .Some(_))?
+    if o.bucket is .None {
+        let lock = data_lock("${o.data}/lock")?
+        defer std.sys.Fs.close_quiet(move lock)
+        prepare_local(o)?
+        return serve_node(move o)?
+    }
+    prepare_data(o.data, true)?
+    loop {
+        let status = serve_node(o.clone())?
+        if status != REJOIN { return status }
+    }
+}
+
+/// A migration ends the whole incarnation, including its lease and local copies.
+priv const REJOIN: u8 = 2
+
+priv fn serve_node(move o: Options) -> u8 needs { KeeperServices } fails { StartError, std.sys.IoError } requires o.cells > 0 && o.cells <= wire.PARTITIONS {
     // Of another user's terminal they can read what is typed, which is that user's choice.
     let _ = try handover.unread_terminal()
     let binary = Binary.find()?
@@ -263,7 +280,7 @@ pub fn serve(move o: Options) -> u8 needs { KeeperServices } fails { StartError,
     // Closing the link first lets `front` close its children's links so they can finish cleanly.
     std.sys.Net.close_quiet(move link)
     let ended: Option<std.sys.Exit> = .None
-    if stopped is .Signal {
+    if stopped != .FrontEnded {
         // Front relays snapshots and confirmations during the same bounded wait as its children.
         running.push_linear(Running { port: FRONT_TOKEN, child: move front, started_ms: now_ms() })
     } else {
@@ -283,6 +300,7 @@ pub fn serve(move o: Options) -> u8 needs { KeeperServices } fails { StartError,
     for s in move signer { Signer.close(move s) }
     let _ = try std.sys.Signals.close(move signals)
     if failure is .Some(e) { fail e }
+    if stopped is .Migration { return REJOIN }
     if stopped is .Signal { return 0 }
     if ended != .Some(.Code { code: 1 }) { fail StartError { message: "The front process ended" } }
     1

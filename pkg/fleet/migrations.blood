@@ -1,0 +1,264 @@
+/// A deploy with class changes closes admission first. Only the deploy command moves
+/// data. Nodes drain their journals and rejoin when the pointer names an app again.
+namespace fleet
+
+priv const HISTORY: str = "migrations.json"
+priv const LOCAL_APP: str = "{\"local\":true}"
+priv const WRITER_MS: u64 = 30_000
+
+bundle DeployServices = { http.Client, std.sys.Clock, std.sys.Random }
+
+priv fn bundle_history(workers: [config.Source]) -> str fails { config.AppError } {
+    let names: Vec<str> = []
+    let histories: Vec<Vec<config.Migration>> = []
+    for worker in workers {
+        let file = if worker.files.contains("wrangler.json") { "wrangler.json" } else { "wrangler.jsonc" }
+        let bytes = worker.files.get_view(file) ?? fail config.AppError { message: "Missing ${file}" }
+        // `cell.sources` packs the selected environment as plain JSON.
+        let v = std.json.Value.parse_bytes(bytes[0..bytes.len()]) ?? fail config.AppError { message: "Invalid ${file}" }
+        names.push(config.text_of(v, "name"))
+        histories.push(config.migrations_of(v)?)
+    }
+    config.plan(names, histories)?.history()
+}
+
+priv fn verify_history(b: bucket.Bucket, expected: str) needs { DeployServices } fails { CannotJoin, bucket.Unavailable } {
+    let got = match b.get(HISTORY)? { .Some(o) => bucket.sha256_hex(o.body), .None => "" }
+    if got != expected { fail CannotJoin { why: "migrations.json does not match the app. Run blade deploy with its full migration history" } }
+}
+
+priv fn migrating(o: bucket.Object) -> bool {
+    let v = std.json.Value.parse_bytes(o.body) ?? return false
+    v.get_view("migrating").is_some()
+}
+
+priv fn condition(o: Option<bucket.Object>) -> bucket.Condition {
+    match o { .Some(previous) => .Matches { etag: previous.etag.clone() }, .None => .New }
+}
+
+priv fn replace_key(b: bucket.Bucket, key: str, text: str, expected: bucket.Condition) -> str needs { DeployServices } fails { bucket.Unavailable } {
+    let .Stored(etag) = b.put(key, text, expected)? else { fail bucket.Unavailable { why: "${key} changed during deployment" } }
+    etag
+}
+
+/// An expired writer may be replaced only for the same deployment. Every renewal and
+/// the final publication must replace the exact record this writer last put.
+priv struct Fence {
+    sha: str
+    token: str
+    etag: str
+    until: u64
+    /// Before the first pending tag even a replacement writer can reopen the old app.
+    previous: str
+    before: str
+}
+
+priv fn Fence.body(f: Fence) -> str {
+    let rollback = "\"previous\":${std.json.encode<str>(f.previous)},\"before\":${std.json.encode<str>(f.before)}"
+    "{\"migrating\":\"${f.sha}\",\"token\":\"${f.token}\",\"until\":${f.until},${rollback}}"
+}
+
+priv fn Fence.check(mut f: Fence, b: bucket.Bucket) needs { DeployServices } fails { bucket.Unavailable } {
+    let now = wall_ms()
+    if now >= f.until { fail bucket.Unavailable { why: "Migration writer expired. Repeat the deploy" } }
+    if now + WRITER_MS / 2 < f.until {
+        if b.etag_of(APP_KEY)? != .Some(f.etag.clone()) { fail bucket.Unavailable { why: "Another deploy holds the migration fence" } }
+        return
+    }
+    f.until = now + WRITER_MS
+    f.etag = replace_key(b, APP_KEY, f.body(), .Matches { etag: f.etag.clone() })?
+}
+
+priv fn active_nodes(b: bucket.Bucket, mut seen: Map<str, u64>) -> bool needs { DeployServices } fails { bucket.Unavailable } {
+    let active = false
+    let after: Option<str> = .None
+    loop {
+        let page = b.list("nodes/", after, 1000)?
+        for entry in page.entries {
+            after = .Some(entry.key.clone())
+            let raw = b.get(entry.key)? ?? continue
+            let l = Lease.parse(raw.body) ?? fail bucket.Unavailable { why: "Bad lease at ${entry.key}" }
+            // Also wait out an unchanged lease by our own steady clock. A fast wall
+            // clock on the deploying machine must not let it pass a live writer.
+            let now = mono_ms()
+            let key = "${entry.key}:${raw.etag}"
+            if !seen.contains(key) { seen.insert(key.clone(), now) }
+            if l.expires_ms + CLOCK_SLACK_MS >= wall_ms() || now < (seen.lookup(key) ?? now) + RELY_MS { active = true }
+        }
+        if !page.more { return active }
+    }
+}
+
+/// A missing owner may have confirmed on peers before the upload finished. As in
+/// `recover`, demand the owner's receipt or one from every possible winning set.
+priv fn drained(b: bucket.Bucket, key: str) needs { DeployServices } fails { bucket.Unavailable } {
+    let raw = b.get(key)? ?? fail bucket.Unavailable { why: "Missing ${key}" }
+    let owner = Owner.parse(raw.body) ?? fail bucket.Unavailable { why: "Bad owner at ${key}" }
+    if owner.voters.is_empty() { return }
+    let voters = owner.voters.split(",")
+    let need = voters.len() - votes_needed(voters.len()) + 1
+    let known: u64 = 0
+    for name in voters {
+        if b.etag_of("drained/${name}")? is .Some(_) {
+            known += 1
+            if known >= need || name == voters[0] { return }
+        }
+    }
+    fail bucket.Unavailable { why: "Too few disks have drained for ${key}. Restart the missing nodes and repeat the deploy" }
+}
+
+/// Check every destination before the first journal write. After `A -> B`, a later
+/// `B -> C` will read what is still at A, and A itself is free to use again.
+priv fn check_moves(b: bucket.Bucket, steps: [config.Migration], mut fence: Fence) needs { DeployServices } fails { bucket.Unavailable } {
+    let places = Map.new<str, str>()
+    let checked = Set.new<str>()
+    for step in steps {
+        for name in step.deleted { places.insert(name.clone(), "") }
+        for change in step.moves {
+            if change.from == change.to { continue }
+            let dest = places.get(change.to) ?? change.to.clone()
+            if !dest.is_empty() && !b.list("cells/${dest}/", .None, 1)?.entries.is_empty() {
+                fail bucket.Unavailable { why: "Cannot migrate ${change.from} to ${change.to}: the destination already has data" }
+            }
+            let source = places.get(change.from) ?? change.from.clone()
+            places.insert(change.from.clone(), "")
+            places.insert(change.to.clone(), source.clone())
+            if source.is_empty() || !checked.insert(source.clone()) { continue }
+            let after: Option<str> = .None
+            loop {
+                let page = b.list("cells/${source}/", after, 1000)?
+                for entry in page.entries {
+                    after = .Some(entry.key.clone())
+                    if entry.key.ends_with("/own.json") {
+                        fence.check(b)?
+                        drained(b, entry.key)?
+                    }
+                }
+                if !page.more { break }
+            }
+        }
+    }
+}
+
+/// There may be any number of pages, also after a crash. Never remove the only copy.
+/// The destination was empty before the conditional write of the pending step.
+priv fn move_keys(b: bucket.Bucket, from: str, to: str, mut fence: Fence) needs { DeployServices } fails { bucket.Unavailable } {
+    if from == to { return }
+    let prefix = "cells/${from}/"
+    let after: Option<str> = .None
+    fence.check(b)?
+    let _ = b.put("retired/${from}", "", .New)?
+    loop {
+        let page = b.list(prefix, after, 1000)?
+        for entry in page.entries {
+            let key = entry.key
+            after = .Some(key.clone())
+            if !key.starts_with(prefix) { fail bucket.Unavailable { why: "Unexpected key outside ${prefix}" } }
+            let version = b.etag_of(key)? ?? fail bucket.Unavailable { why: "Missing ${key} during migration" }
+            fence.check(b)?
+            if !to.is_empty() {
+                let target = "cells/${to}/${key[prefix.len()..key.len()]}"
+                b.copy_object(key, target, .Some(version.clone()))?
+                fence.check(b)?
+            }
+            b.delete_version(key, version)?
+        }
+        if !page.more { break }
+    }
+    after = .None
+    loop {
+        let page = b.list(WAKE_PREFIX, after, 1000)?
+        for entry in page.entries {
+            after = .Some(entry.key.clone())
+            let .Some((_, object)) = Hint.parse(entry.key) else { continue }
+            if object.cls != from { continue }
+            let version = b.etag_of(entry.key)? ?? continue
+            fence.check(b)?
+            if !to.is_empty() {
+                let end = entry.key.len() - object.id.len() - from.len() - 1
+                let _ = b.put("${entry.key[0..end]}${to}-${object.id}", "", .New)?
+                fence.check(b)?
+            }
+            b.delete_version(entry.key, version)?
+        }
+        if !page.more { break }
+    }
+}
+
+priv fn apply_steps(b: bucket.Bucket, plan: config.Plan, progress: config.Progress, first: bucket.Condition, mut fence: Fence) needs { DeployServices } fails { bucket.Unavailable } {
+    let expected = first.clone()
+    let end = mono_ms() + 60_000
+    let seen = Map.new<str, u64>()
+    while active_nodes(b, mut seen)? {
+        fence.check(b)?
+        if mono_ms() >= end { fail bucket.Unavailable { why: "Nodes are still serving. Upgrade all nodes before migrating" } }
+        pause(200)
+    }
+    if !progress.pending { check_moves(b, plan.steps[progress.done..plan.steps.len()], mut fence)? }
+    for i in progress.done..plan.steps.len() {
+        let step = plan.steps[i]
+        if i != progress.done || !progress.pending {
+            fence.check(b)?
+            let etag = replace_key(b, HISTORY, plan.record(i, true), expected)?
+            expected = .Matches { etag }
+        }
+        for change in step.moves { move_keys(b, change.from, change.to, mut fence)? }
+        for name in step.deleted { move_keys(b, name, "", mut fence)? }
+        fence.check(b)?
+        let etag = replace_key(b, HISTORY, plan.record(i + 1, false), expected)?
+        expected = .Matches { etag }
+    }
+}
+
+priv fn publish_app(b: bucket.Bucket, d: Deployment, plan: config.Plan, local: bool) needs { DeployServices } fails { bucket.Unavailable, config.AppError } {
+    let next = if local { LOCAL_APP.clone() } else { d.encode() }
+    for _ in 0..MAX_TRIES {
+        let old = b.get(APP_KEY)?
+        let retry = old is .Some(o) && migrating(o)
+        let previous = match old { .Some(o) => std.text.from_utf8_lossy(o.body), .None => LOCAL_APP.clone() }
+        let before = ""
+        if retry && old is .Some(o) {
+            let v = std.json.Value.parse_bytes(o.body) ?? .Null
+            previous = config.text_of(v, "previous")
+            before = config.text_of(v, "before")
+            let until = match v.get_view("until") { .Some(t) => t.as_u64() ?? 0, .None => 0 }
+            if config.text_of(v, "migrating") != d.sha || wall_ms() < until {
+                fail bucket.Unavailable { why: "A migration is in progress. Repeat that deployment after the writer expires" }
+            }
+        } else if local && old is .Some(o) && o.body != std.bytes.of_str(LOCAL_APP) { return }
+        let ledger = b.get(HISTORY)?
+        let progress = match ledger {
+            .Some(record) => plan.progress(record.body)?,
+            .None => config.Progress { done: 0, pending: false },
+        }
+        if !retry && progress.done == plan.steps.len() {
+            if local || b.put(APP_KEY, next, condition(old))? is .Stored(_) { return }
+            continue
+        }
+        let token = std.sys.Random.bytes(16) ?? fail bucket.Unavailable { why: "No random source" }
+        let name = std.enc.hex_str(token)
+        try { probe(b, name)? } catch {
+            CannotJoin { why } => fail bucket.Unavailable { why },
+            bucket.Unavailable { why } => fail bucket.Unavailable { why },
+        }
+        if !retry && ledger is .Some(record) { before = record.etag.clone() }
+        let fence = Fence { sha: d.sha.clone(), token: name, etag: "", until: wall_ms() + WRITER_MS, previous, before }
+        let .Stored(etag) = b.put(APP_KEY, fence.body(), condition(old))? else { continue }
+        fence.etag = etag
+        let applied = try apply_steps(b, plan, progress, condition(ledger), mut fence)
+        if applied is .Err(e) {
+            // Before the first journal write even a refusal leaves the previous app usable.
+            if !fence.previous.is_empty() && (b.etag_of(HISTORY)? ?? "") == fence.before {
+                let _ = replace_key(b, APP_KEY, fence.previous, .Matches { etag: fence.etag })?
+            } else {
+                // A failed command is done writing. A crash instead leaves a bounded wait.
+                fence.until = 0
+                let _ = replace_key(b, APP_KEY, fence.body(), .Matches { etag: fence.etag.clone() })?
+            }
+            fail e
+        }
+        let _ = replace_key(b, APP_KEY, next, .Matches { etag: fence.etag })?
+        return
+    }
+    fail bucket.Unavailable { why: "Another deploy keeps changing app.json" }
+}

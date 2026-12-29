@@ -40,6 +40,16 @@ Old and new code can call each other meanwhile. Keep their calls and what they w
 that ends close with 1012. A cell has ten seconds to finish its work. If the new app cannot start, the node
 goes back to the last one. Deploy that one again before starting more nodes.
 
+A deploy that adds [migration steps](configuration.md#durable-object-migrations) pauses the fleet.
+Upgrade every node first. Each node stops serving, finishes its uploads and rejoins once the new app
+is in place. The bucket must support copying objects and conditional deletes. Allow time for every
+object of a class to be copied. Back up the bucket before a deletion.
+
+Keep `migrations.json` with the data. A rename stops if the destination has data. If a deploy stops
+during a move, repeat it with the same files after 30 seconds. Nodes wait while the move is unfinished.
+With `--confirm peers`, bring missing disks back if too few have finished uploading their votes.
+If the app is local on each node, give them all the same migration history before restarting them.
+
 Any node answers any request. It works as [Cello](https://github.com/ryuzcorp/cello) does with a bucket:
 
 - **One owner:** every object runs on one node, and the others pass its requests on. Nodes find each other through the

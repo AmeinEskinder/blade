@@ -1,0 +1,161 @@
+/// One history for the whole app. Each class name is a directory in every partition.
+namespace config
+
+pub struct ClassMove { from: str, to: str, script: str }
+pub struct Migration {
+    tag: str
+    worker: str
+    added: Vec<str>
+    deleted: Vec<str>
+    moves: Vec<ClassMove>
+    digest: str
+}
+
+priv fn take_class(name: str, path: str, mut seen: Set<str>) fails { AppError } {
+    if !is_identifier(name) { fail refused("${path} needs a class name") }
+    if !seen.insert(name.clone()) { fail refused("${path} uses ${name} twice in one migration") }
+}
+
+/// The digest covers the operations too. Reordering the fields of an object changes nothing.
+pub fn migrations_of(options: std.json.Value) -> Vec<Migration> fails { AppError } {
+    let worker = text_of(options, "name")
+    let entries = list_of(options, "", "migrations")?
+    let steps: Vec<Migration> = []
+    let tags = Set.new<str>()
+    for i in 0..entries.len() {
+        let v = entries[i]
+        let path = "migrations[${i}]"
+        check_fields(v, path, ["tag", "new_classes", "new_sqlite_classes", "deleted_classes", "renamed_classes", "transferred_classes"])?
+        let tag = text_of(v, "tag")
+        if tag.trim().is_empty() || !tags.insert(tag.clone()) { fail refused("${path} needs a distinct, non-empty tag") }
+        let seen = Set.new<str>()
+        let added: Vec<str> = []
+        let deleted: Vec<str> = []
+        let moves: Vec<ClassMove> = []
+        let fields: Vec<str> = [worker.clone(), tag.clone()]
+        for key in ["new_classes", "new_sqlite_classes", "deleted_classes"] {
+            for item in list_of(v, "", key)? {
+                let name = item.as_str() ?? ""
+                take_class(name, "${path}.${key}", mut seen)?
+                fields.append_move([key.clone(), name.clone()])
+                if key == "deleted_classes" { deleted.push(name.clone()) } else { added.push(name.clone()) }
+            }
+        }
+        for key in ["renamed_classes", "transferred_classes"] {
+            let transfer = key == "transferred_classes"
+            for item in list_of(v, "", key)? {
+                let path_name = "${path}.${key}"
+                let names: Vec<str> = ["from", "to"]
+                if transfer { names.push("from_script") }
+                check_fields(item, path_name, names)?
+                let from = text_of(item, "from")
+                let to = text_of(item, "to")
+                let script = text_of(item, "from_script")
+                if transfer && (script.trim().is_empty() || script == worker || script.contains("\0") || script.contains("/") || script.contains("\\") || script == "..") {
+                    fail refused("${path_name}.from_script must name another Worker")
+                }
+                take_class(from, "${path_name}.from", mut seen)?
+                if !transfer || to != from { take_class(to, "${path_name}.to", mut seen)? }
+                fields.append_move([key.clone(), from.clone(), to.clone(), script.clone()])
+                moves.push(ClassMove { from, to, script })
+            }
+        }
+        let digest = std.enc.hex_32(std.crypto.sha256(std.json.encode<Vec<str>>(fields)))
+        steps.push(Migration { tag, worker: worker.clone(), added, deleted, moves, digest })
+    }
+    steps
+}
+
+pub fn removed(steps: [Migration], name: str) -> bool {
+    let gone = false
+    for step in steps {
+        if step.deleted.contains(name) { gone = true }
+        if step.added.contains(name) { gone = false }
+        for change in step.moves {
+            if change.from == name { gone = true }
+            if change.to == name { gone = false }
+        }
+    }
+    gone
+}
+
+pub struct Plan {
+    steps: Vec<Migration>
+    /// `idFromName` must keep hashing the name of the original class.
+    origins: Map<str, str>
+    /// A snapshot from before the last move cannot be loaded, even if the same code comes back.
+    builds: Map<str, str>
+    owners: Map<str, str>
+    released: Map<str, Vec<str>>
+}
+
+/// Service order on the command line has no meaning. Apply their histories by name, then the app's.
+pub fn plan(names: [str], histories: [Vec<Migration>]) -> Plan fails { AppError } requires names.len() == histories.len() {
+    let order: Vec<(str, u64)> = [(names[i].clone(), i) for i in 1..names.len()]
+    order.sort()
+    if !names.is_empty() { order.push((names[0].clone(), 0)) }
+    let steps: Vec<Migration> = []
+    let tags = Set.new<str>()
+    let origins = Map.new<str, str>()
+    let builds = Map.new<str, str>()
+    let owners = Map.new<str, str>()
+    let released = Map.new<str, Vec<str>>()
+    for (_, i) in order {
+        for step in histories[i] {
+            if !tags.insert(step.tag.clone()) { fail refused("the Workers repeat migration tag ${std.json.encode<str>(step.tag)}") }
+            for cls in step.deleted {
+                let _ = origins.remove(cls)
+                let _ = owners.remove(cls)
+            }
+            for cls in step.added { let _ = origins.remove(cls) }
+            for change in step.moves {
+                let source = change.script
+                if !source.is_empty() {
+                    if !holds(names, source) { fail refused("transferred_classes needs --service for ${std.json.encode<str>(source)}") }
+                    let out: Vec<str> = released.remove(source) ?? []
+                    out.push(change.from.clone())
+                    released.insert(source.clone(), out)
+                }
+                let origin = origins.remove(change.from) ?? change.from.clone()
+                origins.insert(change.to.clone(), origin)
+                builds.insert(change.to.clone(), step.digest.clone())
+                let _ = owners.remove(change.from)
+                owners.insert(change.to.clone(), step.worker.clone())
+            }
+            steps.push(step.clone())
+        }
+    }
+    Plan { steps, origins, builds, owners, released }
+}
+
+pub fn Plan.history(p: Plan) -> str {
+    if p.steps.is_empty() { return "" }
+    std.enc.hex_32(std.crypto.sha256(p.record(p.steps.len(), false)))
+}
+
+pub struct Progress { done: u64, pending: bool }
+
+/// The pending step may have run in any number of partitions, including all of them.
+pub fn Plan.record(p: Plan, done: u64, pending: bool) -> str {
+    let tags: Vec<str> = [p.steps[i].tag.clone() for i in 0..done]
+    let digests: Vec<str> = [p.steps[i].digest.clone() for i in 0..done]
+    let next = if pending { ",\"pending\":\"${p.steps[done].digest}\"" } else { "" }
+    "{\"tags\":${std.json.encode<Vec<str>>(tags)},\"digests\":${std.json.encode<Vec<str>>(digests)}${next}}"
+}
+
+pub fn Plan.progress(p: Plan, bytes: [u8]) -> Progress fails { AppError } {
+    let bad = AppError { message: "Invalid migrations.json" }
+    let changed = AppError { message: "migrations.json does not match the configured migrations. Keep all applied tags and operations in order" }
+    let v = std.json.Value.parse_bytes(bytes) ?? fail bad
+    let .Some(.List { items: tags }) = v.get_view("tags") else { fail bad }
+    let .Some(.List { items: digests }) = v.get_view("digests") else { fail bad }
+    let done = tags.len()
+    if digests.len() != done { fail bad }
+    if done > p.steps.len() { fail changed }
+    for i in 0..done {
+        if tags[i].as_str() != .Some(p.steps[i].tag.clone()) || digests[i].as_str() != .Some(p.steps[i].digest.clone()) { fail changed }
+    }
+    let pending = v.get_view("pending").is_some()
+    if pending && (done == p.steps.len() || text_of(v, "pending") != p.steps[done].digest) { fail changed }
+    Progress { done, pending }
+}

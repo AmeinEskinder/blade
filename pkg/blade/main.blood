@@ -132,10 +132,10 @@ priv fn run_jailed(role: str, link: i32, args: Vec<str>) -> u8 needs { std.os.Li
         if (try handover.limit_threads(egress.MAX_THREADS)) is .Err(_) { fail front.StartError { message: "Cannot limit threads" } }
         return egress.run(link, args, std.sys.Env.var("AI_BEARER") ?? "")
     }
-    if role == "fleet" && args.len() == 8 {
+    if role == "fleet" && args.len() == 9 {
         if (try handover.limit_threads(fleet.MAX_THREADS)) is .Err(_) { fail front.StartError { message: "Cannot limit threads" } }
         let settings = fleet.Settings {
-            local: args[6] == "local", peers: args[7] == "peers", url: args[2].clone(), endpoint: args[3].clone(), zone: args[4].clone(), address: args[5].clone(), access_key: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "",
+            history: args[8].clone(), local: args[6] == "local", peers: args[7] == "peers", url: args[2].clone(), endpoint: args[3].clone(), zone: args[4].clone(), address: args[5].clone(), access_key: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "",
             secret: std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? "", token: std.sys.Env.var("AWS_SESSION_TOKEN"),
         }
         return provide { PartitionFs } { fleet.run(link, args[0], std.num.parse_u64(args[1]) ?? 1, settings)? }
@@ -196,7 +196,20 @@ priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, handover.Partitions, hand
         .Some(p) => if p.is_empty() { .None } else { .Some(std.sys.Fs.resolve(p)?) },
         .None => .None,
     }
-    keeper.serve(move keeper.Options { app, data, services, ca_file, ..o })?
+    let ready = keeper.Options { app, data, services, ca_file, ..o }
+    if ready.bucket is .Some(b) && !ready.app.code.dir.is_empty() {
+        let plan = keeper.local_plan(ready)?
+        if !plan.steps.is_empty() {
+            keeper.check_workers(ready)?
+            let settings = fleet.Settings {
+                url: b.url.clone(), endpoint: b.endpoint.clone(), zone: b.zone.clone(), access_key: b.access_key.clone(),
+                secret: b.secret.clone(), token: b.token.clone(), address: "", local: true, peers: false,
+            }
+            ready.history = plan.history()
+            let _ = fleet.publish(settings, ready.history, ready.services.len(), plan)?
+        }
+    }
+    keeper.serve(move ready)?
 }
 
 pub fn main() -> u8 {

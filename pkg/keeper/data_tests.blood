@@ -8,3 +8,39 @@ test "where the data is, seen from the app" {
     assert path_in("/a", "/a") == .Some("")
     assert path_in("/", "/a") == .Some("a")
 }
+
+test "a pending rename resumes without overwriting a destination or replaying a deletion" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let data = "/tmp/blade-migrations-${std.sys.Clock.now()}"
+        defer { let _ = try std.sys.Fs.remove_tree(data) }
+        prepare_data(data, false)?
+        let options = std.json.Value.parse("{\"migrations\":[{\"tag\":\"move\",\"renamed_classes\":[{\"from\":\"A\",\"to\":\"B\"}]},{\"tag\":\"drop\",\"deleted_classes\":[\"D\"]}]}")?
+        let p = config.plan([""], [config.migrations_of(options)?])?
+        let first = wire.part_dir(data, 0)
+        let last = wire.part_dir(data, 15)
+        for dir in [first.clone(), last.clone()] {
+            std.sys.Fs.make_dir_all("${dir}/A")?
+            std.sys.Fs.write("${dir}/A/one.ltx", [1u8])?
+            std.sys.Fs.make_dir_all("${dir}/D")?
+            std.sys.Fs.write("${dir}/D/db.sqlite-wal", [2u8])?
+        }
+        let start = config.Progress { done: 0, pending: false }
+        std.sys.Fs.make_dir_all("${last}/B")?
+        std.sys.Fs.write("${last}/B/two.ltx", [3u8])?
+        let refused: Option<()> = try migrate(data, p, start)
+        assert refused is .None
+        assert std.sys.Fs.exists("${first}/A/one.ltx")?
+        assert !std.sys.Fs.exists("${data}/migrations.json")?
+        std.sys.Fs.remove_tree("${last}/B")?
+        record(data, p.record(0, true))?
+        std.sys.Fs.rename("${first}/A", "${first}/B")?
+        migrate(data, p, p.progress(std.sys.Fs.read("${data}/migrations.json")?)?)?
+        for dir in [first.clone(), last.clone()] {
+            assert std.sys.Fs.read("${dir}/B/one.ltx")? == [1u8]
+            assert !std.sys.Fs.exists("${dir}/D")?
+        }
+        std.sys.Fs.make_dir_all("${first}/D")?
+        migrate(data, p, p.progress(std.sys.Fs.read("${data}/migrations.json")?)?)?
+        assert std.sys.Fs.exists("${first}/D")?
+    }
+}

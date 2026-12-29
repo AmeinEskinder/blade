@@ -111,7 +111,7 @@ pub fn Fleet.discover(f: Fleet) needs { FleetServices } {
             delay = 100
         }
         // A lost prune or a dead owner. Leave ordinary uploads alone for a full round.
-        for c in old { let _: Option<()> = try repair(f.bucket, f.journal, c) }
+        for c in old { let _: Option<()> = try repair(f.bucket, f.journal, c, f.node) }
         old = scan(f.journal) ?? []
         if listed.is_ok() { pause(ROUND_MS) } else { delay = f.backoff(delay) }
     }

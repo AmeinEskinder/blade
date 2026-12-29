@@ -97,6 +97,16 @@ service "two Workers cannot tail each other" '{ "name": "other", "tail_consumers
 
 echo '{ "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "Room", "script_name": "other" }] } }' >"$app/wrangler.json"
 check "an object of a missing service" 'blade: wrangler.json binds the service "other": give its directory with --service'
+echo '{"migrations":[{"tag":"one","deleted_classes":["../bad"]}]}' >"$app/wrangler.json"
+check "migration names stay in their partition" 'blade: wrangler.json: migrations[0].deleted_classes needs a class name'
+echo '{"migrations":[{"tag":"one"},{"tag":"one"}]}' >"$app/wrangler.json"
+check "unique migration tags" 'blade: wrangler.json: migrations[1] needs a distinct, non-empty tag'
+echo '{"migrations":[{"tag":"one","deleted_classes":["Room"]}],"durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room"}]}}' >"$app/wrangler.json"
+check "delete and bind" 'blade: wrangler.json: the migrations remove the bound class Room'
+echo '{"migrations":[{"tag":"one","transferred_classes":[{"from":"Room","from_script":"other","to":"Room"}]}]}' >"$app/wrangler.json"
+echo 'export class Room {} export default {};' >"$app/worker.js"
+service "a transfer gives up the export" '{"name":"other"}' 'Error: The source Worker still exports the transferred class Room'
+echo '{ "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "Room", "script_name": "other" }] } }' >"$app/wrangler.json"
 echo '{ "name": "other", "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }] }' >"$other/wrangler.json"
 echo 'export default { fetch: () => new Response("ok") };' >"$app/worker.js"
 check "a class bound only by the caller" ok --service "$other"

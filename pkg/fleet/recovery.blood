@@ -70,7 +70,7 @@ pub fn Fleet.recover(f: Fleet, o: ObjectId, owner: Owner) needs { FleetServices 
     let known = Set.new<str>()
     if names.contains(f.node) {
         f.close_epoch(key, epoch)
-        for c in scan(f.journal)? { if c.object == o && c.epoch == epoch { repair(f.bucket, f.journal, c)? } }
+        for c in scan(f.journal)? { if c.object == o && c.epoch == epoch { repair(f.bucket, f.journal, c, f.node)? } }
         known.insert(f.node.clone())
     }
     // Every confirmation includes the old owner.

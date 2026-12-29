@@ -39,7 +39,7 @@ test "what blade does not do is refused by name" {
     assert reading("{\"kv_namespaces\": [{\"binding\": \"B\"}, {\"binding\": \"C\", \"other\": 1}]}") == "wrangler.json: \"kv_namespaces[1].other\" is not supported"
     assert reading("{\"compatibility_date\": \"2026-02-30\"}") == "wrangler.json: \"compatibility_date\" \"2026-02-30\" is not a real date (YYYY-MM-DD)"
     assert reading("{\"compatibility_flags\": [\"nodejs_compat\", \"later\"]}") == "wrangler.json: compatibility flag \"later\" is not supported"
-    assert reading("{\"migrations\": [{\"tag\": \"v1\", \"deleted_classes\": [\"A\"]}]}") == "wrangler.json: \"migrations[0].deleted_classes\" is not supported"
+    assert reading("{\"migrations\":[{\"tag\":\"v1\",\"delete_classes\":[\"A\"]}]}").contains("migrations[0].delete_classes")
 
     assert reading("{\"services\": [{\"service\": \"s\"}]}") == "wrangler.json: every entry of services needs a binding"
     assert reading("{\"services\": [{\"binding\": \"B\"}]}") == "wrangler.json: every entry of services needs a service"
@@ -310,4 +310,40 @@ test "invalid binding configuration is refused" {
         r#"{"ratelimits":[{"name":"R","namespace_id":"1","simple":{"limit":1,"period":15}}]}"#,
         r#"{"ratelimits":[{"name":"R","namespace_id":"1","simple":{"limit":0,"period":10}}]}"#,
     ] { assert reading(bad).starts_with("wrangler.json:") }
+}
+
+test "migration names are safe, distinct and unambiguous" {
+    let v = "{\"tag\":\"v1\""
+    for fields in [
+        "\"new_classes\":[\"../bad\"]", "\"new_sqlite_classes\":[\"1\"]", "\"deleted_classes\":[\"$$$$KV\"]",
+        "\"deleted_classes\":[false]", "\"deleted_classes\":{}", "\"new_classes\":[\"A\",\"A\"]",
+        "\"new_classes\":[\"A\"],\"new_sqlite_classes\":[\"A\"]",
+        "\"renamed_classes\":[{\"from\":\"A\",\"to\":\"A\"}]",
+        "\"renamed_classes\":[{\"from\":\"A\",\"to\":\"B\"}],\"deleted_classes\":[\"B\"]",
+        "\"renamed_classes\":[{\"from\":\"A\",\"to\":\"B\",\"from_script\":\"s\"}]",
+        "\"transferred_classes\":[{\"from\":\"A\",\"to\":\"B\"}]",
+        "\"transferred_classes\":[{\"from\":\"A\",\"to\":\"B\",\"from_script\":\"app\"}]",
+    ] {
+        assert reading("{\"name\":\"app\",\"migrations\":[${v},${fields}}]}").starts_with("wrangler.json:")
+    }
+    for bad in ["null", "{}", "{\"tag\":\" \"}", "{\"tag\":7}", "${v}},${v}}"] {
+        assert reading("{\"migrations\":[${bad}]}").starts_with("wrangler.json:")
+    }
+    let bound = "{\"durable_objects\":{\"bindings\":[{\"name\":\"B\",\"class_name\":\"A\"}]},\"migrations\":[${v},\"deleted_classes\":[\"A\"]}"
+    assert reading("${bound}]}").contains("remove the bound class A")
+    assert reading("${bound},{\"tag\":\"v2\",\"new_classes\":[\"A\"]}]}").starts_with("{")
+}
+
+test "class moves keep the original id namespace and applied operations cannot change" {
+    let source = "{\"migrations\":[{\"tag\":\"one\",\"renamed_classes\":[{\"from\":\"A\",\"to\":\"B\"}]},{\"tag\":\"two\",\"transferred_classes\":[{\"from_script\":\"service\",\"from\":\"B\",\"to\":\"C\"}]}]}"
+    let steps = migrations_of(std.json.Value.parse(source)?)?
+    assert (try plan([""], [steps.clone()])).is_err()
+    let p = plan(["", "service"], [steps.clone(), []])?
+    assert p.origins.lookup("C") == .Some("A")
+    assert p.progress(p.record(1, true))?.pending
+    assert p.progress(p.record(2, false))?.done == 2
+    let changed = plan([""], [migrations_of(std.json.Value.parse("{\"migrations\":[{\"tag\":\"one\",\"deleted_classes\":[\"A\"]}]}")?)?])?
+    assert (try changed.progress(p.record(1, false))).is_err()
+    assert (try changed.progress(p.record(2, false))).is_err()
+    assert (try p.progress("{}")).is_err()
 }
