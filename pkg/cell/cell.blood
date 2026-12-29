@@ -274,7 +274,7 @@ priv fn Cell.take_posted(c: Cell) -> Vec<Posted> {
     })
 }
 
-priv fn Cell.finish_turn(mut c: Cell, at: u64, out: bless.OutcomeData, posted: [Posted]) needs { CellServices } {
+priv fn Cell.finish_turn(mut c: Cell, at: u64, out: bless.OutcomeData, posted: [Posted]) needs { handover.ThreadTime, CellServices } {
     if is_limit(out) {
         c.stop_vm(at, "The program exceeded a limit: ${out.error.message}")
         return
@@ -525,10 +525,100 @@ priv fn grants(head: std.json.Value) -> Vec<str> {
     [items[i].as_str() ?? "" for i in 0..items.len()]
 }
 
+/// The federated frame for the VM's request: the provider descriptor from
+/// the Worker's own config and a freshly minted JWT under `federated`.
+/// `binding` names the declaration; the descriptor, audience, worker and
+/// version all come from the linked config, never the frame. Fails closed
+/// when the binding is missing or cannot be minted.
+priv fn Cell.federated_head(mut c: Cell, at: u64, head: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let cls = c.vms[at].cls.clone()
+    let owner = match owner_of_class(c.app, cls) {
+        .Some(i) => i,
+        .None => return .Err("the worker is unknown"),
+    }
+    let binding = head_text(head, "binding")
+    if binding.is_empty() { return .Err("the federated binding is missing") }
+    let config = try { std.json.Value.parse(c.app.programs[owner].binding_config)? } catch {
+        _ => return .Err("the worker config is not JSON"),
+    }
+    let bindings = match config.get_view("bindings") {
+        .Some(b) => b,
+        .None => return .Err("the worker has no bindings"),
+    }
+    let .List { items } = bindings else { return .Err("the worker has no bindings") }
+    let found: Option<std.json.Value> = .None
+    for i in 0..items.len() {
+        let item = items[i]
+        let is_fed = match item.get_view("type") {
+            .Some(t) => t.as_str() ?? "",
+            .None => "",
+        } == "federated_credentials"
+        let name = match item.get_view("name") {
+            .Some(n) => n.as_str() ?? "",
+            .None => "",
+        }
+        if is_fed && name == binding {
+            found = match item.get_view("value") {
+                .Some(v) => .Some(v.to_owned()),
+                .None => .None,
+            }
+        }
+    }
+    let provider = match found {
+        .Some(v) => v,
+        .None => return .Err("env.${binding}.fetch() names no federated_credentials binding"),
+    }
+    let kind = match provider.get_view("provider") {
+        .Some(k) => k.as_str() ?? "",
+        .None => "",
+    }
+    if kind != "aws" && kind != "gcp" && kind != "anthropic" && kind != "openai" {
+        return .Err("env.${binding}.fetch() names an unknown federated provider")
+    }
+    let worker = match provider.get_view("worker") {
+        .Some(w) => w.as_str() ?? "",
+        .None => "",
+    }
+    let worker = if worker.is_empty() { c.app.programs[owner].name.clone() } else { worker }
+    let version = match provider.get_view("version") {
+        .Some(w) => w.as_str() ?? "",
+        .None => "",
+    }
+    let role = if kind == "aws" {
+        match provider.get_view("role_arn") {
+            .Some(r) => r.as_str() ?? "",
+            .None => "",
+        }
+    } else {
+        ""
+    }
+    if kind == "aws" && role.is_empty() { return .Err("env.${binding}.fetch() has no role_arn") }
+    let minted: Result<(str, str, str, str, str), str> = std.sync.Shared.with_mutex<Host, Result<(str, str, str, str, str), str>>(c.host, |mut h: Host| -> Result<(str, str, str, str, str), str> {
+        let audience = oidc.provider_audience(provider)
+        if audience.is_empty() { return .Err("env.${binding}.fetch() has no audience") }
+        let wid = oidc.worker_id(h.oidc.account.clone(), worker)
+        let subject = "worker:${wid}"
+        let issuer = "${h.oidc.issuer}/federated"
+        let jwt: str = try { h.oidc.federated_token(issuer, audience, subject, worker, version, role)? } catch {
+            oidc.OidcError { message } => return .Err(message),
+        }
+        .Ok((jwt, audience, wid, subject, issuer))
+    })
+    let (jwt, audience, wid, subject, issuer) = match minted {
+        .Ok(t) => t,
+        .Err(why) => return .Err(why),
+    }
+    let key = oidc.cache_key(provider.encode(), audience, wid, subject, version)
+    let auth = try { std.json.Value.parse(oidc.attach(provider, jwt, audience, key, subject, wid, issuer))? } catch {
+        _ => return .Err("the federated auth could not be attached"),
+    }
+    .Ok(wire.with_value(head, "federated", auth))
+}
+
 /// Puts a frame of the VM's on the link, with the link's numbers for its own. A frame about
 /// something the VM does not have (any more) is dropped: a request it was failed for, a stream
 /// whose reader left.
-pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) needs { std.sys.Clock, std.sys.Net } {
+pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) needs { handover.ThreadTime, CellServices } {
     let t = head_text(head, "t")
     let serial = c.vms[at].serial
     if t == "req" || t == "res" {
@@ -539,6 +629,23 @@ pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) 
         let own = own_number(head_number(head, "id") ?? 0)
         c.vms[at].calls.insert(own)
         let to = head_text(head, "to")
+        if to == "net" && head_text(head, "kind") == "federated" {
+            // The federated exchange: the provider descriptor comes from
+            // the Worker's own config and the JWT is minted here, so
+            // whatever the guest put under `federated` is replaced. A
+            // refusal fails the fetch instead of hanging it.
+            match c.federated_head(at, head) {
+                .Ok(auth) => c.send_with_body(at, auth, link_number(serial, own), payload),
+                .Err(why) => {
+                    let _ = c.vms[at].calls.remove(own)
+                    if head_number(head, "body") is .Some(sid) {
+                        c.send("{\"t\":\"cancel\",\"sid\":${link_number(serial, sid)}}", [])
+                    }
+                    c.deliver(at, "{\"t\":\"res\",\"id\":${own},\"error\":{\"name\":\"TypeError\",\"message\":${std.json.encode<str>("fetch failed: ${why}")}}}", "")
+                },
+            }
+            return
+        }
         if (to == "loader" || to.starts_with("dynamic:")) && head_text(head, "kind") != "cap-rpc" {
             c.send_with_body(at, wire.with_number(head, "parent", serial), link_number(serial, own), payload)
             return

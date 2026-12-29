@@ -6,7 +6,7 @@ namespace egress
 pub const CONNECT_REFUSED: str = "proxy request failed, cannot connect to the specified address"
 
 /// A host as rules and URLs are compared: lower case, no brackets, no final dot.
-priv fn plain_host(host: str) -> str {
+pub fn plain_host(host: str) -> str {
     let h = std.text.lower(host)
     if h.starts_with("[") && h.ends_with("]") { h = h[1..h.len() - 1].clone() }
     if h.ends_with(".") { h = h[0..h.len() - 1].clone() }

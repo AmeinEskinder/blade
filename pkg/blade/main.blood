@@ -42,6 +42,22 @@ priv fn worker(dir: str) -> keeper.ServiceApp {
     keeper.ServiceApp { code: keeper.Directory { dir: dir.clone(), hidden: [] }, assets: .None }
 }
 
+/// Whether the app or one service declares `federated_credentials`.
+priv fn uses_federated(o: keeper.Options) -> bool needs { std.sys.Fs } fails { config.AppError } {
+    if !o.app.code.dir.is_empty() {
+        let options = config.select(config.read_file(o.app.code.dir)?, o.app.environment)?
+        let (_, federated) = config.binding_uses(options)
+        if federated { return true }
+    }
+    for i in 0..o.services.len() {
+        if o.services[i].code.dir.is_empty() { continue }
+        let options = config.select(config.read_file(o.services[i].code.dir)?, o.services[i].environment)?
+        let (_, federated) = config.binding_uses(options)
+        if federated { return true }
+    }
+    false
+}
+
 /// The options of serve or deploy, or `None` when they make no sense. The bucket's credentials are in
 /// the environment, under the names every S3 tool uses.
 priv fn parse_options(raw: [str]) -> Option<keeper.Options> needs { std.sys.Env } {
@@ -188,6 +204,10 @@ priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, handover.Partitions, hand
     keeper.check_tools()?
     if args[0] == "deploy" { return deploy(o, data)? }
     startup_bindings(mut o)?
+    // The egress process the federated exchanges need starts with the
+    // node, even with no `--allow-fetch` host. A missing config reads as
+    // absent here; loading the app reports it.
+    o.federated = uses_federated(o)?
     let app = o.app.clone()
     let services: Vec<keeper.ServiceApp> = []
     if !app.code.dir.is_empty() {

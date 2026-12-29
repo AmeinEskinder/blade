@@ -327,6 +327,9 @@ priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64)
     }
     if f.text("kind") == .Some("event") { return .Err(wire.NO_OBJECT) }
     if target == "net" {
+        // A federated binding carries its own provider policy, checked by
+        // the cell and the egress process: it needs no operator allowlist.
+        if f.text("kind") == .Some("federated") { return .Ok(wire.egress_port(s.cells)) }
         if f.text("kind") == .Some("ai") {
             return if s.ai_ok { .Ok(wire.egress_port(s.cells)) } else { .Err("Workers AI needs --ai-endpoint URL") }
         }

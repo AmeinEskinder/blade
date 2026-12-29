@@ -187,9 +187,25 @@ binary does not serve is refused at load, before any program starts.
 
 `alg: "RS256"` is accepted in configuration but not served: RSA key generation and signing do
 not exist in Blood, so `getToken()` on such a binding rejects with `RS256 is not served yet`,
-and the JWKS holds the ES256 key alone. `env.AWS.fetch(...)` is likewise declared but not
-served: the federated exchange slice lands separately, so it rejects instead of exchanging
-anything the node did not mint.
+and the JWKS holds the ES256 key alone.
+
+`env.AWS.fetch(...)` on a `federated_credentials` binding exchanges the node's freshly minted
+JWT for the provider's credential and fetches with it, all host-side: the cell resolves the
+binding from the Worker's own config (never the guest's) and mints an ES256 JWT for the
+binding's audience with the federated issuer; the egress process exchanges it — AWS STS
+`AssumeRoleWithWebIdentity`, Google STS plus IAM Credentials and OAuth2 for impersonation,
+Anthropic and OpenAI token endpoints — caches the credential, and signs the request (SigV4
+for AWS, bearer headers otherwise). The guest only sees the provider's answer. Each provider
+checks the URL against its own allowlist (AWS service hosts but never STS, `*.googleapis.com`
+or the configured `target_url`, exactly `api.anthropic.com` and `api.openai.com` with their
+credential paths blocked), strips credential headers and query pairs, and never sends a
+redirect, a body over a megabyte, or an exchange past five seconds. One refusal code names
+what happened (`aws_host_not_allowed`, `anthropic_path_not_allowed`, `aws_unavailable`,
+`token exchange request failed`, ...); provider bodies never reach the message, since they
+may echo the JWT. Credentials live at most a day, refresh a third of their lifetime early (at
+most five minutes), and a 401 drops one that has been in use for sixty seconds.
+`BLADE_FEDERATED_TEST_BASE` points every provider endpoint at a loopback stub for tests; it
+only ever names a loopback origin.
 
 `blade deploy --json` prints the deployment's workload identity beside its sha: `uses` lists
 the manifest features the app's bindings need (`oidc-tokens-v1`, `federated-credentials-v1`),

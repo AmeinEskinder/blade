@@ -1,4 +1,18 @@
-// The OIDC mint behind `env.TOKEN.getToken()`, and the fail-closed halves.
+// The OIDC mint behind `env.TOKEN.getToken()`, the fail-closed RS256 half,
+// and the federated exchanges: each provider binding fetches a policy-valid
+// URL, which the egress process exchanges host-side and signs. The `fail`
+// routes return the refusal text so the shell asserts on it; nothing secret
+// ever comes back (the provider answers as-is, and these answers are stub
+// JSON).
+const answer = async (binding, url, init) => {
+  try {
+    const res = await binding.fetch(url, init);
+    return Response.json({ status: res.status, body: await res.text() });
+  } catch (e) {
+    return Response.json({ error: String((e && e.message) || e) });
+  }
+};
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -30,22 +44,50 @@ export default {
       try {
         return Response.json({ token: await env.TOKEN.getToken() });
       } catch (e) {
-        return Response.json({ error: String(e && e.message || e) }, { status: 500 });
+        return Response.json({ error: String((e && e.message) || e) }, { status: 500 });
       }
     }
     if (url.pathname === "/token-rs") {
       try {
         return Response.json({ token: await env.TOKEN_RS.getToken() });
       } catch (e) {
-        return Response.json({ error: String(e && e.message || e) }, { status: 500 });
+        return Response.json({ error: String((e && e.message) || e) }, { status: 500 });
       }
     }
+    if (url.pathname === "/fed-aws") return answer(env.AWS, "https://s3.eu-west-1.amazonaws.com/stub-bucket/key");
+    if (url.pathname === "/fed-gcp")
+      return answer(env.GCP, "https://storage.googleapis.com/stub-bucket/o");
+    if (url.pathname === "/fed-anthropic")
+      return answer(
+        env.ANTHROPIC,
+        "https://api.anthropic.com/v1/messages",
+        { method: "POST", body: JSON.stringify({ model: "m", messages: [] }) },
+      );
+    if (url.pathname === "/fed-openai") return answer(env.OPENAI, "https://api.openai.com/v1/models");
+    if (url.pathname === "/fed-target")
+      return answer(env.GCP_T, "https://run.example.com/run/invoke", { method: "POST", body: "{}" });
+    if (url.pathname === "/fed-count") {
+      const first = await env.AWS_COUNT.fetch("https://s3.eu-west-1.amazonaws.com/stub-bucket/counted");
+      await first.text();
+      const second = await env.AWS_COUNT.fetch("https://s3.eu-west-1.amazonaws.com/stub-bucket/counted");
+      return Response.json({ first: first.status, second: second.status });
+    }
+    if (url.pathname === "/fed-timeout")
+      return answer(env.AWS_SLOW, "https://s3.eu-west-1.amazonaws.com/stub-bucket/slow");
+    if (url.pathname === "/fed-big")
+      return answer(env.AWS_BIG, "https://s3.eu-west-1.amazonaws.com/stub-bucket/big");
+    if (url.pathname === "/fed-redir")
+      return answer(env.AWS_REDIR, "https://s3.eu-west-1.amazonaws.com/stub-bucket/redir");
+    if (url.pathname === "/fed-refused")
+      return answer(env.AWS, "https://example.com/not-allowed");
+    if (url.pathname === "/fed-refused-sts")
+      return answer(env.AWS, "https://sts.eu-west-1.amazonaws.com/");
     if (url.pathname === "/federated") {
       try {
         await env.AWS.fetch("https://api.openai.com/v1/models");
         return Response.json({ error: "nothing" }, { status: 500 });
       } catch (e) {
-        return Response.json({ error: String(e && e.message || e) });
+        return Response.json({ error: String((e && e.message) || e) });
       }
     }
     return new Response("nope", { status: 404 });

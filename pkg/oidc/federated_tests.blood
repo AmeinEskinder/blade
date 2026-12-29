@@ -1,0 +1,295 @@
+/// Tests for the federated credential exchanges: the per-provider policy
+/// matrix, SigV4, the exchange builders and response parsers, and the cache
+/// windows.
+///
+/// Provenance: the SigV4 expectation comes from an independent Python
+/// `hmac` oracle over the AWS-docs IAM request
+/// (`GET https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08`,
+/// `20150830T123600Z`, `AKIDEXAMPLE`), extended with the STS session-token
+/// header Cello and this port always sign — so the signature differs from
+/// the bare-docs `5d672d79…`, and the canonical request is quoted in the
+/// test. The parser fixtures mirror Cello's `providers.rs` test shapes.
+namespace oidc
+
+priv fn prov(json: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(json)?
+    } catch { std.json.Bad { .. } => prov("{\"provider\":\"aws\"}") }
+}
+
+priv fn no_headers() -> Vec<(str, str)> { [] }
+
+priv fn auth_code(p: std.json.Value, method: str, url: str, headers: [(str, str)]) -> str {
+    try {
+        authorize(p, method, url, headers)?
+        "none"
+    } catch { ProviderError { code, .. } => code.clone() }
+}
+
+priv fn has_header(headers: [(str, str)], name: str) -> bool {
+    for i in 0..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].0, name) { return true }
+    }
+    false
+}
+
+priv fn header_value(headers: [(str, str)], name: str) -> str {
+    for i in 0..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].0, name) { return headers[i].1.clone() }
+    }
+    ""
+}
+
+test "aws policy allows service hosts and refuses the rest" {
+    let p = prov("{\"provider\":\"aws\",\"region\":\"eu-west-1\"}")
+    let ok = authorize(p, "GET", "https://s3.eu-west-1.amazonaws.com/b/k", no_headers())?
+    assert ok.aws_service == "s3" && ok.aws_region == "eu-west-1" && ok.aws_s3
+    assert ok.url == "https://s3.eu-west-1.amazonaws.com/b/k"
+    let global = authorize(p, "GET", "https://iam.amazonaws.com/", no_headers())?
+    assert global.aws_service == "iam" && global.aws_region == "eu-west-1" && !global.aws_s3
+    let accel = authorize(p, "GET", "https://s3-accelerate.amazonaws.com/b/k", no_headers())?
+    assert accel.aws_service == "s3" && accel.aws_s3
+    assert auth_code(p, "GET", "https://example.com/", no_headers()) == "aws_host_not_allowed"
+    assert auth_code(p, "GET", "https://sts.eu-west-1.amazonaws.com/", no_headers()) == "aws_host_not_allowed"
+    assert auth_code(p, "GET", "https://x.on.aws/", no_headers()) == "aws_service_unknown"
+    assert auth_code(p, "GET", "https://s3.us-gov-west-1.amazonaws.com/b", no_headers()) == "aws_host_not_allowed"
+    assert auth_code(p, "GET", "https://s3.eu-west-1.amazonaws.com:8443/x", no_headers()) == "aws_host_not_allowed"
+    assert auth_code(p, "GET", "http://s3.eu-west-1.amazonaws.com/b", no_headers()) == "aws_host_not_allowed"
+    assert auth_code(p, "GET", "https://s3express.us-east-1.amazonaws.com/b", no_headers()) == "aws_s3express_session_unsupported"
+}
+
+test "aws strips credential headers and signed query pairs" {
+    let p = prov("{\"provider\":\"aws\",\"region\":\"us-east-1\"}")
+    let headers: [(str, str)] = [("authorization", "AWS4 x"), ("x-amz-date", "d"), ("x-amz-security-token", "t"), ("content-type", "text/plain")]
+    let ok = authorize(p, "PUT", "https://s3.us-east-1.amazonaws.com/b/k?X-Amz-Algorithm=X&keep=1&x-amz-signature=y", headers)?
+    assert !has_header(ok.headers, "authorization")
+    assert !has_header(ok.headers, "x-amz-date")
+    assert !has_header(ok.headers, "x-amz-security-token")
+    assert has_header(ok.headers, "content-type")
+    assert ok.url == "https://s3.us-east-1.amazonaws.com/b/k?keep=1"
+}
+
+test "gcp policy allows googleapis and the configured target" {
+    let p = prov("{\"provider\":\"gcp\",\"workload_identity_provider\":\"projects/1/locations/global/workloadIdentityPools/pool/providers/p\"}")
+    let ok = authorize(p, "GET", "https://storage.googleapis.com/b/o", no_headers())?
+    assert !ok.gcp_target && ok.aws_service.is_empty()
+    assert auth_code(p, "GET", "https://sts.googleapis.com/v1/token", no_headers()) == "gcp_host_not_allowed"
+    assert auth_code(p, "GET", "https://iamcredentials.googleapis.com/v1/x", no_headers()) == "gcp_host_not_allowed"
+    assert auth_code(p, "GET", "https://oauth2.googleapis.com/token", no_headers()) == "gcp_host_not_allowed"
+    assert auth_code(p, "GET", "https://storage.example.com/b", no_headers()) == "gcp_host_not_allowed"
+    let t = prov("{\"provider\":\"gcp\",\"workload_identity_provider\":\"projects/1/locations/global/workloadIdentityPools/pool/providers/p\",\"service_account\":\"sa@x.iam.gserviceaccount.com\",\"target_url\":\"https://run.example.com\"}")
+    let targeted = authorize(t, "POST", "https://run.example.com/a/b?x=1", [("x-serverless-authorization", "old"), ("content-type", "application/json")])?
+    assert targeted.gcp_target
+    assert !has_header(targeted.headers, "x-serverless-authorization")
+    assert targeted.url == "https://run.example.com/a/b?x=1"
+    assert auth_code(t, "POST", "https://other.example.com/a", no_headers()) == "gcp_host_not_allowed"
+}
+
+test "anthropic policy allows messages and refuses credential paths" {
+    let p = prov("{\"provider\":\"anthropic\"}")
+    let ok = authorize(p, "POST", "https://api.anthropic.com/v1/messages", no_headers())?
+    assert ok.url == "https://api.anthropic.com/v1/messages"
+    assert auth_code(p, "POST", "https://api.anthropic.com/v1/oauth/token", no_headers()) == "anthropic_path_not_allowed"
+    assert auth_code(p, "GET", "https://api.anthropic.com/v1/organizations/x", no_headers()) == "anthropic_path_not_allowed"
+    assert auth_code(p, "GET", "https://api.anthropic.com/v1/%6Fauth/token", no_headers()) == "anthropic_path_not_allowed"
+    // Case-sensitive like Cello: an encoded "oAuth" is not the "oauth" prefix.
+    assert auth_code(p, "GET", "https://api.anthropic.com/v1/%6fAuth/token", no_headers()) == "none"
+    assert auth_code(p, "POST", "https://api.example.com/v1/messages", no_headers()) == "anthropic_host_not_allowed"
+    let stripped = authorize(p, "POST", "https://api.anthropic.com/v1/messages", [("x-api-key", "k"), ("content-type", "application/json")])?
+    assert !has_header(stripped.headers, "x-api-key") && has_header(stripped.headers, "content-type")
+}
+
+test "openai policy allows the api and refuses admin paths" {
+    let p = prov("{\"provider\":\"openai\"}")
+    let ok = authorize(p, "GET", "https://api.openai.com/v1/models", no_headers())?
+    assert ok.url == "https://api.openai.com/v1/models"
+    assert auth_code(p, "GET", "https://api.openai.com/v1/organization/projects", no_headers()) == "openai_path_not_allowed"
+    assert auth_code(p, "POST", "https://api.openai.com/v1/realtime/client_secrets", no_headers()) == "openai_path_not_allowed"
+    assert auth_code(p, "POST", "https://api.openai.com/v1/realtime/sessions", no_headers()) == "openai_path_not_allowed"
+    assert auth_code(p, "POST", "https://api.openai.com/v1/chatkit/sessions", no_headers()) == "openai_path_not_allowed"
+    assert auth_code(p, "GET", "https://api.example.com/v1/models", no_headers()) == "openai_host_not_allowed"
+    assert auth_code(prov("{\"provider\":\"unknown\"}"), "GET", "https://api.openai.com/v1/models", no_headers()) == "authorization_error"
+}
+
+test "sigv4 signs the docs request like the independent oracle" {
+    // The AWS-docs IAM example, plus the session-token header Cello and
+    // this port always sign (STS credentials always carry one):
+    //
+    //   GET\n/\nAction=ListUsers&Version=2010-05-08\n
+    //   host:iam.amazonaws.com\n
+    //   x-amz-content-sha256:e3b0c442…\n
+    //   x-amz-date:20150830T123600Z\n
+    //   x-amz-security-token:token\n\n
+    //   host;x-amz-content-sha256;x-amz-date;x-amz-security-token\n
+    //   e3b0c442…
+    let signed = sign_aws("iam", "us-east-1", false, "https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08", "GET", no_headers(), false, "AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "token", "20150830T123600Z", "20150830")?
+    let auth = header_value(signed, "authorization")
+    assert auth == "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/iam/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=45b41542d98213bb917f32a449cdba14b944dcb5455ca1e49b2516e7b415cd14"
+    assert header_value(signed, "x-amz-date") == "20150830T123600Z"
+    assert header_value(signed, "host") == "iam.amazonaws.com"
+}
+
+test "sigv4 needs a payload hash for bodied non-s3 requests" {
+    let with_hash = sign_aws("dynamodb", "us-east-1", false, "https://dynamodb.us-east-1.amazonaws.com/", "POST", [("x-amz-content-sha256", "abc")], true, "AKID", "secret", "token", "20150830T123600Z", "20150830")?
+    assert header_value(with_hash, "x-amz-content-sha256") == "abc"
+    let s3 = sign_aws("s3", "us-east-1", true, "https://s3.us-east-1.amazonaws.com/b/k", "PUT", no_headers(), true, "AKID", "secret", "token", "20150830T123600Z", "20150830")?
+    assert header_value(s3, "x-amz-content-sha256") == "UNSIGNED-PAYLOAD"
+    let code = try { sign_aws("dynamodb", "us-east-1", false, "https://dynamodb.us-east-1.amazonaws.com/", "POST", no_headers(), true, "AKID", "secret", "token", "20150830T123600Z", "20150830")?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert code == "aws_payload_hash_required"
+}
+
+test "exchange builders shape the provider calls" {
+    let aws = aws_call("arn:aws:iam::123456789012:role/app", "jwt.here", "w")
+    assert aws.path == "/"
+    let body = std.text.from_utf8_lossy(aws.body.view_of())
+    assert body.contains("Action=AssumeRoleWithWebIdentity") && body.contains("DurationSeconds=900") && body.contains("RoleSessionName=worker-w")
+    let gcp = gcp_sts_call("projects/1/locations/global/workloadIdentityPools/pool/providers/p", "", [], "jwt.here")
+    assert gcp.path == "/v1/token"
+    let gcp_body = std.text.from_utf8_lossy(gcp.body.view_of())
+    assert gcp_body.contains("cloud-platform") && gcp_body.contains("subjectToken")
+    let scoped = gcp_sts_call("wip", "", ["https://www.googleapis.com/auth/devstorage.read_only"], "jwt")
+    assert std.text.from_utf8_lossy(scoped.body.view_of()).contains("devstorage.read_only")
+    // With a service account the STS scope stays the platform one; custom
+    // scopes go to generateAccessToken instead.
+    assert !std.text.from_utf8_lossy(scoped.body.view_of()).contains("cloud-platform")
+    assert std.text.from_utf8_lossy(gcp.body.view_of()).contains("cloud-platform")
+    assert gcp_idtoken_call("sa@x", "https://run.example.com").path == "/v1/projects/-/serviceAccounts/sa@x:generateIdToken"
+    assert gcp_access_call("sa@x", ["a"]).path.ends_with(":generateAccessToken")
+    assert gcp_signjwt_call("sa@x", "p").path.ends_with(":signJwt")
+    let oauth = gcp_oauth_call("signed.jwt")
+    assert oauth.path == "/token" && std.text.from_utf8_lossy(oauth.body.view_of()).contains("assertion=signed.jwt")
+    assert anthropic_call("org", "fdrl_1", "", "", "jwt").path == "/v1/oauth/token"
+    assert openai_call("idp", "sa", "jwt").path == "/oauth/token"
+}
+
+test "aws parses the triple and names the denial" {
+    let ok_xml = "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>ASIA</AccessKeyId><SecretAccessKey>sec</SecretAccessKey><SessionToken>tok</SessionToken></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>"
+    let ok = match parse_aws(200, std.bytes.of_str(ok_xml), "iss", "sub", "aud")? {
+        .Aws { id, secret, session } => id.clone() == "ASIA" && secret.clone() == "sec" && session.clone() == "tok",
+        .Bearer { .. } => false,
+    }
+    assert ok
+    let denied = try { parse_aws(400, std.bytes.of_str("<Error><Code>AccessDenied</Code></Error>"), "iss", "sub", "aud")?; "none" } catch { ProviderError { code, message } => "${code}: ${message}" }
+    assert denied.contains("aws_assume_role_denied") && denied.contains("iss=iss") && denied.contains("sub=sub") && denied.contains("aud=aud")
+    let idp = try { parse_aws(400, std.bytes.of_str("<Error><Code>InvalidIdentityToken</Code></Error>"), "iss", "sub", "aud")?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert idp == "aws_identity_provider_invalid"
+    let down = try { parse_aws(503, std.bytes.of_str("x"), "iss", "sub", "aud")?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert down == "aws_unavailable"
+    let bad = try { parse_aws(400, std.bytes.of_str("<Error><Code>Weird</Code></Error>"), "iss", "sub", "aud")?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert bad == "aws_assume_role_failed"
+    // The refusal never carries the provider body: it may echo the JWT.
+    let echo = try { parse_aws(400, std.bytes.of_str("<Error><Code>AccessDenied</Code><Message>jwt.here</Message></Error>"), "iss", "sub", "aud")?; "none" } catch { ProviderError { message, .. } => message.clone() }
+    assert !echo.contains("jwt.here")
+}
+
+test "gcp sts parses the token and classifies denials" {
+    let ok = parse_gcp_sts(200, std.bytes.of_str("{\"access_token\":\"ya29.x\",\"expires_in\":3600}"))?
+    let is_bearer = match ok.kind {
+        .Bearer { token } => token.clone() == "ya29.x",
+        .Aws { .. } => false,
+    }
+    assert is_bearer && ok.lifetime_s == 3600
+    let def = parse_gcp_sts(200, std.bytes.of_str("{\"access_token\":\"ya29.x\"}"))?
+    assert def.lifetime_s == 3600
+    let denied = try { parse_gcp_sts(400, std.bytes.of_str("{\"error\":\"invalid_grant\"}"))?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert denied == "gcp_exchange_denied"
+    let bad_idp = try { parse_gcp_sts(400, std.bytes.of_str("{\"error\":\"not found: workload identity provider\"}"))?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert bad_idp == "gcp_identity_provider_invalid"
+    let down = try { parse_gcp_sts(503, std.bytes.of_str("{}"))?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert down == "gcp_unavailable"
+}
+
+test "gcp iam parsers read the token lifetimes" {
+    let access = parse_gcp_access(200, std.bytes.of_str("{\"accessToken\":\"tok\",\"expireTime\":\"2030-01-01T00:00:00Z\"}"), 1800000000)?
+    assert access.lifetime_s == 1893456000 - 1800000000
+    let expired = try { parse_gcp_access(200, std.bytes.of_str("{\"accessToken\":\"tok\",\"expireTime\":\"2001-01-01T00:00:00Z\"}"), 1800000000)?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert expired == "gcp_unavailable"
+    let idt = parse_gcp_idtoken(200, std.bytes.of_str("{\"token\":\"id.x\"}"))?
+    assert idt.lifetime_s == 3600
+    let denied = try { parse_gcp_idtoken(403, std.bytes.of_str("{}"))?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert denied == "gcp_impersonation_denied"
+    let signed = parse_gcp_signjwt(200, std.bytes.of_str("{\"signedJwt\":\"s.j\"}"))?
+    assert signed == "s.j"
+    let oauth = parse_gcp_oauth(200, std.bytes.of_str("{\"access_token\":\"tok\",\"expires_in\":60}"))?
+    assert oauth.lifetime_s == 60
+    let no_life = try { parse_gcp_oauth(200, std.bytes.of_str("{\"access_token\":\"tok\"}"))?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert no_life == "gcp_unavailable"
+    let oauth_denied = try { parse_gcp_oauth(403, std.bytes.of_str("{}"))?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert oauth_denied == "gcp_delegation_denied"
+}
+
+test "anthropic parses the scoped token and refuses the rest" {
+    let ok = parse_anthropic(200, std.bytes.of_str("{\"access_token\":\"sk-ant-oat01-x\",\"scope\":\"workspace:inference\",\"expires_in\":3600}"))?
+    assert ok.lifetime_s == 3600
+    let bad_scope = try { parse_anthropic(200, std.bytes.of_str("{\"access_token\":\"t\",\"scope\":\"admin\",\"expires_in\":60}"))?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert bad_scope == "anthropic_scope_not_allowed"
+    let no_scope = try { parse_anthropic(200, std.bytes.of_str("{\"access_token\":\"t\",\"expires_in\":60}"))?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert no_scope == "anthropic_scope_not_allowed"
+    let config = try { parse_anthropic(404, std.bytes.of_str("{}"))?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert config == "anthropic_config_invalid"
+    let down = try { parse_anthropic(500, std.bytes.of_str("{}"))?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert down == "anthropic_unavailable"
+    let denied = try { parse_anthropic(403, std.bytes.of_str("{}"))?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert denied == "anthropic_exchange_denied"
+}
+
+test "openai parses expires_in or a future expires_at" {
+    let inl = parse_openai(200, std.bytes.of_str("{\"access_token\":\"t\",\"expires_in\":300}"), 1800000000)?
+    assert inl.lifetime_s == 300
+    let at = parse_openai(200, std.bytes.of_str("{\"access_token\":\"t\",\"expires_at\":1800000300}"), 1800000000)?
+    assert at.lifetime_s == 300
+    let past = try { parse_openai(200, std.bytes.of_str("{\"access_token\":\"t\",\"expires_at\":1700000000}"), 1800000000)?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert past == "openai_unavailable"
+    let missing = try { parse_openai(200, std.bytes.of_str("{\"access_token\":\"t\"}"), 1800000000)?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert missing == "openai_unavailable"
+    let config = try { parse_openai(404, std.bytes.of_str("{}"), 1800000000)?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert config == "openai_config_invalid"
+    let down = try { parse_openai(429, std.bytes.of_str("{}"), 1800000000)?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert down == "openai_unavailable"
+}
+
+test "cache windows refresh early and evict stale 401s" {
+    assert CACHE_MAX == 4096
+    let (refresh, expires) = credential_window(3600, 1000000)?
+    assert refresh == 1000000 + 3300 * 1000 && expires == 1000000 + 3600 * 1000
+    let (r_small, _) = credential_window(120, 0)?
+    assert r_small == 80 * 1000
+    let bad_zero = try { credential_window(0, 0)?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert bad_zero == "unavailable"
+    let bad_long = try { credential_window(86401, 0)?; "none" } catch { ProviderError { code, .. } => code.clone() }
+    assert bad_long == "unavailable"
+    let c = to_cached(.Bearer { token: "t" }, 3600, 1000000)?
+    assert cache_live(c, 1000000 + 3299 * 1000) && !cache_live(c, 1000000 + 3300 * 1000)
+    assert c.issued_ms == 1000000
+    assert cache_keep_after_401(c, 1000000, 1000000 + 59999)
+    assert !cache_keep_after_401(c, 1000000, 1000000 + 60000)
+    assert cache_keep_after_401(c, 999, 1000000 + 90000)
+    let aws = to_cached(.Aws { id: "i", secret: "s", session: "t" }, 900, 5000)?
+    assert aws.is_aws && aws.aws_id == "i"
+}
+
+test "audiences default per provider and auth round-trips" {
+    assert provider_audience(prov("{\"provider\":\"aws\"}")) == "sts.amazonaws.com"
+    assert provider_audience(prov("{\"provider\":\"gcp\",\"workload_identity_provider\":\"pools/p/providers/q\"}")) == "https://iam.googleapis.com/pools/p/providers/q"
+    assert provider_audience(prov("{\"provider\":\"anthropic\"}")) == "https://api.anthropic.com"
+    assert provider_audience(prov("{\"provider\":\"openai\"}")) == "https://api.openai.com/v1"
+    assert provider_audience(prov("{\"provider\":\"aws\",\"audience\":\"custom\"}")) == "custom"
+    assert provider_scopes(prov("{\"provider\":\"gcp\",\"scopes\":[\"a\",\"b\"]}")) == ["a", "b"]
+    let k1 = cache_key("{\"b\":1}", "aud", "w", "sub", "v")
+    assert k1 == cache_key("{\"b\":1}", "aud", "w", "sub", "v") && k1.len() == 64
+    assert k1 != cache_key("{\"b\":1}", "other", "w", "sub", "v")
+    let p = prov("{\"provider\":\"aws\",\"region\":\"eu-west-1\"}")
+    let auth = attach(p, "jwt", "aud", k1, "sub", "wid", "iss")
+    let back = std.json.Value.parse(auth)?
+    // Every key the egress `parse_federated` reads, exactly as named.
+    for i in 0..[("jwt", "jwt"), ("audience", "aud"), ("key", k1.clone()), ("subject", "sub"), ("worker_id", "wid"), ("issuer", "iss")].len() {
+        let want = [("jwt", "jwt"), ("audience", "aud"), ("key", k1.clone()), ("subject", "sub"), ("worker_id", "wid"), ("issuer", "iss")][i]
+        let got = match back.get_view(want.0) { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert got == want.1
+    }
+    let rgn = match back.get_view("provider") {
+        .Some(pv) => match pv.get_view("region") { .Some(r) => r.as_str() ?? "", .None => "" },
+        .None => "",
+    }
+    assert rgn == "eu-west-1"
+}

@@ -20,6 +20,8 @@ priv struct Note { pub id: u64, pub credit: u64, pub cancelled: bool }
 /// Work for the blocking worker pool.
 priv enum Job {
     Http { fetch: Fetch },
+    /// An authorized federated fetch with its host-side credential auth.
+    Federated { fed: FedFetch },
     /// To look `host` up for the connection `id`, if one of `hosts` allows it.
     LookUp { id: u64, host: str, port: u16, hosts: Vec<str> },
 }
@@ -36,6 +38,10 @@ pub struct Egress {
     ai_endpoint: str
     ai_token: str
     jobs: std.sync.Channel<Job>
+    /// Exchanged provider credentials by cache key, host-side only.
+    fed_cache: std.sync.Mutex<Map<str, oidc.Cached>>
+    /// The loopback test stub all provider endpoints point at, or empty.
+    fed_test: str
     uploads: std.sync.Mutex<Vec<Upload>>
     ready: Vec<std.sync.Channel<()>>
     /// Which worker is sending the body of a fetch response.
@@ -146,6 +152,9 @@ priv fn Egress.receive(e: Egress, f: wire.Frame) needs { std.sys.Net, std.sys.Ra
         let id = f.number("id") ?? 0
         let kind = f.text("kind") ?? "http"
         if kind == "tcp" { return e.open_tcp(f, id) }
+        if kind == "federated" {
+            return e.receive_federated(f, id)
+        }
         if kind == "ws" || kind == "http" && f.text("certificateId").is_none() && is_ws_upgrade(f) {
             let .Some(dial) = WsDial.parse(f, id) else { return e.ws_refuse(id, "TypeError", "the request is malformed") }
             if f.number("body") is .Some(stream) { e.send("{\"t\":\"cancel\",\"sid\":${stream}}", []) }
@@ -213,7 +222,10 @@ priv fn Egress.read_link(e: Egress) needs { std.sys.Net, std.sys.Process, std.sy
 priv fn Egress.work(e: Egress, me: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     loop {
         let job = try { e.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        match move job {
+            match move job {
+            .Federated { fed } => {
+                provide { http.tls.Live(.None) } { e.fetch_federated(fed, me) }
+            },
             .Http { fetch } => {
                 let identity = e.identities.lookup(fetch.certificate)
                 if !fetch.certificate.is_empty() && identity.is_none() {
@@ -270,7 +282,23 @@ priv fn Egress.run_worker(e: Egress, me: u64, roots: keyless.TrustStore) needs {
     }
 }
 
-pub fn run(link_fd: i32, raw_rules: Vec<str>, ai_token: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.TlsRoots, std.sys.Random, std.tasks.Tasks } {
+/// The loopback test stub for federated exchanges, from
+/// `BLADE_FEDERATED_TEST_BASE`: an `http://` loopback origin, or empty.
+/// Anything else is ignored, so production can never point at a stub.
+priv fn test_base() -> str needs { std.sys.Env } {
+    let raw = match std.sys.Env.var("BLADE_FEDERATED_TEST_BASE") {
+        .Some(raw) => raw.trim().clone(),
+        .None => return "",
+    }
+    let base = raw.clone()
+    while base.len() > "http://x".len() && base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if base == "http://127.0.0.1" || base.starts_with("http://127.0.0.1:") || base == "http://localhost" || base.starts_with("http://localhost:") || base == "http://[::1]" || base.starts_with("http://[::1]:") {
+        return base
+    }
+    ""
+}
+
+pub fn run(link_fd: i32, raw_rules: Vec<str>, ai_token: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.TlsRoots, std.sys.Random, std.tasks.Tasks } {
     let identities = identities(raw_rules) ?? return 1
     let email_endpoint = for rule in raw_rules {
         if rule.starts_with("mail:") { break rule[5..rule.len()].clone() }
@@ -295,7 +323,8 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>, ai_token: str) -> u8 needs { std.s
     let ready = Vec.new_linear<std.sync.Channel<()>>()
     for _ in 0..MAX_UPLOADS { ready.push_linear(std.sync.Channel.new<()>(1)) }
     let e = Egress {
-        identities, email_endpoint, ai_endpoint, ai_token: ai_token.clone(),
+        identities, email_endpoint, ai_endpoint, ai_token: ai_token.clone(), fed_test: test_base(),
+        fed_cache: std.sync.Mutex.new<Map<str, oidc.Cached>>(Map.new<str, oidc.Cached>()),
         uploads: std.sync.Mutex.new<Vec<Upload>>([Upload {} for _ in 0..MAX_UPLOADS]), ready: move ready,
         link: move link, sending: std.sync.Mutex.new<()>(()), rules: fetch_rules.clone(), connect_rules, jobs: std.sync.Channel.new<Job>(MAX_WAITING),
         serving: std.sync.Mutex.new<Map<u64, u64>>(Map.new<u64, u64>()), notes: move notes,
@@ -314,7 +343,7 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>, ai_token: str) -> u8 needs { std.s
         },
     }
     // Only for the compiler: `read_link` has ended the process.
-    let Egress { link, sending, identities: _, email_endpoint: _, ai_endpoint: _, ai_token: _, rules: _, connect_rules: _, jobs, uploads, ready, serving, notes, tcp_cmds, tcp_waker, tcp_poller, tcp_tx, tcp_rx } = move e
+    let Egress { link, sending, identities: _, email_endpoint: _, ai_endpoint: _, ai_token: _, rules: _, connect_rules: _, jobs, uploads, ready, serving, notes, tcp_cmds, tcp_waker, tcp_poller, tcp_tx, tcp_rx, fed_cache, fed_test: _ } = move e
     tcp_waker.release()
     let left_poller = std.sync.Mutex.into_inner(move tcp_poller)
     if move left_poller is .Some(p) { let _ = try std.sys.Poll.close(mut p) }
@@ -325,6 +354,7 @@ pub fn run(link_fd: i32, raw_rules: Vec<str>, ai_token: str) -> u8 needs { std.s
     std.sys.Net.close_quiet(move link)
     jobs.release()
     let _ = std.sync.Mutex.into_inner(move uploads)
+    let _ = std.sync.Mutex.into_inner(move fed_cache)
     Vec.drain_with(move ready) { move n => n.release() }
     tcp_cmds.release()
     Vec.drain_with(move notes) { move n => n.release() }
