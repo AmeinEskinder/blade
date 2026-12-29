@@ -312,6 +312,54 @@ test "outbound, metadata and measurement bindings have scoped grants" {
     assert cfg.classes.contains("$$RateLimit") && cfg.classes.contains("$$Analytics")
 }
 
+test "stamping carries the Worker's identity on its OIDC descriptors" {
+    let json = reading("{\"oidc_tokens\":[{\"binding\":\"B\",\"audience\":\"aud\"}],\"federated_credentials\":[{\"binding\":\"F\",\"provider\":\"openai\",\"identity_provider_id\":\"idp\",\"service_account_id\":\"sa\"}],\"vars\":{\"K\":\"v\"}}")
+    let stamped = stamp_oidc(json, "orders", "v1")
+    let parsed = std.json.Value.parse(stamped)?
+    let bindings = match parsed.get_view("bindings") {
+        .Some(b) => match b {
+            .List { items } => items,
+            _ => { assert false; return },
+        },
+        .None => { assert false; return },
+    }
+    // The `vars` entry rides as a plain `var` binding: three in all.
+    assert bindings.len() == 3u64
+    for i in 0..bindings.len() {
+        let kind = match bindings[i].get_view("type") {
+            .Some(t) => t.as_str() ?? "",
+            .None => { assert false; return }
+        }
+        let value = match bindings[i].get_view("value") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        if kind == "var" {
+            assert value.get_view("worker") is .None
+            continue
+        }
+        assert value.get_view("worker") is .Some(w) && w.as_str() == .Some("orders")
+        assert value.get_view("version") is .Some(v) && v.as_str() == .Some("v1")
+    }
+    assert stamped.contains("\"name\":\"K\",\"value\":\"v\"")
+    // Anything else rides through untouched, including a broken document.
+    assert stamp_oidc("{\"bindings\":[{\"type\":\"kv\"}]}", "w", "v") == "{\"bindings\":[{\"type\":\"kv\"}]}"
+    assert stamp_oidc("not json", "w", "v") == "not json"
+}
+
+test "binding_uses reports the OIDC descriptors each half cares about" {
+    let both = std.json.Value.parse("{\"oidc_tokens\":[{\"binding\":\"B\",\"audience\":\"aud\"}],\"federated_credentials\":[{\"binding\":\"F\",\"provider\":\"openai\",\"identity_provider_id\":\"idp\",\"service_account_id\":\"sa\"}]}")?
+    let (tokens, federated) = binding_uses(both)
+    assert tokens && federated
+    let none = std.json.Value.parse("{\"vars\":{\"K\":\"v\"}}")?
+    let (no_tokens, no_federated) = binding_uses(none)
+    assert !no_tokens && !no_federated
+    // Present but empty, or not a list, uses nothing.
+    let empty = std.json.Value.parse("{\"oidc_tokens\":[],\"federated_credentials\":{}}")?
+    let (empty_tokens, empty_federated) = binding_uses(empty)
+    assert !empty_tokens && !empty_federated
+}
+
 test "oidc_tokens bind an audience with a signing algorithm" {
     assert reading("{\"oidc_tokens\":[{\"binding\":\"B\",\"audience\":\"api.example.com\"}]}") == binding("oidc_tokens", "{\"binding\":\"B\",\"audience\":\"api.example.com\"}")
     assert reading("{\"oidc_tokens\":[{\"binding\":\"B\",\"audience\":\"aud\",\"alg\":\"RS256\"}]}") == binding("oidc_tokens", "{\"binding\":\"B\",\"audience\":\"aud\",\"alg\":\"RS256\"}")

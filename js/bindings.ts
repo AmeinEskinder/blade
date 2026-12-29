@@ -72,9 +72,22 @@ const _BINDINGS: Record<string, (value: never) => unknown> = {
   mtls: _mtlsFetcher,
   loader: _workerLoader,
   var: (value: unknown): unknown => value,
-  oidc_tokens(value: { binding?: unknown }): unknown {
+  oidc_tokens(value: { binding?: unknown; audience?: unknown; alg?: unknown; worker?: unknown; version?: unknown }): unknown {
     const binding = typeof value?.binding === "string" ? value.binding : "oidc_tokens";
-    return { getToken: async (): Promise<string> => _unservedOidc(binding, "getToken()") };
+    const audience = typeof value?.audience === "string" ? value.audience : "";
+    const alg = typeof value?.alg === "string" ? value.alg : "ES256";
+    const worker = typeof value?.worker === "string" ? value.worker : "";
+    const version = typeof value?.version === "string" ? value.version : "";
+    return {
+      getToken: async (): Promise<string> => {
+        // The host answers JSON, which the engine hands over as a value: no parsing.
+        const answer = __blade_oidc("getToken", binding, audience, alg, worker, version);
+        if (answer && typeof answer.token === "string") return answer.token;
+        throw new Error(
+          answer && typeof answer.error === "string" ? `env.${binding}.getToken(): ${answer.error}` : `env.${binding}.getToken() failed`,
+        );
+      },
+    };
   },
   federated_credentials(value: { binding?: unknown }): unknown {
     const binding = typeof value?.binding === "string" ? value.binding : "federated_credentials";

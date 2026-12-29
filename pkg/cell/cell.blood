@@ -139,7 +139,7 @@ priv struct Started {
 }
 
 bundle VmServices = { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock }
-bundle CellServices = { VmServices, std.sys.Fs, std.sys.Net, std.sys.Stdio }
+bundle CellServices = { VmServices, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio }
 
 priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 pub fn mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
@@ -721,6 +721,10 @@ priv fn Cell.handle_request(mut c: Cell, f: wire.Frame) needs { handover.ThreadT
         c.load_worker(f)
         return
     }
+    if f.text("to") == .Some("oidc") {
+        c.serve_oidc(f)
+        return
+    }
     let opened: Result<u64, str> = match f.head.get_view("to") {
         .Some(to) => if to.is_object() {
             c.open_object(head_text(to, "cls"), head_text(to, "obj"), head_text(to, "name"))
@@ -752,6 +756,41 @@ priv fn Cell.handle_request(mut c: Cell, f: wire.Frame) needs { handover.ThreadT
         },
         .Err(why) => {
             c.refuse(id, why)
+            c.discard(f)
+        },
+    }
+}
+
+/// The node's OIDC discovery and JWKS, answered from the shared key files
+/// without waking any program. What is not the node's own path 404s.
+priv fn Cell.serve_oidc(c: Cell, f: wire.Frame) needs { handover.ThreadTime, CellServices } {
+    let id = f.number("id") ?? 0
+    let method = f.text("method") ?? "GET"
+    // The frame carries the full URL; the mint answers paths. The front
+    // already checked the shape, so an unparseable target simply misses.
+    let url = (f.text("url") ?? "").clone()
+    let scheme = url.find("://") ?? url.len()
+    let after = if scheme < url.len() { url[scheme + 3..url.len()].clone() } else { url.clone() }
+    let slash = after.find("/") ?? after.len()
+    let bare = if slash < after.len() { after[slash..after.len()].clone() } else { "/" }
+    let path = bare.split("?")[0].clone()
+    let head_only = method == "HEAD"
+    let answer = std.sync.Shared.with_mutex<Host, Option<oidc.Answer>>(c.host, |mut h: Host| -> Option<oidc.Answer> {
+        h.oidc.answer(method, path)
+    })
+    match answer {
+        .Some(a) => {
+            let headers = "[[\"content-type\",\"application/json\"],[\"cache-control\",${std.json.encode<str>(a.cache)}]]"
+            let head = "{\"t\":\"res\",\"id\":${id},\"status\":${a.status},\"headers\":${headers},\"length\":${std.bytes.of_str(a.body).len()}}"
+            if head_only { c.send(head, []) } else { c.send(head, std.bytes.of_str(a.body)) }
+            c.discard(f)
+        },
+        .None => {
+            // Not this node's path: a 404 of its own, since a cell refusal
+            // would come back as a 500.
+            let body = "{\"error\":\"not_found\"}"
+            let head = "{\"t\":\"res\",\"id\":${id},\"status\":404,\"headers\":[[\"content-type\",\"application/json\"],[\"cache-control\",\"no-store\"]],\"length\":${std.bytes.of_str(body).len()}}"
+            if head_only { c.send(head, []) } else { c.send(head, std.bytes.of_str(body)) }
             c.discard(f)
         },
     }
@@ -1410,13 +1449,13 @@ priv fn bytes_below(dir: str) -> u64 needs { std.sys.Fs } {
 
 /// The `blade cell` process: shard `shard` of `cells`, over its link to `front`.
 /// `replicated` ones own only the objects that `front` gives them.
-pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, ceilings: config.Limits, environment: str, ai_rest: bool, email_webhook: bool, bindings: str, service_dirs: Vec<str>) -> u8 needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, ceilings: config.Limits, environment: str, ai_rest: bool, email_webhook: bool, bindings: str, service_dirs: Vec<str>, oidc_account: str, oidc_issuer: str) -> u8 needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
     let link = std.os.from_raw(link_fd)
     let inbox = std.sync.Shared.new_mutex<Inbox>(Inbox { input: std.bytes.Bytes.new(), waiting: std.VecDeque.new<wire.Frame>() })
     let pages = std.sync.Shared.new_mutex<bsqlite.PagedFiles>(bsqlite.PagedFiles.new())
     // Also where no page is ever missing: with a second set of files, all of Bless and SQLite would be compiled twice.
     let done = provide { PageProvider.Link(link, inbox), bsqlite.PagedFs(pages) } {
-        try run_shard(link, inbox, pages, dir, data, shard, cells, replicated, max_object_bytes, max_data_bytes, ceilings, environment, ai_rest, email_webhook, bindings, service_dirs)
+        try run_shard(link, inbox, pages, dir, data, shard, cells, replicated, max_object_bytes, max_data_bytes, ceilings, environment, ai_rest, email_webhook, bindings, service_dirs, oidc_account, oidc_issuer)
     }
     std.sync.Shared.release_mutex(move inbox)
     std.sync.Shared.release_mutex(move pages)
@@ -1425,7 +1464,7 @@ pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated
     if done.is_ok() { 0 } else { 1 }
 }
 
-priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, pages: std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, ceilings: config.Limits, environment: str, ai_rest: bool, email_webhook: bool, bindings: str, service_dirs: [str]) needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
+priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, pages: std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, ceilings: config.Limits, environment: str, ai_rest: bool, email_webhook: bool, bindings: str, service_dirs: [str], oidc_account: str, oidc_issuer: str) needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
     let inputs = Sources.new(false)
     let app = load_app(dir, service_dirs, [], environment, ceilings, ai_rest, email_webhook, bindings, mut inputs)?
     let num_workers = app.programs.len()
@@ -1446,7 +1485,10 @@ priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>
             index.push_linear(move db)
         }
     }
-    let host = std.sync.Shared.new_mutex<Host>(Host.new(move index, cells, disk, inputs.mounts, app.migrations.origins))
+    // `/oidc` is the shared key directory every cell jail binds. The migration
+    // check runs without data: its mint stays memory-only and never serves.
+    let oidc_dir = if data.is_empty() { "" } else { "/oidc" }
+    let host = std.sync.Shared.new_mutex<Host>(Host.new(move index, cells, disk, inputs.mounts, app.migrations.origins, oidc.Mint.new(oidc_account, oidc_issuer, oidc_dir)))
     let ran = try {
         opened?
         provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs } {

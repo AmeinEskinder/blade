@@ -1,0 +1,12 @@
+{
+  "name": "oidc",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "oidc_tokens": [
+    { "binding": "TOKEN", "audience": "api.example.com" },
+    { "binding": "TOKEN_RS", "audience": "api.example.com", "alg": "RS256" }
+  ],
+  "federated_credentials": [
+    { "binding": "AWS", "provider": "openai", "identity_provider_id": "idp", "service_account_id": "sa" }
+  ]
+}

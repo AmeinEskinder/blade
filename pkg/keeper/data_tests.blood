@@ -1,5 +1,15 @@
 namespace keeper
 
+test "prepare_data owns the OIDC directory beside the partitions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let data = "/tmp/blade-oidc-${std.sys.Clock.now()}"
+        defer { let _ = try std.sys.Fs.remove_tree(data) }
+        prepare_data(data, false)?
+        assert std.sys.Fs.exists("${wire.part_dir(data, 0)}")?
+        assert std.sys.Fs.exists("${data}/oidc")?
+    }
+}
+
 test "where the data is, seen from the app" {
     assert path_in("/a/app", "/a/app/.blade") == .Some(".blade")
     assert path_in("/a/app", "/a/app/var/state") == .Some("var/state")
