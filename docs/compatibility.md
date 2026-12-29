@@ -84,9 +84,7 @@ order: 2
   BLADE also lets you dispose of a pending property read and duplicate a promise before awaiting it.
 - **Binding sockets** connect a Worker to a Durable Object or service. `stub.connect("echo:1234")` returns a
   `Socket` and calls the bound object's or Worker's `connect(socket)` handler. The address identifies the
-  connection to the handler. The local stream supports `secureTransport: "on"` and `"starttls"`.
-  An upgrade changes the state at both ends. There is no network handshake, certificate check or encryption
-  of the local stream. The pinned standalone workerd rejects TLS on these bindings.
+  connection to the handler. No external TCP connection is made. Binding sockets do not support TLS.
 - **Durable Objects:** also those of another Worker (`script_name`).
   `sql.exec`, `kv` and async storage, `transaction` and `transactionSync`; alarms; hibernating WebSockets with tags,
   attachments and automatic answers. SQL cursors support early `close()` and `using`.

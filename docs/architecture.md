@@ -519,10 +519,8 @@ work with network egress disabled.
 The request and response each open a byte stream with independent credit. The VM registers the input stream
 before it waits for an object's gate. It answers as soon as it finds a handler, so the caller can await
 `opened` before writing. A missing handler rejects the connection. Once open, a handler error travels on the
-response stream. Returning from the handler closes the socket. For `secureTransport: "on"`, both sockets
-begin in the secure state. For `"starttls"`, a marker follows pending writes and the peer acknowledges it
-on the response stream. This closes the old reader and transfers future writes to the upgraded socket.
-The transition is local to the binding. Only egress sockets perform a TLS handshake or verify certificates.
+response stream. Returning from the handler closes the socket. Immediate TLS throws, and a STARTTLS upgrade's
+`opened` promise rejects.
 
 ## Alarms
 

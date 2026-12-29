@@ -256,6 +256,21 @@ priv fn facet_sql(mut s: Store, text: str) -> str needs { std.sys.Fs } {
     }
 }
 
+priv fn facet_path_sql(mut s: Store, path: str, text: str) -> str needs { std.sys.Fs } {
+    let empty = std.json.Value.parse("[]") ?? .Null
+    match try s.facet([.Str { value: path.clone() }, .Str { value: "sql" }, .Str { value: text.clone() }, empty]) {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes),
+        .Err(Error { message }) => message,
+    }
+}
+
+priv fn facet_rows(mut s: Store, table: str, path: str) -> i64 needs { std.sys.Fs } {
+    match try s.db.query_params("SELECT count(*) FROM ${table} WHERE facet=?", [bsqlite.OwnedVal.text(path)]) {
+        .Ok(rows) => cell_int(rows, 0) ?? -1,
+        .Err(_) => -1,
+    }
+}
+
 test "one row in a ten MiB facet sends only changed pages to LTX" {
     provide { std.sys.Clock.Live, std.sys.SystemFs } {
         let dir = "/tmp/blade-facet-pages-${std.sys.Clock.now()}"
@@ -278,6 +293,41 @@ test "one row in a ten MiB facet sends only changed pages to LTX" {
                 assert stat.len > 0 && stat.len < 262144
             } else { assert false }
             assert facet_sql(mut store, "SELECT label FROM t WHERE id=11").contains("new")
+            Store.close(move store)
+        } else { assert false }
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "cloning copies a subtree, deleting or shrinking it removes every page" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let dir = "/tmp/blade-facet-prune-${std.sys.Clock.now()}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        if move (try Store.open("${dir}/obj.sqlite", .None, true)) is .Ok(store) {
+            assert facet_path_sql(mut store, "a", "CREATE TABLE t(id INTEGER PRIMARY KEY, payload BLOB)").contains("\"d\":true")
+            for _ in 0..4 {
+                assert facet_path_sql(mut store, "a", "INSERT INTO t(payload) VALUES (zeroblob(1048576))").contains("\"w\":1")
+            }
+            assert (try store.commit()).is_ok()
+            let full = facet_rows(mut store, "_blade_facet_pages", "a")
+            assert full > 256
+            if (try store.facet([.Str { value: "a" }, .Str { value: "clone" }, .Str { value: "b" }])) is .Err(_) { assert false }
+            assert (try store.commit()).is_ok()
+            assert facet_rows(mut store, "_blade_facet_pages", "b") == full
+            assert facet_path_sql(mut store, "b", "SELECT count(*) FROM t").contains("[[4]]")
+            if (try store.facet([.Str { value: "a" }, .Str { value: "delete" }])) is .Err(_) { assert false }
+            assert (try store.commit()).is_ok()
+            assert facet_rows(mut store, "_blade_facet_pages", "a") == 0
+            assert facet_rows(mut store, "_blade_facet_meta", "a") == 0
+            assert facet_rows(mut store, "_blade_facet_pages", "b") == full
+            assert facet_path_sql(mut store, "b", "SELECT count(*) FROM t").contains("[[4]]")
+            assert facet_path_sql(mut store, "a", "CREATE TABLE t(id INTEGER PRIMARY KEY)").contains("\"d\":true")
+            assert facet_path_sql(mut store, "a", "INSERT INTO t(id) VALUES (1)").contains("\"w\":1")
+            if (try store.facet([.Str { value: "a" }, .Str { value: "clone" }, .Str { value: "b" }])) is .Err(_) { assert false }
+            assert (try store.commit()).is_ok()
+            let shrunk = facet_rows(mut store, "_blade_facet_pages", "b")
+            assert shrunk >= 1 && shrunk < full
+            assert facet_path_sql(mut store, "b", "SELECT count(*) FROM t").contains("[[1]]")
             Store.close(move store)
         } else { assert false }
         let _ = try std.sys.Fs.remove_tree(dir)

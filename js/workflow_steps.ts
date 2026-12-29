@@ -16,7 +16,8 @@ interface WorkflowRollback {
   rollback(options: { ctx: WorkflowStepContext; error: Error; output: unknown; stepName: string }): Promise<void>;
 }
 interface WorkflowStep {
-  do(name: string, config: WorkflowCallback | WorkflowStepConfig, callback?: WorkflowCallback | WorkflowRollback, options?: WorkflowRollback): Promise<unknown>;
+  do(name: string, callback: WorkflowCallback, options?: WorkflowRollback): Promise<unknown>;
+  do(name: string, config: WorkflowStepConfig, callback: WorkflowCallback, options?: WorkflowRollback): Promise<unknown>;
   sleep(name: string, duration: string | number): Promise<void>;
   sleepUntil(name: string, timestamp: Date | number): Promise<void>;
   waitForEvent(name: string, options: { type: string; timeout?: string | number }): Promise<unknown>;
@@ -66,7 +67,7 @@ class WorkflowRun {
     this.pausing = false;
     this.suspended = Promise.withResolvers<object>();
     this.step = {
-      do: async (name, config, callback, options) => {
+      do: async (name: string, config: WorkflowCallback | WorkflowStepConfig, callback?: WorkflowCallback | WorkflowRollback, options?: WorkflowRollback) => {
         if (typeof config === "function") return this.#do(name, {}, config, typeof callback === "object" ? callback : undefined);
         if (typeof callback !== "function") throw new TypeError("step.do needs a callback");
         return this.#do(name, config, callback, options);
@@ -89,7 +90,13 @@ class WorkflowRun {
     for (const { k } of _workflowSql("SELECT k FROM compensations ORDER BY n DESC")) {
       if (this.#stopped || typeof k !== "string") return;
       const undo = this.#undo.get(k);
-      if (!undo) throw new Error("Missing workflow rollback handler for " + k);
+      if (!undo) {
+        // The code changed since the step completed. Dropping the entry ends
+        // the unwind instead of retrying a recovery that can never succeed.
+        console.error("Workflow has no rollback handler for " + k);
+        _workflowSql("DELETE FROM compensations WHERE k=?", k);
+        continue;
+      }
       try { await undo(error); }
       catch (e) { console.error("Workflow rollback failed", k, e); }
       if (this.#stopped) return;

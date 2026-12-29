@@ -50,7 +50,6 @@ interface TcpState {
   closedRej: ErrRej;
   closedSettled: boolean;
   holdReleased: boolean;
-  incoming?: Socket;
   startTlsSocket: Socket | null;
   startTlsRes: SocketInfoRes | null;
   startTlsRej: ErrRej | null;
@@ -128,18 +127,7 @@ const _tcpHandleData = (sid: number, payload: string): boolean => {
 
 const _tcpHandleStartTls = (sid: number): void => {
   const st = _tcpRx.get(sid);
-  if (!st) return;
-  if (st.incoming && st.incoming.secureTransport === "starttls" && !st.incoming._transferred) {
-    // The local peer already handles plaintext. Mark the boundary after all
-    // prior writes, then acknowledge it on the response stream.
-    st.incoming._secureTransport = "on";
-    st.incoming._upgraded = true;
-    st.txQueue = st.txQueue.then(() => {
-      if (!st.txEnded && !st.txCancelled) _send({ t: "starttls", sid: st.txSid });
-    });
-    return;
-  }
-  if (st.nextRx === null) return;
+  if (!st || st.nextRx === null) return;
   const oldRx = st.rx;
   const newRx = st.nextRx;
   st.nextRx = null;
@@ -349,7 +337,6 @@ class Socket {
   get secureTransport(): "off" | "on" | "starttls" { return this._secureTransport; }
   get protocol(): "tcp" { return "tcp"; }
   close(): Promise<void> {
-    if (this._transferred) return Promise.resolve();
     const st = this._state;
     if (st.closePromise !== null) return st.closePromise;
     st.closePromise = (async () => {
@@ -387,16 +374,21 @@ class Socket {
     st.startTlsRej = tlsOpenedD.reject;
     const upgraded = new Socket(st, "on", newRx);
     upgraded._opened = tlsOpenedD.promise;
+    if (st.binding) {
+      const error = new Error("startTls() is not supported on this connection.");
+      _tcpCleanupRx(newRx, error);
+      tlsOpenedD.reject(error);
+      upgraded._closed = Promise.reject(error);
+      upgraded._closed.catch(() => {});
+      void this.close();
+      return upgraded;
+    }
     st.startTlsSocket = upgraded;
-    st.txQueue = st.txQueue.then(async () => {
-      if (st.binding) await st.opened;
-      if (st.txCancelled || st.txEnded || st.closedSettled) throw new Error("TLS connection closed");
-      _send({ t: "starttls", sid: st.txSid, serverName });
-      if (st.binding) await tlsOpenedD.promise;
-    }).catch((e) => {
-      _tcpCleanupRx(newRx, e);
-      _tcpSettleClose(st, e);
-    });
+    st.txQueue = st.txQueue.then(() => {
+      if (!st.txCancelled && !st.txEnded && !st.closedSettled) {
+        _send({ t: "starttls", sid: st.txSid, serverName });
+      }
+    }).catch(() => {});
     return upgraded;
   }
 }
@@ -437,6 +429,7 @@ const _dial = (address: string | SocketAddressInput, options?: SocketOptionsInpu
   if (secure !== "off" && secure !== "on" && secure !== "starttls") {
     throw new TypeError("Unsupported value in secureTransport socket option: " + String(secure));
   }
+  if (binding && secure === "on") throw new Error("Incoming CONNECT with TLS not supported");
   const allowHalfOpen = Boolean(options?.allowHalfOpen);
   const st = _tcpState(binding !== undefined, _socketAddress(hostname, port), allowHalfOpen);
   const sock = new Socket(st, secure, st.rx);
@@ -484,8 +477,7 @@ const _incomingSocket = (head: FrameHead): Socket => {
   st.rxSid = head.body;
   _tcpRx.set(head.body, st);
   st.openedRes({ localAddress });
-  const secure = head.secure === "on" || head.secure === "starttls" ? head.secure : "off";
-  return st.incoming = new Socket(st, secure, st.rx);
+  return new Socket(st, "off", st.rx);
 };
 
 const _serveSocket = async (head: FrameHead, socket: Socket, run: (socket: Socket) => unknown): Promise<void> => {

@@ -21,7 +21,6 @@ export const cases = [
   })),
   ...["attributes", "edits", "selectors", "operators", "document", "split", "rawtext", "async", "errors", "invalid", "headers"]
     .map(name => ({ name: "htmlrewriter-" + name, fixture: "htmlrewriter", path: "/" + name })),
-  { name: "services-connect-tls", fixture: "services", path: "/connect-tls" },
   { name: "services-connect", fixture: "services", path: "/connect" },
   { name: "services-object", fixture: "services", requests: [{ path: "/object" }, { path: "/object" }] },
   { name: "services-props", fixture: "services", path: "/props" },

@@ -273,6 +273,7 @@ pub fn Store.rollback(mut s: Store) needs { std.sys.Fs } {
     s.forgets_snapshot = false
     s.due_touched = false
     s.firing = false
+    s.firing_path = ""
     s.facet_tables = (try s.db.query("SELECT name FROM sqlite_schema WHERE name='_blade_facet_meta'")) is .Ok(rows) && rows.len() != 0
 }
 
