@@ -1,0 +1,40 @@
+/// The pull API goes straight to the queue. Neither the app nor the object gets the bearer token.
+namespace front
+
+priv fn queue_path(f: wire.Frame) -> Option<(str, str)> {
+    let url = f.text("url")?
+    if !url.contains("/queues/") { return .None }
+    let parsed = (try http.parse_url(url)).ok()?
+    let path = parsed.target.split("?")[0].split("/")
+    if path.len() != 5 || path[1] != "queues" || path[2].is_empty() || path[3] != "messages" || (path[4] != "pull" && path[4] != "ack") { return .None }
+    .Some((path[2].clone(), path[4].clone()))
+}
+
+priv fn queue_authorized(f: wire.Frame, token: str) -> bool {
+    let .Some(.List { items }) = f.head.get_view("headers") else { return false }
+    let found = false
+    for i in 0..items.len() {
+        let pair = items[i]
+        if pair.at_view(0) is .Some(key) && key.as_str() == .Some("authorization") {
+            let .Some(value) = pair.at_view(1) else { return false }
+            if found || !std.crypto.ct_eq(value.as_str() ?? "", "Bearer ${token}") { return false }
+            found = true
+        }
+    }
+    found
+}
+
+priv fn queue_request(f: wire.Frame, queue: str, action: str) -> std.json.Value {
+    let to = std.json.object()
+    to.push("cls", .Str { value: "$$Queue" })
+    to.push("obj", .Str { value: wire.name_id("$$Queue", queue) })
+    to.push("name", .Str { value: queue.clone() })
+    let head = std.json.object()
+    for key in ["t", "id", "kind", "method", "body", "bodyLength"] {
+        if f.head.get_view(key) is .Some(v) { head.push(key.clone(), v.to_owned()) }
+    }
+    head.push("url", .Str { value: "http://queue/${action}" })
+    head.push("headers", .List { items: std.buf.new<std.json.Value>() })
+    head.push("to", to.finish())
+    head.finish()
+}

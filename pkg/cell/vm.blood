@@ -154,15 +154,6 @@ pub fn Host.close(move h: Host) needs { std.sys.Fs } {
     std.Vec.drain_with<bsqlite.Database>(move alarms) { move db => bsqlite.Database.close(move db) }
 }
 
-/// The id `idFromName` gives: a hash, so every name is a valid file name.
-priv fn name_id(cls: str, name: str) -> str {
-    let h = std.crypto.Sha256.new()
-    h.update(cls)
-    h.update(b"\0")
-    h.update(name)
-    std.enc.hex_32(h.finish())
-}
-
 /// A program's text without the control bytes that could drive the operator's terminal.
 priv fn printable(text: str) -> str {
     let out = std.bytes.Bytes.new()
@@ -325,7 +316,7 @@ priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec
     } else if op == FN_INTL {
         h.languages.answer(arg_text(args, 0) ?? "", arg_text(args, 1) ?? "", arg_text(args, 2) ?? "")
     } else if op == FN_ID {
-        std.json.encode<str>(name_id(arg_text(args, 0) ?? "", arg_text(args, 1) ?? ""))
+        std.json.encode<str>(wire.name_id(arg_text(args, 0) ?? "", arg_text(args, 1) ?? ""))
     } else if op == FN_RANDOM {
         std.json.encode<str>(random_base64(arg_number(args, 0) ?? 0)?)
     } else {

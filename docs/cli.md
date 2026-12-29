@@ -79,11 +79,35 @@ The main Worker and its Durable Objects receive the values as strings on `env`, 
 overrides the file. Together they may take up to 64 KiB. A changed file only takes effect
 after a restart, and objects wake without their snapshots then, with the new values.
 
+## Pulling messages
+
+Set `BLADE_QUEUE_TOKEN` in the environment of `blade serve` or in `--secrets` on each node.
+The file wins. Front keeps this token out of Worker bindings. It grants access to all
+[`http_pull` queues](configuration.md#queues) on the public port. Use HTTPS off loopback.
+Without a token these paths return 404. A missing or wrong bearer token gets 401.
+
+```sh
+curl -H "Authorization: Bearer $BLADE_QUEUE_TOKEN" --json '{"batch_size":5}' \
+  http://127.0.0.1:8787/queues/failed/messages/pull
+curl -H "Authorization: Bearer $BLADE_QUEUE_TOKEN" \
+  --json '{"acks":[{"lease_id":"…"}],"retries":[{"lease_id":"…","delay_seconds":10}]}' \
+  http://127.0.0.1:8787/queues/failed/messages/ack
+```
+
+Both take POST. Pull accepts `{}`, `batch_size` (1 to 100, default 5) and an optional
+`visibility_timeout_ms` for this batch. It returns `message_backlog_count` and `messages`
+right away, even if empty. Each has `id`, `timestamp_ms`, `attempts`, `lease_id`, `body`
+and `metadata["CF-Content-Type"]`. JSON and text come as values, bytes and BLADE's
+structured clone as base64.
+
+Send each `lease_id` once in `acks` or `retries`. A retry waits `delay_seconds` (default 0).
+A lease left out expires and the message counts as a failed delivery. Late answers have no effect.
+
 ## Health and metrics
 
 With `--admin 127.0.0.1:9090`, scrape `http://127.0.0.1:9090/metrics` with Prometheus.
 Keep this listener on a trusted network. It has no authentication or TLS, even when the public
-listener uses HTTPS. Only GET is supported. Requests on the public port still go to the app.
+listener uses HTTPS. Only GET is supported. These three paths on the public port still go to the app.
 
 - `/healthz` returns 200 and `ok` while front answers, through a cell restart and the shutdown drain.
 - `/readyz` returns 200 and `ready` after the app and all processes are ready. It returns 503

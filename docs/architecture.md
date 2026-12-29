@@ -415,7 +415,16 @@ an app cannot name. They run in the same cells under the same limits, but from a
 
 One `$Cron` keeps the next run for all Workers. With each trigger it keeps which Worker to call, so two Workers
 can have the same trigger and one can retry while the other is done. A queue has at most one consumer among all
-Workers. Its `$Queue` calls that Worker, whoever sent the messages.
+Workers. Its `$Queue` keeps each message in SQLite until acknowledged. A lease gives one attempt a
+random id and a deadline. The turn records both, increments the attempt count and sets the alarm
+before sending the batch. The alarm can dispatch several batches to different cells. While a Worker
+runs, `$Queue` renews its batch's 30-second leases every 15 seconds. If the cell stops, the leases
+expire 30 seconds after the last renewal. Only the current lease can acknowledge or retry a message.
+
+For a pull consumer, front checks the bearer token and addresses the same object by queue name.
+It drops the request headers before forwarding the body. The client sets the lease duration.
+The alarm handles expiry even when nobody polls. It keeps an exhausted message until the dead letter
+queue has stored its copy. A crash between the two writes can give that queue a duplicate.
 
 All Workers may call `$Cache`. Each name has one object, shared by the app and its services, and `caches.default`
 has one of its own. SQLite indexes a response by URL with and without its query. Only the request headers named

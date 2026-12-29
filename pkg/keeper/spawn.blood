@@ -43,6 +43,7 @@ pub struct Options {
     admin: Option<std.sys.SocketAddr> = .None
     secrets: Option<str> = .None
     bindings: str = "{}"
+    queue_token: str = ""
     tls_cert: Option<str> = .None
     tls_key: Option<str> = .None
     /// Original code and data roots, even if bundling or replication changes the binds.
@@ -143,7 +144,7 @@ priv fn front_jail(o: Options) -> Jailed {
         if nodes { "replicated" } else { "local" }, "${o.ceilings.cpu_ms}",
         if o.ai_endpoint.is_empty() { "no-ai" } else { "ai" },
     ]
-    Jailed { role: .Front { nodes }, memory: NETWORK_MEMORY_BYTES, max_file: 0, binds, args, env: [] }
+    Jailed { role: .Front { nodes }, memory: NETWORK_MEMORY_BYTES, max_file: 0, binds, args, env: ["BLADE_QUEUE_TOKEN=${o.queue_token}"] }
 }
 
 priv fn Directory.bind(d: Directory, mut binds: Vec<str>, target: str) {

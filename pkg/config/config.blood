@@ -79,7 +79,8 @@ priv const RUNTIME_FLAGS: [str; 34] = [
     "offpeak_location_hint", "fetch_redirect_error", "rpc_dispose_cancels_call", "no_rpc_dispose_cancels_call",
     "service_binding_extra_handlers", "websocket_standard_url_and_extensions", "websocket_legacy_url_and_extensions",
 ]
-priv const CONSUMER: [str; 7] = ["queue", "type", "max_batch_size", "max_batch_timeout", "max_retries", "retry_delay", "dead_letter_queue"]
+priv const CONSUMER: [str; 8] = ["queue", "type", "max_batch_size", "max_batch_timeout", "max_concurrency", "max_retries", "retry_delay", "dead_letter_queue"]
+priv const PULL_CONSUMER: [str; 5] = ["queue", "type", "visibility_timeout_ms", "max_retries", "dead_letter_queue"]
 /// Without effect if the list is empty. Else BLADE would keep or lose data that the author did not mean to.
 priv const CLASS_CHANGES: [str; 3] = ["renamed_classes", "deleted_classes", "transferred_classes"]
 
@@ -236,10 +237,10 @@ pub fn Limits.capped(l: Limits, max: Limits) -> Limits {
     Limits { cpu_ms: std.num.min(l.cpu_ms, max.cpu_ms), subrequests: std.num.min(l.subrequests, max.subrequests) }
 }
 
-priv fn limit(v: std.json.Value, key: str, least: u64, most: u64, fallback: u64) -> u64 fails { AppError } {
+priv fn limit(v: std.json.Value, path: str, key: str, least: u64, most: u64, fallback: u64) -> u64 fails { AppError } {
     let .Some(field) = v.get_view(key) else { return fallback }
     if field.as_u64() is .Some(n) && n >= least && n <= most { return n }
-    fail refused("\"limits.${key}\" must be an integer from ${least} to ${most}")
+    fail refused("\"${path}.${key}\" must be an integer from ${least} to ${most}")
 }
 
 priv fn limits_of(options: std.json.Value) -> Limits fails { AppError } {
@@ -247,8 +248,8 @@ priv fn limits_of(options: std.json.Value) -> Limits fails { AppError } {
     let .Some(v) = options.get_view("limits") else { return defaults }
     check_fields(v, "limits", ["cpu_ms", "subrequests"])?
     Limits {
-        cpu_ms: limit(v, "cpu_ms", 10, 300_000, defaults.cpu_ms)?,
-        subrequests: limit(v, "subrequests", 1, 10_000_000, defaults.subrequests)?,
+        cpu_ms: limit(v, "limits", "cpu_ms", 10, 300_000, defaults.cpu_ms)?,
+        subrequests: limit(v, "limits", "subrequests", 1, 10_000_000, defaults.subrequests)?,
     }
 }
 
@@ -683,9 +684,29 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
     }
     let consumers = list_of(config, "queues", "consumers")?
     for i in 0..consumers.len() {
-        check_fields(consumers[i], "queues.consumers[${i}]", CONSUMER)?
-        if text_of(consumers[i], "queue").is_empty() { fail refused("every entry of consumers needs a queue") }
-        if consumers[i].get_view("type") is .Some(t) && t.as_str() != .Some("worker") { fail refused("\"queues.consumers[${i}].type\" is not supported") }
+        let c = consumers[i]
+        let path = "queues.consumers[${i}]"
+        if text_of(c, "type") == "http_pull" {
+            check_fields(c, path, PULL_CONSUMER)?
+            let _ = limit(c, path, "visibility_timeout_ms", 1, 43_200_000, 30_000)?
+        } else {
+            check_fields(c, path, CONSUMER)?
+            if c.get_view("type") is .Some(t) && t.as_str() != .Some("worker") { fail refused("\"${path}.type\" is not supported") }
+            let _ = limit(c, path, "max_concurrency", 1, 32, 1)?
+            let _ = limit(c, path, "max_batch_size", 1, 100, 10)?
+            let _ = limit(c, path, "retry_delay", 0, 86_400, 0)?
+            if c.get_view("max_batch_timeout") is .Some(t) {
+                let seconds = t.as_f64() ?? -1.0
+                if seconds < 0.0 || seconds > 60.0 { fail refused("\"${path}.max_batch_timeout\" must be from 0 to 60 seconds") }
+            }
+        }
+        let _ = limit(c, path, "max_retries", 0, 100, 3)?
+        let queue = text_of(c, "queue")
+        if queue.is_empty() { fail refused("every entry of consumers needs a queue") }
+        let dead = text_of(c, "dead_letter_queue")
+        if c.get_view("dead_letter_queue").is_some() && (dead.is_empty() || dead == queue) {
+            fail refused("\"${path}.dead_letter_queue\" must name another queue")
+        }
     }
     if !consumers.is_empty() && !classes.contains(QUEUE_CLASS) { classes.push(QUEUE_CLASS.clone()) }
     let crons = list_of(config, "triggers", "crons")?

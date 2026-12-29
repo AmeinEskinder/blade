@@ -17,11 +17,14 @@ interface ConfigBinding {
 /// A queue consumer from `wrangler.json`: which queue, and how it is delivered.
 interface ConsumerConfig {
   queue: string;
+  type?: "worker" | "http_pull";
+  visibility_timeout_ms?: number;
+  max_concurrency?: number;
   max_batch_size?: number;
   max_batch_timeout?: number;
   max_retries?: number;
   retry_delay?: number;
-  dead_letter_queue?: unknown;
+  dead_letter_queue?: string;
 }
 interface AppConfig {
   assets?: AssetOptions;
