@@ -464,25 +464,434 @@ priv fn has_open_paren(sql: str) -> bool {
     depth > 0
 }
 
-/// Extracts an unambiguous table identifier following `FROM`, `INTO`, or `UPDATE` when reporting
-/// `Error.NotFound`, or `None` if the statement shape is unclear.
-priv fn missing_table(sql: str) -> Option<str> {
+/// Words that never name a bare column. A quoted spelling still does. SQLite reserves these
+/// for structure; listing a word SQLite would allow bare only falls back to the generic
+/// message, while missing one would blame the word itself.
+priv const SQL_WORDS: [str; 144] = [
+    "SELECT", "DISTINCT", "ALL", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "LIMIT",
+    "OFFSET", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL", "ON",
+    "USING", "UNION", "INTERSECT", "EXCEPT", "VALUES", "WITH", "RECURSIVE", "AS", "INTO", "UPDATE",
+    "SET", "DELETE", "INSERT", "REPLACE", "CREATE", "TABLE", "INDEX", "VIEW", "TRIGGER", "DROP",
+    "ALTER", "ADD", "COLUMN", "DEFAULT", "NOT", "NULL", "PRIMARY", "KEY", "UNIQUE", "CHECK",
+    "FOREIGN", "REFERENCES", "ACTION", "NO", "OF", "AFTER", "BEFORE", "INSTEAD", "EACH", "OLD",
+    "NEW", "CASE", "WHEN", "THEN", "ELSE", "END", "CAST", "COLLATE", "ASC", "DESC",
+    "AND", "OR", "IN", "IS", "ISNULL", "LIKE", "GLOB", "REGEXP", "MATCH", "BETWEEN",
+    "EXISTS", "OVER", "FILTER", "PARTITION", "ROWS", "RANGE", "UNBOUNDED", "PRECEDING", "FOLLOWING", "CURRENT",
+    "ROW", "PRAGMA", "TRUE", "FALSE", "NULLS", "FIRST", "LAST", "SAVEPOINT", "RELEASE", "BEGIN",
+    "COMMIT", "ROLLBACK", "TRANSACTION", "TEMP", "TEMPORARY", "IF", "CONSTRAINT", "RETURNING", "WINDOW", "TIES",
+    "OTHERS", "GROUPS", "EXCLUDE", "MATERIALIZED", "GENERATED", "VIRTUAL", "CONFLICT", "ABORT", "FAIL", "IGNORE",
+    "DO", "NOTHING", "ANALYZE", "EXPLAIN", "QUERY", "PLAN", "VACUUM", "REINDEX", "ATTACH", "DETACH",
+    "CASCADE", "RESTRICT", "DEFERRABLE", "INITIALLY", "DEFERRED", "IMMEDIATE", "EXCLUSIVE", "TO", "AUTOINCREMENT", "STRICT",
+    "WITHOUT", "INDEXED", "ESCAPE", "RAISE",
+]
+
+/// Builtins the SQL layer resolves before `Error.NoSuchFunction`: names here can still fail
+/// with a syntax error on wrong arity, but never as an unknown function. Stale entries are
+/// harmless: the scan only runs after the engine already failed the name.
+priv const KNOWN_FUNCTIONS: [str; 122] = [
+    "COALESCE", "IFNULL", "NULLIF", "IIF", "IF", "CHAR", "LENGTH", "OCTET_LENGTH", "TYPEOF", "ABS",
+    "UPPER", "LOWER", "HEX", "SUBSTR", "SUBSTRING", "INSTR", "REPLACE", "TRIM", "LTRIM", "RTRIM",
+    "ROUND", "SIGN", "QUOTE", "UNHEX", "ZEROBLOB", "LIKELY", "UNLIKELY", "LIKELIHOOD", "PRINTF", "FORMAT",
+    "CONCAT", "CONCAT_WS", "GLOB", "LIKE", "UNICODE", "RANDOM", "RANDOMBLOB", "SQLITE_VERSION", "SOUNDEX", "CHANGES",
+    "TOTAL_CHANGES", "LAST_INSERT_ROWID", "BM25", "DATE", "TIME", "DATETIME", "JULIANDAY", "UNIXEPOCH", "STRFTIME", "TIMEDIFF",
+    "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "JSON", "JSON_VALID", "JSON_TYPE", "JSON_EXTRACT", "JSON_ARRAY", "JSON_OBJECT", "JSON_ARRAY_LENGTH",
+    "JSON_QUOTE", "JSON_SET", "JSON_INSERT", "JSON_REPLACE", "JSON_REMOVE", "JSON_PATCH", "JSON_ERROR_POSITION", "ACOS", "ACOSH", "ASIN",
+    "ASINH", "ATAN", "ATAN2", "ATANH", "CEIL", "CEILING", "COS", "COSH", "DEGREES", "EXP",
+    "FLOOR", "LN", "LOG", "LOG10", "LOG2", "MOD", "PI", "POW", "POWER", "RADIANS",
+    "SIN", "SINH", "SQRT", "TAN", "TANH", "TRUNC", "COUNT", "SUM", "TOTAL", "MIN",
+    "MAX", "AVG", "GROUP_CONCAT", "STRING_AGG", "JSON_GROUP_ARRAY", "JSON_GROUP_OBJECT", "ROW_NUMBER", "RANK", "DENSE_RANK", "PERCENT_RANK",
+    "CUME_DIST", "NTILE", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "JSON_EACH", "JSON_TREE", "CAST",
+    "RAISE", "OVER",
+]
+
+priv struct TableUse { name: str, off: u64 }
+
+priv struct NameUse { name: str, off: u64 }
+
+/// What a statement touches: tables in textual order (decoded names with token offsets),
+/// plus aliases, CTE names and CTE column lists that must never be mistaken for missing tables.
+priv struct SqlRefs {
+    tables: Vec<TableUse>,
+    aliases: Vec<str>,
+    ctes: Vec<str>,
+    cte_cols: Vec<str>,
+    set_lo: u64,
+    set_hi: u64,
+    set_depth: u64,
+    set_shut: bool,
+}
+
+priv fn name_same(a: str, b: str) -> bool {
+    std.text.ascii_upper_str(a) == std.text.ascii_upper_str(b)
+}
+
+priv fn holds_ci(words: [str], word: str) -> bool {
+    for i in 0..words.len() { if name_same(words[i], word) { return true } }
+    false
+}
+
+priv fn table_named(tables: [TableUse], name: str) -> bool {
+    for i in 0..tables.len() { if name_same(tables[i].name, name) { return true } }
+    false
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b > 127
+}
+
+priv fn is_quoted_start(b: u8) -> bool {
+    b == '"' || b == '`' || b == '['
+}
+
+/// The decoded identifier of a quoted token: quotes stripped, doubled quotes undone.
+priv fn unquote_ident(sql: str, off: u64, len: u64) -> str {
+    if sql.byte(off) == '[' { return sql[off + 1..off + len - 1].clone() }
+    let quote = sql.byte(off)
+    let inner = sql[off + 1..off + len - 1].clone()
+    let out = ""
+    let i: u64 = 0
+    while i < inner.len() {
+        if inner.byte(i) == quote && i + 1 < inner.len() && inner.byte(i + 1) == quote { i += 1 }
+        out = "${out}${inner[i..i + 1]}"
+        i += 1
+    }
+    out
+}
+
+priv fn sql_str_lit(s: str) -> str {
+    let out = "'"
+    for i in 0..s.len() {
+        if s.byte(i) == '\'' { out = "${out}'" }
+        out = "${out}${s[i..i + 1]}"
+    }
+    "${out}'"
+}
+
+priv fn sql_ident_lit(s: str) -> str {
+    let out = "\""
+    for i in 0..s.len() {
+        if s.byte(i) == '"' { out = "${out}\"" }
+        out = "${out}${s[i..i + 1]}"
+    }
+    "${out}\""
+}
+
+/// Tables, aliases and CTE names of one statement, in textual order. Schema prefixes
+/// (`main.t`) record the table; qualifiers elsewhere (`t.a`) record the qualifier.
+priv fn scan_refs(sql: str) -> Option<SqlRefs> {
     let tokens = (try bsqlite.internal.tokenize(sql)).ok()?
-    for i in 0..tokens.len() {
-        let w = std.text.ascii_upper_str(sql[tokens[i].off..tokens[i].off + tokens[i].len].clone())
-        if (w == "FROM" || w == "INTO" || w == "UPDATE") && i + 1 < tokens.len() {
-            let name = sql[tokens[i + 1].off..tokens[i + 1].off + tokens[i + 1].len].clone()
-            if !name.is_empty() && name != "(" && name != ";" { return .Some(name) }
+    let refs = SqlRefs { tables: [], aliases: [], ctes: [], cte_cols: [], set_lo: std.u64.MAX, set_hi: std.u64.MAX, set_depth: 0, set_shut: false }
+    let depth: u64 = 0
+    let expect_table = false
+    let expect_cte = false
+    let from_active = false
+    let from_depth: u64 = 0
+    let with_list = false
+    let with_depth: u64 = 0
+    let prev_word = ""
+    let after_table = false
+    let prev_was_rparen = false
+    let upd_depth: Option<u64> = .None
+    let i: u64 = 0
+    while i < tokens.len() {
+        let t = tokens[i]
+        let raw = sql[t.off..t.off + t.len].clone()
+        if raw.len() == 1 && raw.byte(0) == '(' { depth += 1 }
+        if raw.len() == 1 && raw.byte(0) == ')' { depth -= 1 }
+        let first = raw.byte(0)
+        let ident = is_ident_start(first)
+        let quoted = is_quoted_start(first)
+        let w = if ident { std.text.ascii_upper_str(raw) } else { "" }
+        if after_table {
+            after_table = false
+            if (ident || quoted) && !holds(SQL_WORDS, w) {
+                refs.aliases.push(if quoted { unquote_ident(sql, t.off, t.len) } else { raw.clone() })
+            }
         }
+        if (ident || quoted) && (prev_word == "WITH" || prev_word == "RECURSIVE" || expect_cte) {
+            refs.ctes.push(if quoted { unquote_ident(sql, t.off, t.len) } else { raw.clone() })
+            with_list = true
+            with_depth = depth
+            expect_cte = false
+            if i + 1 < tokens.len() {
+                let open = sql[tokens[i + 1].off..tokens[i + 1].off + tokens[i + 1].len].clone()
+                if open.len() == 1 && open.byte(0) == '(' {
+                    let k = i + 2
+                    while k < tokens.len() {
+                        let ck = sql[tokens[k].off..tokens[k].off + tokens[k].len].clone()
+                        if ck.len() == 1 && ck.byte(0) == ')' { break }
+                        if is_ident_start(ck.byte(0)) { refs.cte_cols.push(ck.clone()) }
+                        k += 1
+                    }
+                }
+            }
+        } else if (ident || quoted) && prev_word == "AS" {
+            refs.aliases.push(if quoted { unquote_ident(sql, t.off, t.len) } else { raw.clone() })
+        } else if (ident || quoted) && prev_was_rparen && !holds(SQL_WORDS, w) {
+            refs.aliases.push(if quoted { unquote_ident(sql, t.off, t.len) } else { raw.clone() })
+        } else if expect_table && (ident || quoted) {
+            if holds(SQL_WORDS, w) {
+                expect_table = false
+            } else {
+                let j = i
+                while j + 2 < tokens.len() {
+                    let dot = sql[tokens[j + 1].off..tokens[j + 1].off + tokens[j + 1].len].clone()
+                    let after = sql[tokens[j + 2].off..tokens[j + 2].off + tokens[j + 2].len].clone()
+                    if !(dot.len() == 1 && dot.byte(0) == '.') { break }
+                    if !(is_ident_start(after.byte(0)) || is_quoted_start(after.byte(0))) { break }
+                    j += 2
+                }
+                let u = tokens[j]
+                let uname = if is_quoted_start(sql.byte(u.off)) { unquote_ident(sql, u.off, u.len) } else { sql[u.off..u.off + u.len].clone() }
+                refs.tables.push(TableUse { name: uname, off: u.off })
+                i = j + 1
+                expect_table = false
+                after_table = true
+                prev_word = ""
+                prev_was_rparen = false
+                continue
+            }
+        } else if (ident || quoted) && i + 2 < tokens.len() {
+            // Only `qualifier.*` resolves the qualifier as a table; a named column
+            // reports the whole chain instead, even when the qualifier is unknown.
+            let dot = sql[tokens[i + 1].off..tokens[i + 1].off + tokens[i + 1].len].clone()
+            let star = sql[tokens[i + 2].off..tokens[i + 2].off + tokens[i + 2].len].clone()
+            if dot.len() == 1 && dot.byte(0) == '.' && star.len() == 1 && star.byte(0) == '*' {
+                let qname = if quoted { unquote_ident(sql, t.off, t.len) } else { raw.clone() }
+                refs.tables.push(TableUse { name: qname, off: t.off })
+                after_table = true
+            }
+        }
+        if ident && w == "FROM" {
+            expect_table = true
+            from_active = true
+            from_depth = depth
+        } else if ident && (w == "JOIN" || w == "INTO" || w == "UPDATE" || w == "TABLE" || w == "INDEX" || w == "VIEW" || w == "REFERENCES") {
+            expect_table = true
+        }
+        if raw.len() == 1 && raw.byte(0) == ',' {
+            if with_list && depth == with_depth {
+                expect_cte = true
+            } else if from_active && depth == from_depth {
+                expect_table = true
+            }
+        }
+        if ident && (w == "SELECT" || w == "INSERT" || w == "UPDATE" || w == "DELETE" || w == "VALUES") && depth == with_depth {
+            with_list = false
+        }
+        if ident && w == "UPDATE" { upd_depth = .Some(depth) }
+        if ident && w == "SET" && upd_depth is .Some(d) && d == depth && refs.set_lo == std.u64.MAX {
+            refs.set_lo = if i + 1 < tokens.len() { tokens[i + 1].off } else { sql.len() }
+            refs.set_depth = depth
+        }
+        if ident && (w == "WHERE" || w == "GROUP" || w == "ORDER" || w == "LIMIT" || w == "VALUES" || w == "HAVING" || w == "WINDOW" || w == "RETURNING") && refs.set_lo != std.u64.MAX && !refs.set_shut && depth == refs.set_depth {
+            refs.set_hi = t.off
+            refs.set_shut = true
+        }
+        if ident && (w == "WHERE" || w == "GROUP" || w == "ORDER" || w == "LIMIT" || w == "VALUES" || w == "SET" || w == "HAVING" || w == "WINDOW" || w == "RETURNING") && depth == from_depth {
+            from_active = false
+        }
+        if ident { prev_word = w } else { prev_word = "" }
+        prev_was_rparen = raw.len() == 1 && raw.byte(0) == ')'
+        i += 1
+    }
+    .Some(refs)
+}
+
+/// Whether `name` needs no existence probe: an alias, CTE, or engine-side name.
+priv fn refs_known(refs: SqlRefs, name: str) -> bool {
+    holds_ci(refs.aliases.view_of(), name) || holds_ci(refs.ctes.view_of(), name) ||
+        name_same(name, "main") || name_same(name, "temp") ||
+        name_same(name, "new") || name_same(name, "old") || name_same(name, "excluded") ||
+        name_same(name, "sqlite_master") || name_same(name, "sqlite_temp_master") || name_same(name, "sqlite_schema")
+}
+
+/// Whether `name` names a table, view or index the database holds. A probe failure
+/// counts as present: the column pass below falls back to the generic message then.
+priv fn table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
+    match (try db.query("SELECT 1 FROM sqlite_master WHERE name = ${sql_str_lit(name)} COLLATE NOCASE LIMIT 1")) {
+        .Ok(rs) => rs.rows.len() > 0,
+        .Err(_) => true,
+    }
+}
+
+/// The columns of every physical table the statement touches, or `None` when any probe
+/// fails. CTE column lists (`WITH c(cols) AS`) count as known; other CTE and view columns
+/// stay unknown, so a valid-but-unknown name before the culprit falls back to generic.
+priv fn refs_columns(mut db: bsqlite.Database, refs: SqlRefs) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let cols: Vec<str> = []
+    for i in 0..refs.cte_cols.len() { cols.push(refs.cte_cols[i].clone()) }
+    for i in 0..refs.tables.len() {
+        if refs_known(refs, refs.tables[i].name) { continue }
+        let rs = match (try db.query("PRAGMA table_info(${sql_ident_lit(refs.tables[i].name)})")) {
+            .Ok(rs) => rs,
+            .Err(_) => return .None,
+        }
+        for r in 0..rs.rows.len() {
+            if rs.rows[r].vals.len() < 2 { continue }
+            match rs.rows[r].vals[1] {
+                .Text(b) => {
+                    let s = std.text.from_utf8_slice(b.view_of()) ?? "?"
+                    cols.push(s.clone())
+                }
+                _ => (),
+            }
+        }
+    }
+    .Some(cols)
+}
+
+/// The first identifier the statement fails on: not a keyword, table, alias, CTE,
+/// function call or alias definition, and not a known column. Decoded with its offset.
+/// A `SELECT` alias names a column in `GROUP BY`, `ORDER BY` and `HAVING`, but not in
+/// `WHERE`: the clause decides whether an alias use is a known name.
+priv fn missing_column(sql: str, refs: SqlRefs, cols: [str]) -> Option<NameUse> {
+    let tokens = (try bsqlite.internal.tokenize(sql)).ok()?
+    let prev_word = ""
+    let clause: u64 = 0
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        let raw = sql[t.off..t.off + t.len].clone()
+        let first = raw.byte(0)
+        let ident = is_ident_start(first)
+        let quoted = is_quoted_start(first)
+        if !ident && !quoted { prev_word = ""; continue }
+        let w = if ident { std.text.ascii_upper_str(raw) } else { "" }
+        if ident && holds(SQL_WORDS, w) {
+            if w == "WHERE" { clause = 1 } else if w == "GROUP" || w == "ORDER" || w == "HAVING" { clause = 2 } else { clause = 0 }
+            prev_word = w
+            continue
+        }
+        if i + 1 < tokens.len() {
+            let next = sql[tokens[i + 1].off..tokens[i + 1].off + tokens[i + 1].len].clone()
+            if next.len() == 1 && next.byte(0) == '(' { prev_word = w; continue }
+        }
+        if prev_word == "AS" || prev_word == "CONSTRAINT" { prev_word = w; continue }
+        if raw.contains("'") { prev_word = w; continue }
+        if ident && first == '$' { prev_word = w; continue }
+        let name = if quoted { unquote_ident(sql, t.off, t.len) } else { raw.clone() }
+        if table_named(refs.tables.view_of(), name) || refs_known(refs, name) { prev_word = w; continue }
+        if holds_ci(cols, name) { prev_word = w; continue }
+        if clause == 2 && holds_ci(refs.aliases.view_of(), name) { prev_word = w; continue }
+        // A qualified name reports the whole chain at the qualifier's offset.
+        let start = i
+        let full = name
+        for _ in 0..8 {
+            if start < 2 { break }
+            let dot = sql[tokens[start - 1].off..tokens[start - 1].off + tokens[start - 1].len].clone()
+            if !(dot.len() == 1 && dot.byte(0) == '.') { break }
+            let qfirst = sql.byte(tokens[start - 2].off)
+            if !is_ident_start(qfirst) && !is_quoted_start(qfirst) { break }
+            let qraw = sql[tokens[start - 2].off..tokens[start - 2].off + tokens[start - 2].len].clone()
+            let qname = if is_quoted_start(qfirst) { unquote_ident(sql, tokens[start - 2].off, tokens[start - 2].len) } else { qraw }
+            full = "${qname}.${full}"
+            start -= 2
+        }
+        let end = i
+        while end + 2 < tokens.len() {
+            let dot = sql[tokens[end + 1].off..tokens[end + 1].off + tokens[end + 1].len].clone()
+            if !(dot.len() == 1 && dot.byte(0) == '.') { break }
+            let nfirst = sql.byte(tokens[end + 2].off)
+            if !is_ident_start(nfirst) && !is_quoted_start(nfirst) { break }
+            let nraw = sql[tokens[end + 2].off..tokens[end + 2].off + tokens[end + 2].len].clone()
+            let nname = if is_quoted_start(nfirst) { unquote_ident(sql, tokens[end + 2].off, tokens[end + 2].len) } else { nraw }
+            full = "${full}.${nname}"
+            end += 2
+        }
+        return .Some(NameUse { name: full, off: tokens[start].off })
     }
     .None
 }
 
-priv fn stmt_fail(mut db: bsqlite.Database, sql: str, e: bsqlite.Error) -> Error {
+/// The target table of an `INSERT INTO t (cols)` column-list failure: the table name when
+/// the culprit sits inside the first parenthesized list after the table, or `None`.
+priv fn insert_col_table(sql: str, refs: SqlRefs, culprit: u64) -> Option<str> {
+    let tokens = (try bsqlite.internal.tokenize(sql)).ok()?
+    if refs.tables.len() == 0 { return .None }
+    let want = refs.tables[0].off
+    let ti: u64 = 0
+    while ti < tokens.len() && tokens[ti].off != want { ti += 1 }
+    if ti >= tokens.len() { return .None }
+    let i = ti + 1
+    while i < tokens.len() {
+        let raw = sql[tokens[i].off..tokens[i].off + tokens[i].len].clone()
+        if raw.len() == 1 && raw.byte(0) == '(' {
+            let depth: u64 = 1
+            let j = i + 1
+            while j < tokens.len() && depth > 0 {
+                let inner = sql[tokens[j].off..tokens[j].off + tokens[j].len].clone()
+                if inner.len() == 1 && inner.byte(0) == '(' { depth += 1 }
+                if inner.len() == 1 && inner.byte(0) == ')' { depth -= 1 }
+                j += 1
+            }
+            if culprit > tokens[i].off && (depth > 0 || culprit < tokens[j - 1].off) {
+                return .Some(refs.tables[0].name.clone())
+            }
+            return .None
+        }
+        if is_ident_start(raw.byte(0)) {
+            let w = std.text.ascii_upper_str(raw)
+            if w == "SELECT" || w == "VALUES" { return .None }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The unknown function of a `NoSuchFunction` failure: an identifier the parser reached
+/// as a call that is no table and no known builtin. DDL positions name tables, not calls.
+priv fn missing_function(sql: str, refs: SqlRefs) -> Option<NameUse> {
+    let tokens = (try bsqlite.internal.tokenize(sql)).ok()?
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        let raw = sql[t.off..t.off + t.len].clone()
+        let first = raw.byte(0)
+        if !is_ident_start(first) && !is_quoted_start(first) { continue }
+        if i + 1 >= tokens.len() { continue }
+        let next = sql[tokens[i + 1].off..tokens[i + 1].off + tokens[i + 1].len].clone()
+        if !(next.len() == 1 && next.byte(0) == '(') { continue }
+        let name = if is_quoted_start(first) { unquote_ident(sql, t.off, t.len) } else { raw.clone() }
+        if table_named(refs.tables.view_of(), name) { continue }
+        if holds(KNOWN_FUNCTIONS, std.text.ascii_upper_str(name)) { continue }
+        if holds(SQL_WORDS, std.text.ascii_upper_str(name)) { continue }
+        return .Some(NameUse { name: name, off: t.off })
+    }
+    .None
+}
+
+priv fn stmt_fail(mut db: bsqlite.Database, sql: str, e: bsqlite.Error) -> Error needs { std.sys.Fs } {
     match e {
         .NaturalConstraint => Error { message: "${bsqlite.error_text(e)}: SQLITE_ERROR" },
-        .NotFound => match missing_table(sql) {
-            .Some(t) => Error { message: "no such table: ${t}: SQLITE_ERROR" },
+        .NotFound => match scan_refs(sql) {
+            .Some(refs) => {
+                for i in 0..refs.tables.len() {
+                    if refs_known(refs, refs.tables[i].name) { continue }
+                    if !table_exists(mut db, refs.tables[i].name) {
+                        return Error { message: "no such table: ${refs.tables[i].name}: SQLITE_ERROR" }
+                    }
+                }
+                match refs_columns(mut db, refs) {
+                    .Some(cols) => match missing_column(sql, refs, cols.view_of()) {
+                        .Some(found) => match insert_col_table(sql, refs, found.off) {
+                            .Some(t) => Error { message: "table ${t} has no column named ${found.name}: SQLITE_ERROR" },
+                            .None => if refs.set_lo != std.u64.MAX && found.off >= refs.set_lo && found.off < refs.set_hi {
+                                Error { message: "no such column: ${found.name}: SQLITE_ERROR" }
+                            } else {
+                                Error { message: "no such column: ${found.name} at offset ${found.off}: SQLITE_ERROR" }
+                            },
+                        },
+                        .None => store_fail("SQL error", e),
+                    },
+                    .None => store_fail("SQL error", e),
+                }
+            }
+            .None => store_fail("SQL error", e),
+        },
+        .NoSuchFunction => match scan_refs(sql) {
+            .Some(refs) => match missing_function(sql, refs) {
+                .Some(found) => Error { message: "no such function: ${found.name} at offset ${found.off}: SQLITE_ERROR" },
+                .None => store_fail("SQL error", e),
+            },
             .None => store_fail("SQL error", e),
         },
         .Sql { .. } => if has_open_paren(sql) {

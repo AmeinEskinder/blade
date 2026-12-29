@@ -1,0 +1,173 @@
+--- a/bsqlite/b10e_tests.blood
++++ b/bsqlite/b10e_tests.blood
+@@ -139,14 +139,14 @@
+         assert b10e_read_i64(mut db, "SELECT count(*) FROM v")? == 1
+         assert b10e_read_i64(mut db, "SELECT count(*) FROM log")? == 1
+ 
+-        // SQLite non-INNOCUOUS / DIRECTONLY functions remain unsupported.
+-        assert (try db.exec("SELECT load_extension('x')")) is .Err(.Unsupported)
+-        assert (try db.exec("SELECT fts3_tokenizer('x')")) is .Err(.Unsupported)
+-        assert (try db.exec("SELECT geopoly_debug('x')")) is .Err(.Unsupported)
+-        assert (try db.exec("SELECT median(a) FROM t")) is .Err(.Unsupported)
++        // Functions SQLite has but this engine does not are unknown, not unsupported.
++        assert (try db.exec("SELECT load_extension('x')")) is .Err(.NoSuchFunction)
++        assert (try db.exec("SELECT fts3_tokenizer('x')")) is .Err(.NoSuchFunction)
++        assert (try db.exec("SELECT geopoly_debug('x')")) is .Err(.NoSuchFunction)
++        assert (try db.exec("SELECT median(a) FROM t")) is .Err(.NoSuchFunction)
+         assert (try db.exec("SELECT bm25(a) FROM t")) is .Err(.Sql)
+-        assert (try db.exec("SELECT sqlite_log(1, 'x')")) is .Err(.Sql { .. })
+-        assert (try db.exec("SELECT percentile(a, 50) FROM t")) is .Err(.Sql { .. })
++        assert (try db.exec("SELECT sqlite_log(1, 'x')")) is .Err(.NoSuchFunction)
++        assert (try db.exec("SELECT percentile(a, 50) FROM t")) is .Err(.NoSuchFunction)
+         assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, prefix='2')")) is .Err(.Unsupported)
+     }
+ }
+--- a/bsqlite/error.blood
++++ b/bsqlite/error.blood
+@@ -10,6 +10,7 @@
+     Unsupported,
+     Sql { at: u64 },
+     NotFound,
++    NoSuchFunction,
+     Usage,
+     Ambiguous,
+     NaturalConstraint,
+@@ -89,6 +90,7 @@
+         .Unsupported => "unsupported SQLite feature"
+         .Sql(at) => "SQL syntax error at byte $at"
+         .NotFound => "not found"
++        .NoSuchFunction => "no such function"
+         .Usage => "usage error"
+         .Ambiguous => "ambiguous column name"
+         .NaturalConstraint => "a NATURAL join may not have an ON or USING clause"
+--- a/bsqlite/ffi/registry.blood
++++ b/bsqlite/ffi/registry.blood
+@@ -87,6 +87,7 @@
+         .Io => ABI_IO,
+         .Corrupt => ABI_CORRUPT,
+         .NotFound => ABI_NOTFOUND,
++        .NoSuchFunction => ABI_SQL,
+         .ResourceLimit => ABI_LIMIT,
+         .Full => ABI_FULL,
+         .Constraint => ABI_CONSTRAINT,
+--- a/bsqlite/schema/alter_tests.blood
++++ b/bsqlite/schema/alter_tests.blood
+@@ -265,7 +265,7 @@
+         assert (try db.exec("ALTER TABLE empty2 ADD COLUMN bad2 INT DEFAULT ((SELECT 1))")) is .Err(.Sql { .. })
+         assert (try db.exec("ALTER TABLE empty2 ADD COLUMN bad3 TEXT DEFAULT (foo.bar.baz)")) is .Err(.Sql { .. })
+         assert (try db.exec("ALTER TABLE empty2 ADD COLUMN bad4 TEXT DEFAULT (uuid())")) is .Err(_)
+-        assert (try db.exec("ALTER TABLE empty2 ADD COLUMN bad5 TEXT DEFAULT (custom_udf(1))")) is .Err(.Unsupported)
++        assert (try db.exec("ALTER TABLE empty2 ADD COLUMN bad5 TEXT DEFAULT (custom_udf(1))")) is .Err(.NoSuchFunction)
+         assert (try db.exec("ALTER TABLE empty2 ADD COLUMN bad6 TEXT DEFAULT (uuid() + ) DEFAULT 'ok'")) is .Err(_)
+     }
+ }
+--- a/bsqlite/schema/default_tests.blood
++++ b/bsqlite/schema/default_tests.blood
+@@ -136,7 +136,7 @@
+         "CREATE TABLE t(id INTEGER PRIMARY KEY, x INT DEFAULT (\"ORDER\"(1 ORDER BY 1)))",
+         "CREATE TABLE t(id INTEGER PRIMARY KEY, x INT DEFAULT (\"cast\"(1 ORDER BY 1)))",
+     ] {
+-        assert (try write_table(deferred_ok)) is .Err(.Sql { .. } | .Unsupported)
++        assert (try write_table(deferred_ok)) is .Err(.Sql { .. } | .Unsupported | .NoSuchFunction)
+         let d = write_table_with_key_mode(deferred_ok, default_hash_key(), .DeferUnsupported)?
+         let retained_defer: u64 = 0
+         let deferred = ss_default_exprs(d.table, .DeferUnsupported, mut retained_defer)?
+@@ -162,8 +162,8 @@
+         "CREATE TABLE t(x INT DEFAULT (my_udf(1 ORDER BY (SELECT 1))))",
+         "CREATE TABLE t(x INT DEFAULT (cast(1 AS INT ORDER BY 1)))",
+     ] {
+-        assert (try write_table(rejected)) is .Err(.Sql { .. } | .Unsupported)
+-        assert (try write_table_with_key_mode(rejected, default_hash_key(), .DeferUnsupported)) is .Err(.Sql { .. })
++        assert (try write_table(rejected)) is .Err(.Sql { .. } | .Unsupported | .NoSuchFunction)
++        assert (try write_table_with_key_mode(rejected, default_hash_key(), .DeferUnsupported)) is .Err(.Sql { .. } | .NoSuchFunction)
+     }
+     // Stored view and trigger validation (.StoredRead) shares parse_stored_call.
+     for view_sql in [
+@@ -288,7 +288,7 @@
+             assert rs.rows.len() == 1 && rs.rows[0].vals[0] is .Int(127)
+             let _ = db.exec("CREATE TABLE t_mm(a INT DEFAULT (min(${a127})), b INT DEFAULT (max(${a127})))")?
+             let _ = db.exec("INSERT INTO t_mm DEFAULT VALUES")?
+-            assert (try db.exec("CREATE TABLE t_bad_udf127(x INT DEFAULT (my_udf(${a127})))")) is .Err(.Sql { .. })
++            assert (try db.exec("CREATE TABLE t_bad_udf127(x INT DEFAULT (my_udf(${a127})))")) is .Err(.NoSuchFunction)
+             assert (try db.exec("CREATE TABLE t_bad_c(x TEXT DEFAULT (char(${c128})))")) is .Err(.ResourceLimit)
+             assert (try db.exec("CREATE TABLE t_bad_min(x INT DEFAULT (min(${a128})))")) is .Err(.ResourceLimit)
+             assert (try db.exec("CREATE TABLE t_bad_max(x INT DEFAULT (max(${a128})))")) is .Err(.ResourceLimit)
+--- a/bsqlite/schema/introspect.blood
++++ b/bsqlite/schema/introspect.blood
+@@ -73,6 +73,7 @@
+         Error.Unsupported => .None,
+         Error.Sql { .. } | Error.NaturalConstraint => .None,
+         Error.NotFound => .None,
++        Error.NoSuchFunction => .None,
+         Error.Usage => .None,
+         Error.Ambiguous => .None,
+         Error.IntegerOverflow => .None,
+@@ -130,6 +131,7 @@
+         Error.Unsupported => return [],
+         Error.Sql { .. } | Error.NaturalConstraint => return [],
+         Error.NotFound => return [],
++        Error.NoSuchFunction => return [],
+         Error.Usage => return [],
+         Error.Ambiguous => return [],
+         Error.IntegerOverflow => return [],
+--- a/bsqlite/sql/expr.blood
++++ b/bsqlite/sql/expr.blood
+@@ -162,6 +162,16 @@
+     scalar_id
+ }
+ 
++/// A name the scalar parser handles itself, outside the `*_of` tables: reaching the end of
++/// `parse_scalar_call` with one is an arity error, with any other name it is unknown.
++priv fn scalar_name_known(name: str) -> bool {
++    if name_eq(name, "coalesce") || name_eq(name, "ifnull") || name_eq(name, "nullif") { return true }
++    if name_eq(name, "iif") || name_eq(name, "if") || name_eq(name, "char") { return true }
++    if name_eq(name, "length") || name_eq(name, "octet_length") || name_eq(name, "typeof") { return true }
++    if name_eq(name, "abs") || name_eq(name, "upper") || name_eq(name, "lower") || name_eq(name, "hex") { return true }
++    false
++}
++
+ priv fn parse_scalar_call(mut _p: Parser, mut q: Query, name: str, at: u64, move args: Vec<ExprId>) -> ExprId fails { Error } {
+     let n: u64 = args.len()
+     if name_eq(name, "coalesce") && n >= 2 { return scalar_call(mut q, .Coalesce, move args) }
+@@ -204,8 +214,8 @@
+         if !math_arity(f, n) { fail Error.Sql { at } }
+         return scalar_call(mut q, .Math(f), move args)
+     }
+-    if n != 1 { fail Error.Sql { at } }
+-    fail Error.Unsupported
++    if scalar_name_known(name) { fail Error.Sql { at } }
++    fail Error.NoSuchFunction
+ }
+ 
+ /// An unquoted expression head is not always a name. In particular,
+--- a/bsqlite/tcl_parity_tests.blood
++++ b/bsqlite/tcl_parity_tests.blood
+@@ -4,6 +4,7 @@
+     match e {
+         .Unsupported => "Unsupported",
+         .NotFound => "NotFound",
++        .NoSuchFunction => "NoSuchFunction",
+         .Usage => "Usage",
+         .Ambiguous => "Ambiguous",
+         .Sql { .. } => "Sql",
+--- a/bsqlite/write/fast_dml_tests.blood
++++ b/bsqlite/write/fast_dml_tests.blood
+@@ -2100,6 +2100,7 @@
+         .Unsupported => 14,
+         .Sql { .. } | .NaturalConstraint => 15,
+         .NotFound => 16,
++        .NoSuchFunction => 27,
+         .Usage => 17,
+         .Ambiguous => 18,
+         .IntegerOverflow => 19,
+--- a/bsqlite/write/trigger/bind.blood
++++ b/bsqlite/write/trigger/bind.blood
+@@ -443,7 +443,7 @@
+         .Ok(_) => true,
+         // Preserve NotFound when target is still missing or when attaching env.outer
+         // trips prepare_nested_mode's lifted-subquery Unsupported guard before binding.
+-        .Err(Error.NotFound) | .Err(Error.Unsupported) => false,
++        .Err(Error.NotFound) | .Err(Error.Unsupported) | .Err(Error.NoSuchFunction) => false,
+         .Err(e) => fail e,
+     }
+ }
