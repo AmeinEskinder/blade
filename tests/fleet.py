@@ -156,7 +156,13 @@ def quorum():
         owner = bucket()["owners"][key]
         return set(owner["voters"].split(",")) == {Path(n.data, "replicas/node").read_text() for n in (a, b, c)}
     check("the owner has found both peers", eventually(ready))
-    base = bucket()
+    ltx = lambda: {name: size for name, size in bucket()["sizes"].items() if name.startswith(key.removesuffix("own.json"))}
+    def settled():
+        seen = ltx()
+        time.sleep(0.2)
+        return seen and seen == ltx()
+    check("the first change is in the bucket", bool(eventually(settled)))
+    base, stored = bucket(), ltx()
     # The server reads a PUT before sleeping. Dropping that request is essential:
     # killing its sender alone would let the server finish the write anyway.
     bucket(write_delay_ms=1500, reject_ltx=True)
@@ -164,7 +170,7 @@ def quorum():
         reply, seconds = took(lambda: a.get("add/quick/second", timeout=3))
         check(f"confirmation ahead of a 1500 ms PUT ({seconds * 1000:.1f} ms)", (reply, seconds < 1.4), ("2", True))
         check("the delayed PUT began", eventually(lambda: bucket()["requests"].get("rejected", 0) > base["requests"].get("rejected", 0)))
-        check("the bucket still lacks the changes", bucket()["sizes"], base["sizes"])
+        check("the bucket still lacks the changes", ltx(), stored)
         a.crash()
     finally:
         bucket(write_delay_ms=0, reject_ltx=False)
