@@ -35,6 +35,8 @@ blade build APP [--env NAME] [--out DIR]
 | `--hyperdrive ID=URL` | none | PostgreSQL or MySQL origin for this Hyperdrive ID. Repeat with distinct IDs |
 | `--mtls-cert ID=CERT.pem,KEY.pem` | none | Leaf-first client chain and matching unencrypted key for `mtls_certificates`. Repeat with distinct IDs |
 | `--email-endpoint URL` | none | Webhook for `send_email` bindings without a target service |
+| `--otel-endpoint URL` | none | OTLP/HTTP JSON collector; a bare origin appends `/v1/traces` and `/v1/logs`, otherwise preserves the exact path |
+| `--otel-header NAME=VALUE` | none | Collector header, repeatable. Prefer newline-separated `BLADE_OTEL_HEADERS` to keep credentials out of argv |
 | `--ai-endpoint URL` | none | Inference endpoint for Workers with an `ai` binding |
 | `--service DIR` | none | Another Worker. `services`, `script_name` and `tail_consumers` refer to the `name` in its config. Repeatable |
 | `--bucket s3://NAME[/PREFIX]` | none | Keep all data in this bucket, and share it with every other node that uses it |
@@ -58,6 +60,10 @@ in the environment or the file, then `localConnectionString` in the config. Neit
 These variables never become Worker bindings.
 
 ## Outbound client authentication and email
+
+OpenTelemetry export also requires `observability` in each Worker's config. Collector headers go only
+to egress. Export bypasses the Worker fetch allowlist; it does not grant Workers access to the collector.
+Redirects are refused. Export is best effort, bounded, and never awaited by a Worker response or shutdown.
 
 ```sh
 blade serve app --allow-fetch api.example.org --mtls-cert cert-1=/etc/blade/client.pem,/etc/blade/client.key
