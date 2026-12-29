@@ -85,3 +85,16 @@ test "dotenv normalizes CRLF and leaves quoted hashes, multiline text and litera
     assert vars.lookup("C") == .Some("first\nsecond")
     assert vars.lookup("D") == .Some("$$A")
 }
+
+test "Hyperdrive accepts only operator database URLs and keeps the query after the first equals sign" {
+    provide { std.sys.SystemEnv } {
+        let url = "postgresql://user:pass@db:6543/app?sslmode=require"
+        let .Some(o) = parse_options(["serve", "app", "--hyperdrive", "hd-1=${url}", "--hyperdrive", "hd-2=mysql://u:p@localhost/db"]) else { assert false; return }
+        assert o.hyperdrive.lookup("hd-1") == .Some(url.clone())
+        for bad in ["missing", "=postgres://u:p@db", "id=", "id=https://u:p@db", "id=postgres://u:p@:123/db", "id=mysql://u:p@db:0/x"] {
+            assert parse_options(["serve", "app", "--hyperdrive", bad.clone()]) is .None
+        }
+        assert parse_options(["serve", "app", "--hyperdrive", "id=${url}", "--hyperdrive", "id=${url}"]) is .None
+        assert parse_options(["deploy", "app", "--hyperdrive", "id=${url}", "--bucket", "s3://test", "--endpoint", "http://localhost"]) is .None
+    }
+}

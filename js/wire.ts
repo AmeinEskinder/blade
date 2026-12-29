@@ -32,6 +32,7 @@ interface EventState {
   run?: Invocation;
   /// Its `/tmp`, if the program has `node:fs`.
   files?: FsScope;
+  hyperdrive?: Map<string, DatabaseAddress>;
   /// The handler, and what it gave to `waitUntil`, which can grow while one waits for it.
   handler?: unknown;
   waiting?: Promise<unknown>[];

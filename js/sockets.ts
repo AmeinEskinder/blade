@@ -468,6 +468,16 @@ interface SocketBinding {
 const _socketAddress = (hostname: string, port: number): string =>
   (hostname.includes(":") && !hostname.startsWith("[") ? "[" + hostname + "]" : hostname) + ":" + port;
 
+const _databaseRoute = (host: string, port: number) => {
+  for (const addresses of [_event()?.hyperdrive, _startupDatabases]) {
+    if (!addresses) continue;
+    for (const db of addresses.values()) {
+      if ((db.host === host || db.ip === host) && db.port === port) return { hyperdrive: db.id, token: db.password };
+    }
+  }
+  return undefined;
+};
+
 const _dial = (address: string | SocketAddressInput, options?: SocketOptionsInput, binding?: SocketBinding): Socket => {
   const { hostname, port } = binding ? _bindingAddress(address) : _parseTcpAddress(address);
   if (binding) options = _bindingOptions(options);
@@ -480,7 +490,7 @@ const _dial = (address: string | SocketAddressInput, options?: SocketOptionsInpu
   const st = _tcpState(binding !== undefined, _socketAddress(hostname, port), allowHalfOpen);
   const sock = new Socket(st, secure, st.rx);
   const sent = _call((id) => {
-    const target = binding ? { to: binding.to, kind: "connect", ...binding.service } : { to: "net", kind: "tcp" };
+    const target = binding ? { to: binding.to, kind: "connect", ...binding.service } : { to: "net", kind: "tcp", ..._databaseRoute(hostname, port) };
     _send({ t: "req", id, ...target, host: hostname, port, secure, allowHalfOpen, body: st.txSid });
   });
   sent.then(({ head }) => {

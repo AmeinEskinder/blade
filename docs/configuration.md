@@ -14,6 +14,7 @@ any other that BLADE doesn't know stops the start with its name:
   "main": "worker.js",
   "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*"] },
   "vars": { "GREETING": "hello" },
+  "hyperdrive": [{ "binding": "DB_POOL", "id": "hd-1" }],
   "mtls_certificates": [{ "binding": "MY_CERT", "certificate_id": "cert-1" }],
   "send_email": [{ "name": "EMAIL", "allowed_destination_addresses": ["in@example.org"] }],
   "ratelimits": [{ "name": "RL", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } }],
@@ -65,6 +66,16 @@ To take a class from another Worker in this app, put the step in the receiving W
 Give `mail` with `--service`. It must give up the class and its export. The receiving Worker must
 export `Inbox`. A different `to` renames it too. BLADE reads service histories by Worker name,
 then the main Worker's. Together they must keep the steps already applied as their prefix.
+
+## Hyperdrive
+
+Give `env.DB_POOL.connectionString` to a database driver, or use `env.DB_POOL.connect()` for a socket.
+Read the address and password in the request that uses them. No `--allow-connect` is needed.
+Each environment needs its own `hyperdrive` list. The operator supplies the URL for each
+`id` with [`--hyperdrive` or `--secrets`](cli.md#hyperdrive).
+
+For local development an entry may also have `"localConnectionString": "postgres://app@localhost/books"`.
+Blade strips it before bundling or deploying. It accepts `caching` but does not cache query results.
 
 ## Client certificates and mail
 

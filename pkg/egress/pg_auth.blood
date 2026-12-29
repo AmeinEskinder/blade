@@ -1,0 +1,80 @@
+/// PostgreSQL v3 startup. Only this end speaks the database's authentication protocol.
+namespace egress
+
+priv fn pg_message(mut out: std.bytes.Bytes, tag: u8, body: [u8]) {
+    out.push_byte(tag)
+    out.push_u32_be((body.len + 4).to_u32())
+    out.push_bytes(body)
+}
+
+pub fn Database.startup(db: Database, mut out: std.bytes.Bytes) {
+    let params = "user\0${db.user}\0database\0${db.name}\0client_encoding\0UTF8\0\0"
+    out.push_u32_be((params.len() + 8).to_u32())
+    out.push_u32_be(196608)
+    out.push_str(params)
+}
+
+priv fn md5_hex(a: [u8], b: [u8]) -> Option<str> {
+    let table = crypto.Md5Table.new()
+    let slot = table.open()?
+    if !table.update(slot, a) || !table.update(slot, b) { return .None }
+    .Some(std.enc.hex_str(table.finish(slot)?))
+}
+
+/// The server must extend our nonce and prove it knows the same password before AuthenticationOk.
+priv fn scram(db: Database, nonce: str, challenge: str) -> Option<(str, str)> {
+    let fields = challenge.split(",")
+    if fields.len() != 3 || !fields[0].starts_with("r=${nonce}") || fields[0].len() <= nonce.len() + 2
+        || !fields[1].starts_with("s=") || !fields[2].starts_with("i=") { return .None }
+    let salt = (try std.enc.base64_decode_vec(fields[1][2..fields[1].len()], .Standard)).ok()?
+    let rounds = (try std.num.parse_u64(fields[2][2..fields[2].len()])).ok()?
+    if salt.is_empty() || rounds < 4096 || rounds > 100_000 { return .None }
+    let salted: [u8; 32] = [0; 32]
+    let _ = (try std.crypto.pbkdf2_hmac_sha256_into(db.password, salt, rounds.to_u32(), mut salted)).ok()?
+    let final = "c=biws,${fields[0]}"
+    let auth = "n=,r=${nonce},${challenge},${final}"
+    let key = std.crypto.hmac_sha256(salted, "Client Key")
+    let signature = std.crypto.hmac_sha256(std.crypto.sha256(key), auth)
+    let proof: [u8; 32] = [0; 32]
+    for i in 0..32 { proof[i] = key[i] ^ signature[i] }
+    let server = std.crypto.hmac_sha256(std.crypto.hmac_sha256(salted, "Server Key"), auth)
+    .Some(("${final},p=${std.enc.base64_str(proof, .Standard)}", "v=${std.enc.base64_str(server, .Standard)}"))
+}
+
+pub enum PgAuth { First, Nonce(str), Verify(str), Sent, Done }
+
+pub fn PgAuth.answer(mut a: PgAuth, db: Database, body: [u8], mut tx: std.bytes.Bytes) -> bool needs { std.sys.Random } {
+    if body.len < 4 { return false }
+    let code = std.bytes.load_u32_be(body, 0)
+    let rest = body[4..body.len]
+    if code == 0 && (a is .First || a is .Sent) && rest.len == 0 {
+        a = .Done
+    } else if code == 3 && a is .First && rest.len == 0 {
+        pg_message(mut tx, 'p', "${db.password}\0")
+        a = .Sent
+    } else if code == 5 && a is .First && rest.len == 4 {
+        let first = md5_hex(db.password, db.user) ?? return false
+        let second = md5_hex(first, rest) ?? return false
+        pg_message(mut tx, 'p', "md5${second}\0")
+        a = .Sent
+    } else if code == 10 && a is .First {
+        let names = std.text.from_utf8_slice(rest) ?? return false
+        if !names.split("\0").contains("SCRAM-SHA-256") { return false }
+        let nonce = std.enc.base64_str(std.sys.Random.bytes(18) ?? return false, .Standard)
+        let first = "n,,n=,r=${nonce}"
+        let response = std.bytes.Bytes.new()
+        response.push_str("SCRAM-SHA-256\0")
+        response.push_u32_be(first.len().to_u32())
+        response.push_str(first)
+        pg_message(mut tx, 'p', response.view_of())
+        a = .Nonce(nonce)
+    } else if code == 11 && a is .Nonce(nonce) {
+        let challenge = std.text.from_utf8_slice(rest) ?? return false
+        let .Some((proof, expected)) = scram(db, nonce, challenge) else { return false }
+        pg_message(mut tx, 'p', proof)
+        a = .Verify(expected)
+    } else if code == 12 && a is .Verify(expected) && std.crypto.ct_eq(expected, rest) {
+        a = .Sent
+    } else { return false }
+    true
+}

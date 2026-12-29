@@ -70,3 +70,5 @@ check "AI does not enable fetch" "$(get fetch)" "Outbound fetch is disabled; sta
 ai_start v1/chat/completions
 check "AI OpenAI-compatible endpoint" "$(get openai)" '{"choices":[{"message":{"content":"hello"}}]}'
 check "no forged requests or redirected credentials" "$(grep -Ec 'forged|admin|leaked' "$work/ai-log")" 0
+
+. tests/hyperdrive/run.sh

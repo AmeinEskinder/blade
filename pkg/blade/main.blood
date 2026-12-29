@@ -15,7 +15,7 @@ priv const MAX_STORAGE_LIMIT_BYTES: u64 = 1_099_511_627_776
 priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: blade serve [APP_DIR] [--env NAME] [--port N] [--host ADDR] [--data DIR] [--cells N] [--max-object-bytes N] [--max-data-bytes N]")
     std.sys.Stdio.eprintln("                   [--admin ADDR:PORT] [--secrets FILE] [--tls-cert FILE --tls-key FILE] [--mtls-cert ID=CERT,KEY]... [--email-endpoint URL] [--max-cpu-ms N] [--max-subrequests N]")
-    std.sys.Stdio.eprintln("                   [--service DIR]... [--allow-fetch HOST]... [--allow-connect HOST:PORT]... [--ai-endpoint URL]")
+    std.sys.Stdio.eprintln("                   [--service DIR]... [--allow-fetch HOST]... [--allow-connect HOST:PORT]... [--ai-endpoint URL] [--hyperdrive ID=URL]...")
     std.sys.Stdio.eprintln("                   [--bucket s3://NAME --endpoint URL [--region NAME] [--advertise ADDR:PORT] [--confirm bucket|peers]]")
     std.sys.Stdio.eprintln("       blade deploy APP_DIR [--env NAME] [--service DIR]... --bucket s3://NAME[/PREFIX] --endpoint URL [--region NAME]")
     std.sys.Stdio.eprintln("       blade build APP_DIR [--env NAME] [--out DIR]")
@@ -85,6 +85,13 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
         else if args[i] == "--max-data-bytes" { o.max_data_bytes = number(value, MIN_STORAGE_LIMIT_BYTES, MAX_STORAGE_LIMIT_BYTES) ?? return .None }
         else if args[i] == "--service" { o.services.push(worker(value)) }
         else if args[i] == "--allow-fetch" { o.allowed.push(value.clone()) }
+        else if args[i] == "--hyperdrive" {
+            let at = value.find("=") ?? return .None
+            let id = value[0..at].clone()
+            let url = value[at + 1..value.len()].clone()
+            if id.trim().is_empty() || o.hyperdrive.lookup(id).is_some() || egress.database(url).is_none() { return .None }
+            o.hyperdrive.insert(id, url)
+        }
         else if args[i] == "--mtls-cert" {
             let pair = value.split("=")
             if pair.len() != 2 || pair[0].trim().is_empty() || o.mtls.any(|cert: keeper.ClientCertificate| -> bool { cert.id == pair[0] }) { return .None }
@@ -126,7 +133,7 @@ priv fn run_jailed(role: str, link: i32, args: Vec<str>) -> u8 needs { std.os.Li
         let max_object_bytes = std.num.parse_u64(args[5]) ?? DEFAULT_MAX_OBJECT_BYTES
         let max_data_bytes = std.num.parse_u64(args[6]) ?? DEFAULT_MAX_DATA_BYTES
         let ceilings = config.Limits { cpu_ms: std.num.parse_u64(args[7]) ?? 1000, subrequests: std.num.parse_u64(args[8]) ?? 10_000 }
-        return provide { PartitionFs } { cell.run(link, args[0], args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 1, args[4] == "replicated", max_object_bytes, max_data_bytes, ceilings, args[9], args[10] == "rest", args[11] == "webhook", std.sys.Env.var("BLADE_BINDINGS") ?? "{}", args[12..args.len()].to_vec()) }
+        return provide { PartitionFs } { cell.run(link, args[0], args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 1, args[4] == "replicated", max_object_bytes, max_data_bytes, ceilings, args[9], args[10] == "rest", args[11] == "webhook", std.sys.Env.var("BLADE_BINDINGS") ?? "{}", std.sys.Env.var("BLADE_HYPERDRIVE") ?? "{}", args[12..args.len()].to_vec()) }
     }
     if role == "egress" {
         if (try handover.limit_threads(egress.MAX_THREADS)) is .Err(_) { fail front.StartError { message: "Cannot limit threads" } }

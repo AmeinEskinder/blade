@@ -32,6 +32,7 @@ blade build APP [--env NAME] [--out DIR]
 | `--max-data-bytes N` | 50 GiB | What all objects may keep, each cell an equal part of it |
 | `--allow-fetch HOST` | none | A host for `fetch` and client WebSockets, or `*.example.com`, or `*` for all public ones. Repeatable |
 | `--allow-connect HOST:PORT` | none | Where programs may open sockets, or `*.example.com:PORT`, `HOST:*`, or `*:*` for all public ones. Repeatable |
+| `--hyperdrive ID=URL` | none | PostgreSQL or MySQL origin for this Hyperdrive ID. Repeat with distinct IDs |
 | `--mtls-cert ID=CERT.pem,KEY.pem` | none | Leaf-first client chain and matching unencrypted key for `mtls_certificates`. Repeat with distinct IDs |
 | `--email-endpoint URL` | none | Webhook for `send_email` bindings without a target service |
 | `--ai-endpoint URL` | none | Inference endpoint for Workers with an `ai` binding |
@@ -40,6 +41,21 @@ blade build APP [--env NAME] [--out DIR]
 | `--endpoint URL` | | Of the S3 server. Needed with `--bucket` |
 | `--region NAME` | `AWS_REGION`, or `auto` | |
 | `--advertise ADDR:PORT` | 127.0.0.1:8788 | Where the other nodes reach this one, for example `[::1]:8788` |
+
+## Hyperdrive
+
+```sh
+blade serve app --hyperdrive hd-1=postgres://app@localhost/books
+```
+
+For passwords use `BLADE_HYPERDRIVE_hd-1=postgresql://app:password@db.example.org/books?sslmode=require`
+in the `--secrets` file on each node. A command line is visible to other users. Escape special characters
+in the user, password and database name as in a URL. Restart to change the origin.
+
+The flag wins over the file. Without a bucket, `.dev.vars` overrides the file. If none names the ID,
+blade tries `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_DB_POOL` for the binding `DB_POOL`
+in the environment or the file, then `localConnectionString` in the config. Neither fallback applies with a bucket.
+These variables never become Worker bindings.
 
 ## Outbound client authentication and email
 
@@ -135,7 +151,7 @@ Blood's native TLS implementation is unaudited and its authors advise against pr
 
 ## Outbound connections
 
-An app reaches nothing unless you name it with `--allow-fetch` or `--allow-connect`.
+Ordinary fetches and sockets need `--allow-fetch` or `--allow-connect`. A Hyperdrive binding grants only its own database.
 
 Outbound connections try both IPv4 and IPv6. Quote bracketed addresses in the shell, for example
 `--allow-fetch '[::1]'` or `--allow-connect '[2001:db8::1]:443'`. To allow a single HTTP or WebSocket port on an

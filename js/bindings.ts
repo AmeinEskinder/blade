@@ -62,8 +62,49 @@ const _mtlsFetcher = (certificateId: string) => ({
   },
 });
 
+interface DatabaseAddress {
+  id: string;
+  host: string;
+  ip: string;
+  password: string;
+  port: number;
+}
+
+// A fresh address for each invocation, shared by every read of the binding in it.
+const _startupDatabases = new Map<string, DatabaseAddress>();
+const _hyperdrive = ({ id, database }: { id: string; database?: { name: string; mysql: boolean } }) => {
+  const port = database?.mysql ? 3306 : 5432;
+  const name = database?.name ?? "hyperdrive";
+  const address = (): DatabaseAddress => {
+    const event = _event();
+    const addresses = event ? event.hyperdrive ??= new Map() : _startupDatabases;
+    const known = addresses.get(id);
+    if (known) return known;
+    const host = crypto.randomUUID() + ".hyperdrive.local";
+    const bytes = crypto.getRandomValues(new Uint8Array(4));
+    const ip = [bytes[0] | 240, bytes[1], bytes[2], bytes[3]].join(".");
+    const fresh = { id, host, ip, port, password: crypto.randomUUID() };
+    addresses.set(id, fresh);
+    return fresh;
+  };
+  return {
+    get host() { return address().host; },
+    get ip() { return address().ip; },
+    get port() { return port; },
+    get user() { return "hyperdrive"; },
+    get database() { return name; },
+    get password() { return address().password; },
+    get connectionString() {
+      const { host, password } = address();
+      return (database?.mysql ? "mysql" : "postgres") + "://hyperdrive:" + password + "@" + host + ":" + port + "/" + encodeURIComponent(name);
+    },
+    connect(): Socket { return _connect({ hostname: address().host, port }); },
+  };
+};
+
 const _BINDINGS: Record<string, (value: never) => unknown> = {
   mtls: _mtlsFetcher,
+  hyperdrive: _hyperdrive,
   loader: _workerLoader,
   var: (value: unknown): unknown => value,
   object({ class_name, script_name }: { class_name: string; script_name: string }): unknown {

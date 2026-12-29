@@ -125,6 +125,8 @@ declare const sender: ReturnType<typeof _sendEmail>;
 declare const limiter: ReturnType<typeof _rateLimit>;
 declare const version: ReturnType<typeof _versionMetadata>;
 declare const dataset: ReturnType<typeof _analyticsDataset>;
+declare const hyperdrive: ReturnType<typeof _hyperdrive>;
+const checkHyperdrive: CF.Hyperdrive = hyperdrive;
 declare const mtls: ReturnType<typeof _mtlsFetcher>;
 const checkEmailMessage: CF.EmailMessage = mail;
 const checkSendEmail: CF.SendEmail = sender;
@@ -149,7 +151,7 @@ export const conformance: unknown[] = [
   checkWorkflowCreate, checkWorkflowBatch, checkWorkflowGet, checkWorkflowSleep, checkAi, checkNamespace,
   checkCursor, checkFacetGet, checkLoaderCode, checkLoaderClass, checkLoaderTails, checkWorkflowSubscribe,
   checkRpcPromise, checkRpcProperty, checkRpcHandle,
-  checkEmailMessage, checkSendEmail, checkRateLimit, checkVersion, checkAnalytics, checkMtls,
+  checkEmailMessage, checkSendEmail, checkRateLimit, checkVersion, checkAnalytics, checkMtls, checkHyperdrive,
   checkDigestStream, checkWithEnv, checkQueue, checkMessageBatch, checkMessage,
 ];
 

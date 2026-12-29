@@ -21,6 +21,12 @@ order: 2
   `zlib` (gzip, deflate, Brotli and Zstandard) and a few smaller ones,
   with workerd's answers. `AsyncLocalStorage` with `nodejs_als` too. `pg`, `postgres`, `mysql2`, `ioredis` and `redis`
   reach their servers.
+- **Hyperdrive** exposes `connectionString`, `host`, `ip`, `port`, `user`, `password`, `database` and `connect()`.
+  For `postgres://` and `postgresql://` it supports cleartext password, MD5 and SCRAM-SHA-256 authentication.
+  The origin connection is plain by default or with `sslmode=disable`. With `require`, `verify-ca` or `verify-full`
+  blade requires TLS and verifies both certificate and name. These are the only URL options.
+  `mysql://` provides a TCP tunnel without pooling or password substitution. The server must accept the
+  synthetic login or the client must supply its own credentials.
 - **Keys and signatures:** `node:crypto` generates RSA, RSA-PSS, EC (P-256, P-384 and P-521), Ed25519 and X25519
   key pairs. It reads and writes PEM, DER and JWK, signs and verifies messages in one call or with `createSign`
   and `createVerify`, and computes shared secrets with `diffieHellman`. The same curves work in `crypto.subtle`.

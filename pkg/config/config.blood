@@ -31,6 +31,7 @@ pub struct Config {
     workflows: Vec<Workflow>
     tail_consumers: Vec<str>
     certificates: Vec<str>
+    hyperdrive: Vec<str>
     mail_targets: Vec<str>
     ai_egress: bool
     consumers: Vec<std.json.Value>
@@ -38,8 +39,8 @@ pub struct Config {
 }
 
 /// What BLADE reads at the top level.
-priv const TOP_LEVEL: [str; 26] = [
-    "mtls_certificates", "send_email", "ratelimits", "unsafe", "version_metadata", "analytics_engine_datasets",
+priv const TOP_LEVEL: [str; 27] = [
+    "hyperdrive", "mtls_certificates", "send_email", "ratelimits", "unsafe", "version_metadata", "analytics_engine_datasets",
     "main", "assets", "ai", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
     "worker_loaders", "services", "workflows", "tail_consumers", "compatibility_date", "compatibility_flags", "migrations", "rules", "define", "limits",
 ]
@@ -201,6 +202,29 @@ priv fn check_fields(v: std.json.Value, path: str, names: [str]) fails { AppErro
 /// Resolve before looking for the entry point, assets or esbuild. Never keep other environments
 /// in a deployment, including when deploying the default configuration.
 pub fn select(root: std.json.Value, name: str) -> std.json.Value fails { AppError } {
+    let selected = select_local(root, name)?
+    if selected.get_view("hyperdrive").is_none() { return selected }
+    let entries = std.buf.new<std.json.Value>()
+    for entry in list_of(selected, "", "hyperdrive")? {
+        check_drive(entry)?
+        let clean = std.json.object()
+        for key in ["binding", "id", "caching"] {
+            if entry.get_view(key) is .Some(v) { clean.push(key.clone(), v.to_owned()) }
+        }
+        entries.push(clean.finish())
+    }
+    let out = std.json.object()
+    if selected is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "hyperdrive" { out.push(keys[i].clone(), values[i].clone()) }
+        }
+    }
+    out.push("hyperdrive", .List { items: entries })
+    out.finish()
+}
+
+/// Only the operator reads localConnectionString, before bundling or starting any jail.
+pub fn select_local(root: std.json.Value, name: str) -> std.json.Value fails { AppError } {
     let .Object { keys, values } = root else { fail refused("the config must be an object") }
     if root.get_view("env") is .Some(env) && !env.is_object() { fail refused("env must be an object") }
     let overrides = if name.is_empty() { std.json.object().finish() } else {
@@ -211,8 +235,8 @@ pub fn select(root: std.json.Value, name: str) -> std.json.Value fails { AppErro
         section.to_owned()
     }
     // What Wrangler does not let an environment inherit.
-    let scoped: [str; 18] = [
-        "mtls_certificates", "send_email", "ratelimits", "unsafe", "version_metadata", "analytics_engine_datasets",
+    let scoped: [str; 19] = [
+        "hyperdrive", "mtls_certificates", "send_email", "ratelimits", "unsafe", "version_metadata", "analytics_engine_datasets",
         "vars", "define", "durable_objects", "workflows", "kv_namespaces", "r2_buckets", "d1_databases", "queues", "services", "tail_consumers", "ai", "worker_loaders",
     ]
     let out = std.json.object()
@@ -480,7 +504,22 @@ priv fn with_target(b: std.json.Value, service: Service) -> std.json.Value {
     out.finish()
 }
 
+priv fn check_drive(entry: std.json.Value) fails { AppError } {
+    check_fields(entry, "hyperdrive", ["binding", "id", "localConnectionString", "caching"])?
+    let id = text_of(entry, "id")
+    if !is_identifier(text_of(entry, "binding")) || id.trim().is_empty() || id.contains("\0") {
+        fail refused("hyperdrive needs a binding and id")
+    }
+    if entry.get_view("localConnectionString") is .Some(v) && v.as_str().is_none() {
+        fail refused("hyperdrive.localConnectionString must be a string")
+    }
+}
+
 pub fn read(config: std.json.Value) -> Config fails { AppError } {
+    read_with_databases(config, std.json.object().finish())?
+}
+
+pub fn read_with_databases(config: std.json.Value, databases: std.json.Value) -> Config fails { AppError } {
     check_config(config)?
     let _ = assets_of(config)?
     let own_name = text_of(config, "name")
@@ -501,6 +540,16 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
         .None => (),
         .Some(.Object { keys, values }) => { for i in 0..keys.len() { bindings.push(binding_json("var", keys[i], values[i])) } },
         .Some(_) => fail refused("vars must be an object"),
+    }
+    let hyperdrive: Vec<str> = []
+    for entry in list_of(config, "", "hyperdrive")? {
+        check_drive(entry)?
+        let id = text_of(entry, "id")
+        let info = std.json.object()
+        info.push("id", .Str { value: id.clone() })
+        if databases.get_view(id) is .Some(db) { info.push("database", db.to_owned()) }
+        bindings.push(binding_json("hyperdrive", text_of(entry, "binding"), info.finish()))
+        hyperdrive.push(id)
     }
     let certificates: Vec<str> = []
     for entry in list_of(config, "", "mtls_certificates")? {
@@ -725,7 +774,7 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
     let mode = if node_of(config) == .AsyncContext { ",\"als\":true" } else if node_of(config) == .All && !v2 { ",\"legacyNode\":true" } else { "" }
     let registry = if modern_registry(config) { ",\"modern\":true" } else { "" }
     let json = "{\"bindings\":[${std.text.join(bindings, ",")}]${registry}${mode}${assets_json}${flags_json}${date_json}${node_json(config)}}"
-    Config { json, limits: limits_of(config)?, defines: defines_of(config)?, rules, loaders, classes, migrations, services: bound, workflows, tail_consumers, certificates, mail_targets, ai_egress, consumers, crons }
+    Config { json, limits: limits_of(config)?, defines: defines_of(config)?, rules, loaders, classes, migrations, services: bound, workflows, tail_consumers, certificates, hyperdrive, mail_targets, ai_egress, consumers, crons }
 }
 
 priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
