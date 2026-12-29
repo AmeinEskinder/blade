@@ -419,15 +419,8 @@ class DurableObjectState<Id extends DurableObjectId | string = DurableObjectId> 
   }
   getHibernatableWebSocketEventTimeout(): number | null { return _hibWsTimeout; }
 }
-Object.defineProperty(DurableObjectState.prototype, Symbol.toStringTag, { value: "DurableObjectState", writable: true, enumerable: false, configurable: true });
-for (const name of [
-  "abort", "acceptWebSocket", "blockConcurrencyWhile", "getHibernatableWebSocketEventTimeout",
-  "getTags", "getWebSocketAutoResponse", "getWebSocketAutoResponseTimestamp", "getWebSockets",
-  "setHibernatableWebSocketEventTimeout", "setWebSocketAutoResponse", "waitUntil",
-]) {
-  const desc = Object.getOwnPropertyDescriptor(DurableObjectState.prototype, name);
-  if (desc) Object.defineProperty(DurableObjectState.prototype, name, { ...desc, enumerable: true });
-}
+_bindingClass(DurableObjectState);
+_illegalConstructor(DurableObjectState);
 
 const _boot = async ({ cls, obj, name }: FrameHead): Promise<void> => {
   _self = (cls as string) + "/" + (obj as string);

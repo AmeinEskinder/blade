@@ -16,7 +16,7 @@ interface CacheResponse {
   statusText: string;
   headers: [string, string][];
 }
-const _cacheRequest = (input: Request | string): Request => {
+const _cacheRequest = (input: Request | string | URL): Request => {
   const request = input instanceof Request ? input : new Request(String(input));
   if (!/^https?:\/\//i.test(request.url)) throw new TypeError("Invalid URL: " + request.url);
   return request;
@@ -32,10 +32,16 @@ const _cacheStub = (cache: Cache): StoreStub => {
   if (name === undefined) throw new TypeError("Illegal invocation");
   return _systemStub("$Cache", name, []);
 };
+const _unsupportedCacheMethod = (owner: string, method: string): never => {
+  throw new Error(`Failed to execute '${method}' on '${owner}': the method is not implemented.`);
+};
 class Cache {
-  constructor(name: string) { _cacheNames.set(this, name); }
-  get [Symbol.toStringTag](): string { return "Cache"; }
-  async put(input: Request | string, response: Response): Promise<void> {
+  constructor(key: symbol, name: string) { _requireInternal(key); _cacheNames.set(this, name); }
+  add(): never { return _unsupportedCacheMethod("Cache", "add"); }
+  addAll(): never { return _unsupportedCacheMethod("Cache", "addAll"); }
+  keys(): never { return _unsupportedCacheMethod("Cache", "keys"); }
+  matchAll(): never { return _unsupportedCacheMethod("Cache", "matchAll"); }
+  async put(input: Request | string | URL, response: Response): Promise<void> {
     const stub = _cacheStub(this);
     const request = _cacheRequest(input);
     if (request.method !== "GET") throw new TypeError("Cannot cache response to non-GET request.");
@@ -48,7 +54,7 @@ class Cache {
     const body = _takeBody(response);
     await _callStore(stub, "write", [request.url.split("#")[0], variant, meta], body instanceof Uint8Array ? _asStream(body) : body);
   }
-  async match(input: Request | string, options?: CacheQueryOptions): Promise<Response | undefined> {
+  async match(input: Request | string | URL, options?: CacheQueryOptions): Promise<Response | undefined> {
     const stub = _cacheStub(this);
     const request = _cacheRequest(input);
     if (request.method !== "GET" && request.method !== "HEAD" && !options?.ignoreMethod) return undefined;
@@ -59,7 +65,7 @@ class Cache {
     _freezeHeaders(hit.headers);
     return hit;
   }
-  async delete(input: Request | string, options?: CacheQueryOptions): Promise<boolean> {
+  async delete(input: Request | string | URL, options?: CacheQueryOptions): Promise<boolean> {
     const stub = _cacheStub(this);
     const request = _cacheRequest(input);
     if (request.method !== "GET" && !options?.ignoreMethod) return false;
@@ -67,10 +73,16 @@ class Cache {
   }
 }
 
-const _defaultCache = new Cache("default");
+const _defaultCache = new Cache(_internal, "default");
 class CacheStorage {
-  get [Symbol.toStringTag](): string { return "CacheStorage"; }
+  constructor(key: symbol) { _requireInternal(key); }
   get default(): Cache { return _defaultCache; }
-  async open(cacheName: unknown): Promise<Cache> { return new Cache("named:" + String(cacheName)); }
+  delete(): never { return _unsupportedCacheMethod("CacheStorage", "delete"); }
+  has(): never { return _unsupportedCacheMethod("CacheStorage", "has"); }
+  keys(): never { return _unsupportedCacheMethod("CacheStorage", "keys"); }
+  match(): never { return _unsupportedCacheMethod("CacheStorage", "match"); }
+  async open(cacheName: unknown): Promise<Cache> { return new Cache(_internal, "named:" + String(cacheName)); }
 }
-const caches = new CacheStorage();
+_bindingClass(Cache);
+_bindingClass(CacheStorage);
+const caches = new CacheStorage(_internal);

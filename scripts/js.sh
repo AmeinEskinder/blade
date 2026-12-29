@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # In dependency order: a class must come after the one it extends.
-runtime=(web clone base streams form wire websocket sockets http html assets cache storage object tail workers loader bindings ai capability rpc pipeline stores workflow workflow_steps kv r2 d1 queue metrics email scheduled context intl facets fs modules main)
+runtime=(web clone base streams form jsg wire websocket sockets http html assets cache storage object tail workers loader bindings ai capability rpc pipeline stores workflow workflow_steps kv r2 d1 queue metrics email scheduled context intl facets fs modules main)
 system=(system/classes system/queue system/schedule system/cron system/blobs system/cache system/kv system/r2 system/d1 system/metrics system/start)
 # The node: modules, as app.blood's node_source names them: one constant per module, so that a
 # program holds only the modules it imports. Files under internal/ are shared pieces that no app
@@ -43,7 +43,7 @@ constant() {
     echo "priv const ENGINE_PIN: str = \"$(cat package.lock vendor/.pin | sha256sum | cut -c1-16)\""
     echo
     echo '/// What every VM of an app starts with, before the modules of the program.'
-    constant RUNTIME_JS open "${runtime[@]}" global close
+    constant RUNTIME_JS open "${runtime[@]}" global webidl close
     echo
     echo '/// The program of the built-in objects, up to the call that starts it.'
     constant SYSTEM_JS "${runtime[@]}" "${system[@]}"

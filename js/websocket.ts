@@ -307,7 +307,7 @@ class WebSocket extends EventTarget {
   declare READY_STATE_CLOSED: number;
   constructor(url: unknown, protocols?: unknown) {
     super();
-    if (!arguments.length) throw new TypeError("Failed to construct 'WebSocket': 1 argument required, but only 0 present.");
+    if (!arguments.length) throw new TypeError("Failed to construct 'WebSocket': constructor parameter 1 is not of type 'string'.");
     const state: SocketState = {
       number: ++_lastId,
       peer: null,
@@ -529,15 +529,7 @@ const _socketFinishClose = (ws: WebSocket, s: SocketState, code: number, reason:
   else if (s.mode === "object") _objectEvent("webSocketClose", ws, code, reason, wasClean);
 };
 
-// Match workerd's enumerable prototype surface and non-enumerable Symbol.toStringTag.
-Object.defineProperty(WebSocket.prototype, Symbol.toStringTag, { value: "WebSocket", writable: true, enumerable: false, configurable: true });
-for (const name of [
-  "accept", "binaryType", "bufferedAmount", "close", "deserializeAttachment", "extensions",
-  "onclose", "onerror", "onmessage", "onopen", "protocol", "readyState", "send", "serializeAttachment", "url",
-]) {
-  const desc = Object.getOwnPropertyDescriptor(WebSocket.prototype, name);
-  if (desc) Object.defineProperty(WebSocket.prototype, name, { ...desc, enumerable: true });
-}
+_bindingClass(WebSocket);
 const _WS_CONSTS: [string, number][] = [
   ["CONNECTING", 0], ["OPEN", 1], ["CLOSING", 2], ["CLOSED", 3],
   ["READY_STATE_CONNECTING", 0], ["READY_STATE_OPEN", 1], ["READY_STATE_CLOSING", 2], ["READY_STATE_CLOSED", 3],
@@ -548,16 +540,21 @@ for (const [name, value] of _WS_CONSTS) {
 }
 
 class WebSocketPair {
-  [index: number]: WebSocket;
+  declare 0: WebSocket;
+  declare 1: WebSocket;
   constructor() {
     const a = new WebSocket(_WS_INTERNAL);
     const b = new WebSocket(_WS_INTERNAL);
     _wsState(a).peer = b;
     _wsState(b).peer = a;
-    this[0] = a;
-    this[1] = b;
+    Object.defineProperties(this, {
+      0: { value: a, enumerable: true, configurable: true },
+      1: { value: b, enumerable: true, configurable: true },
+    });
   }
 }
+
+_bindingClass(WebSocketPair);
 
 // A socket another VM owns, on its way through this one to the client.
 class _RemoteSocket {

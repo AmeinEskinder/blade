@@ -257,7 +257,12 @@ priv fn Cell.place_of(c: Cell, key: str) -> Option<u64> {
 pub fn Cell.hibernate(mut c: Cell) -> bool needs { CellServices } {
     let at = c.workers()
     while at < c.vms.len() {
-        if c.is_idle(at) { c.close_object(at) } else { at += 1 }
+        // The front has disconnected the clients. Roll back a transaction still
+        // holding their answers before another timer can commit its writes.
+        if !c.vms[at].gated.is_empty() && c.store_pending(at) {
+            c.stop_vm(at, "Shutdown with an open storage transaction")
+            c.close_object(at)
+        } else if c.is_idle(at) { c.close_object(at) } else { at += 1 }
     }
     if c.vms.len() > c.workers() { return false }
     for r in c.replicas.values_view() {

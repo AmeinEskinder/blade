@@ -44,8 +44,13 @@ interface QueueMessageInput {
   contentType?: unknown;
   delaySeconds?: unknown;
 }
-_BINDINGS.queue = ({ queue, delivery_delay = 0 }: { queue: string; delivery_delay?: unknown }): unknown => {
-  const stub = _systemStub("$Queue", queue, ["push"]);
+interface QueueMetrics {
+  backlogCount: number;
+  backlogBytes: number;
+  oldestMessageTimestamp?: Date;
+}
+const _queueBinding = ({ queue, delivery_delay = 0 }: { queue: string; delivery_delay?: unknown }) => {
+  const stub = _systemStub("$Queue", queue, ["push", "metrics"]);
   _delaySeconds(delivery_delay);
   const send = async (messages: PackedMessage[]): Promise<void> => {
     let total = 0;
@@ -57,13 +62,18 @@ _BINDINGS.queue = ({ queue, delivery_delay = 0 }: { queue: string; delivery_dela
     if (total > _MAX_BATCH) throw new RangeError("sendBatch() takes at most 256 KB");
     if (messages.length > 0) await stub.push(messages);
   };
-  return {
+  const binding = {
+    metrics: () => stub.metrics() as Promise<QueueMetrics>,
     send: async (body: unknown, { contentType = "json", delaySeconds = delivery_delay }: QueueSendOptions = {}): Promise<void> =>
       await send([_packMessage(body, contentType, delaySeconds)]),
     sendBatch: async (messages: unknown, options: QueueSendOptions = {}): Promise<void> => await send(Array.from(messages as QueueMessageInput[], (m) =>
       _packMessage(m.body, m.contentType ?? "json", m.delaySeconds ?? options.delaySeconds ?? delivery_delay))),
   };
+  _bindingMethods(binding);
+  return binding;
 };
+
+_BINDINGS.queue = _queueBinding;
 
 /// A message a queue consumer gets: its id, when it was sent, its attempts, and its body.
 interface QueueMessage {
