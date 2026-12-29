@@ -103,7 +103,15 @@ order: 2
   `sql.exec`, `kv` and async storage, `transaction` and `transactionSync`; alarms; hibernating WebSockets with tags,
   attachments and automatic answers. SQL cursors support early `close()` and `using`.
   A failed `blockConcurrencyWhile` breaks pending calls and rolls back open transactions. Get a fresh
-  stub to reach the next instance. Point-in-time recovery is unavailable.
+  stub to reach the next instance.
+  `getCurrentBookmark()` and `getBookmarkForTime(number | Date)` give points in the root object's
+  history. Bookmarks sort in commit order within one object. `onNextSessionRestoreBookmark(point)`
+  returns the current bookmark for undo. The last choice takes effect on abort, hibernation or restart.
+  Choose the current point to cancel. A restore includes SQL, KV, alarms and all facets. Facets cannot
+  choose a point of their own. A bookmark cannot split an open transaction.
+  History is bounded by space and commits, with no guaranteed number of days. A time in the future
+  or before the retained history, and a foreign, damaged or expired bookmark, throw.
+  The pinned local workerd numbers bookmark requests and refuses time lookup and restore.
   `ctx.facets.get(name, () => ({ class: ctx.exports.Child }))` opens a child with its own SQL and KV storage.
   `abort(name, error)` resets it and keeps its data. `delete(name)` removes its data and descendants.
   `clone(source, target)` copies a subtree. Exported facet classes can set independent storage alarms.

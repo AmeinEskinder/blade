@@ -340,7 +340,6 @@ const _makeStorage = (facet?: FacetPath, startup?: () => string): DurableObjectS
 interface DurableObjectTransaction extends DurableObjectStorage {
   rollback(): void;
 }
-const _noPitr = "This Durable Object's storage back-end does not implement point-in-time recovery.";
 class DurableObjectStorage {
   #owner: StorageOwner;
   declare kv: SyncKvStorage;
@@ -458,24 +457,27 @@ class DurableObjectStorage {
     else __blade_alarm("delete");
   }
 
-  // The local backend numbers each bookmark request in the owner's transaction.
-  // deleteAll resets the sequence and rolling back a savepoint rewinds it.
-  async getCurrentBookmark(): Promise<string> {
-    const { facet } = this.#owner;
-    const next = facet ? __blade_facet(facet(), "sql", "sequence", true) : __blade_sql("sequence", true);
-    return "00000000-" + (next - 1).toString(16).padStart(8, "0") + "-00000000-00000000000000000000000000000000";
+  #requireRoot(): void {
+    if (this.#owner.facet) throw new Error("Bookmarks belong to the root Durable Object.");
   }
-  async getBookmarkForTime(timestamp: unknown): Promise<never> {
+  async getCurrentBookmark(): Promise<string> {
+    this.#requireRoot();
+    return __blade_bookmark("current");
+  }
+  async getBookmarkForTime(timestamp: number | Date): Promise<string> {
     if (!(timestamp instanceof Date) && typeof timestamp !== "number") {
       throw new TypeError("Failed to execute 'getBookmarkForTime' on 'DurableObjectStorage': parameter 1 is not of type 'date'.");
     }
-    if (!Number.isFinite(new Date(timestamp).getTime())) throw new TypeError("The value cannot be converted because it is not a valid Date.");
-    throw new Error(_noPitr);
+    const ms = new Date(timestamp).getTime();
+    if (!Number.isFinite(ms)) throw new TypeError("The value cannot be converted because it is not a valid Date.");
+    this.#requireRoot();
+    return __blade_bookmark("time", ms);
   }
-  async onNextSessionRestoreBookmark(bookmark: unknown): Promise<never> {
+  async onNextSessionRestoreBookmark(bookmark: string): Promise<string> {
     if (!arguments.length) throw new TypeError("Failed to execute 'onNextSessionRestoreBookmark' on 'DurableObjectStorage': parameter 1 is not of type 'string'.");
     if (typeof bookmark === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
-    throw new Error(_noPitr);
+    this.#requireRoot();
+    return __blade_bookmark("restore", String(bookmark));
   }
   // Writes are durable before anything leaves the object.
   async sync(): Promise<void> {}

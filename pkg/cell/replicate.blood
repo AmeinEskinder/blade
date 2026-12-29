@@ -155,7 +155,7 @@ pub fn Cell.capture(mut c: Cell, at: u64) -> bool needs { std.sys.Clock, std.sys
     let captured = std.sync.Shared.with_mutex<Host, Option<Option<i64>>>(c.host, |mut h: Host| -> Option<Option<i64>> {
         try {
             h.stores[at - workers].capture(to, number, now)?
-            h.stores[at - workers].alarm()?
+            h.stores[at - workers].wake_time()?
         }
     })
     match captured {

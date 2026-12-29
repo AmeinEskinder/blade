@@ -54,6 +54,9 @@ declare function __blade_kv(
   reverse: boolean,
 ): [string, string][];
 declare function __blade_kv(op: "deleteAll"): null;
+declare function __blade_bookmark(op: "current"): string;
+declare function __blade_bookmark(op: "time", ms: number): string;
+declare function __blade_bookmark(op: "restore", bookmark: string): string;
 /// The running object's alarm: what `setAlarm` wrote, or null. Values pass
 /// through to the host, which refuses what is not a time or null.
 declare function __blade_alarm(op: "set", at: unknown): null;

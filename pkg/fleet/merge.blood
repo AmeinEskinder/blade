@@ -66,6 +66,15 @@ priv fn merge_sources(mut sources: Vec<Pages>, to: str) needs { std.sys.Fs } fai
     defer std.sys.Fs.close_quiet(move file)
     let out = std.bytes.Bytes.new()
     let encoder = ltx.Encoder.new(ltx.Header { page_size: last.page_size, pages: last.pages, min: first.min, max: last.max, timestamp_ms: last.timestamp_ms }, mut out)
+    // A restore can shrink the file. Later growth must not bring a page
+    // of the discarded tail back, even when all three changes merge.
+    let live = std.Vec.filled<u32>(sources.len(), last.pages)
+    let limit = last.pages
+    for step in 0..sources.len() {
+        let i = sources.len() - 1 - step
+        limit = std.num.min(limit, sources[i].header()?.pages)
+        live[i] = limit
+    }
     let filled: u32 = 0
     loop {
         // The lowest page any file is at. Of several versions the last file's counts.
@@ -76,8 +85,7 @@ priv fn merge_sources(mut sources: Vec<Pages>, to: str) needs { std.sys.Fs } fai
             if comes_first { next = .Some((page.number, i)) }
         }
         let .Some((number, newest)) = next else { break }
-        // The database may have shrunk since.
-        if number <= last.pages && sources[newest].page is .Some(page) {
+        if number <= live[newest] && sources[newest].page is .Some(page) {
             // Files that begin with the first change have to have every page.
             while first.min == 1 && filled + 1 < number {
                 filled += 1

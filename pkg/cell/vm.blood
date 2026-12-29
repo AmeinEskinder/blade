@@ -32,6 +32,8 @@ priv const FN_UPLOAD: u64 = 16
 priv const FN_FACET: u64 = 17
 /// Minting OIDC tokens for the running Worker's declared bindings.
 priv const FN_OIDC: u64 = 18
+/// Reading and restoring ordered LTX bookmarks at session boundaries.
+priv const FN_BOOKMARK: u64 = 19
 
 priv const CB_FAILED: i64 = -2
 priv const CB_REPLY: i64 = -102
@@ -60,6 +62,8 @@ pub linear struct Host {
     stores: Vec<storage.Store>
     /// The object whose VM is running; `None` while the worker's is.
     active: Option<u64>
+    active_key: str = ""
+    bookmarked: bool = false
     facet_owner: Option<u64> = .None
     /// Of the Worker whose program is running, also inside its objects.
     assets: Option<u64>
@@ -266,6 +270,22 @@ priv fn store_op(op: u64) -> Option<storage.Op> {
 }
 
 priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec<u8>>) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, handover.ThreadTime } fails { HostError, storage.Error } {
+    if op == FN_BOOKMARK {
+        let at = h.active ?? fail HostError { message: "Only a Durable Object has storage" }
+        h.give_sql_time(at)
+        if h.stores[at].pending() { fail HostError { message: "Cannot take a bookmark inside a transaction" } }
+        h.stores[at].keep_cursors()
+        let key = h.active_key.clone()
+        let (ok, due) = h.commit(at, key)
+        if due.is_some() { h.bookmarked = true }
+        if !ok { fail HostError { message: "Storage could not be saved" } }
+        if arg_text(args, 0) == .Some("restore") && !h.index_alarm(key, .Some(0)) {
+            fail HostError { message: "Cannot schedule restore" }
+        }
+        let answer = h.stores[at].bookmark(args, wall_ms())?
+        h.count_disk(at)
+        return answer
+    }
     if op == FN_FACET {
         if h.facet_owner is .Some(parent) {
             h.give_sql_time(parent)
@@ -426,6 +446,7 @@ priv fn new_runtime(cpu_ms: u64) -> bless.Runtime needs { std.sys.Clock } {
     let sync = bless.HOST_FLAG_SYNC
     bless.rt_register_host_fn(mut rt, "__blade_asset", 4, sync, HOST_CB, FN_ASSET)
     bless.rt_register_host_fn(mut rt, "__blade_html", 3, sync, HOST_CB, FN_HTML)
+    bless.rt_register_host_fn(mut rt, "__blade_bookmark", 2, sync, HOST_CB, FN_BOOKMARK)
     bless.rt_register_host_fn(mut rt, "__blade_facet", 9, sync, HOST_CB, FN_FACET)
     bless.rt_register_host_fn(mut rt, "__blade_sql", 3, sync, HOST_CB, FN_SQL)
     bless.rt_register_host_fn(mut rt, "__blade_kv", 7, sync, HOST_CB, FN_KV)

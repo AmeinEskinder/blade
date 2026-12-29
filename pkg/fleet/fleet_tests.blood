@@ -134,3 +134,28 @@ test "fleet keys accept a legacy secret and preserve an overlap on upgrade" {
         assert (try parse_keys(bucket.Object { etag: "", body })).is_err()
     }
 }
+
+test "merging across a restore does not revive the discarded tail" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let dir = "/tmp/blade-restore-merge-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let paths: Vec<str> = []
+        for n in 1..=3 {
+            let path = "${dir}/${n}.ltx"
+            let bytes = std.bytes.Bytes.new()
+            let count = if n == 2 { 1u32 } else { 3u32 }
+            let writer = ltx.Encoder.new(ltx.Header { page_size: 512, pages: count, min: n, max: n, timestamp_ms: n.to_i64() }, mut bytes)
+            writer.page(1, std.Vec.filled<u8>(512, n.to_u8()), mut bytes)
+            if n == 1 { writer.page(2, std.Vec.filled<u8>(512, 2), mut bytes) }
+            if count == 3 { writer.page(3, std.Vec.filled<u8>(512, 3), mut bytes) }
+            writer.finish(mut bytes)
+            std.sys.Fs.write(path, bytes.into_vec())?
+            paths.push(path)
+        }
+        merge_changes(paths, "${dir}/all")?
+        build_database(["${dir}/all"], "${dir}/db")?
+        let data = std.sys.Fs.read("${dir}/db")?
+        assert data.len() == 1536 && data[0] == 3 && data[512] == 0 && data[1024] == 3
+    }
+}

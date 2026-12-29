@@ -245,7 +245,7 @@ export const cases = [
     "/alarms", "/websockets", "/block-concurrency", "/storage-sync",
     "/transaction", "/ws-message-types",
     "/storage-put-entries", "/storage-list-fields", "/method-lengths",
-    "/storage-surface", "/stub-surface",
+    "/storage-surface", "/storage-bookmark-backend", "/stub-surface",
     "/state-surface",
     "/block-refusals", "/nested-block-order",
     "/exports-surface",

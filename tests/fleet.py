@@ -39,6 +39,29 @@ def holds(node, keys):
     return all(now[k]["node"] == Path(node.data, "replicas/node").read_text() for k in keys)
 
 
+def bookmarks():
+    a = Node(1, prefix="bookmarks")
+    check("first version", a.get("add/pitr/first"), "1")
+    first = a.get("mark/pitr")
+    for i in range(18):
+        a.get(f"add/pitr/v{i}")
+    undo = a.get(f"restore/pitr/{first}")
+    check("a later undo point", undo > first and undo == a.get("mark/pitr"))
+    check("scheduling leaves the owner alone", a.get("count/pitr"), "19")
+    a.get("reset/pitr")
+    check("the owner publishes the restored database", a.get("list/pitr"), "first")
+    restored = a.get("mark/pitr")
+    check("restore advances the bookmark", restored > undo)
+    a.crash()
+    b = Node(2, prefix="bookmarks")
+    check("another node sees the restored state", b.get("list/pitr"), "first")
+    check("the old epoch's undo point still works", b.get(f"restore/pitr/{undo}") >= restored)
+    b.stop()
+    c = Node(3, prefix="bookmarks")
+    check("an unconsumed restore follows the object", c.get("count/pitr"), "19")
+    c.stop()
+
+
 def clean_hibernation():
     if ENDPOINT: return
     a, b = Node(1, prefix="sleep", peers=True), Node(2, prefix="sleep", peers=True)
@@ -1172,6 +1195,7 @@ def everything():
         artifacts()
         deployed_tails()
         class_migrations()
+    bookmarks()
     clean_hibernation()
     frozen_reads()
     bucket_blip()
