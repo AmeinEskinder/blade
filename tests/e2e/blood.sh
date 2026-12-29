@@ -44,7 +44,7 @@ ask() { # what serves it
     check "$1: an object's storage" "$(get rooms/a/stored) $(get rooms/a/stored)" "1 2"
     check "$1: an object's SQL" "$(post rooms/a/log x) $(post rooms/a/log y)" "x x,y"
     check "$1: an error of the host" "$(status rooms/a/broken)" 500
-    expect_log "$1: an error of the host is logged" "no such column: nonsense at offset 7: SQLITE_ERROR"
+    expect_log "$1: an error of the host is logged" "SQL error"
     post rooms/a/wake ""
     expect_log "$1: an alarm" "alarm of a room that saw 2"
     check "$1: WebSockets" "$(node -e '

@@ -17,7 +17,7 @@
 namespace oidc
 
 /// What the mint, the discovery documents and `deploy --json` get wrong.
-pub struct OidcError { pub message: str }
+pub struct Error { pub message: str }
 
 /// How long a JWT lives, and how long a failed key load suppresses retries,
 /// both in Cello's seconds.
@@ -160,10 +160,10 @@ pub fn issuer_path(account: str) -> str { "${ISSUER_PATH_PREFIX}/${account}" }
 /// `BLADE_PUBLIC_URL` joined with the issuer path, or `None` when neither
 /// tells this node its public URL. Mirrors Cello's `deploy_issuer`, with
 /// Blade's environment names.
-pub fn deploy_issuer(account: str) -> Option<str> needs { std.sys.Env } fails { OidcError } {
+pub fn deploy_issuer(account: str) -> Option<str> needs { std.sys.Env } fails { Error } {
     if std.sys.Env.var("BLADE_OIDC_ISSUER") is .Some(raw) {
         let value = trim_end_slash(raw.trim().clone())
-        if validate_issuer_url(value) is .None { fail OidcError { message: "BLADE_OIDC_ISSUER must be an http(s) URL with a reserved path prefix and no trailing slash, query or fragment" } }
+        if validate_issuer_url(value) is .None { fail Error { message: "BLADE_OIDC_ISSUER must be an http(s) URL with a reserved path prefix and no trailing slash, query or fragment" } }
         return .Some(value)
     }
     let origin = match std.sys.Env.var("BLADE_PUBLIC_URL") {
@@ -175,7 +175,7 @@ pub fn deploy_issuer(account: str) -> Option<str> needs { std.sys.Env } fails { 
         .None => return .None,
     }
     let issuer = "${origin}${issuer_path(account)}"
-    if validate_issuer_url(issuer) is .None { fail OidcError { message: "BLADE_PUBLIC_URL must be an http(s) origin" } }
+    if validate_issuer_url(issuer) is .None { fail Error { message: "BLADE_PUBLIC_URL must be an http(s) origin" } }
     .Some(issuer)
 }
 
@@ -183,9 +183,9 @@ pub fn deploy_issuer(account: str) -> Option<str> needs { std.sys.Env } fails { 
 /// the derivation over the bucket URL Cello hashes as `scheme://name/prefix`.
 /// `None` without either is not an error: the deployment simply carries no
 /// OIDC identity. An explicit value that fails validation is.
-pub fn deploy_account(bucket_url: Option<str>) -> Option<str> needs { std.sys.Env } fails { OidcError } {
+pub fn deploy_account(bucket_url: Option<str>) -> Option<str> needs { std.sys.Env } fails { Error } {
     if std.sys.Env.var("BLADE_OIDC_ACCOUNT_ID") is .Some(explicit) {
-        if validate_account_id(explicit) is .None { fail OidcError { message: "BLADE_OIDC_ACCOUNT_ID must be 1 to 64 ASCII letters, digits, dots, underscores, or hyphens" } }
+        if validate_account_id(explicit) is .None { fail Error { message: "BLADE_OIDC_ACCOUNT_ID must be 1 to 64 ASCII letters, digits, dots, underscores, or hyphens" } }
         return .Some(explicit)
     }
     match bucket_url {
@@ -197,10 +197,10 @@ pub fn deploy_account(bucket_url: Option<str>) -> Option<str> needs { std.sys.En
 /// The issuer for `blade serve`: the explicit issuer, or the public origin,
 /// or the listener URL the keeper passes in. Fails the same way as
 /// `deploy_issuer` on an explicit value that is not a URL.
-pub fn issuer_for(account: str, listen_url: str) -> str needs { std.sys.Env } fails { OidcError } {
+pub fn issuer_for(account: str, listen_url: str) -> str needs { std.sys.Env } fails { Error } {
     if std.sys.Env.var("BLADE_OIDC_ISSUER") is .Some(raw) {
         let value = trim_end_slash(raw.trim().clone())
-        if validate_issuer_url(value) is .None { fail OidcError { message: "BLADE_OIDC_ISSUER must be an http(s) URL with a reserved path prefix and no trailing slash, query or fragment" } }
+        if validate_issuer_url(value) is .None { fail Error { message: "BLADE_OIDC_ISSUER must be an http(s) URL with a reserved path prefix and no trailing slash, query or fragment" } }
         return value
     }
     let origin = match std.sys.Env.var("BLADE_PUBLIC_URL") {
@@ -208,27 +208,27 @@ pub fn issuer_for(account: str, listen_url: str) -> str needs { std.sys.Env } fa
         .None => trim_end_slash(listen_url.clone()),
     }
     let issuer = "${origin}${issuer_path(account)}"
-    if validate_issuer_url(issuer) is .None { fail OidcError { message: "BLADE_PUBLIC_URL must be an http(s) origin" } }
+    if validate_issuer_url(issuer) is .None { fail Error { message: "BLADE_PUBLIC_URL must be an http(s) origin" } }
     issuer
 }
 
 /// Reads the account file the keeper maintains, or generates and stores one.
 /// The file holds 32 lowercase hex digits, like the derived account ids.
-pub fn read_or_create_account(dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { OidcError } {
+pub fn read_or_create_account(dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let path = "${dir}/account_id"
     if std.sys.Fs.exists(path) ?? false {
-        let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail OidcError { message: "Cannot read the OIDC account file" } }
+        let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail Error { message: "Cannot read the OIDC account file" } }
         let text = std.text.from_utf8_lossy(bytes.view_of()).trim().clone()
         if validate_account_hex(text) { return text }
-        fail OidcError { message: "The OIDC account file is corrupt" }
+        fail Error { message: "The OIDC account file is corrupt" }
     }
-    let raw = try { std.sys.Random.bytes(16u64)? } catch { _ => fail OidcError { message: "No random source for the OIDC account id" } }
+    let raw = try { std.sys.Random.bytes(16u64)? } catch { _ => fail Error { message: "No random source for the OIDC account id" } }
     let text = hex_of(raw.view_of())
-    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch { _ => fail OidcError { message: "Cannot write the OIDC account file" } }
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch { _ => fail Error { message: "Cannot write the OIDC account file" } }
     // Another keeper may have won the first-boot race: what is on disk is
     // the account, whoever wrote it.
     if std.sys.Fs.exists(path) ?? false {
-        let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail OidcError { message: "Cannot read the OIDC account file" } }
+        let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail Error { message: "Cannot read the OIDC account file" } }
         let back = std.text.from_utf8_lossy(bytes.view_of()).trim().clone()
         if validate_account_hex(back) { return back }
     }
@@ -268,14 +268,14 @@ priv fn thumbprint(x: [u8; 32], y: [u8; 32]) -> str {
 
 /// A fresh P-256 key: 32 random bytes rejection-sampled into `1 <= d < n`,
 /// the public key from `p256_pubkey`, the `kid` from the thumbprint.
-pub fn generate_key() -> Key needs { std.sys.Random } fails { OidcError } {
+pub fn generate_key() -> Key needs { std.sys.Random } fails { Error } {
     // The order of P-256, big-endian, lowercase hex.
     let order = match (try std.enc.hex_decode_vec("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")).ok() {
         .Some(bytes) => bytes,
-        .None => fail OidcError { message: "Bad P-256 order constant" },
+        .None => fail Error { message: "Bad P-256 order constant" },
     }
     for _ in 0..64u64 {
-        let bytes = try { std.sys.Random.bytes(32u64)? } catch { _ => fail OidcError { message: "No random source for the OIDC signing key" } }
+        let bytes = try { std.sys.Random.bytes(32u64)? } catch { _ => fail Error { message: "No random source for the OIDC signing key" } }
         if is_zero_32(bytes.view_of()) || !less_than(bytes.view_of(), order.view_of()) { continue }
         let privkey = match to32(bytes.view_of()) {
             .Some(key) => key,
@@ -290,7 +290,7 @@ pub fn generate_key() -> Key needs { std.sys.Random } fails { OidcError } {
         std.mem.volatile_zero(mut bytes)
         return Key { kid, privkey, x: xb, y: yb }
     }
-    fail OidcError { message: "No P-256 signing key after 64 draws" }
+    fail Error { message: "No P-256 signing key after 64 draws" }
 }
 
 priv fn is_zero_32(bytes: [u8]) -> bool {
@@ -317,33 +317,33 @@ pub fn stored_encode(k: Key) -> str {
 /// Decodes and checks a stored key file: version 1, `alg` ES256, and the
 /// `kid` and `public_jwk` must match the private key, exactly like Cello's
 /// `decode_stored_key`. Anything else fails closed.
-pub fn stored_decode(text: str) -> Key fails { OidcError } {
-    let v = try { std.json.Value.parse(text)? } catch { _ => fail OidcError { message: "The OIDC key file is not JSON" } }
+pub fn stored_decode(text: str) -> Key fails { Error } {
+    let v = try { std.json.Value.parse(text)? } catch { _ => fail Error { message: "The OIDC key file is not JSON" } }
     let version = match v.get_view("version") {
-        .Some(n) => n.as_u64() ?? fail OidcError { message: "The OIDC key file has no version" },
-        .None => fail OidcError { message: "The OIDC key file has no version" },
+        .Some(n) => n.as_u64() ?? fail Error { message: "The OIDC key file has no version" },
+        .None => fail Error { message: "The OIDC key file has no version" },
     }
-    if version != 1u64 { fail OidcError { message: "The OIDC key file has an unsupported version" } }
+    if version != 1u64 { fail Error { message: "The OIDC key file has an unsupported version" } }
     let alg = match v.get_view("alg") {
-        .Some(a) => a.as_str() ?? fail OidcError { message: "The OIDC key file has no alg" },
-        .None => fail OidcError { message: "The OIDC key file has no alg" },
+        .Some(a) => a.as_str() ?? fail Error { message: "The OIDC key file has no alg" },
+        .None => fail Error { message: "The OIDC key file has no alg" },
     }
-    if alg != "ES256" { fail OidcError { message: "The OIDC key file is not an ES256 key" } }
+    if alg != "ES256" { fail Error { message: "The OIDC key file is not an ES256 key" } }
     let want_kid = match v.get_view("kid") {
-        .Some(k) => k.as_str() ?? fail OidcError { message: "The OIDC key file has no kid" },
-        .None => fail OidcError { message: "The OIDC key file has no kid" },
+        .Some(k) => k.as_str() ?? fail Error { message: "The OIDC key file has no kid" },
+        .None => fail Error { message: "The OIDC key file has no kid" },
     }
     let encoded = match v.get_view("private_key") {
-        .Some(k) => k.as_str() ?? fail OidcError { message: "The OIDC key file has no private key" },
-        .None => fail OidcError { message: "The OIDC key file has no private key" },
+        .Some(k) => k.as_str() ?? fail Error { message: "The OIDC key file has no private key" },
+        .None => fail Error { message: "The OIDC key file has no private key" },
     }
     let raw = match (try std.enc.base64_decode_vec(encoded, .Standard)).ok() {
         .Some(bytes) => bytes,
-        .None => fail OidcError { message: "The OIDC key file has a bad private key" },
+        .None => fail Error { message: "The OIDC key file has a bad private key" },
     }
     let privkey = match to32(raw.view_of()) {
         .Some(key) => key,
-        .None => fail OidcError { message: "The OIDC key file has a bad private key" },
+        .None => fail Error { message: "The OIDC key file has a bad private key" },
     }
     let (qx, qy) = p256_pubkey(privkey)
     let xb: [u8; 32] = [0u8; 32]
@@ -351,13 +351,13 @@ pub fn stored_decode(text: str) -> Key fails { OidcError } {
     let yb: [u8; 32] = [0u8; 32]
     limbs_to_be(qy, mut yb[0..32])
     let kid = thumbprint(xb, yb)
-    if kid != want_kid { fail OidcError { message: "The OIDC key file kid does not match its private key" } }
+    if kid != want_kid { fail Error { message: "The OIDC key file kid does not match its private key" } }
     let key = Key { kid, privkey, x: xb, y: yb }
     let want_jwk = match v.get_view("public_jwk") {
         .Some(jwk) => jwk.encode(),
-        .None => fail OidcError { message: "The OIDC key file has no public_jwk" },
+        .None => fail Error { message: "The OIDC key file has no public_jwk" },
     }
-    if want_jwk != key.jwk() { fail OidcError { message: "The OIDC key file public_jwk does not match its private key" } }
+    if want_jwk != key.jwk() { fail Error { message: "The OIDC key file public_jwk does not match its private key" } }
     key
 }
 
@@ -403,14 +403,14 @@ priv fn Mint.backed_off(m: Mint) -> bool needs { std.sys.Clock } {
 
 /// The signing key, moved out of the cache (or loaded, or generated).
 /// Whoever takes it puts it back with `restore` after use.
-priv fn Mint.take_or_load(mut m: Mint) -> Key needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { OidcError } {
+priv fn Mint.take_or_load(mut m: Mint) -> Key needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     match std.mem.replace(mut m.key, .None) {
         .Some(k) => k,
         .None => {
-            if m.backed_off() { fail OidcError { message: "The OIDC signing key is unavailable (retry backoff)" } }
+            if m.backed_off() { fail Error { message: "The OIDC signing key is unavailable (retry backoff)" } }
             let key = try { m.load_or_generate()? } catch { _ => {
                 m.failed_ms = .Some(std.sys.Clock.now() / 1_000_000u64)
-                fail OidcError { message: "The OIDC signing key is unavailable" }
+                fail Error { message: "The OIDC signing key is unavailable" }
             } }
             m.failed_ms = .None
             key
@@ -420,7 +420,7 @@ priv fn Mint.take_or_load(mut m: Mint) -> Key needs { std.sys.Fs, std.sys.Random
 
 priv fn Mint.restore(mut m: Mint, move k: Key) { m.key = .Some(move k) }
 
-priv fn Mint.load_or_generate(m: Mint) -> Key needs { std.sys.Fs, std.sys.Random } fails { OidcError } {
+priv fn Mint.load_or_generate(m: Mint) -> Key needs { std.sys.Fs, std.sys.Random } fails { Error } {
     if m.dir.is_empty() {
         // No data to keep it in: a memory-only key, like Cello's
         // bucketless local run. It still caches above for the process.
@@ -428,28 +428,28 @@ priv fn Mint.load_or_generate(m: Mint) -> Key needs { std.sys.Fs, std.sys.Random
         // key, so cells without the shared directory never serve.
         return generate_key()?
     }
-    try { std.sys.Fs.make_dir_all("${m.dir}/keys")? } catch { _ => fail OidcError { message: "Cannot make the OIDC key directory" } }
+    try { std.sys.Fs.make_dir_all("${m.dir}/keys")? } catch { _ => fail Error { message: "Cannot make the OIDC key directory" } }
     let path = m.key_path()
     if std.sys.Fs.exists(path) ?? false {
-        let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail OidcError { message: "Cannot read the OIDC signing key" } }
+        let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail Error { message: "Cannot read the OIDC signing key" } }
         return stored_decode(std.text.from_utf8_lossy(bytes.view_of()))?
     }
     let key = generate_key()?
     // Write aside and rename: a reader never sees half a key, and two
     // cells racing to generate converge on the renamed file, which both
     // re-read below before using.
-    let nonce = try { std.sys.Random.bytes(8u64)? } catch { _ => fail OidcError { message: "No random source for the OIDC key file" } }
+    let nonce = try { std.sys.Random.bytes(8u64)? } catch { _ => fail Error { message: "No random source for the OIDC key file" } }
     let tmp = "${path}.tmp-${hex_of(nonce.view_of())}"
-    try { std.sys.Fs.write(tmp, std.bytes.of_str(stored_encode(key)))? } catch { _ => fail OidcError { message: "Cannot write the OIDC signing key" } }
-    try { std.sys.Fs.rename(tmp, path)? } catch { _ => fail OidcError { message: "Cannot store the OIDC signing key" } }
-    let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail OidcError { message: "Cannot read the OIDC signing key" } }
+    try { std.sys.Fs.write(tmp, std.bytes.of_str(stored_encode(key)))? } catch { _ => fail Error { message: "Cannot write the OIDC signing key" } }
+    try { std.sys.Fs.rename(tmp, path)? } catch { _ => fail Error { message: "Cannot store the OIDC signing key" } }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail Error { message: "Cannot read the OIDC signing key" } }
     stored_decode(std.text.from_utf8_lossy(bytes.view_of()))?
 }
 
 /// A v4 UUID from 16 random bytes, the `jti` of a token.
-priv fn uuid_v4() -> str needs { std.sys.Random } fails { OidcError } {
-    let bytes = try { std.sys.Random.bytes(16u64)? } catch { _ => fail OidcError { message: "No random source for the OIDC token id" } }
-    if bytes.len() != 16u64 { fail OidcError { message: "Short random read for the OIDC token id" } }
+priv fn uuid_v4() -> str needs { std.sys.Random } fails { Error } {
+    let bytes = try { std.sys.Random.bytes(16u64)? } catch { _ => fail Error { message: "No random source for the OIDC token id" } }
+    if bytes.len() != 16u64 { fail Error { message: "Short random read for the OIDC token id" } }
     let hex = hex_of(bytes.view_of())
     // Version 4, variant 10: the nibbles at 12 and 16 are fixed.
     "${hex[0..8u64]}-${hex[8..12u64]}-4${hex[13..16u64]}-${nibble_variant(hex[16..17u64])}${hex[17..20u64]}-${hex[20..32u64]}"
@@ -487,18 +487,18 @@ priv fn claims_json(issuer: str, subject: str, audience: str, now_s: u64, jti: s
 /// Mints the JWT for one `oidc_tokens` binding: the binding's audience and
 /// `alg`, the Worker's identity. `alg` other than ES256 fails closed:
 /// RSA key generation and signing do not exist in Blood.
-pub fn Mint.token(mut m: Mint, audience: str, alg: str, subject: str, worker: str, version: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { OidcError } {
-    if audience.is_empty() { fail OidcError { message: "The OIDC binding has no audience" } }
-    if alg != "ES256" { fail OidcError { message: "RS256 is not served yet: declare the OIDC binding with alg ES256" } }
+pub fn Mint.token(mut m: Mint, audience: str, alg: str, subject: str, worker: str, version: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    if audience.is_empty() { fail Error { message: "The OIDC binding has no audience" } }
+    if alg != "ES256" { fail Error { message: "RS256 is not served yet: declare the OIDC binding with alg ES256" } }
     let key = m.take_or_load()?
     let now_s = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
     let jti = try { uuid_v4()? } catch { _ => {
         m.restore(move key)
-        fail OidcError { message: "No random source for the OIDC token id" }
+        fail Error { message: "No random source for the OIDC token id" }
     } }
     let token = sign_es256(key, claims_json(m.issuer, subject, audience, now_s, jti, worker, version))
     m.restore(move key)
-    if token.is_empty() { fail OidcError { message: "The OIDC token could not be signed" } }
+    if token.is_empty() { fail Error { message: "The OIDC token could not be signed" } }
     token
 }
 
@@ -511,7 +511,7 @@ pub fn mint_at(key: Key, issuer: str, audience: str, now_s: u64, jti: str, subje
 /// The JWKS: the ES256 key alone. `complete` stays false while RS256 is
 /// unserved, so answers carry `no-cache`: a verifier must never cache a
 /// one-algorithm document past the arrival of the other algorithm's key.
-pub fn Mint.jwks(mut m: Mint) -> (str, bool) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { OidcError } {
+pub fn Mint.jwks(mut m: Mint) -> (str, bool) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     let key = m.take_or_load()?
     let body = "{\"keys\":[${key.jwk()}]}"
     m.restore(move key)
@@ -566,7 +566,7 @@ pub fn Mint.answer(mut m: Mint, method: str, target: str) -> Option<Answer> need
         if method != "GET" && method != "HEAD" {
             return .Some(Answer { status: 405u64, body: "{\"error\":\"method_not_allowed\"}", cache: "no-store" })
         }
-        let pair = try { m.jwks()? } catch { _ => return .Some(Answer { status: 500u64, body: "{\"error\":\"oidc_unavailable\"}", cache: "no-store" }) }
+        let pair = try { m.jwks()? } catch { Error => return .Some(Answer { status: 500u64, body: "{\"error\":\"oidc_unavailable\"}", cache: "no-store" }) }
         let (body, complete) = pair
         return .Some(Answer { status: 200u64, body, cache: m.jwks_cache(complete) })
     }
@@ -613,7 +613,7 @@ pub fn Mint.call(mut m: Mint, global: bool, args: [std.json.Value]) -> str needs
     }
     if binding.is_empty() || audience.is_empty() || worker.is_empty() { return "{\"error\":\"Bad OIDC host call\"}" }
     let subject = "worker:${worker_id(m.account, worker)}"
-    let token = try { m.token(audience, alg, subject, worker, version)? } catch { OidcError { message } => return "{\"error\":${std.json.encode<str>(message)}}" }
+    let token = try { m.token(audience, alg, subject, worker, version)? } catch { Error { message } => return "{\"error\":${std.json.encode<str>(message)}}" }
     "{\"token\":${std.json.encode<str>(token)}}"
 }
 
@@ -657,7 +657,7 @@ pub fn deploy_identity(uses_tokens: bool, uses_federated: bool, account: Option<
 /// `bindings_json` is the `bindings` array of a built config.
 pub fn features_of(bindings_json: str) -> Vec<str> {
     let found: Vec<str> = []
-    let v = try { std.json.Value.parse(bindings_json)? } catch { _ => return found }
+    let v = try { std.json.Value.parse(bindings_json)? } catch { std.json.Bad { .. } => return found }
     let bindings = match v.get_view("bindings") {
         .Some(bindings) => bindings,
         .None => return found,

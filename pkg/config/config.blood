@@ -470,7 +470,7 @@ priv fn binding_json(type_name: str, name: str, value: std.json.Value) -> str {
 /// both from the binding value, which is trusted config like the audience,
 /// never script input. Stamping keeps `read()` free of link-time knowledge.
 pub fn stamp_oidc(json: str, worker: str, version: str) -> str {
-    let parsed = try { std.json.Value.parse(json)? } catch { _ => return json.clone() }
+    let parsed = try { std.json.Value.parse(json)? } catch { std.json.Bad { .. } => return json.clone() }
     let out = std.json.object()
     let stamped = std.buf.new<std.json.Value>()
     if parsed is .Object { keys, values } {
