@@ -9,7 +9,8 @@ start() { # app [flags...]
     shift
     ./bin/blade serve "$app" --port "$port" --data "$work/data" "$@" >>"$work/log" 2>&1 &
     front=$!
-    for _ in $(seq 200); do
+    # A Worker in Blood is compiled first, which takes its time on a machine that never did.
+    for _ in $(seq 2400); do
         curl -s -o /dev/null "localhost:$port/up" && return
         kill -0 "$front" 2>/dev/null || break
         sleep 0.05
