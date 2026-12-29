@@ -50,10 +50,15 @@ during a move, repeat it with the same files after 30 seconds. Nodes wait while 
 With `--confirm peers`, bring missing disks back if too few have finished uploading their votes.
 If the app is local on each node, give them all the same migration history before restarting them.
 
+The bucket keeps the current and previous apps, every app a live node runs, and all bundles less than a day old.
+One node checks for older bundles each hour. It also removes old `drained/` records once the node's lease
+is gone and no object still counts its vote.
+
 Any node answers any request. It works as [Cello](https://github.com/ryuzcorp/cello) does with a bucket:
 
 - **One owner:** every object runs on one node, and the others pass its requests on. Nodes find each other through the
-  bucket. A node with more objects than another gives it some, one at a time.
+  bucket. A node with more objects than another gives it some, one at a time. Even with the same number
+  of objects, a busy node can give a quieter one some of its traffic. Objects with open WebSockets stay put.
 - **Nothing is said before it is safe:** an object's changes go to the bucket as [LTX](https://github.com/superfly/ltx)
   files. An answer, a call or a WebSocket message that depends on a write leaves once the bucket has it. A write
   therefore takes as long as two requests to the bucket, or less with `--confirm peers`. A read need not wait for that.
@@ -69,7 +74,8 @@ Any node answers any request. It works as [Cello](https://github.com/ryuzcorp/ce
 ## Stop a node
 
 Send `SIGTERM` or `SIGINT` to `blade serve`. Allow 12 seconds before forcing it to exit. The node stops
-taking requests, saves awake objects as their turns finish, and uploads the snapshots before releasing its lease.
+taking requests. It sends HTTP/2 clients `GOAWAY` and gives streams it already accepted up to nine seconds to finish.
+It saves awake objects as their turns finish and uploads the snapshots before releasing its lease.
 The next node running the same build and app resumes the saved VMs without running their constructors.
 A second signal, a crash, or a busy object that cannot hibernate in time can cost unsaved memory.
 Keep important state in storage.

@@ -53,6 +53,55 @@ test "records survive the bucket" {
     assert Owner.parse("{\"node\":\"ab\"}") is .None
 }
 
+test "share a hotspot at equal counts but never send all the work or chase a stale peer" {
+    let p = Peers.new()
+    let peer = Lease { node: "b", address: "", expires_ms: 20_000 }
+    let keys: Vec<str> = ["one", "two"]
+    for key in keys { p.votes.insert(key.clone(), Votes { epoch: 1, voters: "", through: 0, heard: Set.new<str>() }) }
+    let load = Load { objects: 2, turns: 0, moving: false, at: 2000 }
+    p.loads.insert("b", load)
+    let ping = wire.Frame { head: std.json.Value.parse("{\"turns\":100}")?, payload: std.bytes.of_str("{\"one\":60,\"two\":40}") }
+    p.previous = Activity.read(ping, 1000)
+    p.recent = Activity.read(ping, 2000)
+    assert pick(p, keys, [peer.clone()], 2000, 0) is .Some(m) && m.key == "two" && m.target == peer
+    p.rest.insert("two", 4000)
+    assert pick(p, keys, [peer.clone()], 3000, 1) is .None
+    p.rest.clear()
+    p.next_move = 3000
+    assert pick(p, keys, [peer.clone()], 2000, 1) is .None
+    assert pick(p, keys, [peer.clone()], 3000, 1) is .Some(_)
+    p.loads.insert("b", Load { turns: 42, ..load })
+    assert pick(p, keys, [peer.clone()], 3000, 1) is .None
+    p.loads.insert("b", Load { moving: true, ..load })
+    assert pick(p, keys, [peer.clone()], 3000, 1) is .None
+    p.loads.insert("b", load)
+    assert pick(p, keys, [peer.clone()], 2000 + FRESH_MS, 1) is .None
+    p.recent.objects.clear()
+    p.previous.objects.clear()
+    p.recent.objects.insert("one", 100)
+    assert pick(p, keys, [peer.clone()], 3000, 0) is .None
+    p.loads.insert("b", Load { objects: 0, ..load })
+    assert pick(p, keys, [peer], 3000, 0) is .Some(m) && m.key == "two"
+}
+
+test "the bucket keeps the last distinct app and a lease names the app still in use" {
+    let old = bucket.sha256_hex("older")
+    let app = Deployment { sha: ID, services: 2, previous: old.clone(), revision: 3, sweeping_until: 1234 }
+    assert Deployment.parse(std.bytes.of_str(app.encode())) is .Some(read) && read.previous == old && read.sha == ID && read.revision == 3 && read.sweeping_until == 1234
+    let lease = Lease { node: "n", address: "", expires_ms: 10, app: .Some(old) }
+    assert Lease.parse(std.bytes.of_str(lease.encode())) == .Some(lease)
+    let legacy = Deployment.parse(std.bytes.of_str("{\"format\":1,\"sha256\":\"${ID}\",\"services\":0}"))
+    assert legacy is .Some(d) && d.revision == 0
+}
+
+test "keep an artifact of unknown age and give a new one a whole day" {
+    let entry = bucket.Entry { key: "", size: 0, modified: .None }
+    assert !old_enough(entry, 2 * KEEP_MS)
+    entry.modified = .Some(std.time.Timestamp { ns: 1_000_000 })
+    assert !old_enough(entry, KEEP_MS + 1)
+    assert old_enough(entry, KEEP_MS + 2)
+}
+
 priv fn change_index(number: u64, pages: u32, changed: [u32]) -> ltx.Index fails { ltx.Corrupt } {
     let bytes = std.bytes.Bytes.new()
     let h = ltx.Header { page_size: 512, pages, min: number, max: number, timestamp_ms: 0 }

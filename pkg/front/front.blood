@@ -233,7 +233,7 @@ priv fn Front.take_from_process(mut f: Front, i: u64, port: u64, frame: wire.Fra
         f.switch.send(wire.fleet_port(f.cells), frame.clone(), f.now.ms)
         return true
     }
-    if t == "hibernated" && port < f.cells && f.switch.stopping {
+    if t == "hibernated" && port < f.cells && f.switch.hibernating {
         f.processes[i].hibernated = true
         return true
     }
@@ -372,6 +372,7 @@ priv fn Front.flush(mut f: Front) needs { std.sys.Clock, std.sys.Net, std.sys.Po
             f.peers[i].ended = true
             let _ = try std.sys.Net.shutdown_write(f.peers[i].fd)
         }
+        if f.switch.stopping && f.peers[i].ended { f.drop_client(f.peers[i].port); continue }
         let client = f.peers[i].client
         let paused = encrypted && (f.peers[i].secure[0].waiting || f.peers[i].secure[0].peer_closed)
         let reads = !paused && client.wants_input() && !(busy && (client.is_socket() || !client.h2.is_empty()))
@@ -401,15 +402,15 @@ priv fn Front.tick(mut f: Front) needs { FrontServices } fails { StartError, std
     let stuck: Vec<u64> = []
     for i in 0..f.processes.len() {
         if ping && f.processes[i].ready {
-            let head = if f.processes[i].port == wire.fleet_port(f.cells) {
-                let turns = std.mem.replace(mut f.switch.object_turns, 0)
-                "{\"t\":\"ping\",\"turns\":${turns}}"
-            } else { "{\"t\":\"ping\"}" }
-            wire.push(mut f.processes[i].socket.output, head, [])
+            if f.processes[i].port == wire.fleet_port(f.cells) { f.switch.ping_fleet(mut f.processes[i].socket.output) }
+            else { wire.push(mut f.processes[i].socket.output, "{\"t\":\"ping\"}", []) }
         }
         if f.processes[i].is_stuck(f.now.ms, if f.processes[i].port < f.cells { f.max_cpu_ms } else { 1000 }) { stuck.push(f.processes[i].port) }
     }
-    if f.switch.stopping { return }
+    if f.switch.stopping {
+        if !f.switch.hibernating { f.tick_nodes(ping) }
+        return
+    }
     if !stuck.is_empty() && !f.serving { fail StartError { message: "The app did not start" } }
     for port in stuck { f.stop_process(port, "is stuck")? }
     if f.rollout is .Next { shard, revert } && f.all_ready() {
@@ -447,7 +448,7 @@ priv fn Front.run(mut f: Front) needs { FrontServices } fails { StartError, std.
                 if !f.hear_keeper()? {
                     if !f.serving { return }
                     stop_by = f.now.ms + DRAIN_MS
-                    f.hibernate()?
+                    f.stop_accepting()?
                 }
             }
             else if port == SIGNER { if event.readable { f.hear_signer()? } }
@@ -457,13 +458,15 @@ priv fn Front.run(mut f: Front) needs { FrontServices } fails { StartError, std.
             else if port < KEEPER { f.hear_node(port) }
             else if (f.probes.is_empty() || !f.probe_event(port, event.readable)) && event.readable { f.read_client(port) }
         }
+        // Leave the cells at least a second for their final snapshots.
+        if f.switch.stopping && !f.switch.hibernating && (f.peers.is_empty() || f.now.ms + 1000 >= stop_by) { f.hibernate() }
         f.tick()?
         f.expire_probes()
         f.deliver()
         f.flush()?
         // Writing can free credit, and dropping clients cancels streams.
         f.deliver()
-        if f.switch.stopping {
+        if f.switch.hibernating {
             if f.hibernated() { return }
             if f.now.ms >= stop_by { fail StartError { message: "Cells did not finish hibernating before shutdown" } }
         }

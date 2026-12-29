@@ -82,13 +82,24 @@ pub fn Switch.drained(mut s: Switch, shard: u64, now: u64) {
     }
 }
 
-/// The keeper closed its link. Stop routing new work, including alarm wakes and moves.
-/// Keep pumping the process links so even a page fault in a snapshot can finish.
-pub fn Front.hibernate(mut f: Front) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+/// The keeper closed its link. An accepted HTTP/2 stream may still need a body,
+/// window credit or a call from its Worker to an object on another node.
+pub fn Front.stop_accepting(mut f: Front) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     f.switch.stopping = true
     std.sys.Poll.deregister_fd(mut f.poller, f.keeper.borrow())?
     if move (try f.listener.pop()) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
     if move (try f.fleet.listener.pop()) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+    let i: u64 = 0
+    while i < f.peers.len() {
+        if f.peers[i].client.h2.is_empty() { f.drop_client(f.peers[i].port); continue }
+        f.peers[i].client.go_away(f.now.ms)
+        i += 1
+    }
+}
+
+/// Keep pumping the process links so even a page fault in a snapshot can finish.
+pub fn Front.hibernate(mut f: Front) needs { std.sys.Net } {
+    f.switch.hibernating = true
     while !f.peers.is_empty() { f.drop_client(f.peers[0].port) }
     while !f.fleet.nodes.is_empty() { f.drop_node(f.fleet.nodes[0].port) }
     for port in 0..f.switch.links.len() {

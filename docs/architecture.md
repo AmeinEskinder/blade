@@ -592,13 +592,13 @@ it may already count before that, once enough nodes have it on disk. The fleet p
 
 | Key | |
 |---|---|
-| `app.json` | The format, SHA-256 of the deployed app and number of services |
+| `app.json` | The format, SHA-256 of the deployed and previous apps, number of services and revision |
 | `apps/SHA256.bundle` | That app and all its services |
 | `migrations.json` | Applied tags, their digests and any step in progress |
 | `retired/CLASS` | A disk returning with old votes may find that class gone |
 | `fleet.json` | The format, the current `secret`, and optionally `previous_secret` during rotation |
 | `journal-id` | The name of this fleet's directory under `peer-wal`, fixed across secret changes |
-| `nodes/NAME.json` | A node's lease, which it renews. Every start of a node makes a new name |
+| `nodes/NAME.json` | A node's lease and the digest of the app it runs. Every start makes a new name |
 | `drained/NAME` | Everything that name voted for has reached the bucket |
 | `cells/CLASS/ID/own.json` | The object's owner, its `epoch`, the epoch `base` that holds the database, its `voters` and whether it is `offered` to the next owner |
 | `cells/CLASS/ID/ltx/eEPOCH/FROM-TO.ltx` | The database, as the pages that changes `FROM` to `TO` left |
@@ -632,6 +632,13 @@ and copies each key before deleting it. Both calls require the source ETag. It m
 A repeat of the same deployment can replace an expired writer and finish what is left. Only the writer
 holding the current fence can publish the app. Nodes check its history against `migrations.json` before
 starting cells.
+
+At startup and once an hour the first live node in lease key order looks for bundles and receipts
+more than a day old. It keeps the current and previous bundles and every version a live lease names.
+It reserves a revision of `app.json` by ETag before deleting bundles. A deploy that read the earlier
+revision has to upload again. A receipt under `drained/` stays until the lease is gone and a full
+pass over `own.json` finds the name in no voter list. Collection leaves `migrations.json` and
+`retired/` alone.
 
 **A write.** The turn commits to SQLite, whose log then holds the changed pages. The cell writes them to an LTX file,
 keeps the turn's frames and sends `commit`. What it kept leaves when the fleet process says `durable`. There are two
@@ -699,11 +706,14 @@ finds it, passes the request on and tells the sender (`moved`). Links between no
 processes, once both ends have proven that they know the secret.
 
 **Sharing the work.** About once a second each node tells the others how many objects it owns and how many
-requests it has just seen. A node with at least two more objects than the lightest one can give it one. The front
+requests it has just seen. A node with at least two more objects than the lightest one gives it a quiet one.
+If the counts differ by at most one, the owner compares the last two seconds of traffic. At 32 requests a
+second or more, and over twice the other node's rate plus 16, it can send a busy object that accounts
+for at most half the work. An object that just arrived or refused a move stays put for ten seconds. The front
 holds requests as for a `locate`. The cell finishes the turn, hibernates the object and waits for the last upload.
 A busy object or one with a WebSocket stays where it is. The owner replaces `own.json` by its ETag, naming the
 recipient and the next epoch, and passes the waiting requests on. The recipient claims the offer once and brings
-the object back as above. The difference of one object when the number is odd never starts a move.
+the object back as above.
 
 **Alarms.** A hint is written before the change that sets an alarm, and deleted after the next one. Every node looks for
 hints that are due and asks the object, wherever it is, which loads it. The object's own database has the truth.
@@ -711,10 +721,13 @@ hints that are due and asks the object, wherever it is, which loads it. The obje
 **When something ends.** Without its fleet process a node owns nothing for certain, so the front process ends too.
 Without a cell, the objects of that cell are taken over again from the bucket.
 
-On a clean stop, `front` closes the listeners and client and node links. It refuses new requests and sends
-`hibernate` to every cell. Each cell saves its idle VMs as above while outstanding turns finish. It sends a
+On a clean stop, `front` closes the public and node listeners. It sends HTTP/2 clients `GOAWAY` with
+`NO_ERROR` and the last stream it accepted. Idle connections close once that frame is out. Earlier streams
+have up to nine seconds to finish, including their uploads and any replies waiting for window credit.
+Then `front` closes the remaining links to clients and nodes and sends `hibernate` to every cell.
+Each cell saves its idle VMs as above while outstanding turns finish. It sends a
 `commit` for each final change and waits for both `stored` and `durable`, even with peer confirmation.
-`front` allows ten seconds for this, within the 12-second shutdown limit. Once all cells answer, it closes
+`front` allows ten seconds in all, within the 12-second shutdown limit. Once all cells answer, it closes
 the link to `fleet`. Fleet finishes the uploads, drains the journal, writes `drained/NAME`, and deletes the lease.
 A forced stop or a VM that stays busy past the deadline can still lose unsaved memory.
 
@@ -748,7 +761,7 @@ refuses any other nonsense at the expense of that program alone.
 | `drained` | cell to front | Nothing is outstanding. It is ignored if a request is on its way |
 | `leave` | front to cell | End. Nothing more comes |
 | `applied`, `rejected` | front to fleet | All cells have started, on the new app or back on the last one |
-| `ping`, `pong` | front, then back | |
+| `ping`, `pong` | front, then back | To fleet, `turns` and a sample of counts by object in the payload |
 
 A process ends when its link closes. Without a bucket a cell first hibernates what it can.
 
@@ -890,7 +903,7 @@ An object is named by `cls` and `obj` here. For a database that is still coming,
 | `peer-prune` | fleet, fleet | object, `epoch`, `number`, `alarm` | The bucket has the file. Drop it |
 | `peer-query` | fleet, fleet | object, `epoch`, `ticket` | Stop voting in this epoch and send what remains |
 | `peer-have` | fleet, fleet | object, `epoch`, `ticket`, `number`, `alarm` | One file as for `peer-ltx`. A final frame gives the `count` instead |
-| `peer-load` | fleet, fleet | `objects`, `turns`, `moving` | Objects here, requests since last time and whether one is moving |
+| `peer-load` | fleet, fleet | `objects`, `turns`, `moving` | Objects here, requests per second and whether one is moving |
 | `quiesce` | fleet, front, cell | object, `epoch`, `port` | Hold new requests at this port and close the object |
 | `quiet`, `busy` | cell, front, fleet | object, `epoch`, `port` | Closed through `number`, or leave it here |
 | `handover` | fleet, front | object, `epoch`, `port`, `node`, `address` | Send what waited to the new owner |

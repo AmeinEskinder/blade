@@ -3,6 +3,110 @@
 /// due, and the next owner deletes the epochs before its own.
 namespace fleet
 
+priv const HOUR_MS: u64 = 3_600_000
+priv const KEEP_MS: u64 = 24 * HOUR_MS
+
+priv fn old_enough(entry: bucket.Entry, now: u64) -> bool {
+    let stamp = entry.modified ?? return false
+    stamp.ns > 0 && (stamp.ns / 1_000_000).to_u64() + KEEP_MS < now
+}
+
+/// A full walk can take longer than a lease. Never make renewal, discovery or the
+/// deletion of old changes wait for it. A failed walk can wait until the next hour.
+pub fn Fleet.collect(f: Fleet) needs { FleetServices } {
+    pause(5 * ROUND_MS)
+    while true {
+        let _ = try f.collect_once()
+        pause(HOUR_MS)
+    }
+}
+
+priv fn Fleet.collect_once(f: Fleet) needs { FleetServices } fails { bucket.Unavailable } {
+    let pointer = f.bucket.get(APP_KEY)?
+    if pointer is .Some(o) && migrating(o) { return }
+    let others = f.members()?
+    for l in others { if l.node < f.node { return } }
+    if !f.margin() { return }
+    let own = f.bucket.get(lease_key(f.node))? ?? return
+    let mine = Lease.parse(own.body) ?? return
+    if mine.node != f.node || mine.expires_ms <= wall_ms() + MARGIN_MS { return }
+    if pointer is .Some(o) { let _ = try f.collect_apps(o, mine, others) }
+    f.collect_receipts()?
+}
+
+priv fn Fleet.collect_apps(f: Fleet, pointer: bucket.Object, mine: Lease, others: [Lease]) needs { FleetServices } fails { bucket.Unavailable } {
+    let app = Deployment.parse(pointer.body) ?? return
+    let now = wall_ms()
+    // Older deployments do not say what to keep for rollback. Older leases do not
+    // say which version is still running. In either case keep everything.
+    if app.revision == 0 || app.sweeping_until > now { return }
+    let keep = Set.new<str>()
+    keep.insert(app.sha.clone())
+    keep.insert(app.previous.clone())
+    keep.insert((mine.app ?? return).clone())
+    for l in others { keep.insert((l.app ?? return).clone()) }
+    let stale: Vec<str> = []
+    let after: Option<str> = .None
+    loop {
+        let page = f.bucket.list("apps/", after, 1000)?
+        for entry in page.entries {
+            after = .Some(entry.key.clone())
+            if !old_enough(entry, now) || entry.key.len() != 76 || !entry.key.starts_with("apps/") || !entry.key.ends_with(".bundle") { continue }
+            let sha = entry.key[5..69]
+            if wire.valid_object_id(sha) && !keep.contains(sha) { stale.push(entry.key.clone()) }
+        }
+        if !page.more { break }
+    }
+    if stale.is_empty() || !f.margin() { return }
+    // A publisher that read the pointer before this pass must upload again. If we
+    // die with the reservation, it expires without changing what the nodes run.
+    let until = wall_ms() + 30_000
+    let reserved = Deployment { revision: app.revision + 1, sweeping_until: until + 120_000, ..app }
+    let .Stored(tag) = f.bucket.put(APP_KEY, reserved.encode(), .Matches { etag: pointer.etag.clone() })? else { return }
+    for key in stale {
+        if !f.margin() || wall_ms() >= until { break }
+        // A lost answer leaves the reservation in place for late requests.
+        f.bucket.delete(key)?
+    }
+    let done = Deployment { sweeping_until: 0, ..reserved }
+    let _ = f.bucket.put(APP_KEY, done.encode(), .Matches { etag: tag })?
+}
+
+/// A receipt can stand in for a vote after its node has gone. Start with names
+/// whose leases are already absent, then cross off every voter, including those
+/// of an unfinished takeover. No deletion until the last page has been read.
+priv fn Fleet.collect_receipts(f: Fleet) needs { FleetServices } fails { bucket.Unavailable } {
+    let names = Set.new<str>()
+    let after: Option<str> = .None
+    let now = wall_ms()
+    loop {
+        let page = f.bucket.list("drained/", after, 1000)?
+        for entry in page.entries {
+            after = .Some(entry.key.clone())
+            if !entry.key.starts_with("drained/") || !old_enough(entry, now) { continue }
+            let name = entry.key[8..entry.key.len()].clone()
+            if node_name(name) && f.bucket.etag_of(lease_key(name))? is .None { names.insert(name) }
+        }
+        if !page.more { break }
+    }
+    after = .None
+    while !names.is_empty() {
+        let page = f.bucket.list("cells/", after, 1000)?
+        for entry in page.entries {
+            after = .Some(entry.key.clone())
+            if !entry.key.ends_with("/own.json") { continue }
+            let raw = f.bucket.get(entry.key)? ?? return
+            let owner = Owner.parse(raw.body) ?? return
+            for name in owner.voters.split(",") { let _ = names.remove(name) }
+        }
+        if !page.more { break }
+    }
+    for name in names.items() {
+        if !f.margin() { return }
+        if f.bucket.etag_of(lease_key(name))? is .None { f.bucket.delete("drained/${name}")? }
+    }
+}
+
 pub enum Litter {
     One { key: str },
     /// The changes of an object from before `epoch`.

@@ -24,7 +24,7 @@ pub enum Written { Stored { etag: str }, Refused }
 
 pub struct Object { pub body: Vec<u8>, pub etag: str }
 
-pub struct Entry { pub key: str, pub size: u64 }
+pub struct Entry { pub key: str, pub size: u64, pub modified: Option<std.time.Timestamp> }
 
 /// Some entries in the order of their keys, and whether there are more.
 pub struct Listing { pub entries: Vec<Entry>, pub more: bool }

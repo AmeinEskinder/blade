@@ -99,15 +99,22 @@ pub fn parse_list(body: [u8]) -> Listing fails { Unavailable } {
     let malformed = Unavailable { why: "S3's list of objects is malformed" }
     let text = std.text.from_utf8_lossy(body)
     let more = tag_text(text, "IsTruncated") ?? ""
-    if more != "true" && more != "false" { fail malformed }
+    if (more != "true" && more != "false") || !text.contains("</ListBucketResult>") { fail malformed }
     let entries: Vec<Entry> = []
     let parts: Vec<str> = text.split("<Contents>")
     for i in 1..parts.len() {
+        if !parts[i].contains("</Contents>") { fail malformed }
         let name = tag_text(parts[i], "Key") ?? fail malformed
         let key = try { percent_decode(entity_decode(name))? } catch { _ => fail malformed }
         let size = std.num.parse_u64(tag_text(parts[i], "Size") ?? "") ?? fail malformed
-        entries.push(Entry { key, size })
+        let modified: Option<std.time.Timestamp> = match tag_text(parts[i], "LastModified") {
+            .Some(stamp) => (try std.time.parse_rfc3339(stamp)).ok(),
+            .None => .None,
+        }
+        entries.push(Entry { key, size, modified })
     }
+    if more == "true" && entries.is_empty() { fail malformed }
+    if tag_text(text, "KeyCount") is .Some(n) && (std.num.parse_u64(n) ?? fail malformed) != entries.len() { fail malformed }
     Listing { entries, more: more == "true" }
 }
 
