@@ -139,11 +139,13 @@ priv fn probe(b: bucket.Bucket, node: str) needs { DeployServices } fails { Cann
 
 /// Deletes the copies of the last run, whose process has ended: this one has its lock. With that
 /// its lease has no meaning either, and what it owned need not wait for the lease to end. The
-/// partition directories stay, emptied: cells have them bound into their jails.
+/// partition directories stay, emptied: cells have them bound into their jails. The OIDC
+/// directory stays too, with its keys: every cell binds it, and new keys each start would
+/// invalidate every token the last start minted.
 priv fn clear_data(b: bucket.Bucket, data: str, node: str) needs { FleetServices } fails { bucket.Unavailable, std.sys.IoError } {
     let last = std.sys.Fs.read_text("${data}/node") ?? ""
     for entry in std.sys.Fs.list(data)? {
-        if entry.name == "lock" || entry.name == "peer-wal" { continue }
+        if entry.name == "lock" || entry.name == "peer-wal" || entry.name == "oidc" { continue }
         if entry.name.starts_with("part-") {
             for inner in std.sys.Fs.list("${data}/${entry.name}")? { std.sys.Fs.remove_tree("${data}/${entry.name}/${inner.name}")? }
         } else { std.sys.Fs.remove_tree("${data}/${entry.name}")? }
