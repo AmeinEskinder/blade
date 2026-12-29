@@ -5,6 +5,17 @@
 
 import type * as CF from "@cloudflare/workers-types";
 
+const checkAbortController: typeof CF.AbortController = AbortController;
+const checkAbortSignal: typeof CF.AbortSignal = AbortSignal;
+const checkTextDecoder: typeof CF.TextDecoder = TextDecoder;
+const checkTextEncoder: typeof CF.TextEncoder = TextEncoder;
+const checkURLSearchParams: typeof CF.URLSearchParams = URLSearchParams;
+const checkURLPattern: typeof CF.URLPattern = URLPattern;
+declare const url: URL;
+const checkURL: CF.URL = url;
+declare const file: File;
+const checkFile: CF.File = file;
+const checkFormData: typeof CF.FormData = FormData;
 const checkBlob: typeof CF.Blob = Blob;
 const checkCompressionStream: typeof CF.CompressionStream = CompressionStream;
 const checkDecompressionStream: typeof CF.DecompressionStream = DecompressionStream;
@@ -23,7 +34,8 @@ const checkByteLengthQueuingStrategy: typeof CF.ByteLengthQueuingStrategy = Byte
 const checkCountQueuingStrategy: typeof CF.CountQueuingStrategy = CountQueuingStrategy;
 declare const cryptoKey: CryptoKey;
 const checkCryptoKey: CF.CryptoKey = cryptoKey;
-const checkSubtle: Pick<CF.SubtleCrypto, "generateKey" | "sign" | "verify" | "deriveBits" | "deriveKey" | "importKey"> = crypto.subtle;
+const checkSubtle: CF.SubtleCrypto = crypto.subtle;
+const checkCrypto: Omit<CF.Crypto, "DigestStream"> = crypto;
 declare const objectId: DurableObjectId;
 const checkDurableObjectId: CF.DurableObjectId = objectId;
 type NamespaceIds = Pick<CF.DurableObjectNamespace, "idFromName" | "idFromString" | "newUniqueId">;
@@ -31,13 +43,17 @@ declare const namespace: DurableObjectNamespace;
 const checkNamespace: NamespaceIds & {
   jurisdiction(...args: Parameters<CF.DurableObjectNamespace["jurisdiction"]>): NamespaceIds;
 } = namespace;
-declare const cursor: SqlStorageCursor;
-const checkCursor: Pick<CF.SqlStorageCursor<Record<string, CF.SqlStorageValue>>, "close" | "columnNames" | "rowsRead" | "rowsWritten"> & Disposable = cursor;
+declare const cursor: Cursor<Record<string, SqlStorageValue>>;
+const checkCursor: CF.SqlStorageCursor<Record<string, CF.SqlStorageValue>> = cursor;
 declare const state: DurableObjectState;
-const checkState: Pick<CF.DurableObjectState, "id" | "props" | "exports" | "waitUntil" | "blockConcurrencyWhile" | "abort" |
-  "setHibernatableWebSocketEventTimeout" | "getHibernatableWebSocketEventTimeout"> & {
+const checkState: Omit<CF.DurableObjectState, "facets" | "getWebSockets"> & {
   facets: Pick<CF.DurableObjectFacets, "abort" | "delete" | "clone">;
 } = state;
+const checkSql: CF.SqlStorage = state.storage.sql;
+const checkSyncKv: CF.SyncKvStorage = state.storage.kv;
+declare const transaction: DurableObjectTransaction;
+const checkTransaction: CF.DurableObjectTransaction = transaction;
+const checkStorage: CF.DurableObjectStorage = state.storage;
 const checkFacetGet: (...args: Parameters<CF.DurableObjectFacets["get"]>) => Pick<RpcStub, "fetch"> = state.facets.get;
 declare const context: WorkerContext;
 const checkContext: Pick<CF.ExecutionContext, "props" | "exports" | "waitUntil" | "passThroughOnException"> = context;
@@ -57,6 +73,7 @@ declare const bucket: ReturnType<typeof _r2Bucket>;
 const checkR2Bucket: Omit<CF.R2Bucket, "get" | "put"> = bucket;
 declare const headers: Headers;
 const checkHeaders: Omit<CF.Headers, "getAll" | "forEach"> = headers;
+const checkBody: typeof CF.Body = Body;
 declare const request: Request;
 const checkRequest: Pick<CF.Request, "url" | "method" | "integrity" | "keepalive" | "bodyUsed"> = request;
 declare const response: Response;
@@ -68,8 +85,10 @@ type SocketSurface = Pick<CF.Socket, "closed" | "opened" | "protocol" | "secureT
 };
 const checkStubConnect: (...args: Parameters<CF.DurableObjectStub["connect"]>) => SocketSurface = objectStub.connect;
 const checkServiceConnect: typeof checkStubConnect = _makeServiceStub("worker", "").connect;
-const checkWebSocket: new (...args: ConstructorParameters<typeof CF.WebSocket>) =>
-  Pick<CF.WebSocket, "url" | "readyState" | "protocol" | "extensions" | "binaryType" | "accept" | "close" | "send"> = WebSocket;
+type SocketMembers = Omit<CF.WebSocket, "onopen" | "onclose" | "onmessage" | "onerror">;
+const checkWebSocket: new (...args: ConstructorParameters<typeof CF.WebSocket>) => SocketMembers = WebSocket;
+const checkAutoResponse: typeof CF.WebSocketRequestResponsePair = WebSocketRequestResponsePair;
+const checkWebSocketPair: new () => { 0: SocketMembers; 1: SocketMembers } = WebSocketPair;
 const checkScheduler: typeof CF.scheduler = scheduler;
 const checkSetInterval: typeof CF.setInterval = setInterval;
 const checkSetTimeout: typeof CF.setTimeout = setTimeout;
@@ -119,12 +138,14 @@ const checkTrace: CF.TraceItem = trace;
 
 // Reports the checks as one suite: every line above is used here.
 export const conformance: unknown[] = [
+  checkAbortController, checkAbortSignal, checkTextDecoder, checkTextEncoder, checkURLSearchParams, checkURLPattern,
+  checkURL, checkFile, checkFormData, checkBody, checkQueue, checkSql, checkSyncKv, checkTransaction, checkStorage,
   checkBlob, checkCompressionStream, checkDecompressionStream, checkFixedLengthStream, checkIdentityTransformStream,
   checkReadableStream, checkWritableStream, checkTransformStream, checkTextEncoderStream, checkTextDecoderStream,
-  checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkCryptoKey, checkSubtle, checkDurableObjectId,
+  checkByteLengthQueuingStrategy, checkCountQueuingStrategy, checkCryptoKey, checkSubtle, checkCrypto, checkDurableObjectId,
   checkState, checkContext, checkObjectStub, checkR2Bucket, checkR2Checksums, checkR2Object, checkScheduler,
   checkHeaders, checkRequest, checkResponse, checkSetInterval, checkSetTimeout, checkStructuredClone, checkTrace,
-  checkHTMLTokens, checkStubConnect, checkServiceConnect, checkWebSocket, checkWorkflowDelete, checkWorkflowInstance,
+  checkHTMLTokens, checkStubConnect, checkServiceConnect, checkWebSocket, checkWebSocketPair, checkAutoResponse, checkWorkflowDelete, checkWorkflowInstance,
   checkWorkflowCreate, checkWorkflowBatch, checkWorkflowGet, checkWorkflowSleep, checkAi, checkNamespace,
   checkCursor, checkFacetGet, checkLoaderCode, checkLoaderClass, checkLoaderTails, checkWorkflowSubscribe,
   checkRpcPromise, checkRpcProperty, checkRpcHandle,
@@ -133,52 +154,45 @@ export const conformance: unknown[] = [
 ];
 
 // What does not conform yet, sorted: names with what is missing.
-// AbortController: its event target is not generic over an event map.
-// AbortSignal: same Event mismatch as AbortController.
 // Ai: run returns model-dependent data as unknown. Search, WebSockets and batch jobs are missing.
+// Cache and CacheStorage: cache hits return BLADE's Response.
 // clearInterval: does not take null.
 // clearTimeout: does not take null.
-// CloseEvent: missing returnValue/srcElement/isTrusted/cancelBubble.
-// console: only log/info/debug/warn/error; Cloudflare also has assert/clear/count/debug/table/time/....
+// CloseEvent: code is unknown and Event targets may be null.
+// console: missing timeStamp.
+// crypto: DigestStream takes a queuing strategy and lacks the toWellFormed option.
 // CustomEvent: detail is unknown; Cloudflare's is generic.
 // D1Database: exec takes any SQL.
 // D1PreparedStatement: bind takes unknown; first/raw/all answer unknown rows; success is boolean, not true.
-// DOMException: legacy codes also sit on the prototype, which Cloudflare omits.
+// DOMException: Bless omits the legacy constants from its declarations.
 // DurableObject: instances lack fetch (subclasses add it); ctx is BLADE's own.
 // DurableObjectNamespace: get and getByName return BLADE’s own stub.
-// DurableObjectState: storage and WebSockets have different types. Facets return BLADE’s own fetcher.
+// DurableObjectState: facets and getWebSockets return BLADE’s fetcher and sockets.
 // DurableObjectStub: fetch takes string | Request; Socket uses BLADE streams; RPC methods are per-class and untyped.
-// ErrorEvent: message/filename/lineno/colno/error are unknown or loosely typed.
+// ErrorEvent: line and column numbers are unknown.
 // Event: target, currentTarget and srcElement may be null.
 // EventTarget: not generic over an event map; listeners are loosely typed.
 // ExecutionContext: no mapVirtualHost, tracing or abort.
 // fetch: Request, URL and Response have BLADE’s own types.
 // Fetcher: the assets binding has fetch with BLADE's Request and Response, and no connect.
-// Headers: forEach passes the local Headers type, which lacks the legacy getAll method.
-// File: name/lastModified are loosely typed.
-// FormData: names/values are unknown; no other methods differ.
+// File: the constructor requires an iterable of parts, where Cloudflare also takes undefined.
+// Headers: no legacy getAll, including on the parent passed to forEach.
 // HTMLRewriter: transform and the content accepted by Element, EndTag and TextChunk use BLADE's
 // Response and ReadableStream. Cloudflare's Response lacks BLADE's required Symbol.toStringTag.
 // KVNamespace: get answers unknown, not string | null; keys and options are loosely typed.
 // MessageEvent: data/origin/ports are unknown or loosely typed.
 // performance: only timeOrigin/now; Cloudflare also has toJSON and the rest.
+// Queue: send and sendBatch do not return metadata.
 // R2Bucket: get and put lack the overloads for unconditional requests.
 // R2ObjectBody: body and json have the types of BLADE’s Response.
-// Request: cf is unknown, the signal and body use the runtime’s own types.
-// Response: no extra init fields; webSocket is BLADE's own.
+// Request: cf is unknown and the constructor uses BLADE’s RequestInit.
+// Response: an upgrade can carry a socket belonging to another VM. Data URLs have type "basic".
 // RpcStub: no nominal brand or static mapping of the target's methods and getters.
 // RpcTarget: lacks Cloudflare's nominal type brand.
 // ScheduledController: cron/scheduledTime are unknown; no CF base fields.
-// SqlStorageCursor: Cloudflare's is generic; rows are unknown.
-// TextDecoder: missing encoding/fatal/ignoreBOM; label/options loosely typed.
-// TextEncoder: missing encodeInto/encoding.
-// URL: only href; Cloudflare also has canParse/parse/createObjectURL/revokeObjectURL.
-// URLSearchParams: missing size/append/delete/get and the rest; init is not an iterable of iterables.
-// WebSocket: event handlers use BLADE events and loosely typed listeners.
-// WebSocketPair: indexed ends with BLADE's server class.
+// URL: Bless types the constructor arguments as strings and omits the static methods.
+// WebSocket and WebSocketPair: assigning a non-callable object retains that object as the handler.
 // WorkerLoader: entrypoints support fetch and RPC. No streaming tails or per-entrypoint overrides.
 // Workflow: createBatch accepts the array form. Subscriptions cover status transitions only.
 // WorkflowEntrypoint: no nominal RPC brand. Step results are unknown rather than generic.
 // queueMicrotask: takes TimerFn; Cloudflare takes Function.
-// subtle: exportKey can return a loose JsonWebKey without a typed kty. Named curves are checked at runtime.
-// crypto: a plain object, not a Crypto instance; getRandomValues takes any view.

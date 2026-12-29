@@ -63,11 +63,13 @@ const _queue = ({ queue, delivery_delay = 0 }: { queue: string; delivery_delay?:
     const result = packed.length ? await stub.push(packed) as QueueMetrics : await metrics();
     return { metadata: { metrics: result } };
   };
-  return {
+  const binding = {
     metrics, sendBatch,
     send: async (body: unknown, { contentType, delaySeconds }: QueueSendOptions = {}) =>
       await sendBatch([{ body, contentType, delaySeconds }]),
   };
+  _bindingMethods(binding);
+  return binding;
 };
 _BINDINGS.queue = _queue;
 

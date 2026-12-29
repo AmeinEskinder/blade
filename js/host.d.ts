@@ -122,3 +122,20 @@ declare module "cloudflare:sockets" {
 
 /// Only the factory of node:internal/fs receives this argument, from js/main.ts.
 declare const __fsHost: FsHost;
+
+// Other native members provided by the pinned Bless runtime.
+interface TextEncoder {
+  readonly encoding: string;
+  encode(input?: string): Uint8Array<ArrayBuffer>;
+}
+interface FormData {
+  entries(): IterableIterator<[string, string | File]>;
+  keys(): IterableIterator<string>;
+  values(): IterableIterator<string | File>;
+  forEach<This = unknown>(callback: (this: This, value: string | File, key: string, parent: FormData) => void, thisArg?: This): void;
+  [Symbol.iterator](): IterableIterator<[string, string | File]>;
+}
+interface SubtleCrypto {
+  // ck_export_jwk writes kty for every algorithm.
+  exportKey(format: string, key: CryptoKey): Promise<ArrayBuffer | (JsonWebKey & { kty: string })>;
+}

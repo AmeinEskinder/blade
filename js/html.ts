@@ -427,4 +427,4 @@ class HTMLRewriter {
     return output;
   }
 }
-_setTag(HTMLRewriter.prototype, "HTMLRewriter");
+_bindingClass(HTMLRewriter);

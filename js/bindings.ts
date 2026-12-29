@@ -1,3 +1,6 @@
+class WrappedBinding {}
+_setTag(WrappedBinding.prototype, "WrappedBinding");
+
 // What `env` holds, by the `type` that cell/app.blood gives each binding. `value` is its entry in
 // wrangler.json, or the variable itself.
 const _exportedClass = (name: string): ObjectClass => {

@@ -1279,7 +1279,6 @@ webidl/ecmascript-binding/es-exceptions/DOMException-constructor-behavior.any.js
 webidl/ecmascript-binding/es-exceptions/DOMException-custom-bindings.any.js	DOMException.prototype.toString() applied to DOMException.prototype throws because of name/message brand checks
 webidl/ecmascript-binding/es-exceptions/DOMException-custom-bindings.any.js	code getter performs brand checks (i.e. is not [LegacyLenientThis])
 webidl/ecmascript-binding/es-exceptions/DOMException-custom-bindings.any.js	code property descriptor
-webidl/ecmascript-binding/es-exceptions/DOMException-custom-bindings.any.js	does not inherit from Error: class-side
 webidl/ecmascript-binding/es-exceptions/DOMException-custom-bindings.any.js	message getter performs brand checks (i.e. is not [LegacyLenientThis])
 webidl/ecmascript-binding/es-exceptions/DOMException-custom-bindings.any.js	message property descriptor
 webidl/ecmascript-binding/es-exceptions/DOMException-custom-bindings.any.js	name getter performs brand checks (i.e. is not [LegacyLenientThis])
