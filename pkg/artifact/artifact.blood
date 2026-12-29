@@ -53,6 +53,42 @@ pub const TREE_MAX: u64 = 1000
 pub const TREE_DEPTH_MAX: u64 = 64
 /// Content reads return base64 inside one answer, so one object must fit beside it.
 pub const CONTENT_MAX: u64 = 33554432
+
+/// One smart-HTTP git request body the server takes: Cello's 32 MiB default, 1 MiB to 1 GiB.
+/// Pushes carrying more pack data than this must arrive over several smaller pushes.
+pub const PUSH_DEFAULT: u64 = 33554432
+pub const PUSH_MIN: u64 = 1048576
+pub const PUSH_MAX: u64 = 1073741824
+
+/// Parses `BLADE_ARTIFACTS_MAX_PUSH_BYTES` the way Cello parses
+/// `CELLO_ARTIFACTS_MAX_PUSH_BYTES`: missing or blank selects the default, anything else must
+/// be a byte count in `PUSH_MIN..=PUSH_MAX`. A silent fallback would cap pushes at a limit
+/// nobody configured; the caller refuses the boot with the returned reason instead.
+pub fn parse_push_cap(raw: Option<str>) -> Result<u64, str> {
+    let text = (raw ?? "").trim()
+    if text.is_empty() { return .Ok(PUSH_DEFAULT) }
+    let parsed = std.num.parse_u64(text) ?? return .Err("BLADE_ARTIFACTS_MAX_PUSH_BYTES=${text} is not a byte count")
+    if parsed < PUSH_MIN || parsed > PUSH_MAX {
+        return .Err("BLADE_ARTIFACTS_MAX_PUSH_BYTES=${parsed} is outside ${PUSH_MIN}..=${PUSH_MAX}")
+    }
+    .Ok(parsed)
+}
+
+/// The request header selecting the push policy for one operator-authenticated push: Cello's
+/// `X-Artifacts-Push-Policy`, `fast-forward` (create plus fast-forward-only updates) or `any`
+/// (force updates and deletions). From non-operator credentials the header is ignored.
+pub const PUSH_POLICY_HEADER: str = "x-artifacts-push-policy"
+pub const PUSH_POLICY_FAST_FORWARD: str = "fast-forward"
+pub const PUSH_POLICY_ANY: str = "any"
+
+/// The webhook's headers and consts, Cello's names: the HMAC signature of the exact body, the
+/// delivery id covering the posted bytes, at most 64 events per POST over 10 seconds.
+pub const WEBHOOK_SIGNATURE_HEADER: str = "x-artifacts-signature"
+pub const WEBHOOK_DELIVERY_HEADER: str = "x-artifacts-delivery"
+pub const WEBHOOK_EVENTS_PER_POST: u64 = 64
+pub const WEBHOOK_TIMEOUT_SECS: u64 = 10
+pub const WEBHOOK_SWEEP_SECS: u64 = 60
+
 /// Bundle uploads stream to disk, so their cap is the repository ceiling, not the push cap.
 pub const BUNDLE_MAX: u64 = 1073741824
 
@@ -70,6 +106,8 @@ pub fn error_code(kind: str) -> Code {
     if kind == "branch_not_found" { return Code { code: "BRANCH_NOT_FOUND", numeric: 10105 } }
     if kind == "not_found" { return Code { code: "NOT_FOUND", numeric: 10200 } }
     if kind == "already_exists" { return Code { code: "ALREADY_EXISTS", numeric: 10201 } }
+    if kind == "fork_failed" { return Code { code: "FORK_FAILED", numeric: 10300 } }
+    if kind == "import_failed" { return Code { code: "IMPORT_FAILED", numeric: 10301 } }
     if kind == "import_in_progress" { return Code { code: "IMPORT_IN_PROGRESS", numeric: 10302 } }
     if kind == "fork_in_progress" { return Code { code: "FORK_IN_PROGRESS", numeric: 10303 } }
     if kind == "create_in_progress" { return Code { code: "CREATE_IN_PROGRESS", numeric: 10304 } }

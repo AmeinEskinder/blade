@@ -1,0 +1,195 @@
+/// The Artifacts host API and the git smart-HTTP, beside the app's own routes. Both live on the
+/// public listener and both name the namespace's `$D1` object, the way the data plane names its
+/// store: front routes without reading bodies, and the object answers without ever seeing the
+/// operator token.
+///
+/// The host API (`/_cello/artifacts/v1/...`) is operator-only, with the data plane's semantics:
+/// no token configured answers 404, a wrong one 401, and anything but GET, POST or DELETE is
+/// 405. The bearer token never reaches the object.
+///
+/// The git routes (`/git/<namespace>/<repo>[.git]/{info/refs,git-upload-pack,git-receive-pack}`)
+/// always reach the object, which owns the uniform 401: an unknown or unready repository, a
+/// missing credential and a wrong one all answer 401 with the git challenge, so no spelling
+/// leaks. What front knows is only the operator bypass: a presented operator token (Bearer, or
+/// any Basic username with the token as the password) is stripped and replaced by an internal
+/// marker, and per-repo tokens travel untouched for the object to check against its hashes.
+/// Anything but GET or POST on a git shape is 405; a declared POST body past the push cap is
+/// 413 before a byte is buffered.
+namespace front
+
+/// The marker front sets when the operator token was presented, so the object grants the push
+/// without ever seeing the token. Only front writes `http://artifacts/...` URLs, the way only
+/// front writes the operator-ingress marker.
+priv const OPERATOR_MARKER: str = "x-blade-artifacts-operator"
+priv const WEBHOOK_URL_HEADER: str = "x-blade-webhook-url"
+priv const WEBHOOK_SECRET_HEADER: str = "x-blade-webhook-secret"
+
+/// One smart-HTTP call: the namespace and repository it names, and which endpoint.
+pub struct GitRoute {
+    ns: str
+    repo: str
+    action: str
+}
+
+/// The smart-HTTP endpoint of `url`, or nothing when it is not one. The repository spelling is
+/// never validated here: an unknown name still routes to the namespace's object, which 401s
+/// without saying whether anything exists. Anything else stays available to the Worker's routes,
+/// the way non-git `/git/...` paths do.
+pub fn git_route(url: str) -> Option<GitRoute> {
+    let parsed = (try http.parse_url(url)).ok()?
+    let target = parsed.target.split("?")[0]
+    if !target.starts_with("/git/") { return .None }
+    let rest = target["/git/".len()..target.len()]
+    let suffix = if rest.ends_with("/info/refs") {
+        "/info/refs"
+    } else if rest.ends_with("/git-upload-pack") {
+        "/git-upload-pack"
+    } else if rest.ends_with("/git-receive-pack") {
+        "/git-receive-pack"
+    } else {
+        return .None
+    }
+    let action = if suffix == "/info/refs" { "info-refs" } else if suffix == "/git-upload-pack" { "upload-pack" } else { "receive-pack" }
+    let repo = rest[0..rest.len() - suffix.len()].clone()
+    if repo.ends_with(".git") { repo = repo[0..repo.len() - ".git".len()].clone() }
+    let parts = repo.split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return .None }
+    .Some(GitRoute { ns: parts[0].clone(), repo: parts[1].clone(), action: action.clone() })
+}
+
+/// The host-API path after `/_cello/artifacts/v1/`, or nothing when `url` names no host route.
+/// A bare prefix without a route stays available to the app.
+pub fn host_rest(url: str) -> Option<str> {
+    let parsed = (try http.parse_url(url)).ok()?
+    let path = parsed.target.split("?")[0]
+    if !path.starts_with("/_cello/artifacts/v1/") { return .None }
+    let rest = path["/_cello/artifacts/v1/".len()..path.len()]
+    if rest.is_empty() { return .None }
+    .Some(rest.clone())
+}
+
+/// Whether exactly one `authorization` header presents `token`: `Bearer <token>`, or HTTP Basic
+/// with any username and the token as the password. The queue's shape: a second header refuses
+/// rather than picking one.
+pub fn artifacts_operator(f: wire.Frame, token: str) -> bool {
+    let .Some(.List { items }) = f.head.get_view("headers") else { return false }
+    let found = false
+    for i in 0..items.len() {
+        let pair = items[i]
+        if pair.at_view(0) is .Some(key) && key.as_str() == .Some("authorization") {
+            let .Some(value) = pair.at_view(1) else { return false }
+            if found { return false }
+            found = true
+            let text = value.as_str() ?? ""
+            if std.crypto.ct_eq(text, "Bearer ${token}") { continue }
+            match basic_password(text) {
+                .Some(password) => if !std.crypto.ct_eq(password, token) { return false },
+                .None => return false,
+            }
+        }
+    }
+    found
+}
+
+/// The password of an HTTP Basic credential, or nothing when `value` is not one. The scheme
+/// matches case-insensitively, the way git clients send it; the username is ignored.
+priv fn basic_password(value: str) -> Option<str> {
+    let at = value.find(" ") ?? return .None
+    if std.text.ascii_lower_str(value[0..at].clone()) != "basic" { return .None }
+    let encoded = value[at + 1..value.len()].trim()
+    if encoded.is_empty() { return .None }
+    let bytes = (try std.enc.base64_decode_vec(encoded, .Standard)).ok()?
+    let text = std.text.from_utf8_lossy(bytes)
+    let colon = text.find(":") ?? return .None
+    .Some(text[colon + 1..text.len()].clone())
+}
+
+/// The value of one request header, when exactly one is present.
+priv fn single_header(f: wire.Frame, name: str) -> Option<str> {
+    let .Some(.List { items }) = f.head.get_view("headers") else { return .None }
+    let seen: Option<str> = .None
+    for i in 0..items.len() {
+        let pair = items[i]
+        if pair.at_view(0) is .Some(key) && key.as_str() == .Some(name.clone()) {
+            if seen is .Some(_) { return .None }
+            seen = .Some(pair.at_view(1)?.as_str() ?? "")
+        }
+    }
+    seen
+}
+
+/// The headers the namespace's object sees for a git request: the operator marker when front
+/// recognized the token, else the client's own authorization for the object to check. The push
+/// policy rides along for receive-pack; the webhook pair rides along whenever front holds one.
+/// Everything else stays in front.
+priv fn git_headers(f: wire.Frame, operator: bool, webhook_url: str, webhook_secret: str) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    if operator {
+        let pair = std.buf.new<std.json.Value>()
+        pair.push(.Str { value: OPERATOR_MARKER })
+        pair.push(.Str { value: "1" })
+        out.push(.List { items: pair })
+    } else if single_header(f, "authorization") is .Some(authorization) {
+        let pair = std.buf.new<std.json.Value>()
+        pair.push(.Str { value: "authorization" })
+        pair.push(.Str { value: authorization.clone() })
+        out.push(.List { items: pair })
+    }
+    if single_header(f, artifact.PUSH_POLICY_HEADER) is .Some(policy) {
+        let pair = std.buf.new<std.json.Value>()
+        pair.push(.Str { value: artifact.PUSH_POLICY_HEADER })
+        pair.push(.Str { value: policy.trim() })
+        out.push(.List { items: pair })
+    }
+    if single_header(f, "git-protocol") is .Some(protocol) {
+        let pair = std.buf.new<std.json.Value>()
+        pair.push(.Str { value: "git-protocol" })
+        pair.push(.Str { value: protocol.trim() })
+        out.push(.List { items: pair })
+    }
+    if !webhook_url.is_empty() && !webhook_secret.is_empty() {
+        let url = std.buf.new<std.json.Value>()
+        url.push(.Str { value: WEBHOOK_URL_HEADER })
+        url.push(.Str { value: webhook_url.clone() })
+        out.push(.List { items: url })
+        let secret = std.buf.new<std.json.Value>()
+        secret.push(.Str { value: WEBHOOK_SECRET_HEADER })
+        secret.push(.Str { value: webhook_secret.clone() })
+        out.push(.List { items: secret })
+    }
+    .List { items: out }
+}
+
+/// A git smart-HTTP call as a request to the namespace's object. The body, when the client sent
+/// one, travels untouched, so a pushed pack never sits whole in front.
+pub fn git_request(route: GitRoute, f: wire.Frame, operator: bool, webhook_url: str, webhook_secret: str) -> std.json.Value {
+    let to = std.json.object()
+    to.push("cls", .Str { value: "$$D1" })
+    to.push("obj", .Str { value: wire.name_id("$$D1", artifact.store_name(route.ns)) })
+    to.push("name", .Str { value: artifact.store_name(route.ns) })
+    let head = std.json.object()
+    for key in ["t", "id", "kind", "method", "body", "bodyLength"] {
+        if f.head.get_view(key) is .Some(v) { head.push(key.clone(), v.to_owned()) }
+    }
+    head.push("url", .Str { value: "http://artifacts/git/${route.repo}/${route.action}${dataplane_query(f)}" })
+    head.push("headers", git_headers(f, operator, webhook_url, webhook_secret))
+    head.push("to", to.finish())
+    head.finish()
+}
+
+/// A host-API call as a request to the namespace's object. The operator token stays in front;
+/// the path after the version prefix rides the URL because front routes without reading bodies.
+pub fn host_request(ns: str, rest: str, f: wire.Frame) -> std.json.Value {
+    let to = std.json.object()
+    to.push("cls", .Str { value: "$$D1" })
+    to.push("obj", .Str { value: wire.name_id("$$D1", artifact.store_name(ns)) })
+    to.push("name", .Str { value: artifact.store_name(ns) })
+    let head = std.json.object()
+    for key in ["t", "id", "kind", "method", "body", "bodyLength"] {
+        if f.head.get_view(key) is .Some(v) { head.push(key.clone(), v.to_owned()) }
+    }
+    head.push("url", .Str { value: "http://artifacts/host/${rest}${dataplane_query(f)}" })
+    head.push("headers", .List { items: std.buf.new<std.json.Value>() })
+    head.push("to", to.finish())
+    head.finish()
+}

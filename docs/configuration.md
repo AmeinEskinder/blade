@@ -231,14 +231,62 @@ the namespace is 2 to 63 bytes starting with a letter or digit, holding only let
 
 One namespace is one `$D1` object (`artifacts/<namespace>`), granted with the binding; every
 operation runs its statements in a single transaction. `env.REPOS` exposes `create(name, opts)`,
-`get(name)`, `list({ limit, cursor })`, `delete(name)` and `import(...)`, and each repository
-exposes `info()`, `log()`, `listRefs()`, `readCommit()`, `readTree()`, `readBlob()` and
-`readFile()`, with Cello's names, limits and error codes. Only `create`, `info`, `get`, `list`,
-`delete` and the content reads are served: repositories start empty and stay empty, so reads
-report absence (`readTree` returns `null`, `listRefs` lists no refs, `log` returns `[]`), while
-`import`, `fork`, `createToken`, `listTokens` and `revokeToken` reject until the host-API slice
-serves pushes, tokens and webhooks. `create` therefore answers without a token, and `remote` is
-the repository's path (`/git/<namespace>/<name>.git`) until smart HTTP serves it.
+`get(name)`, `list({ limit, cursor })`, `import(...)` and `delete(name)`, and each repository
+exposes `info()`, `fork()`, `createToken()`, `listTokens()`, `revokeToken()`, `log()`,
+`listRefs()`, `readCommit()`, `readTree()`, `readBlob()` and `readFile()`, with Cello's names,
+limits and error codes. Reads against an empty repository report absence (`readTree` returns
+`null`, `listRefs` lists no refs, `log` returns `[]`). `create` answers the repository beside
+its first token: a write token for thirty days, the only credential until the worker mints
+more. `remote` is the repository's smart-HTTP path (`/git/<namespace>/<name>.git`).
+
+### Host API
+
+The operator data plane also serves Cello's repository control surface under
+`/_cello/artifacts/v1/namespaces/<namespace>/repos`, behind `BLADE_DATA_TOKEN`. Without a
+token these paths fall through to the app; a missing or wrong bearer token gets 401, and
+every failure answers `{code, message, numericCode}` with Cello's status map.
+
+```sh
+curl -H "Authorization: Bearer $BLADE_DATA_TOKEN" \
+  -X POST "http://127.0.0.1:8787/_cello/artifacts/v1/namespaces/acme/repos" \
+  --json '{"name":"demo"}'
+```
+
+`GET` and `POST` on `repos` list (up to 200 per page, with `limit` and an opaque `cursor`)
+and create repositories (`name`, optional `description`, `default_branch` defaulting to
+`main`, and `readOnly`); creation answers beside the initial write token. `GET` and `DELETE`
+on `repos/<name>` inspect and drop one. `POST` on `repos/<name>/fork` copies the row and the
+ref pointers — never the bytes — into `{name, description?}`; `POST` on
+`repos/<name>/import-bundle` takes the raw bytes of a v2 `git bundle` and only fills an
+empty repository, while `{source:{url}}` stays invalid. `GET` and `POST` on
+`repos/<name>/tokens` list and mint per-repo tokens (`scope` of `read` or `write`, `ttl`
+between 60 and 3153600 seconds defaulting to a day); `DELETE` on
+`repos/<name>/tokens/<id>` revokes one. Content reads ride `repos/<name>/refs` (optional
+`prefix=refs/…`, up to 100), `/log` (`ref`, up to 1000 commits), `/commits/<sha>`,
+`/tree` (`ref`, `path`), `/blobs/<sha>` and `/file` (`ref`, `path`); blobs and files past
+32 MiB answer 413.
+
+### Git smart HTTP
+
+Plain git speaks to the same store at `/git/<namespace>/<name>[.git]/{info/refs,upload-pack,receive-pack}`,
+over protocol v0 and v2. The credential is the operator token (Bearer, or Basic with any
+username) or a per-repo token; git's password field carries it whole, including the
+`?expires=` suffix. Unknown repositories, missing tokens, expired tokens, revoked tokens,
+wrong-repository tokens and read-scope tokens on push all answer the same uniform
+`401` with a `Basic realm="git"` challenge, so existence never leaks. Cloning an empty
+repository advertises no refs, and the default branch checks out by name.
+
+Pushes are fast-forward-only by default: a forced update or a deletion is refused per ref
+(`ng`), while everything else still lands. Send `X-Artifacts-Push-Policy: any` to allow
+force-pushes and deletions; any other policy value fails the receive with 400. A push past
+[`BLADE_ARTIFACTS_MAX_PUSH_BYTES`](cli.md#artifact-hosting) fails with 413.
+
+Each push appends one event per ref to the namespace log and, when a webhook pair is
+configured, POSTs signed batches of up to 64 to it: `{delivery, from_seq, cursor, events}`
+with `x-artifacts-signature` holding the HMAC-SHA256 of the exact `{from_seq, cursor,
+events}` bytes and `x-artifacts-delivery` its sha256. The cursor advances on a 2xx only;
+anything else is redelivered on the next push or the 60-second alarm sweep. Repository
+creation and deletion events ride along best-effort.
 
 ## Environments, constants and limits
 

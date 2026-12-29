@@ -57,6 +57,8 @@ priv fn Cell.resources(c: Cell, parent: u64, supplied: std.json.Value, mut allow
         let value = binding.get_view("value") ?? fail invalid_loader()
         let cls = match head_text(binding, "type") {
             "kv" => "$$KV", "d1" => "$$D1", "queue" => "$$Queue", "r2" => "$$R2",
+            // An Artifacts binding is the namespace's `$D1` object, granted with the binding.
+            "artifacts" => "$$D1",
             "object" => head_text(value, "class_name"),
             _ => fail invalid_loader(),
         }

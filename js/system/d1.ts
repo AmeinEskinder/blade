@@ -76,6 +76,17 @@ _SYSTEM.$D1 = class $D1 extends DurableObject {
   // run as one transaction, and only the export leaves as text.
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    // The Artifacts namespace object doubles as the git and host server: front routes
+    // `http://artifacts/...` here, and the serving module owns the auth, the policy
+    // and the store. Anything else keeps the admin-only shape from before.
+    if (url.host === "artifacts") {
+      try {
+        return await _artifactsFetch(this.ctx, request);
+      } catch (e) {
+        if (e instanceof _GitProtoError) return new Response(e.message + "\n", { status: e.status });
+        return Response.json({ code: "INTERNAL_ERROR", message: String(e instanceof Error ? e.message : e), numericCode: 10400 }, { status: 500 });
+      }
+    }
     // DurableObject defines no fetch: without an admin URL there is no handler, as before.
     if (url.host !== "admin" || !url.pathname.startsWith("/d1/")) return new Response(null, { status: 404 });
     try {
@@ -83,6 +94,12 @@ _SYSTEM.$D1 = class $D1 extends DurableObject {
     } catch (e) {
       return _adminFail(e);
     }
+  }
+
+  // The webhook sweep: redeliver whatever the delivery cursor has not covered. Only
+  // Artifacts namespaces keep the event tables; every other database skips the work.
+  async alarm(): Promise<void> {
+    await _artifactsAlarm(this.ctx);
   }
 
   async _admin(op: string, request: Request): Promise<Response> {

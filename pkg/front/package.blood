@@ -2,6 +2,7 @@
 Package {
     name: "front"
     deps: [
+        Dep { name: "artifact", caps: [] }
         Dep { name: "keyless", caps: [.Fs] }
         Dep { name: "oidc", caps: [.Clock, .Fs, .Random] }
         Dep { name: "wire", caps: [] }

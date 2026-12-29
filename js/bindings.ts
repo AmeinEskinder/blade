@@ -113,10 +113,10 @@ const _BINDINGS: Record<string, (value: never) => unknown> = {
 // Artifacts: Cello's Workers repository surface over Blade's own store. One namespace is one `$D1`
 // object (`artifacts/<namespace>`, granted with the binding), and every operation below runs its
 // statements in a single D1 batch: one transaction, which is the compare-and-swap that Cello's
-// bucket manifests give each repository. Where Cello shells to git for objects, Blade has no git
-// protocol yet: content reads validate and resolve against the store and report absence, and the
-// writes (push, import, fork) stay for the host-API slice. Tokens and webhooks stay there too, so
-// `create` answers without a token and the token methods reject instead of minting nothing.
+// bucket manifests give each repository. Pushes land through the smart-HTTP the object serves
+// (js/system/artifacts.ts); reads resolve the pushed `artifact_objects` here. Tokens mint rows
+// the object checks per repo, forks copy ref pointers over shared content-addressed bytes, and
+// imports cross to the object, where the protocol engine owns pack parsing.
 const _artifactsKey = Symbol("Artifacts");
 
 class ArtifactsError extends Error {
@@ -133,9 +133,13 @@ class ArtifactsError extends Error {
 const _artifactsCodes: Record<string, { code: string; numericCode: number }> = {
   invalid_input: { code: "INVALID_INPUT", numericCode: 10100 },
   invalid_repo_name: { code: "INVALID_REPO_NAME", numericCode: 10101 },
+  invalid_ttl: { code: "INVALID_TTL", numericCode: 10103 },
+  invalid_url: { code: "INVALID_URL", numericCode: 10104 },
   branch_not_found: { code: "BRANCH_NOT_FOUND", numericCode: 10105 },
   not_found: { code: "NOT_FOUND", numericCode: 10200 },
   already_exists: { code: "ALREADY_EXISTS", numericCode: 10201 },
+  fork_failed: { code: "FORK_FAILED", numericCode: 10300 },
+  import_failed: { code: "IMPORT_FAILED", numericCode: 10301 },
   import_in_progress: { code: "IMPORT_IN_PROGRESS", numericCode: 10302 },
   fork_in_progress: { code: "FORK_IN_PROGRESS", numericCode: 10303 },
   create_in_progress: { code: "CREATE_IN_PROGRESS", numericCode: 10304 },
@@ -146,12 +150,6 @@ const _artifactsCodes: Record<string, { code: string; numericCode: number }> = {
 const _artifactsError = (kind: string, message: string): ArtifactsError => {
   const code = _artifactsCodes[kind] ?? _artifactsCodes.internal;
   return new ArtifactsError({ message: `${code.code}: ${message}`, code: code.code, numericCode: code.numericCode });
-};
-
-// Declared but not served yet: the host-API slice gives these their bodies. They fail closed, so a
-// declared binding never hands out a token, a fork, or an import it did not perform.
-const _unservedArtifacts = (binding: string, method: string): Error => {
-  return new Error(`env.${binding}.${method} is declared but the Artifacts host API is not served yet`);
 };
 
 const _isAlnum = (code: number): boolean =>
@@ -242,7 +240,76 @@ const _ARTIFACTS_SCHEMA = [
   "CREATE TABLE IF NOT EXISTS artifact_repos(name TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, description TEXT, default_branch TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_push_at TEXT, source TEXT, read_only INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'ready')",
   "CREATE TABLE IF NOT EXISTS artifact_refs(repo_id TEXT NOT NULL, name TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (repo_id, name))",
   "CREATE TABLE IF NOT EXISTS artifact_blobs(hash TEXT PRIMARY KEY, size INTEGER NOT NULL, bytes BLOB NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS artifact_objects(sha TEXT PRIMARY KEY, type TEXT NOT NULL, size INTEGER NOT NULL, content BLOB NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS artifact_tokens(id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, secret_hash TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS artifact_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, repo_id TEXT NOT NULL, ref TEXT NOT NULL, old TEXT NOT NULL, new TEXT NOT NULL, dedup TEXT NOT NULL UNIQUE, at TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS artifact_cursor(repo_id TEXT PRIMARY KEY, seq INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS artifact_config(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
 ];
+
+// Git object parsing for binding reads: the worker scope has no gitproto, so the two
+// shapes reads need (commit headers, tree entries) parse here, minimally.
+const _artCommitHeads = (content: Uint8Array): { tree: string; parents: string[]; message: string } => {
+  const text = new TextDecoder().decode(content);
+  const blank = text.indexOf("\n\n");
+  const head = blank < 0 ? text : text.slice(0, blank);
+  let tree = "";
+  const parents: string[] = [];
+  for (const line of head.split("\n")) {
+    if (line.startsWith("tree ")) tree = line.slice(5).trim();
+    else if (line.startsWith("parent ")) parents.push(line.slice(7).trim());
+  }
+  return { tree, parents, message: blank < 0 ? "" : text.slice(blank + 2) };
+};
+
+const _artTreeEntries = (content: Uint8Array): { mode: string; name: string; hash: string; kind: string }[] => {
+  const entries: { mode: string; name: string; hash: string; kind: string }[] = [];
+  const text = new TextDecoder();
+  let at = 0;
+  while (at < content.length) {
+    let space = at;
+    while (space < content.length && content[space] !== 32) space++;
+    if (space >= content.length) throw _artifactsError("internal", "stored tree is corrupt");
+    const mode = text.decode(content.subarray(at, space));
+    let nul = space + 1;
+    while (nul < content.length && content[nul] !== 0) nul++;
+    if (nul + 21 > content.length) throw _artifactsError("internal", "stored tree is corrupt");
+    const name = text.decode(content.subarray(space + 1, nul));
+    const hash = [...content.subarray(nul + 1, nul + 21)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const kind = mode === "40000" || mode === "040000" ? "tree" : mode === "160000" ? "commit" : "blob";
+    entries.push({ mode: mode.padStart(6, "0"), name, hash, kind });
+    at = nul + 21;
+  }
+  return entries;
+};
+
+const _artBytes = (value: unknown): Uint8Array => {
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (value instanceof Uint8Array) return value;
+  if (Array.isArray(value)) return new Uint8Array(value as number[]);
+  throw _artifactsError("internal", "stored object has an unreadable encoding");
+};
+
+const _artCheckTtl = (raw: unknown): number => {
+  if (raw === undefined || raw === null) return 86400;
+  const ttl = typeof raw === "number" ? raw : typeof raw === "string" && raw !== "" ? Number(raw) : NaN;
+  if (!Number.isInteger(ttl) || ttl < 60 || ttl > 3153600) {
+    throw _artifactsError("invalid_ttl", "ttl must be between 60 and 3153600 seconds");
+  }
+  return ttl;
+};
+
+const _artMintRow = async (db: D1Database, repoId: string, scope: string, ttl: number): Promise<{ id: string; token: string; expires_at: number; created_at: string }> => {
+  const id = crypto.getRandomValues(new Uint8Array(8)).toHex();
+  const secret = crypto.getRandomValues(new Uint8Array(20)).toHex();
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret))).toHex();
+  const at = _artifactNow();
+  const expires = at.unix + ttl;
+  await db.batch([
+    db.prepare("INSERT INTO artifact_tokens(id, repo_id, secret_hash, scope, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)").bind(id, repoId, hash, scope, expires, at.iso),
+  ]);
+  return { id, token: `art_v2_${id}_${secret}?expires=${expires}`, expires_at: expires, created_at: at.iso };
+};
 
 const _ARTIFACTS_LIST_DEFAULT = 50;
 const _ARTIFACTS_LIST_MAX = 200;
@@ -286,28 +353,6 @@ const _decodeRefsCursor = (cursor: unknown, prefix: string): number => {
   return rawOffset;
 };
 
-const _decodeTreeCursor = (cursor: string): { tree: string; offset: number; recursive: boolean; maxDepth: number; path: string } => {
-  let value: { tree?: unknown; offset?: unknown; recursive?: unknown; maxDepth?: unknown; path?: unknown } = {};
-  try { value = JSON.parse(_b64urlDecode(cursor)); } catch { throw _artifactsError("invalid_input", "invalid tree cursor"); }
-  if (typeof value !== "object" || value === null) throw _artifactsError("invalid_input", "invalid tree cursor");
-  const rawTree: unknown = value.tree;
-  if (typeof rawTree !== "string") throw _artifactsError("invalid_input", "invalid tree cursor");
-  const tree = _checkOid(rawTree);
-  const rawOffset: unknown = value.offset;
-  if (typeof rawOffset !== "number" || !Number.isInteger(rawOffset) || rawOffset < 0) {
-    throw _artifactsError("invalid_input", "invalid tree cursor");
-  }
-  const rawDepth: unknown = value.maxDepth;
-  if (typeof rawDepth !== "number" || !Number.isInteger(rawDepth) ||
-    rawDepth < 1 || rawDepth > _ARTIFACTS_TREE_DEPTH_MAX) {
-    throw _artifactsError("invalid_input", "invalid tree cursor");
-  }
-  const rawPath: unknown = value.path;
-  const path = typeof rawPath === "string" ? rawPath : "";
-  if (path !== "") _checkRepoPath(path);
-  return { tree, offset: rawOffset, recursive: value.recursive === true, maxDepth: rawDepth, path };
-};
-
 interface _ArtifactRow {
   name: string;
   id: string;
@@ -344,15 +389,21 @@ const _requireRow = (row: _ArtifactRow | null, name: string): _ArtifactRow => {
   return row;
 };
 
+interface _ArtifactsStub {
+  fetch(input: string | Request, init?: RequestInit): Promise<Response>;
+}
+
 class Artifacts {
   #binding: string;
   #namespace: string;
+  #stub: _ArtifactsStub;
   #db: D1Database;
   constructor(key: symbol, binding: string, namespace: string) {
     if (key !== _artifactsKey) throw new TypeError("Illegal constructor");
     this.#binding = binding;
     this.#namespace = namespace;
     const stub = _systemStub("$D1", `artifacts/${namespace}`, ["query", "script", "dump"]);
+    this.#stub = stub;
     this.#db = new D1Database(stub);
   }
   #schema(): D1PreparedStatement[] {
@@ -397,12 +448,16 @@ class Artifacts {
       }
       throw e;
     }
+    // Creation mints the first token beside the row: write scope, thirty days, the only
+    // credential the repository holds until the worker mints more.
+    const initial = await _artMintRow(this.#db, id, "write", 2592000);
     return {
       id,
       name: repo,
       description,
       default_branch: defBranch,
       remote: `/git/${this.#namespace}/${repo}.git`,
+      token: initial.token,
     };
   }
   async get(name: unknown): Promise<ArtifactsRepo> {
@@ -413,7 +468,7 @@ class Artifacts {
     ]);
     const row = (answers.at(-1) as D1Result).results[0] as unknown as _ArtifactRow | undefined ?? null;
     _requireRow(row, repo);
-    return new ArtifactsRepo(_artifactsKey, this.#binding, this.#namespace, repo, this.#db);
+    return new ArtifactsRepo(_artifactsKey, this.#binding, this.#namespace, repo, this.#db, this.#stub);
   }
   async list(opts?: unknown): Promise<unknown> {
     const options = (typeof opts === "object" && opts !== null ? opts : {}) as { limit?: unknown; cursor?: unknown };
@@ -447,8 +502,38 @@ class Artifacts {
     if (offset + page.length < rows.length && page.length > 0) out.cursor = _listCursor(offset + page.length);
     return out;
   }
-  async import(_params?: unknown): Promise<never> {
-    throw _unservedArtifacts(this.#binding, "import()");
+  async import(params?: unknown): Promise<unknown> {
+    if (typeof params !== "object" || params === null || Array.isArray(params)) {
+      throw _artifactsError("invalid_input", "import requires { name, bundle }");
+    }
+    // Unchecked: the worker owns this object literal; the reads below validate each field.
+    const shape = params as { name?: unknown; bundle?: unknown; source?: unknown };
+    if (shape.source !== undefined) {
+      const src = shape.source;
+      const url = typeof src === "object" && src !== null && "url" in src ? src.url : undefined;
+      if (typeof url !== "string" || (!url.startsWith("https://") && !url.startsWith("http://"))) {
+        throw _artifactsError("invalid_url", `invalid source url ${JSON.stringify(url)}`);
+      }
+      throw _artifactsError("invalid_input", "only bundle imports are served; { source } stays invalid");
+    }
+    const repo = _checkRepoName(shape.name);
+    const raw = shape.bundle;
+    const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : raw instanceof Uint8Array ? raw : null;
+    if (bytes === null) throw _artifactsError("invalid_input", "import requires bundle bytes");
+    if (bytes.length > 1073741824) throw _artifactsError("memory_limit", "bundle is larger than 1 GiB");
+    // Pack parsing lives in the system scope, so the bundle crosses to the object as
+    // base64; the binding grant is the auth, and only an empty repository takes it.
+    const res = await this.#stub.fetch(`http://artifacts/binding/repos/${encodeURIComponent(repo)}/import-bundle`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ bundle: bytes.toBase64() }),
+    });
+    const out = await res.json() as unknown;
+    if (!res.ok || typeof out !== "object" || out === null || !("imported" in out)) {
+      const err = typeof out === "object" && out !== null && "message" in out ? String(out.message) : "bundle import failed";
+      throw _artifactsError("import_failed", err);
+    }
+    return out;
   }
   async delete(name: unknown): Promise<boolean> {
     const repo = _checkRepoName(name);
@@ -470,12 +555,34 @@ class ArtifactsRepo {
   #namespace: string;
   #name: string;
   #db: D1Database;
-  constructor(key: symbol, binding: string, namespace: string, name: string, db: D1Database) {
+  #stub: _ArtifactsStub;
+  constructor(key: symbol, binding: string, namespace: string, name: string, db: D1Database, stub: _ArtifactsStub) {
     if (key !== _artifactsKey) throw new TypeError("Illegal constructor");
     this.#binding = binding;
     this.#namespace = namespace;
     this.#name = name;
     this.#db = db;
+    this.#stub = stub;
+  }
+  // One object row by sha, from the table the pushes fill.
+  async #object(sha: string): Promise<{ type: string; content: Uint8Array } | null> {
+    const answers = await this.#db.batch([
+      this.#db.prepare("SELECT type, content FROM artifact_objects WHERE sha = ?").bind(sha),
+    ]);
+    const found = (answers.at(-1) as D1Result).results[0] as unknown as { type?: unknown; content?: unknown } | undefined;
+    if (found === undefined || typeof found.type !== "string") return null;
+    return { type: found.type, content: _artBytes(found.content) };
+  }
+  async #resolveRef(row: _ArtifactRow, ref: string): Promise<string | null> {
+    if (/^[0-9a-f]{40}$/.test(ref)) {
+      return await this.#object(ref) === null ? null : ref;
+    }
+    const target = ref === "HEAD" ? `refs/heads/${row.default_branch}` : ref;
+    const answers = await this.#db.batch([
+      this.#db.prepare("SELECT hash FROM artifact_refs WHERE repo_id = ? AND name = ?").bind(row.id, target),
+    ]);
+    const found = (answers.at(-1) as D1Result).results[0] as unknown as { hash?: unknown } | undefined;
+    return typeof found?.hash === "string" ? found.hash : null;
   }
   async #repo(): Promise<_ArtifactRow> {
     const answers = await this.#db.batch([
@@ -500,24 +607,103 @@ class ArtifactsRepo {
       remote: `/git/${this.#namespace}/${this.#name}.git`,
     };
   }
-  async createToken(_scope?: unknown, _ttl?: unknown): Promise<never> {
-    throw _unservedArtifacts(this.#binding, "createToken()");
+  async createToken(scope?: unknown, ttl?: unknown): Promise<unknown> {
+    const row = await this.#repo();
+    const want = scope === undefined ? "write" : scope;
+    if (want !== "read" && want !== "write") {
+      throw _artifactsError("invalid_input", 'scope must be "read" or "write"');
+    }
+    const minted = await _artMintRow(this.#db, row.id, want, _artCheckTtl(ttl));
+    return { id: minted.id, token: minted.token, scope: want, expires_at: minted.expires_at, created_at: minted.created_at };
   }
-  async listTokens(): Promise<never> {
-    throw _unservedArtifacts(this.#binding, "listTokens()");
+  async listTokens(): Promise<unknown> {
+    const row = await this.#repo();
+    const answers = await this.#db.batch([
+      this.#db.prepare("SELECT id, scope, expires_at, created_at FROM artifact_tokens WHERE repo_id = ?").bind(row.id),
+    ]);
+    const results = (answers.at(-1) as D1Result).results as unknown as { id: string; scope: string; expires_at: number; created_at: string }[];
+    return { tokens: results.map((t) => ({ id: t.id, scope: t.scope, expires_at: t.expires_at, created_at: t.created_at })) };
   }
-  async revokeToken(_tokenOrId?: unknown): Promise<never> {
-    throw _unservedArtifacts(this.#binding, "revokeToken()");
+  async revokeToken(tokenOrId?: unknown): Promise<boolean> {
+    const row = await this.#repo();
+    if (typeof tokenOrId !== "string" || tokenOrId === "") {
+      throw _artifactsError("invalid_input", "revokeToken requires a token or id");
+    }
+    const m = /^art_v2_([^_]+)_[0-9a-f]{40}(?:\?expires=\d+)?$/.exec(tokenOrId.trim());
+    const id = m === null ? tokenOrId : m[1];
+    const answers = await this.#db.batch([
+      this.#db.prepare("SELECT id FROM artifact_tokens WHERE id = ? AND repo_id = ?").bind(id, row.id),
+      this.#db.prepare("DELETE FROM artifact_tokens WHERE id = ? AND repo_id = ?").bind(id, row.id),
+    ]);
+    const found = (answers[0] as D1Result).results[0];
+    if (found === undefined) throw _artifactsError("not_found", `token ${JSON.stringify(id)} was not found`);
+    return true;
   }
-  async fork(_name?: unknown, _opts?: unknown): Promise<never> {
-    throw _unservedArtifacts(this.#binding, "fork()");
+  async fork(name?: unknown, opts?: unknown): Promise<ArtifactsRepo> {
+    const row = await this.#repo();
+    const dest = _checkRepoName(name);
+    const options = opts === undefined ? {} : opts;
+    if (typeof options !== "object" || options === null) {
+      throw _artifactsError("invalid_input", "invalid fork options");
+    }
+    const description = "description" in options && options.description !== undefined
+      ? options.description
+      : row.description;
+    if (description !== null && typeof description !== "string") {
+      throw _artifactsError("invalid_input", 'invalid fork options: "description" must be a string');
+    }
+    // Objects are content-addressed and shared: the fork copies the row and the ref
+    // pointers in one transaction, never the bytes.
+    const id = _artifactNewId();
+    const at = _artifactNow();
+    const refs = await this.#db.batch([
+      this.#db.prepare("SELECT name, hash FROM artifact_refs WHERE repo_id = ?").bind(row.id),
+      this.#db.prepare("SELECT status FROM artifact_repos WHERE name = ?").bind(dest),
+    ]);
+    // A duplicate destination is the common failure, and a failed INSERT across the
+    // object stub logs an uncaught error on the object side even when caught here.
+    // Check first like create does; the catch below stays for the lost race.
+    if ((refs.at(-1) as D1Result).results[0] !== undefined) {
+      throw _artifactsError("already_exists", `repository ${JSON.stringify(dest)} already exists`);
+    }
+    const pairs = ((refs[0] as D1Result).results as unknown as { name: string; hash: string }[]);
+    const batch = [
+      this.#db.prepare(
+        "INSERT INTO artifact_repos(name, id, description, default_branch, created_at, updated_at, last_push_at, source, read_only, status) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 0, 'ready')",
+      ).bind(dest, id, description, row.default_branch, at.iso, at.iso, `fork:${row.name}`),
+      ...pairs.map((r) => this.#db.prepare("INSERT INTO artifact_refs(repo_id, name, hash) VALUES (?, ?, ?)").bind(id, r.name, r.hash)),
+    ];
+    try {
+      await this.#db.batch(batch);
+    } catch (e) {
+      if (/unique|primary key|constraint/i.test((e as Error)?.message ?? "")) {
+        throw _artifactsError("already_exists", `repository ${JSON.stringify(dest)} already exists`);
+      }
+      throw e;
+    }
+    return new ArtifactsRepo(_artifactsKey, this.#binding, this.#namespace, dest, this.#db, this.#stub);
   }
   async log(opts?: unknown): Promise<unknown[]> {
-    await this.#repo();
-    const options = (typeof opts === "object" && opts !== null ? opts : {}) as { ref?: unknown };
-    const ref = typeof options.ref === "string" && options.ref !== "" ? options.ref : "HEAD";
+    const row = await this.#repo();
+    const options = typeof opts === "object" && opts !== null ? opts : {};
+    const ref = "ref" in options && typeof options.ref === "string" && options.ref !== "" ? options.ref : "HEAD";
     _checkRef(ref);
-    return [];
+    const start = await this.#resolveRef(row, ref);
+    if (start === null) throw _artifactsError("branch_not_found", `ref ${JSON.stringify(ref)} was not found`);
+    const out: unknown[] = [];
+    const seen = new Set<string>([start]);
+    const queue = [start];
+    while (queue.length > 0 && out.length < 1000) {
+      const sha = queue.shift() as string;
+      const obj = await this.#object(sha);
+      if (obj === null || obj.type !== "commit") continue;
+      const heads = _artCommitHeads(obj.content);
+      out.push({ hash: sha, tree: heads.tree, parents: heads.parents, message: heads.message });
+      for (const parent of heads.parents) {
+        if (!seen.has(parent)) { seen.add(parent); queue.push(parent); }
+      }
+    }
+    return out;
   }
   async listRefs(opts?: unknown): Promise<unknown> {
     const row = await this.#repo();
@@ -560,65 +746,142 @@ class ArtifactsRepo {
     if (at + page.length < kept.length) out.cursor = _refsCursor(prefix ?? "", at + page.length);
     return out;
   }
-  async readCommit(hash: unknown): Promise<null> {
+  async readCommit(hash: unknown): Promise<unknown> {
     await this.#repo();
-    _checkOid(hash);
-    return null;
+    const sha = _checkOid(hash);
+    const obj = await this.#object(sha);
+    if (obj === null || obj.type !== "commit") return null;
+    const heads = _artCommitHeads(obj.content);
+    return { hash: sha, tree: heads.tree, parents: heads.parents, message: heads.message };
   }
-  async readTree(hashOrOpts?: unknown): Promise<null> {
-    await this.#repo();
+  async readTree(hashOrOpts?: unknown): Promise<unknown> {
+    const row = await this.#repo();
+    const options = typeof hashOrOpts === "object" && hashOrOpts !== null ? hashOrOpts : {};
+    const rawRef = "ref" in options && typeof options.ref === "string" && options.ref !== "" ? options.ref : "HEAD";
+    const rawPath = "path" in options && typeof options.path === "string" ? options.path.replace(/^\/+|\/+$/g, "") : "";
+    const rawLimit = "limit" in options ? options.limit : undefined;
+    const rawDepth = "maxDepth" in options ? options.maxDepth : undefined;
+    const rawCursor = "cursor" in options ? options.cursor : undefined;
+    const rawRecursive = "recursive" in options ? options.recursive : false;
+    let sha: string;
     if (typeof hashOrOpts === "string") {
-      _checkOid(hashOrOpts);
-      return null;
+      sha = _checkOid(hashOrOpts);
+    } else {
+      _checkRef(rawRef);
+      if (rawPath !== "") _checkRepoPath(rawPath);
+      const resolved = await this.#resolveRef(row, rawRef);
+      if (resolved === null) return null;
+      const commit = await this.#object(resolved);
+      if (commit === null || commit.type !== "commit") return null;
+      sha = _artCommitHeads(commit.content).tree;
+      if (rawPath !== "") {
+        const stepped = await this.#stepPath(sha, rawPath);
+        if (stepped === null) return null;
+        sha = stepped;
+      }
     }
-    const options = (typeof hashOrOpts === "object" && hashOrOpts !== null ? hashOrOpts : {}) as {
-      ref?: unknown; path?: unknown; recursive?: unknown; limit?: unknown; maxDepth?: unknown; cursor?: unknown;
-    };
-    if (typeof options.cursor === "string") {
-      _decodeTreeCursor(options.cursor);
-      return null;
-    }
-    _checkRef(typeof options.ref === "string" && options.ref !== "" ? options.ref : "HEAD");
-    const trimmed = typeof options.path === "string" ? options.path.replace(/^\/+|\/+$/g, "") : "";
-    if (trimmed !== "") _checkRepoPath(trimmed);
-    const rawLimit = options.limit;
-    const treeLimit = typeof rawLimit === "number" && Number.isInteger(rawLimit) ? rawLimit : _ARTIFACTS_TREE_MAX;
-    if (treeLimit < 1 || treeLimit > _ARTIFACTS_TREE_MAX) {
+    const limit = typeof rawLimit === "number" && Number.isInteger(rawLimit) ? rawLimit : _ARTIFACTS_TREE_MAX;
+    if (limit < 1 || limit > _ARTIFACTS_TREE_MAX) {
       throw _artifactsError("invalid_input", `readTree limit must be between 1 and ${_ARTIFACTS_TREE_MAX}`);
     }
-    const rawDepth = options.maxDepth;
-    const treeDepth = typeof rawDepth === "number" && Number.isInteger(rawDepth) ? rawDepth : _ARTIFACTS_TREE_DEPTH_MAX;
-    if (treeDepth < 1 || treeDepth > _ARTIFACTS_TREE_DEPTH_MAX) {
+    const maxDepth = typeof rawDepth === "number" && Number.isInteger(rawDepth) ? rawDepth : _ARTIFACTS_TREE_DEPTH_MAX;
+    if (maxDepth < 1 || maxDepth > _ARTIFACTS_TREE_DEPTH_MAX) {
       throw _artifactsError("invalid_input", `readTree maxDepth must be between 1 and ${_ARTIFACTS_TREE_DEPTH_MAX}`);
     }
-    return null;
+    if (rawCursor !== undefined && typeof rawCursor !== "string") {
+      throw _artifactsError("invalid_input", "invalid tree cursor");
+    }
+    const offset = typeof rawCursor === "string" ? _decodeListCursor(rawCursor) : 0;
+    const entries = await this.#flattenTree(sha, "", rawRecursive === true, maxDepth);
+    const page = entries.slice(offset, offset + limit);
+    const out: Record<string, unknown> = { entries: page };
+    if (offset + page.length < entries.length) out.cursor = _listCursor(offset + page.length);
+    return out;
+  }
+  // The tree sha under `path` from `tree`: null when any step is missing or not a tree.
+  async #stepPath(tree: string, path: string): Promise<string | null> {
+    let current = tree;
+    for (const part of path.split("/")) {
+      const obj = await this.#object(current);
+      if (obj === null || obj.type !== "tree") return null;
+      const entry = _artTreeEntries(obj.content).find((e) => e.name === part && e.kind === "tree");
+      if (!entry) return null;
+      current = entry.hash;
+    }
+    return current;
+  }
+  // Entries under `tree`, flattened when recursive: `{mode,name,hash,kind,path}`.
+  async #flattenTree(tree: string, base: string, recursive: boolean, maxDepth: number): Promise<Record<string, unknown>[]> {
+    const obj = await this.#object(tree);
+    if (obj === null || obj.type !== "tree") return [];
+    const entries = _artTreeEntries(obj.content).map((e) => ({
+      mode: e.mode,
+      name: e.name,
+      hash: e.hash,
+      kind: e.kind,
+      path: base === "" ? e.name : `${base}/${e.name}`,
+    }));
+    if (!recursive || maxDepth <= 1) return entries;
+    const out: Record<string, unknown>[] = [];
+    for (const entry of entries) {
+      out.push(entry);
+      if (entry.kind === "tree") out.push(...await this.#flattenTree(entry.hash as string, entry.path as string, true, maxDepth - 1));
+    }
+    return out;
   }
   async readBlob(hash: unknown): Promise<Blob | null> {
     await this.#repo();
-    _checkOid(hash);
+    const sha = _checkOid(hash);
+    const obj = await this.#object(sha);
+    const bytes = obj !== null && obj.type === "blob" ? obj.content : await this.#legacyBlob(sha);
+    if (bytes === null) return null;
+    if (bytes.length > _ARTIFACTS_CONTENT_MAX) {
+      throw _artifactsError("memory_limit", `blob is larger than ${_ARTIFACTS_CONTENT_MAX} bytes`);
+    }
+    return new Blob([bytes as Uint8Array<ArrayBuffer>], { type: "" });
+  }
+  async #legacyBlob(hash: string): Promise<Uint8Array | null> {
     const answers = await this.#db.batch([
       this.#db.prepare("SELECT size, bytes FROM artifact_blobs WHERE hash = ?").bind(hash),
     ]);
-    const found = (answers.at(-1) as D1Result).results[0] as { size?: unknown; bytes?: unknown } | undefined;
+    const found = (answers.at(-1) as D1Result).results[0] as unknown as { size?: unknown; bytes?: unknown } | undefined;
     if (found === undefined) return null;
     if (typeof found.size !== "number" || found.size > _ARTIFACTS_CONTENT_MAX) {
       throw _artifactsError("memory_limit", `blob is larger than ${_ARTIFACTS_CONTENT_MAX} bytes`);
     }
-    const bytes = found.bytes;
-    let view: Uint8Array;
-    if (bytes instanceof ArrayBuffer) view = new Uint8Array(bytes);
-    else if (Array.isArray(bytes)) view = new Uint8Array(bytes as number[]);
-    else throw _artifactsError("internal", "stored blob has an unreadable encoding");
-    return new Blob([view], { type: "" });
+    return _artBytes(found.bytes);
   }
   async readFile(args?: unknown): Promise<Blob | null> {
-    await this.#repo();
-    const options = (typeof args === "object" && args !== null ? args : {}) as { ref?: unknown; path?: unknown };
-    if (typeof options.ref !== "string" || options.ref === "" || typeof options.path !== "string" || options.path === "") {
+    const row = await this.#repo();
+    const options = typeof args === "object" && args !== null ? args : {};
+    const ref = "ref" in options && typeof options.ref === "string" ? options.ref : "";
+    const path = "path" in options && typeof options.path === "string" ? options.path : "";
+    if (ref === "" || path === "") {
       throw _artifactsError("invalid_input", "readFile requires non-empty ref and path");
     }
-    _checkRef(options.ref);
-    _checkRepoPath(options.path);
+    _checkRef(ref);
+    _checkRepoPath(path);
+    const resolved = await this.#resolveRef(row, ref);
+    if (resolved === null) return null;
+    const commit = await this.#object(resolved);
+    if (commit === null || commit.type !== "commit") return null;
+    let tree = _artCommitHeads(commit.content).tree;
+    const parts = path.replace(/^\/+|\/+$/g, "").split("/");
+    for (let i = 0; i < parts.length; i++) {
+      const obj = await this.#object(tree);
+      if (obj === null || obj.type !== "tree") return null;
+      const entry = _artTreeEntries(obj.content).find((e) => e.name === parts[i]);
+      if (!entry) return null;
+      if (i === parts.length - 1) {
+        if (entry.kind !== "blob") return null;
+        const blob = await this.#object(entry.hash);
+        const bytes = blob !== null && blob.type === "blob" ? blob.content : await this.#legacyBlob(entry.hash);
+        if (bytes === null) return null;
+        return new Blob([bytes as Uint8Array<ArrayBuffer>], { type: "" });
+      }
+      if (entry.kind !== "tree") return null;
+      tree = entry.hash;
+    }
     return null;
   }
 }
