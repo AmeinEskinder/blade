@@ -10,6 +10,25 @@ export default {
     const url = new URL(request.url);
     const repos = env.REPOS;
     try {
+      if (url.pathname === "/") {
+        // The generic apps runner GETs `/` twice on one data dir and wants a map of ok.
+        // Get-or-create keeps the second run green too.
+        let repo;
+        try {
+          repo = await repos.get("selfcheck");
+        } catch {
+          await repos.create("selfcheck");
+          repo = await repos.get("selfcheck");
+        }
+        const info = await repo.info();
+        const refs = await repo.listRefs();
+        const checks = {
+          repo: repo && info.name === "selfcheck" ? "ok" : "bad info",
+          refs: refs && refs.head && Array.isArray(refs.refs) ? "ok" : "bad refs",
+        };
+        for (const [k, v] of Object.entries(checks)) if (v !== "ok") return json(checks);
+        return json({ repo: "ok", refs: "ok" });
+      }
       if (url.pathname === "/setup") {
         const name = url.searchParams.get("name") ?? "demo";
         const created = await repos.create(name);
