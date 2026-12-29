@@ -1,0 +1,169 @@
+/// Cello Artifacts, minus the git protocol. A namespace is one system object: the `$D1`
+/// object named `artifacts/<namespace>`, so every repository of the namespace shares one SQLite
+/// file and one transaction. Where Cello spreads repositories over bucket prefixes
+/// (`artifacts/meta/<namespace>/<name>`, `artifacts/wal/<namespace>/<repo-id>`) with one
+/// compare-and-swap manifest per repository, Blade keeps three tables in that file and lets the
+/// one `query` call of an operation be the atomic compare-and-swap: the statements of a batch run
+/// in a single transaction, so a read that guards a write can never interleave with another.
+///
+/// What each table holds:
+/// - `artifact_repos`, one row per repository incarnation, keyed by name. A deleted name leaves no
+///   row, so recreating it mints a new id and can never address another incarnation's data.
+/// - `artifact_refs`, `(repo_id, name)` to the git object id the ref points at. Empty until the
+///   host-API slice serves pushes; content reads resolve refs here and report absence meanwhile.
+/// - `artifact_blobs`, content-addressed blobs by their lowercase hex sha256, chunked by the host
+///   slice if they would overflow one row. Empty until the host-API slice stores blobs.
+///
+/// The git protocol, tokens, webhooks and bundles stay for the host-API slice. It owns the object
+/// ids (git sha1s, not these rows), the smart-HTTP routes and the push policy; the tables above
+/// are its manifest equivalent, and `BUNDLE_*` says where uploads will wait.
+namespace artifact
+
+/// The `$D1` object that keeps one namespace, and the tables inside it.
+pub const STORE_PREFIX: str = "artifacts/"
+pub const TABLE_REPOS: str = "artifact_repos"
+pub const TABLE_REFS: str = "artifact_refs"
+pub const TABLE_BLOBS: str = "artifact_blobs"
+
+/// The name of the object that keeps the namespace.
+pub fn store_name(ns: str) -> str { "${STORE_PREFIX}${ns}" }
+
+/// A repository's lifecycle. Blade creates straight into `ready`: creating is one transaction, so
+/// there is no async phase to observe. `importing` and `forking` wait for the host-API slice,
+/// which runs them the way Cello does, refusing reads until `mark_ready` flips the row.
+pub const STATUS_READY: str = "ready"
+pub const STATUS_CREATING: str = "creating"
+pub const STATUS_IMPORTING: str = "importing"
+pub const STATUS_FORKING: str = "forking"
+
+/// Whether reads may serve `status`. A row being deleted answers as missing, the way Cello's
+/// `ensure_ready` refuses a deleting record with `not_found`.
+pub fn is_ready(status: str, deleting: bool) -> bool {
+    if deleting { return false }
+    status == STATUS_READY
+}
+
+/// The caps of the Workers surface, Cello's numbers. Lists page in memory after one ordered
+/// select; larger limits would hold a whole namespace listing in one answer.
+pub const LIST_DEFAULT: u64 = 50
+pub const LIST_MAX: u64 = 200
+pub const REFS_MAX: u64 = 100
+pub const LOG_MAX: u64 = 1000
+pub const TREE_MAX: u64 = 1000
+pub const TREE_DEPTH_MAX: u64 = 64
+/// Content reads return base64 inside one answer, so one object must fit beside it.
+pub const CONTENT_MAX: u64 = 33554432
+/// Bundle uploads stream to disk, so their cap is the repository ceiling, not the push cap.
+pub const BUNDLE_MAX: u64 = 1073741824
+
+/// An Artifacts error, as the Workers binding throws it: Cello's code with its numeric code.
+/// Kept here so the shape stays one table; `js/bindings.ts` mirrors it at runtime, where Blood
+/// cannot reach.
+@derive(std.Eq)
+pub struct Code { pub code: str, pub numeric: u64 }
+
+/// Cello's code and numeric code for one failure kind.
+pub fn error_code(kind: str) -> Code {
+    if kind == "invalid_repo_name" { return Code { code: "INVALID_REPO_NAME", numeric: 10101 } }
+    if kind == "invalid_ttl" { return Code { code: "INVALID_TTL", numeric: 10103 } }
+    if kind == "invalid_url" { return Code { code: "INVALID_URL", numeric: 10104 } }
+    if kind == "branch_not_found" { return Code { code: "BRANCH_NOT_FOUND", numeric: 10105 } }
+    if kind == "not_found" { return Code { code: "NOT_FOUND", numeric: 10200 } }
+    if kind == "already_exists" { return Code { code: "ALREADY_EXISTS", numeric: 10201 } }
+    if kind == "import_in_progress" { return Code { code: "IMPORT_IN_PROGRESS", numeric: 10302 } }
+    if kind == "fork_in_progress" { return Code { code: "FORK_IN_PROGRESS", numeric: 10303 } }
+    if kind == "create_in_progress" { return Code { code: "CREATE_IN_PROGRESS", numeric: 10304 } }
+    if kind == "memory_limit" { return Code { code: "MEMORY_LIMIT", numeric: 10402 } }
+    if kind == "internal" { return Code { code: "INTERNAL_ERROR", numeric: 10400 } }
+    if kind == "upstream" { return Code { code: "UPSTREAM_UNAVAILABLE", numeric: 10401 } }
+    Code { code: "INVALID_INPUT", numeric: 10100 }
+}
+
+priv fn is_alnum(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+
+priv fn is_slug_tail(b: u8) -> bool { is_alnum(b) || b == '.' || b == '_' || b == '-' }
+
+/// Whether `hay` holds `needle`.
+priv fn contains(hay: str, needle: str) -> bool {
+    match try hay.find(needle) { .Ok(_) => true, .Err(_) => false }
+}
+
+/// Nothing when `ns` names an Artifacts namespace: 2 to 63 bytes, starting
+/// alphanumeric, the rest alphanumeric or `.`, `_`, `-`. Else why not.
+pub fn validate_namespace(ns: str) -> Option<str> {
+    if ns.len() < 2 || ns.len() > 63 || !is_alnum(ns.byte(0)) {
+        return .Some("invalid Artifacts namespace \"${ns}\"")
+    }
+    for i in 1..ns.len() {
+        if !is_slug_tail(ns.byte(i)) { return .Some("invalid Artifacts namespace \"${ns}\"") }
+    }
+    .None
+}
+
+/// Nothing when `name` names a repository: 1 to 100 bytes, starting alphanumeric, the rest
+/// alphanumeric or `.`, `_`, `-`. Else why not.
+pub fn validate_repo_name(name: str) -> Option<str> {
+    if name.is_empty() || name.len() > 100 || !is_alnum(name.byte(0)) {
+        return .Some("invalid repository name \"${name}\": start with a letter or digit and use only letters, digits, '.', '_' and '-'")
+    }
+    for i in 1..name.len() {
+        if !is_slug_tail(name.byte(i)) {
+            return .Some("invalid repository name \"${name}\": start with a letter or digit and use only letters, digits, '.', '_' and '-'")
+        }
+    }
+    .None
+}
+
+/// Nothing when `branch` names a branch the way git check-ref-format would allow it. Else why not.
+pub fn validate_branch_name(branch: str) -> Option<str> {
+    if branch.is_empty() || branch.len() > 255 || branch == "HEAD" { return .Some("invalid branch name \"${branch}\"") }
+    if branch.byte(0) == '-' || branch.byte(branch.len() - 1) == '.' { return .Some("invalid branch name \"${branch}\"") }
+    for i in 0..branch.len() {
+        let b = branch.byte(i)
+        if b < 32 || b == 127 || b == ' ' || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' {
+            return .Some("invalid branch name \"${branch}\"")
+        }
+    }
+    if contains(branch, "..") || contains(branch, "@{") { return .Some("invalid branch name \"${branch}\"") }
+    for component in branch.split("/") {
+        if component.is_empty() || component.byte(0) == '.' || component.ends_with(".lock") {
+            return .Some("invalid branch name \"${branch}\"")
+        }
+    }
+    .None
+}
+
+/// Nothing when `hash` names a git object: forty lowercase hex digits. Else why not.
+pub fn validate_oid(hash: str) -> Option<str> {
+    if hash.len() != 40 { return .Some("invalid object id \"${hash}\"") }
+    for i in 0..40 {
+        let b = hash.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return .Some("invalid object id \"${hash}\"") }
+    }
+    .None
+}
+
+/// Nothing when `reference` is fit to pass to git: non-empty, never an option, no NUL and no
+/// newlines. Else why not.
+pub fn validate_ref(reference: str) -> Option<str> {
+    if reference.is_empty() || reference.byte(0) == '-' { return .Some("invalid ref \"${reference}\"") }
+    for i in 0..reference.len() {
+        let b = reference.byte(i)
+        if b == 0 || b == '\n' || b == '\r' { return .Some("invalid ref \"${reference}\"") }
+    }
+    .None
+}
+
+/// Nothing when `path` stays inside the repository: relative, no backslashes, no empty, `.` or
+/// `..` components. Else why not.
+pub fn validate_path(path: str) -> Option<str> {
+    if path.is_empty() || path.starts_with("/") || path.ends_with("/") { return .Some("invalid repository path \"${path}\"") }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 0 || b == '\\' { return .Some("invalid repository path \"${path}\"") }
+    }
+    for component in path.split("/") {
+        if component.is_empty() || component == "." || component == ".." { return .Some("invalid repository path \"${path}\"") }
+    }
+    .None
+}

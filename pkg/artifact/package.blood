@@ -1,0 +1,7 @@
+/// `artifact`: Cello Artifacts on Blade's own storage. The layout (where repositories live),
+/// the lifecycle, the validation and the caps, without the git protocol or the host HTTP: those
+/// come in the host-API slice and build on these names.
+Package {
+    name: "artifact"
+    caps: []
+}
