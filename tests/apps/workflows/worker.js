@@ -113,11 +113,11 @@ export default {
       for (const kind of ["rollback", "terminate"]) {
         const job = await create(kind);
         if (kind === "terminate") {
-          await job.waitForStatus("waiting");
+          await until(job, "waiting");
           await job.terminate();
         }
         const msg = kind === "terminate" ? "Workflow terminated" : "permanent";
-        await job.waitForStatus(kind === "terminate" ? "terminated" : "errored", { timeout: 5000 });
+        await until(job, kind === "terminate" ? "terminated" : "errored");
         const counter = env.COUNTS.getByName(job.id);
         equal(await counter.log(), [[2, 2, msg], [1, 1, msg]]);
         equal(await counter.calls(), 2);
@@ -128,14 +128,14 @@ export default {
       const subscription = await job.subscribe({ filter: ["workflow_completed"] });
       const first = (await subscription.next()).value;
       equal([first.instanceId, first.type, first.output], [job.id, "workflow_completed", [1, 2]]);
-      await job.restart({ fromStep: "second" });
-      equal((await job.waitForStatus("complete")).output, [1, 3]);
+      await job.restart({ from: { name: "second" } });
+      equal((await until(job, "complete")).output, [1, 3]);
       const next = await job.subscribe({ cursor: first.eventId, filter: ["workflow_completed"] });
       equal((await next.next()).value.output, [1, 3]);
       next[Symbol.dispose]();
       equal((await next.next()).done, true);
       let rejected = false;
-      try { await job.restart({ fromStep: "missing" }); } catch { rejected = true; }
+      try { await job.restart({ from: { name: "missing" } }); } catch { rejected = true; }
       equal([rejected, (await job.status()).output], [true, [1, 3]]);
     });
     await check("same-name steps, sleep and sleepUntil", async () => {
@@ -182,7 +182,7 @@ export default {
     });
     await check("compensations are pending when the process stops", async () => {
       const [created] = await env.JOBS.createBatch([{ id: "compensate", params: { kind: "terminate" } }]);
-      await (created ?? await env.JOBS.get("compensate")).waitForStatus("waiting");
+      await until(created ?? await env.JOBS.get("compensate"), "waiting");
     });
     await check("a waiting instance is ready for a cold restart", async () => {
       const [created] = await env.JOBS.createBatch([{ id: "cold", params: { label: "kept" } }]);

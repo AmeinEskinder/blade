@@ -39,7 +39,6 @@ interface WorkflowDeleteResult {
   errors: { id: string; code: number; message: string }[];
 }
 interface WorkflowRestart {
-  fromStep?: string;
   from?: { name: string; count?: number; type?: "do" | "sleep" | "waitForEvent" };
 }
 const _workflowEvents = {
@@ -52,7 +51,7 @@ const _isChange = (v: unknown): v is WorkflowChange => typeof v === "object" && 
   "eventId" in v && typeof v.eventId === "number" && "timestamp" in v && typeof v.timestamp === "number" &&
   "value" in v && _isWorkflowStatus(v.value);
 
-type WorkflowAction = "next" | "cancelWatch" | "watch" | "create" | "exists" | "delete" | "status" | "pause" | "resume" | "restart" | "terminate" | "sendEvent";
+type WorkflowAction = "next" | "cancelWatch" | "create" | "exists" | "delete" | "status" | "pause" | "resume" | "restart" | "terminate" | "sendEvent";
 const _workflowCall = (cls: string, id: string, action: WorkflowAction, ...args: unknown[]): Promise<unknown> =>
   _rpc({ cls, obj: __blade_id(cls, id), name: id }, "invoke", [action, ...args]);
 const _workflowId = (id: string): boolean => typeof id === "string" && /^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,99}$/.test(id);
@@ -124,17 +123,10 @@ class WorkflowInstance {
   async pause(): Promise<void> { await _workflowCall(this.#cls, this.id, "pause"); }
   async resume(): Promise<void> { await _workflowCall(this.#cls, this.id, "resume"); }
   async restart(options: WorkflowRestart = {}): Promise<void> {
-    const from = options.from ?? (options.fromStep === undefined ? undefined : { name: options.fromStep });
-    await _workflowCall(this.#cls, this.id, "restart", from && JSON.stringify(from));
+    await _workflowCall(this.#cls, this.id, "restart", options.from && JSON.stringify(options.from));
   }
   async terminate({ rollback = true }: { rollback?: boolean } = {}): Promise<void> {
     await _workflowCall(this.#cls, this.id, "terminate", rollback ? "rollback" : "skip");
-  }
-  async waitForStatus(status: WorkflowState, { timeout = "1 minute" }: { timeout?: string | number } = {}): Promise<WorkflowStatus> {
-    if (!_isWorkflowState(status)) throw _workflowError("Invalid workflow status");
-    const value = await _workflowCall(this.#cls, this.id, "watch", status, String(_workflowDuration(timeout)));
-    if (!_isWorkflowStatus(value)) throw _missingInstance();
-    return value;
   }
   async subscribe({ cursor = 0, filter }: { cursor?: number; filter?: string[] } = {}) {
     if (!Number.isSafeInteger(cursor) || cursor < 0) throw _workflowError("Invalid subscription cursor");
@@ -198,23 +190,24 @@ const _workflowSet = (status: WorkflowState, output: unknown = null, error?: Wor
   const value = { status, error, output };
   _workflowStore.kv.put("status", value);
   _workflowSql("INSERT INTO changes(stamp,value) VALUES(?,?)", Date.now(), _storeValue(value));
+  // A cursor older than the kept tail resumes at the oldest kept row.
+  _workflowSql("DELETE FROM changes WHERE n <= (SELECT MAX(n) - 1000 FROM changes)");
   for (const notify of _workflowObservers.values()) notify(value);
 };
-const _workflowWatch = (status: string, timeout: number, ticket: string = crypto.randomUUID()): Promise<WorkflowStatus> =>
-  new Promise((resolve, reject) => {
-    const notify = (value?: WorkflowStatus) => {
-      if (value && status && value.status !== status) return;
-      clearTimeout(timer);
-      _workflowObservers.delete(ticket);
-      if (value) resolve(value);
-      else reject(_missingInstance());
-    };
-    const timer = setTimeout(() => {
-      _workflowObservers.delete(ticket);
-      reject(_workflowTimeout(timeout));
-    }, timeout);
-    _workflowObservers.set(ticket, notify);
+const _workflowWatch = (timeout: number, ticket: string = crypto.randomUUID()): Promise<WorkflowStatus> => {
+  const { promise, resolve, reject } = Promise.withResolvers<WorkflowStatus>();
+  const timer = setTimeout(() => {
+    _workflowObservers.delete(ticket);
+    reject(_workflowTimeout(timeout));
+  }, timeout);
+  _workflowObservers.set(ticket, (value?: WorkflowStatus) => {
+    clearTimeout(timer);
+    _workflowObservers.delete(ticket);
+    if (value) resolve(value);
+    else reject(_missingInstance());
   });
+  return promise;
+};
 
 const _restartAt = (encoded: string): number => {
   const { name, count = 1, type } = JSON.parse(encoded);
@@ -272,12 +265,11 @@ class WorkflowActor extends DurableObject {
     switch (action) {
       case "status": return old;
       case "cancelWatch": _workflowObservers.get(arg)?.(); return;
-      case "watch": return status === arg ? old : _workflowWatch(arg, Number(payload));
       case "next": {
         const [row] = _workflowSql("SELECT * FROM changes WHERE n>? ORDER BY n LIMIT 1", Number(arg));
         if (row && typeof row.value === "string") return { eventId: row.n, timestamp: row.stamp, value: _decode(row.value) };
         if (terminal) return null;
-        return _workflowWatch("", 300000, payload).then(() => this.invoke("next", arg, payload));
+        return _workflowWatch(300000, payload).then(() => this.invoke("next", arg, payload));
       }
       case "delete":
       case "restart": {

@@ -60,15 +60,15 @@ Use `terminate({ rollback: false })` to skip them. A handler receives `{ ctx, ou
 A failed rollback is logged and the remaining handlers still run. Make each one idempotent because a
 crash after an external effect can repeat it. Keep the same step names and registration order on replay.
 
-Use `await instance.restart({ fromStep: "payment" })` to repeat payment and all later steps with the
-original input. Earlier steps return their saved results. For a repeated name, use
+Use `await instance.restart({ from: { name: "payment" } })` to repeat payment and all later steps with
+the original input. Earlier steps return their saved results. For a repeated name, use
 `restart({ from: { name: "charge", count: 2, type: "do" } })`. Counts start at one. A missing step
 rejects the request without changing the instance. Restart clears queued events.
 
 ## Watching an instance
 
-`await instance.waitForStatus("complete", { timeout: "2 minutes" })` returns the full status, including
-the output. The default timeout is one minute. Subscribe to replay transitions or wait for the next one.
+Poll `await instance.status()` for the current state, or subscribe to replay transitions and wait for
+the next one.
 
 ```js
 const changes = await instance.subscribe({ filter: ["workflow_completed", "workflow_errored"] });

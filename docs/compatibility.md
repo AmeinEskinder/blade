@@ -99,7 +99,7 @@ order: 2
   without BLADE's bookkeeping tables.
 - **SQL** supports `RIGHT`, `FULL` and `NATURAL JOIN`, and priority traversal with `ORDER BY` in a recursive CTE.
 - **Workflows:** durable steps, retries with constant, linear or exponential backoff, timeouts, sleep and event waits.
-  Steps can register rollback handlers. Instances support partial restarts, status subscriptions and `waitForStatus`.
+  Steps can register rollback handlers. Instances support partial restarts and status subscriptions.
 - **Worker Loaders:** each child has its own CPU and subrequest ceilings. A parent can delegate tail consumers
   and use `getDurableObjectClass` to start a class as a facet in the child's VM.
 - **Queues:** batches, delays, retries, dead letter queues. At least once. A bound service may consume a queue too.
