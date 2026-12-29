@@ -217,11 +217,15 @@ const _inflateRaw = (st: _InflateState, out: number[]): void => {
           if (sym <= 15) lens.push(sym);
           else if (sym === 16) {
             const prev = lens.length > 0 ? lens[lens.length - 1] : _gitFail("bad repeat");
-            for (let i = 0; i < 3 + _takeBits(st, 2); i++) lens.push(prev as number);
+            // The count is read once: re-reading it in the condition would eat the stream.
+            const rep = 3 + _takeBits(st, 2);
+            for (let i = 0; i < rep; i++) lens.push(prev as number);
           } else if (sym === 17) {
-            for (let i = 0; i < 3 + _takeBits(st, 3); i++) lens.push(0);
+            const rep = 3 + _takeBits(st, 3);
+            for (let i = 0; i < rep; i++) lens.push(0);
           } else {
-            for (let i = 0; i < 11 + _takeBits(st, 7); i++) lens.push(0);
+            const rep = 11 + _takeBits(st, 7);
+            for (let i = 0; i < rep; i++) lens.push(0);
           }
         }
         litTree = _buildTree(lens.slice(0, hlit));
@@ -260,7 +264,10 @@ const _zlibInflate = (data: Uint8Array, at: number): { content: Uint8Array; next
   const st: _InflateState = { data, at: at + 2, bits: 0, nbits: 0 };
   const out: number[] = [];
   _inflateRaw(st, out);
-  if (st.nbits > 0) _gitFail("misaligned deflate stream");
+  // A block ends mid-byte whenever its last code does: the rest of the byte is padding,
+  // and the Adler-32 starts at the next one. Almost every Huffman stream ends this way.
+  st.bits = 0;
+  st.nbits = 0;
   if (st.at + 4 > data.length) _gitFail("truncated Adler-32");
   const want = (((data[st.at] << 24) | (data[st.at + 1] << 16) | (data[st.at + 2] << 8) | data[st.at + 3]) >>> 0);
   const content = new Uint8Array(out);
@@ -304,6 +311,8 @@ const _pktLine = (line: string): Uint8Array => {
 
 const _pktFlush = (): Uint8Array => new TextEncoder().encode("0000");
 
+const _pktDelim = (): Uint8Array => new TextEncoder().encode("0001");
+
 const _concat = (parts: Uint8Array[]): Uint8Array => {
   let len = 0;
   for (const p of parts) len += p.length;
@@ -323,9 +332,8 @@ const _pktLines = (buf: Uint8Array, start: number): { lines: string[]; next: num
     if (at + 4 > buf.length) return { lines, next: at, ended: true };
     const len = parseInt(new TextDecoder().decode(buf.subarray(at, at + 4)), 16);
     if (Number.isNaN(len) || len < 0 || len > 65535) _gitFail("bad pkt-line length");
-    if (len === 0) return { lines, next: at + 4, ended: true };
+    if (len === 0 || len === 1) return { lines, next: at + 4, ended: true };
     if (len < 4 || at + len > buf.length) _gitFail("truncated pkt-line");
-    if (len === 1) return { lines, next: at + 4, ended: true };
     const line = new TextDecoder().decode(buf.subarray(at + 4, at + len));
     at += len;
     if (line.endsWith("\n")) lines.push(line.slice(0, -1));
@@ -619,29 +627,118 @@ const _advertise = (lines: string[]): Uint8Array => {
   return _concat(parts);
 };
 
-// The upload-pack advertisement: one line per ref, the first carrying the (empty)
-// capability list. No refs at all advertises nothing, and the client reports the
-// repository empty, the way it does against git's own empty repositories.
-const _advertiseUpload = (refs: { sha: string; name: string }[]): Uint8Array => {
+// The upload-pack advertisement: one line per ref by its real name, the first carrying
+// the (empty) capability list plus a `symref=HEAD:<default>` so the clone checks out the
+// default branch instead of landing detached. No refs at all advertises nothing, and the
+// client reports the repository empty, the way it does against git's own empty repositories.
+const _advertiseUpload = (refs: { sha: string; name: string }[], headTarget?: string): Uint8Array => {
   const service = _pktLine("# service=git-upload-pack\n");
   if (refs.length === 0) return _concat([service, _pktFlush()]);
-  // The first line names HEAD; the refs themselves follow.
-  const lines = refs.map((r, i) => (i === 0 ? `${r.sha} HEAD\0` : `${r.sha} ${r.name}`) + "\n");
+  const symref = headTarget !== undefined && headTarget !== "" ? ` symref=HEAD:${headTarget}` : "";
+  const lines = refs.map((r, i) => (i === 0 ? `${r.sha} ${r.name}\0${symref}\n` : `${r.sha} ${r.name}\n`));
   return _concat([service, _pktFlush(), _advertise(lines)]);
 };
 
-// The receive-pack advertisement: zero-id HEAD for an empty repository, else one line
-// per ref plus peeled tags, carrying report-status and delete-refs.
-const _advertiseReceive = (refs: { sha: string; name: string; peeled: string | null }[]): Uint8Array => {
-  const service = _pktLine("# service=git-receive-pack\n");
-  const flush = _pktFlush();
-  const caps = "report-status delete-refs";
+// Protocol v2 (what current git sends with `Git-Protocol: version=2`): the info/refs
+// answer carries no `# service` line, just the version and the capabilities. Byte-compared
+// against real `git-http-backend`: `agent`, `ls-refs=unborn`, `fetch=... wait-for-done`
+// (no `shallow`: every pack here carries the full closure), `server-option`, `object-format`.
+const _advertiseV2 = (): Uint8Array => {
+  return _advertise(["version 2\n", "agent=blade\n", "ls-refs=unborn\n", "fetch=wait-for-done\n", "server-option\n", "object-format=sha1\n"]);
+};
+
+interface _V2Ask {
+  command: string;
+  args: string[];
+}
+
+// One v2 command: `command=<name>`, capability lines without newlines, `0001`, argument
+// lines with newlines, flush. Byte-compared against real client requests: the command line
+// may or may not end in a newline, capabilities never do, arguments always do.
+const _parseV2Ask = (body: Uint8Array): _V2Ask => {
+  const { lines, next, ended } = _pktLines(body, 0);
+  if (!ended) _gitFail("truncated v2 request");
+  if (lines.length === 0) _gitFail("empty v2 request");
+  const command = lines[0] ?? "";
+  if (!command.startsWith("command=") || command.length <= "command=".length) _gitFail("bad v2 command");
+  const rest = _pktLines(body, next);
+  if (!rest.ended || rest.next !== body.length) _gitFail("truncated v2 arguments");
+  return { command: command.slice("command=".length), args: rest.lines };
+};
+
+// The ls-refs answer: HEAD first (with its symref target when asked), then the refs the
+// prefixes select, peeled tags when asked. An empty repository answers one `unborn` line
+// naming HEAD's target, the way the backend does, so the clone reports empty instead of failing.
+const _lsRefs = (
+  refs: { sha: string; name: string; peeled: string | null }[],
+  headTarget: string,
+  opts: { symrefs: boolean; peel: boolean; prefixes: string[]; unborn: boolean },
+): Uint8Array => {
   const lines: string[] = [];
   if (refs.length === 0) {
-    lines.push(`${_GIT_ZERO} capabilities^{}\0${caps}\n`);
+    if (opts.unborn) lines.push(`unborn HEAD symref-target:${headTarget}\n`);
+    return _advertise(lines);
+  }
+  const wanted = (name: string): boolean => {
+    if (opts.prefixes.length === 0) return true;
+    if (name === "HEAD") return opts.prefixes.some((p) => "HEAD".startsWith(p));
+    return opts.prefixes.some((p) => name.startsWith(p));
+  };
+  const headSha = refs.find((r) => r.name === headTarget)?.sha;
+  if (headSha !== undefined && wanted("HEAD")) {
+    lines.push(opts.symrefs ? `${headSha} HEAD symref-target:${headTarget}\n` : `${headSha} HEAD\n`);
+  }
+  for (const r of refs) {
+    if (!wanted(r.name)) continue;
+    lines.push(`${r.sha} ${r.name}\n`);
+    if (opts.peel && r.peeled !== null) lines.push(`${r.peeled} ${r.name}^{}\n`);
+  }
+  return _advertise(lines);
+};
+
+// A pkt-line over raw bytes: the sideband wrapper needs payloads no string can hold.
+// The v2 fetch answer is one `packfile` line, then the band-1 chunks below: no NAK,
+// v2 clients read the section instead of pkt-lines first.
+const _pktLineRaw = (payload: Uint8Array): Uint8Array => {
+  if (payload.length + 4 > 65535) _gitFail("pkt-line too long");
+  const head = new TextEncoder().encode((payload.length + 4).toString(16).padStart(4, "0"));
+  const out = new Uint8Array(payload.length + 4);
+  out.set(head);
+  out.set(payload, 4);
+  return out;
+};
+
+const _packfilePack = (objects: { sha: string; type: string; content: Uint8Array }[]): Uint8Array => {
+  // The packfile section carries the pack sideband-wrapped: each chunk is a pkt-line
+  // whose first payload byte is band 1 (pack data), and a flush closes the response.
+  // Byte-compared against git-http-backend, which answers the same shape to a v2 fetch.
+  const pack = _buildPack(objects);
+  const parts = [_pktLine("packfile\n")];
+  for (let at = 0; at < pack.length; at += 32768) {
+    const chunk = pack.subarray(at, Math.min(at + 32768, pack.length));
+    const banded = new Uint8Array(chunk.length + 1);
+    banded[0] = 1;
+    banded.set(chunk, 1);
+    parts.push(_pktLineRaw(banded));
+  }
+  parts.push(_pktFlush());
+  return _concat(parts);
+};
+
+// The receive-pack advertisement: zero-id HEAD for an empty repository, else one line
+// per ref by its real name plus peeled tags, carrying report-status, delete-refs and the
+// HEAD symref so clients know the default branch.
+const _advertiseReceive = (refs: { sha: string; name: string; peeled: string | null }[], headTarget?: string): Uint8Array => {
+  const service = _pktLine("# service=git-receive-pack\n");
+  const flush = _pktFlush();
+  const symref = headTarget !== undefined && headTarget !== "" ? ` symref=HEAD:${headTarget}` : "";
+  const caps = `report-status delete-refs${symref}`;
+  const lines: string[] = [];
+  if (refs.length === 0) {
+    lines.push(`${_GIT_ZERO} HEAD\0${caps}\n`);
   } else {
     refs.forEach((r, i) => {
-      lines.push(i === 0 ? `${r.sha} HEAD\0${caps}\n` : `${r.sha} ${r.name}\n`);
+      lines.push(i === 0 ? `${r.sha} ${r.name}\0${caps}\n` : `${r.sha} ${r.name}\n`);
       if (r.peeled !== null) lines.push(`${r.peeled} ${r.name}^{}\n`);
     });
   }
@@ -692,9 +789,11 @@ const _parseReceiveAsk = (body: Uint8Array): _ReceiveAsk => {
     if (caps !== undefined) {
       for (const cap of caps.split(" ")) {
         if (cap === "report-status") reportStatus = true;
-        else if (cap === "delete-refs" || cap === "atomic" || cap === "ofs-delta" || cap.startsWith("agent=")) continue;
         else if (cap === "") continue;
-        else _gitFail(`unexpected receive-pack capability ${cap}`);
+        // Capabilities vary by client version (side-band-64k, object-format=, quiet,
+        // push-cert, ...): the server answers the same pack either way, so unknown
+        // capabilities are ignored rather than refused.
+        else continue;
       }
     }
     const parts = (cmd ?? "").split(" ");
@@ -724,8 +823,7 @@ const _parseBundle = (body: Uint8Array): { refs: { sha: string; name: string }[]
     if (line === "") break;
     if (line.startsWith("-")) _gitFail("thin bundles are not supported");
     if (line.startsWith("#")) continue;
-    const m = /^([0-9a-f]{40}) (.+)$/.exec(line);
-    if (!m) _gitFail("bad bundle ref line");
+    const m = /^([0-9a-f]{40}) (.+)$/.exec(line) ?? _gitFail("bad bundle ref line");
     refs.push({ sha: m[1] as string, name: m[2] as string });
     if (head > body.length) _gitFail("truncated bundle header");
   }

@@ -106,6 +106,8 @@ pub fn error_code(kind: str) -> Code {
     if kind == "branch_not_found" { return Code { code: "BRANCH_NOT_FOUND", numeric: 10105 } }
     if kind == "not_found" { return Code { code: "NOT_FOUND", numeric: 10200 } }
     if kind == "already_exists" { return Code { code: "ALREADY_EXISTS", numeric: 10201 } }
+    if kind == "fork_failed" { return Code { code: "FORK_FAILED", numeric: 10300 } }
+    if kind == "import_failed" { return Code { code: "IMPORT_FAILED", numeric: 10301 } }
     if kind == "import_in_progress" { return Code { code: "IMPORT_IN_PROGRESS", numeric: 10302 } }
     if kind == "fork_in_progress" { return Code { code: "FORK_IN_PROGRESS", numeric: 10303 } }
     if kind == "create_in_progress" { return Code { code: "CREATE_IN_PROGRESS", numeric: 10304 } }

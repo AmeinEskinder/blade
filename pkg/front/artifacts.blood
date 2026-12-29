@@ -141,6 +141,12 @@ priv fn git_headers(f: wire.Frame, operator: bool, webhook_url: str, webhook_sec
         pair.push(.Str { value: policy.trim() })
         out.push(.List { items: pair })
     }
+    if single_header(f, "git-protocol") is .Some(protocol) {
+        let pair = std.buf.new<std.json.Value>()
+        pair.push(.Str { value: "git-protocol" })
+        pair.push(.Str { value: protocol.trim() })
+        out.push(.List { items: pair })
+    }
     if !webhook_url.is_empty() && !webhook_secret.is_empty() {
         let url = std.buf.new<std.json.Value>()
         url.push(.Str { value: WEBHOOK_URL_HEADER })

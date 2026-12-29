@@ -136,6 +136,25 @@ migrations apply in order against a ledger table (default `d1_migrations`, a pla
 The listing walks the fleet bucket's claimed objects and needs one: without a bucket it
 answers 503.
 
+## Artifact hosting
+
+Three variables tune the [Artifact host API and git access](configuration.md#artifact-bindings).
+Set them in the environment of `blade serve` or in `--secrets` on each node; the file wins.
+Half a webhook pair refuses the boot, and a bad push cap refuses it too.
+
+```sh
+printf 'BLADE_ARTIFACTS_MAX_PUSH_BYTES=67108864\nBLADE_ARTIFACTS_WEBHOOK_URL=https://hooks.example.org/artifacts\nBLADE_ARTIFACTS_WEBHOOK_SECRET=opaque-value\n' >> /etc/blade/secrets.env
+blade serve app --data /var/lib/blade --secrets /etc/blade/secrets.env --allow-fetch hooks.example.org
+```
+
+- `BLADE_ARTIFACTS_MAX_PUSH_BYTES` caps one push: a declared POST body past it gets 413
+  before buffering, while a chunked body is cut off at the object. Missing or blank selects
+  the default of 32 MiB; anything else must parse as bytes within 1 MiB to 1 GiB.
+- `BLADE_ARTIFACTS_WEBHOOK_URL` with `BLADE_ARTIFACTS_WEBHOOK_SECRET` delivers one signed
+  POST per push (plus best-effort repository creation and deletion events) to the URL.
+  Name the hook host with `--allow-fetch`, or the delivery fails like any other egress.
+  Without the pair pushes still land; only the deliveries stay silent.
+
 ## Health and metrics
 
 With `--admin 127.0.0.1:9090`, scrape `http://127.0.0.1:9090/metrics` with Prometheus.
