@@ -360,3 +360,47 @@ test "cloning copies a subtree, deleting or shrinking it removes every page" {
         let _ = try std.sys.Fs.remove_tree(dir)
     }
 }
+test "SQL errors name the missing column, table and function with offsets" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let dir = "/tmp/blade-storage-errors-${std.sys.Clock.now()}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let store = match move (try Store.open("${dir}/obj.sqlite", .Some("obj"), false)) {
+            .Ok(s) => s,
+            .Err(_) => {
+                let _ = try std.sys.Fs.remove_tree(dir)
+                assert false
+                return
+            },
+        }
+        let _ = run_sql(mut store, "CREATE TABLE t(a INTEGER, b TEXT)")
+        assert said(mut store, "SELECT nonsense") == "no such column: nonsense at offset 7: SQLITE_ERROR"
+        assert said(mut store, "SELECT bogus FROM t") == "no such column: bogus at offset 7: SQLITE_ERROR"
+        assert said(mut store, "SELECT 1 FROM t WHERE nope = 1") == "no such column: nope at offset 22: SQLITE_ERROR"
+        assert said(mut store, "SELECT a FROM t ORDER BY bogus") == "no such column: bogus at offset 25: SQLITE_ERROR"
+        assert said(mut store, "SELECT * FROM nosuch") == "no such table: nosuch: SQLITE_ERROR"
+        assert said(mut store, "SELECT nosuchfn(1)") == "no such function: nosuchfn at offset 7: SQLITE_ERROR"
+        assert said(mut store, "SELECT nosuchfn(1, 2)") == "no such function: nosuchfn at offset 7: SQLITE_ERROR"
+        assert said(mut store, "") == "SQL code did not contain a statement."
+        assert said(mut store, "SELECT (1") == "incomplete input: SQLITE_ERROR"
+        assert said(mut store, "SELECT t.bogus FROM t") == "no such column: t.bogus at offset 7: SQLITE_ERROR"
+        assert said(mut store, "SELECT a.b.c FROM t") == "no such column: a.b.c at offset 7: SQLITE_ERROR"
+        assert said(mut store, "SELECT missing.col FROM t") == "no such column: missing.col at offset 7: SQLITE_ERROR"
+        assert said(mut store, "SELECT missing.* FROM t") == "no such table: missing: SQLITE_ERROR"
+        assert said(mut store, "SELECT bogus, a FROM t") == "no such column: bogus at offset 7: SQLITE_ERROR"
+        assert said(mut store, "SELECT a, bogus FROM t") == "no such column: bogus at offset 10: SQLITE_ERROR"
+        assert said(mut store, "SELECT nosuchfn()") == "no such function: nosuchfn at offset 7: SQLITE_ERROR"
+        assert said(mut store, "SELECT max(a), nosuchfn(b) FROM t") == "no such function: nosuchfn at offset 15: SQLITE_ERROR"
+        assert said(mut store, "WITH c AS (SELECT 1 AS one) SELECT bogus FROM c") == "no such column: bogus at offset 35: SQLITE_ERROR"
+        assert said(mut store, "SELECT * FROM t UNION SELECT * FROM nosuch2") == "no such table: nosuch2: SQLITE_ERROR"
+        assert said(mut store, "SELECT nosuch.* FROM t") == "no such table: nosuch: SQLITE_ERROR"
+        assert said(mut store, "SELECT * FROM nosuch1, nosuch2") == "no such table: nosuch1: SQLITE_ERROR"
+        assert said(mut store, "SELECT * FROM \"nosuch\"") == "no such table: nosuch: SQLITE_ERROR"
+        assert said(mut store, "DELETE FROM t WHERE bogus = 1") == "no such column: bogus at offset 20: SQLITE_ERROR"
+        assert said(mut store, "UPDATE t SET bogus = 1") == "no such column: bogus: SQLITE_ERROR"
+        assert said(mut store, "UPDATE t SET a = 1 WHERE bogus = 2") == "no such column: bogus at offset 25: SQLITE_ERROR"
+        assert said(mut store, "INSERT INTO t (a, bogus) VALUES (1, 2)") == "table t has no column named bogus: SQLITE_ERROR"
+        let _ = try store.commit()
+        Store.close(move store)
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
