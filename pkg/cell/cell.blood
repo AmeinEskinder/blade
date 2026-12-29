@@ -600,7 +600,7 @@ priv fn Cell.federated_head(mut c: Cell, at: u64, head: std.json.Value) -> Resul
         let subject = "worker:${wid}"
         let issuer = "${h.oidc.issuer}/federated"
         let jwt: str = try { h.oidc.federated_token(issuer, audience, subject, worker, version, role)? } catch {
-            oidc.OidcError { message } => return .Err(message),
+            oidc.Error { message } => return .Err(message),
         }
         .Ok((jwt, audience, wid, subject, issuer))
     })
