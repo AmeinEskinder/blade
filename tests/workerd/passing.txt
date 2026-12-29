@@ -75,6 +75,7 @@ cache-body-and-url
 cache-delete
 cache-freshness
 cache-http
+cache-match-options
 cache-match-twice
 cache-open
 cache-put-consumes
@@ -82,6 +83,7 @@ cache-put-refusals
 cache-put-string-chunks
 cache-status-text
 cache-surface
+cache-variants
 caches.default
 chunk-shadow-response
 chunk-shadow-response-dataview
@@ -127,6 +129,7 @@ d1-drizzle
 d1-exec-errors
 d1-exec-lines
 d1-exec-unicode
+d1-invalid-bookmark
 d1-joins
 d1-meta
 d1-meta-fresh
@@ -252,6 +255,7 @@ globals-compat
 gzip-large
 gzip-member-names
 gzip-roundtrip
+header-non-ascii-bytes
 headers-basics
 headers-forbidden-request-names
 headers-immutable-redirect
@@ -287,6 +291,7 @@ issue-blob-body-content-type
 issue-fetch-errors-legacy
 issue-file-last-modified
 issue-get-with-body
+issue-header-latin1
 issue-incoming-body
 issue-incoming-headers-mutation
 issue-incoming-redirect
@@ -302,6 +307,7 @@ issue-status-text
 iterable-body-lazy
 iterable-infinite-body
 iterable-string-body
+iterator-surface
 kv-bulk
 kv-get-types
 kv-keys
@@ -414,6 +420,7 @@ readable-cancel-states
 readable-pull-order
 regex named groups, lookbehind
 regex u, y, d, v
+report-error
 reportError
 request-as-init
 request-body-used-incoming
@@ -502,6 +509,7 @@ tee-of-tee
 text-decoder-stream
 text-encoder-stream
 thenable await
+timers-surface
 timingSafeEqual, DigestStream
 toLocaleString
 top-level await
@@ -517,7 +525,9 @@ transform-same-turn-cancel
 transform-write-cancel-running
 url-canparse
 url-idna
+url-parse
 url-relative
+url-searchparams
 wasm-source-url-legacy
 wasm-source-url-new
 websocket-send-copy

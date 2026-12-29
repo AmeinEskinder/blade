@@ -50,8 +50,8 @@ order: 2
   content type and drops the old content length. [Parser limits](architecture.md#htmlrewriter) bound unfinished markup.
 - **HTTP** supports streamed uploads to the network, services and Durable Objects. A buffer, a
   `FixedLengthStream` or a stream with `expectedLength` supplies the length. Other streams use chunked
-  encoding even if the caller sets `Content-Length`. HTTP header values map each byte to the same code
-  point in the range U+0000 to U+00FF. BLADE rejects line breaks and NUL in field values.
+  encoding even if the caller sets `Content-Length`. HTTP header strings use UTF-8. Malformed incoming
+  bytes become U+FFFD. BLADE rejects line breaks and NUL in field values.
 - **Client certificates** support HTTPS `fetch` with TLS 1.3, the host allowlist and same-origin redirects.
   The binding has no TCP or WebSocket client authentication.
 - **Email Workers** support `cloudflare:email`, raw `EmailMessage` sends, local or service events,
@@ -83,8 +83,9 @@ order: 2
 - `new crypto.DigestStream(algorithm)` accepts SHA-1, SHA-256, SHA-384, SHA-512 and MD5. Close the writable
   stream before awaiting its `digest` promise for the result as an `ArrayBuffer`.
 - **Caches:** `caches.default` and `caches.open(name)`, shared by the cells and Workers of the app. Streamed bodies,
-  expiry, `Vary`, ranges and conditional requests. Also `HEAD`, `ignoreSearch` and `ignoreVary`. Each cache keeps up to
-  1 GiB in 50,000 responses. After that, or when its storage is full, the oldest make room.
+  expiry, ranges and conditional requests. Matching ignores `Vary`. A non-GET request misses unless
+  `ignoreMethod` is true. Supplying `ignoreSearch` or `ignoreVary`, even as false, throws an unimplemented-field error.
+  Each cache keeps up to 1 GiB in 50,000 responses. After that, or when its storage is full, the oldest make room.
 - **RPC** to objects and Workers, with everything a structured clone can carry, and also `ReadableStream`, `Request`,
   `Response`, stubs of objects and services, functions and instances of `RpcTarget`. Arguments and answers alike.
   `using session = await stub.open()` gives a handle back when it goes out of scope. Use `dup()` for an
@@ -120,7 +121,8 @@ order: 2
   be told from the id alone.
 - **KV:** metadata, expiry, listing by prefix. **R2:** ranges, conditions, multipart uploads, MD5,
   SHA-1, SHA-256, SHA-384, SHA-512 and `ssecKey` (AES-256-GCM). **D1:** `batch`, `exec`, causal sessions with commit
-  bookmarks, and `dump()` for databases up to 8 MiB including internal storage. A dump contains the user database
+  bookmarks, and `dump()` for databases up to 8 MiB including internal storage. Sessions accept opaque bookmark hints
+  and query the local primary. A dump contains the user database
   without BLADE's bookkeeping tables.
 - **SQL** supports `RIGHT`, `FULL` and `NATURAL JOIN`, and priority traversal with `ORDER BY` in a recursive CTE.
 - **Workflows:** durable steps, retries with constant, linear or exponential backoff, timeouts, sleep and event waits.

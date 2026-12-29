@@ -83,6 +83,10 @@ const _nodeBuffer = ({ Buffer }: NodeBufferModule): void => {
 interface NodeProcessModule extends Record<string, unknown> {
   default: { env: Record<string, string>; versions: Record<string, string> };
 }
+interface NodeTimersModule {
+  clearTimeout(timer: unknown): void;
+  clearInterval(timer: unknown): void;
+}
 
 // The modules of Node that BLADE does not have. Packages import some that they need for a few of their functions, or on
 // Node alone, so one loads: what it is asked for is there, and throws when it is used.
@@ -138,6 +142,14 @@ const _defineNodeGlobals = (require: ModuleRequire, node: NonNullable<AppConfig[
   _defineLazily(["process"], () => ({ process: (require("node:process") as NodeProcessModule).default }));
   const timers = ["setImmediate", "clearImmediate"];
   if (node.date >= "2026-02-10") timers.push("setTimeout", "setInterval", "clearTimeout", "clearInterval");
+  else {
+    // Keep the legacy function descriptors while sharing cancellation with
+    // node:timers, whose handles may also reach a global clear function.
+    const clear = (name: "clearTimeout" | "clearInterval", native: typeof clearTimeout) => new Proxy(native, {
+      apply(_target, _receiver, args) { return (require("node:timers") as NodeTimersModule)[name](args[0]); },
+    });
+    _defineGlobals({ clearTimeout: clear("clearTimeout", clearTimeout), clearInterval: clear("clearInterval", clearInterval) });
+  }
   _defineLazily(timers, () => require("node:timers") as Record<string, unknown>);
 };
 
