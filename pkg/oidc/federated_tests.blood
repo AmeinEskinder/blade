@@ -6,9 +6,9 @@
 /// `hmac` oracle over the AWS-docs IAM request
 /// (`GET https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08`,
 /// `20150830T123600Z`, `AKIDEXAMPLE`), extended with the STS session-token
-/// header Cello and this port always sign — so the signature differs from
+/// header this port always signs — so the signature differs from
 /// the bare-docs `5d672d79…`, and the canonical request is quoted in the
-/// test. The parser fixtures mirror Cello's `providers.rs` test shapes.
+/// test. The parser fixtures mirror the providers' test shapes.
 namespace oidc
 
 priv fn prov(json: str) -> std.json.Value {
@@ -92,7 +92,7 @@ test "anthropic policy allows messages and refuses credential paths" {
     assert auth_code(p, "POST", "https://api.anthropic.com/v1/oauth/token", no_headers()) == "anthropic_path_not_allowed"
     assert auth_code(p, "GET", "https://api.anthropic.com/v1/organizations/x", no_headers()) == "anthropic_path_not_allowed"
     assert auth_code(p, "GET", "https://api.anthropic.com/v1/%6Fauth/token", no_headers()) == "anthropic_path_not_allowed"
-    // Case-sensitive like Cello: an encoded "oAuth" is not the "oauth" prefix.
+    // Case-sensitive: an encoded "oAuth" is not the "oauth" prefix.
     assert auth_code(p, "GET", "https://api.anthropic.com/v1/%6fAuth/token", no_headers()) == "none"
     assert auth_code(p, "POST", "https://api.example.com/v1/messages", no_headers()) == "anthropic_host_not_allowed"
     let stripped = authorize(p, "POST", "https://api.anthropic.com/v1/messages", [("x-api-key", "k"), ("content-type", "application/json")])?
@@ -112,8 +112,8 @@ test "openai policy allows the api and refuses admin paths" {
 }
 
 test "sigv4 signs the docs request like the independent oracle" {
-    // The AWS-docs IAM example, plus the session-token header Cello and
-    // this port always sign (STS credentials always carry one):
+    // The AWS-docs IAM example, plus the session-token header this port
+    // always signs (STS credentials always carry one):
     //
     //   GET\n/\nAction=ListUsers&Version=2010-05-08\n
     //   host:iam.amazonaws.com\n

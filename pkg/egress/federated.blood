@@ -3,10 +3,10 @@
 /// cell resolved the binding from the Worker's own config and minted the
 /// JWT; both arrive in the frame's `federated` object, never from the
 /// guest. The provider credential stays in this process: the guest only
-/// sees the provider's response, like Cello's `authorize_federated`.
+/// sees the provider's response.
 ///
 /// Transport: one HTTPS POST per exchange step with a five-second ceiling,
-/// no redirects, and a one-megabyte cap, after Cello's `send_exchange`.
+/// no redirects, and a one-megabyte cap.
 /// `BLADE_FEDERATED_TEST_BASE` (a loopback `http://` origin) points every
 /// provider endpoint at a local stub instead; the policy, signing and
 /// response shaping stay exactly as in production. It only ever names a

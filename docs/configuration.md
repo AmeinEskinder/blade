@@ -173,9 +173,9 @@ and forbidding scopes and subject). Its audience defaults to
 `https://api.openai.com/v1`.
 
 `env.TOKEN.getToken()` mints the node's ES256 token for the binding's audience: the JWT carries
-Cello's claims (`iss`, `sub`, `aud`, `iat`, `nbf`, `exp` five minutes out, `jti`, `execution`,
+the JWT's claims (`iss`, `sub`, `aud`, `iat`, `nbf`, `exp` five minutes out, `jti`, `execution`,
 `worker_id`, `version_id`), and the node's discovery documents and JWKS are public below
-`/_cello/oidc/accounts/<account-id>` of every origin the node serves: the account and federated
+`/_blade/oidc/accounts/<account-id>` of every origin the node serves: the account and federated
 discovery documents (the federated one names `{issuer}/federated`), and the JWKS at
 `.well-known/jwks.json` (or the extension-less `.well-known/jwks`). Only `GET` and `HEAD` answer;
 anything else on those paths is a 405. The account id lives in `<data>/oidc/account_id`
@@ -217,7 +217,7 @@ derived over the bucket URL; the issuer follows the same rules as for serving.
 
 ## Artifact bindings
 
-`artifacts` gives a Worker Cello's repository surface over one namespace: repository records,
+`artifacts` gives a Worker a repository surface over one namespace: repository records,
 refs and content-addressed blobs, without the git protocol. The entries hold no secrets, so they
 are safe to keep in `wrangler.json`. A binding name follows the same rule as every other binding;
 the namespace is 2 to 63 bytes starting with a letter or digit, holding only letters, digits,
@@ -233,7 +233,7 @@ One namespace is one `$D1` object (`artifacts/<namespace>`), granted with the bi
 operation runs its statements in a single transaction. `env.REPOS` exposes `create(name, opts)`,
 `get(name)`, `list({ limit, cursor })`, `import(...)` and `delete(name)`, and each repository
 exposes `info()`, `fork()`, `createToken()`, `listTokens()`, `revokeToken()`, `log()`,
-`listRefs()`, `readCommit()`, `readTree()`, `readBlob()` and `readFile()`, with Cello's names,
+`listRefs()`, `readCommit()`, `readTree()`, `readBlob()` and `readFile()`, with the documented names,
 limits and error codes. Reads against an empty repository report absence (`readTree` returns
 `null`, `listRefs` lists no refs, `log` returns `[]`). `create` answers the repository beside
 its first token: a write token for thirty days, the only credential until the worker mints
@@ -241,14 +241,14 @@ more. `remote` is the repository's smart-HTTP path (`/git/<namespace>/<name>.git
 
 ### Host API
 
-The operator data plane also serves Cello's repository control surface under
-`/_cello/artifacts/v1/namespaces/<namespace>/repos`, behind `BLADE_DATA_TOKEN`. Without a
+The operator data plane also serves the repository control surface under
+`/_blade/artifacts/v1/namespaces/<namespace>/repos`, behind `BLADE_DATA_TOKEN`. Without a
 token these paths fall through to the app; a missing or wrong bearer token gets 401, and
-every failure answers `{code, message, numericCode}` with Cello's status map.
+every failure answers `{code, message, numericCode}` with its status map.
 
 ```sh
 curl -H "Authorization: Bearer $BLADE_DATA_TOKEN" \
-  -X POST "http://127.0.0.1:8787/_cello/artifacts/v1/namespaces/acme/repos" \
+  -X POST "http://127.0.0.1:8787/_blade/artifacts/v1/namespaces/acme/repos" \
   --json '{"name":"demo"}'
 ```
 

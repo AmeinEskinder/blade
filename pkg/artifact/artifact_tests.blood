@@ -48,14 +48,14 @@ test "paths stay relative and inside the repository" {
     for bad in ["", "/abs", "a/", "a\\b", "../x", "a/./b", "a/../b", "a//b", ".", ".."] { assert validate_path(bad) is .Some(_) }
 }
 
-test "limits mirror Cello's caps" {
+test "limits match the documented caps" {
     assert LIST_DEFAULT == 50 && LIST_MAX == 200
     assert REFS_MAX == 100 && LOG_MAX == 1000
     assert TREE_MAX == 1000 && TREE_DEPTH_MAX == 64
     assert CONTENT_MAX == 33554432
 }
 
-test "lifecycle states mirror Cello's" {
+test "lifecycle states follow the documented states" {
     assert STATUS_READY == "ready" && STATUS_CREATING == "creating"
     assert STATUS_IMPORTING == "importing" && STATUS_FORKING == "forking"
     assert is_ready(STATUS_READY, false) && !is_ready(STATUS_READY, true)
@@ -63,7 +63,7 @@ test "lifecycle states mirror Cello's" {
     assert !is_ready("bogus", false)
 }
 
-test "error codes mirror Cello's" {
+test "error codes match the documented codes" {
     assert error_code("invalid_input") == Code { code: "INVALID_INPUT", numeric: 10100 }
     assert error_code("invalid_repo_name") == Code { code: "INVALID_REPO_NAME", numeric: 10101 }
     assert error_code("not_found") == Code { code: "NOT_FOUND", numeric: 10200 }

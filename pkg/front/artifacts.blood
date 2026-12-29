@@ -3,7 +3,7 @@
 /// store: front routes without reading bodies, and the object answers without ever seeing the
 /// operator token.
 ///
-/// The host API (`/_cello/artifacts/v1/...`) is operator-only, with the data plane's semantics:
+/// The host API (`/_blade/artifacts/v1/...`) is operator-only, with the data plane's semantics:
 /// no token configured answers 404, a wrong one 401, and anything but GET, POST or DELETE is
 /// 405. The bearer token never reaches the object.
 ///
@@ -57,13 +57,13 @@ pub fn git_route(url: str) -> Option<GitRoute> {
     .Some(GitRoute { ns: parts[0].clone(), repo: parts[1].clone(), action: action.clone() })
 }
 
-/// The host-API path after `/_cello/artifacts/v1/`, or nothing when `url` names no host route.
+/// The host-API path after `/_blade/artifacts/v1/`, or nothing when `url` names no host route.
 /// A bare prefix without a route stays available to the app.
 pub fn host_rest(url: str) -> Option<str> {
     let parsed = (try http.parse_url(url)).ok()?
     let path = parsed.target.split("?")[0]
-    if !path.starts_with("/_cello/artifacts/v1/") { return .None }
-    let rest = path["/_cello/artifacts/v1/".len()..path.len()]
+    if !path.starts_with("/_blade/artifacts/v1/") { return .None }
+    let rest = path["/_blade/artifacts/v1/".len()..path.len()]
     if rest.is_empty() { return .None }
     .Some(rest.clone())
 }

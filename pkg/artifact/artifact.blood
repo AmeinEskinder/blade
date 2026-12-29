@@ -1,6 +1,6 @@
-/// Cello Artifacts, minus the git protocol. A namespace is one system object: the `$D1`
+/// Git repositories without the git protocol. A namespace is one system object: the `$D1`
 /// object named `artifacts/<namespace>`, so every repository of the namespace shares one SQLite
-/// file and one transaction. Where Cello spreads repositories over bucket prefixes
+/// file and one transaction. Repositories that would spread over bucket prefixes
 /// (`artifacts/meta/<namespace>/<name>`, `artifacts/wal/<namespace>/<repo-id>`) with one
 /// compare-and-swap manifest per repository, Blade keeps three tables in that file and lets the
 /// one `query` call of an operation be the atomic compare-and-swap: the statements of a batch run
@@ -30,20 +30,20 @@ pub fn store_name(ns: str) -> str { "${STORE_PREFIX}${ns}" }
 
 /// A repository's lifecycle. Blade creates straight into `ready`: creating is one transaction, so
 /// there is no async phase to observe. `importing` and `forking` wait for the host-API slice,
-/// which runs them the way Cello does, refusing reads until `mark_ready` flips the row.
+/// which refuses reads until `mark_ready` flips the row.
 pub const STATUS_READY: str = "ready"
 pub const STATUS_CREATING: str = "creating"
 pub const STATUS_IMPORTING: str = "importing"
 pub const STATUS_FORKING: str = "forking"
 
-/// Whether reads may serve `status`. A row being deleted answers as missing, the way Cello's
+/// Whether reads may serve `status`. A row being deleted answers as missing; deleted
 /// `ensure_ready` refuses a deleting record with `not_found`.
 pub fn is_ready(status: str, deleting: bool) -> bool {
     if deleting { return false }
     status == STATUS_READY
 }
 
-/// The caps of the Workers surface, Cello's numbers. Lists page in memory after one ordered
+/// The caps of the Workers surface. Lists page in memory after one ordered
 /// select; larger limits would hold a whole namespace listing in one answer.
 pub const LIST_DEFAULT: u64 = 50
 pub const LIST_MAX: u64 = 200
@@ -54,14 +54,13 @@ pub const TREE_DEPTH_MAX: u64 = 64
 /// Content reads return base64 inside one answer, so one object must fit beside it.
 pub const CONTENT_MAX: u64 = 33554432
 
-/// One smart-HTTP git request body the server takes: Cello's 32 MiB default, 1 MiB to 1 GiB.
+/// One smart-HTTP git request body the server takes: 32 MiB default, 1 MiB to 1 GiB.
 /// Pushes carrying more pack data than this must arrive over several smaller pushes.
 pub const PUSH_DEFAULT: u64 = 33554432
 pub const PUSH_MIN: u64 = 1048576
 pub const PUSH_MAX: u64 = 1073741824
 
-/// Parses `BLADE_ARTIFACTS_MAX_PUSH_BYTES` the way Cello parses
-/// `CELLO_ARTIFACTS_MAX_PUSH_BYTES`: missing or blank selects the default, anything else must
+/// Parses `BLADE_ARTIFACTS_MAX_PUSH_BYTES`: missing or blank selects the default, anything else must
 /// be a byte count in `PUSH_MIN..=PUSH_MAX`. A silent fallback would cap pushes at a limit
 /// nobody configured; the caller refuses the boot with the returned reason instead.
 pub fn parse_push_cap(raw: Option<str>) -> Result<u64, str> {
@@ -74,14 +73,14 @@ pub fn parse_push_cap(raw: Option<str>) -> Result<u64, str> {
     .Ok(parsed)
 }
 
-/// The request header selecting the push policy for one operator-authenticated push: Cello's
+/// The request header selecting the push policy for one operator-authenticated push:
 /// `X-Artifacts-Push-Policy`, `fast-forward` (create plus fast-forward-only updates) or `any`
 /// (force updates and deletions). From non-operator credentials the header is ignored.
 pub const PUSH_POLICY_HEADER: str = "x-artifacts-push-policy"
 pub const PUSH_POLICY_FAST_FORWARD: str = "fast-forward"
 pub const PUSH_POLICY_ANY: str = "any"
 
-/// The webhook's headers and consts, Cello's names: the HMAC signature of the exact body, the
+/// The webhook's headers and consts: the HMAC signature of the exact body, the
 /// delivery id covering the posted bytes, at most 64 events per POST over 10 seconds.
 pub const WEBHOOK_SIGNATURE_HEADER: str = "x-artifacts-signature"
 pub const WEBHOOK_DELIVERY_HEADER: str = "x-artifacts-delivery"
@@ -92,13 +91,13 @@ pub const WEBHOOK_SWEEP_SECS: u64 = 60
 /// Bundle uploads stream to disk, so their cap is the repository ceiling, not the push cap.
 pub const BUNDLE_MAX: u64 = 1073741824
 
-/// An Artifacts error, as the Workers binding throws it: Cello's code with its numeric code.
+/// An Artifacts error, as the Workers binding throws it, with its numeric code.
 /// Kept here so the shape stays one table; `js/bindings.ts` mirrors it at runtime, where Blood
 /// cannot reach.
 @derive(std.Eq)
 pub struct Code { pub code: str, pub numeric: u64 }
 
-/// Cello's code and numeric code for one failure kind.
+/// The code and numeric code for one failure kind.
 pub fn error_code(kind: str) -> Code {
     if kind == "invalid_repo_name" { return Code { code: "INVALID_REPO_NAME", numeric: 10101 } }
     if kind == "invalid_ttl" { return Code { code: "INVALID_TTL", numeric: 10103 } }

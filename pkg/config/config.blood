@@ -644,8 +644,8 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
         else { check_openai(entry, path)? }
         bindings.push(binding_json("federated_credentials", name, entry))
     }
-    // Namespaces, not credentials: what a repository is called and where Blade keeps it. Blade serves
-    // Artifacts locally, so `remote` stays absent or false the way Cello refuses anything else.
+    // Namespaces, not credentials: what a repository is called and where Blade keeps it.
+    // Artifacts are local, so `remote` stays absent or false; anything else is refused.
     // The store is the `$D1` object of the namespace, granted with the binding; the host-API slice
     // adds tokens, forks and webhooks on top of these rows.
     let found_artifacts = list_of(config, "", "artifacts")?

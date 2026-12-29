@@ -24,11 +24,11 @@ test "only two-segment repos with a smart endpoint route to git" {
 }
 
 test "the host API routes everything after its version prefix" {
-    assert host_rest("http://h/_cello/artifacts/v1/namespaces/acme/repos") == .Some("namespaces/acme/repos")
-    assert host_rest("http://h/_cello/artifacts/v1/namespaces/acme/repos/demo/tokens?x=1") == .Some("namespaces/acme/repos/demo/tokens")
-    assert host_rest("http://h/_cello/artifacts/v1/") is .None
-    assert host_rest("http://h/_cello/artifacts/v1") is .None
-    assert host_rest("http://h/_cello/oidc/accounts/x") is .None
+    assert host_rest("http://h/_blade/artifacts/v1/namespaces/acme/repos") == .Some("namespaces/acme/repos")
+    assert host_rest("http://h/_blade/artifacts/v1/namespaces/acme/repos/demo/tokens?x=1") == .Some("namespaces/acme/repos/demo/tokens")
+    assert host_rest("http://h/_blade/artifacts/v1/") is .None
+    assert host_rest("http://h/_blade/artifacts/v1") is .None
+    assert host_rest("http://h/_blade/oidc/accounts/x") is .None
     assert host_rest("http://h/app") is .None
 }
 
@@ -75,8 +75,8 @@ test "a git request names the namespace object and keeps only what the object ne
 }
 
 test "a host request names the namespace object and drops the token" {
-    let f = art_frame(r#"{"t":"req","id":9,"kind":"http","to":"worker","method":"POST","url":"http://h/_cello/artifacts/v1/namespaces/acme/repos","body":7,"headers":[["authorization","Bearer op-token"]]}"#)
-    let rest = host_rest("http://h/_cello/artifacts/v1/namespaces/acme/repos") ?? { assert false; return }
+    let f = art_frame(r#"{"t":"req","id":9,"kind":"http","to":"worker","method":"POST","url":"http://h/_blade/artifacts/v1/namespaces/acme/repos","body":7,"headers":[["authorization","Bearer op-token"]]}"#)
+    let rest = host_rest("http://h/_blade/artifacts/v1/namespaces/acme/repos") ?? { assert false; return }
     let head = host_request("acme", rest, f)
     let url = match head.get_view("url") { .Some(u) => u.as_str() ?? "", .None => "" }
     assert url == "http://artifacts/host/namespaces/acme/repos"

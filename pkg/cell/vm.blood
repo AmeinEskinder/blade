@@ -86,6 +86,10 @@ pub linear struct Host {
     languages: intl.Tables
     /// Which VM's turn runs, as its serial: the worker's while its VM runs.
     vm_serial: u64
+    /// The calling Worker's own `binding_config`, stashed by the cell before
+    /// the turn: `Mint.call` checks the named `oidc_tokens` binding against
+    /// it instead of trusting the guest's arguments.
+    binding_config: str = ""
     /// How many cells share the partitions.
     cells: u64
     disk: Disk
@@ -330,7 +334,7 @@ priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: Option<Vec
         // The mint answers JSON itself, including its refusals: the guest
         // parses `{"token"}` or throws `{"error"}`. Nothing leaves the host
         // as a frame-level failure that the guest could mistake for a token.
-        oidc.Mint.call(mut h.oidc, h.global, args)
+        oidc.Mint.call(mut h.oidc, h.global, h.binding_config.clone(), args)
     } else if op == FN_RANDOM {
         std.json.encode<str>(random_base64(arg_number(args, 0) ?? 0)?)
     } else {

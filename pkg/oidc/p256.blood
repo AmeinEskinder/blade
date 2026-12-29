@@ -1,8 +1,8 @@
 /// P-256 (secp256r1) ECDSA: field and scalar arithmetic, deterministic
 /// RFC 6979 signing over SHA-256, and verification.
 ///
-/// This is the signing half of the OIDC mint slice: Cello mints every
-/// federated JWT with ES256 and defaults `getToken` bindings to ES256, so
+/// This is the signing half of the OIDC mint slice: every federated JWT
+/// is ES256 and `getToken` bindings default to ES256, so
 /// Blade must sign P-256 without calling out to another process. The other
 /// half (JWK/JWT encoding, key storage, the mint entry points) reuses
 /// `p256_sign`, `p256_pubkey` and `p256_verify` from here.
@@ -472,7 +472,7 @@ pub fn p256_pubkey(privkey: [u8; 32]) -> ([u64; 4], [u64; 4]) {
 
 /// Deterministic RFC 6979 ECDSA over the SHA-256 `hash` of the message:
 /// `k` from above, `r = (kG).x mod n`, `s = k^-1 (z + rd) mod n`.
-/// Matches what `p256` (Cello) verifies; the nonce differs from Cello's
+/// Matches what `p256` verifies elsewhere; the nonce differs from
 /// random-`k` signatures byte-wise but verifies the same.
 pub fn p256_sign(privkey: [u8; 32], hash: [u8; 32]) -> ([u64; 4], [u64; 4]) {
     let d = be_to_limbs(privkey[0..32])

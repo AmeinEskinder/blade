@@ -2,7 +2,8 @@ echo "# OIDC mint"
 fresh tests/apps/oidc --cells 1
 account=$(cat "$work/data/oidc/account_id")
 check "the account file holds 32 hex digits" "${#account}" 32
-base="/_cello/oidc/accounts/$account"
+check "the account file is owner-only" "$(stat -c %a "$work/data/oidc/account_id")" 600
+base="/_blade/oidc/accounts/$account"
 issuer="http://127.0.0.1:$port$base"
 
 # The token, verified with Node against the served JWKS.
@@ -29,6 +30,7 @@ for (const [name, ok] of checks) if (!ok) throw new Error("claim " + name);
 console.log("claims ok");
 ' "http://127.0.0.1:$port" "$base" "$issuer" api.example.com "$token" 2>&1)
 check "Node verifies the token and its claims" "$out" "claims ok"
+check "the key file is owner-only" "$(stat -c %a "$work/data/oidc/keys/es256.json")" 600
 
 # The public documents: discovery, JWKS, HEAD and cache headers.
 check "discovery names the issuer" "$(curl -s "localhost:$port$base/.well-known/openid-configuration" | jq -r .issuer)" "$issuer"
@@ -40,10 +42,11 @@ check "JWKS key is P-256" "$(curl -s "localhost:$port$base/.well-known/jwks.json
 check "JWKS never caches while RS256 is unserved" "$(curl -s -o /dev/null -D - "localhost:$port$base/.well-known/jwks.json" | grep -i '^cache-control:' | tr -d '\r')" "cache-control: no-cache"
 check "HEAD answers the headers without a body" "$(curl -s -I "localhost:$port$base/.well-known/jwks.json" | head -1 | tr -d '\r')" "HTTP/1.1 200 OK"
 check "another method is refused" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "localhost:$port$base/.well-known/jwks.json")" 405
-check "another account is not this node" "$(curl -s -o /dev/null -w '%{http_code}' "localhost:$port/_cello/oidc/accounts/ffff/.well-known/openid-configuration")" 404
+check "another account is not this node" "$(curl -s -o /dev/null -w '%{http_code}' "localhost:$port/_blade/oidc/accounts/ffff/.well-known/openid-configuration")" 404
 
 # The fail-closed halves.
 check "RS256 stays unserved" "$(get token-rs | jq -r .error)" "env.TOKEN_RS.getToken(): RS256 is not served yet: declare the OIDC binding with alg ES256"
+check "an undeclared binding mints nothing" "$(get forged | jq -r .error)" "env.NOPE.getToken() names no oidc_tokens binding"
 check "cross-provider fetch is refused" "$(get federated | jq -r .error)" "fetch failed: aws_host_not_allowed: api.openai.com is not an AWS service host"
 
 echo "# federated exchanges"
@@ -56,7 +59,7 @@ for _ in $(seq 200); do curl -s -o /dev/null "http://127.0.0.1:$stub_port/probe"
 BLADE_FEDERATED_TEST_BASE="http://127.0.0.1:$stub_port" fresh tests/apps/oidc --cells 1
 # The restart minted a new account: the issuer the JWTs name follows it.
 account=$(cat "$work/data/oidc/account_id")
-base="/_cello/oidc/accounts/$account"
+base="/_blade/oidc/accounts/$account"
 issuer="http://127.0.0.1:$port$base"
 
 # Each provider exchanges its minted JWT and fetches through the stub.
