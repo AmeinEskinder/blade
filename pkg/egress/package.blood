@@ -2,7 +2,7 @@
 Package {
     name: "egress"
     deps: [
-        Dep { name: "compress", source: .Git { url: "https://github.com/ryuzcorp/bless.git", tag: "v0.1.0-beta.7", path: "pkg/compress" }, caps: [] }
+        Dep { name: "compress", source: .Git { url: "https://github.com/ryuzcorp/bless.git", tag: "v0.1.0-beta.8", path: "pkg/compress" }, caps: [] }
         Dep { name: "wire", caps: [] }
         Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http.tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

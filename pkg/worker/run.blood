@@ -1,0 +1,151 @@
+/// The loop of a Worker: one event after the other.
+namespace worker
+
+/// What a Worker does. The closure given to [[worker.run]] names its handlers, as an app of bxum names
+/// its routes; it runs once per event, and only the handler for that event is called.
+pub struct Worker {
+    /// The Durable Object class this instance is an object of; empty for the Worker itself.
+    priv class: str
+    priv state: State
+    priv events: Events
+}
+
+/// The events of a Worker or of one Durable Object, in turn.
+pub struct Events {
+    priv event: Event = Event.End
+    priv is_answered: bool = false
+    /// The routes, learned at the first request.
+    priv routes: Option<bxum.RouteTable> = .None
+}
+
+priv enum Event {
+    Fetch { request: bxum.Request, source: Option<Object> },
+    Scheduled { event: Scheduled },
+    Queue { batch: Batch },
+    Email { email: Email },
+    Alarm,
+    Message { socket: Socket, message: Message },
+    Close { socket: Socket, code: u16, reason: str },
+    /// There are no more.
+    End,
+}
+
+/// Runs the Worker until the host has no more events for it. It is all that the export `worker` does:
+///
+///     @export("worker") pub fn main() needs { worker.Host } {
+///         provide { worker.Live } {
+///             worker.run { mut w =>
+///                 w.fetch { mut r => app(mut r) }
+///                 w.object("Room", Room.new, { mut room, mut on => on.fetch { mut r => room.app(mut r) } })
+///             }
+///         }
+///     }
+///
+/// Events that overlap each have an instance of the module, so what an instance keeps, it keeps for
+/// itself: state that requests share belongs in a Durable Object.
+pub fn run(app: (mut Worker) -> ()) needs { Host } {
+    let start = Values.of((try HOST.call("start", [])).ok() ?? .Null)
+    let class = start.text()
+    let w = Worker { class: class.clone(), state: State { object: start.object(), storage: start.object() }, events: Events {} }
+    // The loop of an object is in `Worker.object`, which makes the object before the first event.
+    if !class.is_empty() {
+        app(mut w)
+        if w.events.next() { w.events.refuse("This Worker has no Durable Object class ${class}") }
+        return
+    }
+    while w.events.next() {
+        app(mut w)
+        w.events.finish()
+    }
+}
+
+/// Answers requests with the routes of `app`, an app of bxum. A handler may stream its response
+/// ([[bxum.Router.stream]]) or read the body piece by piece ([[bxum.Router.receive]]), but routes that
+/// take the connection ([[bxum.Router.turns]], [[bxum.Router.respond]]) need a server.
+pub fn Worker.fetch(mut w: Worker, app: (mut bxum.Router) -> ()) needs { Host, std.sys.Net, std.sys.Poll } { w.events.fetch(app) }
+
+/// Runs `handler` for every cron trigger.
+pub fn Worker.scheduled(mut w: Worker, handler: Scheduled -> ()) {
+    if w.events.event is .Scheduled { event } {
+        w.events.is_answered = true
+        handler(event)
+    }
+}
+
+/// Runs `handler` for every batch of a queue. What it neither acknowledges nor retries is acknowledged.
+pub fn Worker.queue(mut w: Worker, handler: Batch -> ()) {
+    if w.events.event is .Queue { batch } {
+        w.events.is_answered = true
+        handler(batch)
+    }
+}
+
+/// Runs `handler` for every email.
+pub fn Worker.email(mut w: Worker, handler: Email -> ()) {
+    if w.events.event is .Email { email } {
+        w.events.is_answered = true
+        handler(email)
+    }
+}
+
+/// The Durable Object class `class`. `make` makes the object's value, which stays in memory for as long as
+/// the object does, and `serve` names what it does, like the closure of [[worker.run]]:
+///
+///     w.object("Room", { state => Room { state, seen: 0 } }, { mut room, mut on =>
+///         on.fetch { mut r => r.get0("/", { => room.seen += 1; "${room.seen}" }) }
+///         on.alarm { => room.clean() }
+///     })
+///
+/// An object handles one event at a time: while a handler waits, for storage or for another Worker, the
+/// next event waits too. So a handler never sees a value change under it, and nothing needs
+/// `blockConcurrencyWhile`; but two objects that call each other wait for ever.
+pub fn Worker.object<T>(mut w: Worker, class: str, make: State -> T, serve: (mut T, mut Events) -> ()) needs { Host } {
+    if w.class != class { return }
+    let object = make(w.state)
+    while w.events.next() {
+        serve(mut object, mut w.events)
+        w.events.finish()
+    }
+}
+
+/// [[Worker.fetch]] for a Durable Object.
+pub fn Events.fetch(mut e: Events, app: (mut bxum.Router) -> ()) needs { Host, std.sys.Net, std.sys.Poll } {
+    if !(e.event is .Fetch) { return }
+    let .Fetch { request, source } = std.mem.replace(mut e.event, Event.End) else { return }
+    if e.routes is .None {
+        match try bxum.RouteTable.build(app) {
+            .Ok(table) => { e.routes = .Some(table) },
+            .Err(error) => { e.refuse("The routes are wrong: ${error}"); return },
+        }
+    }
+    let .Some(table) = e.routes else { return }
+    let target = table.find(request.method, request.uri.path)
+    match try respond(move target, move request, source, app) {
+        .Ok(()) => { e.is_answered = true },
+        .Err(error) => e.refuse(if error.name == "Error" { error.message } else { "${error.name}: ${error.message}" }),
+    }
+}
+
+/// Runs `handler` when the object's alarm goes off.
+pub fn Events.alarm(mut e: Events, handler: () -> ()) {
+    if e.event is .Alarm {
+        e.is_answered = true
+        handler()
+    }
+}
+
+/// Runs `handler` for every message on a WebSocket that the object accepted ([[State.accept]]).
+pub fn Events.message(mut e: Events, handler: (Socket, Message) -> ()) {
+    if e.event is .Message { socket, message } {
+        e.is_answered = true
+        handler(socket, message)
+    }
+}
+
+/// Runs `handler` with the code and the reason when a WebSocket was closed.
+pub fn Events.closed(mut e: Events, handler: (Socket, u16, str) -> ()) {
+    if e.event is .Close { socket, code, reason } {
+        e.is_answered = true
+        handler(socket, code, reason)
+    }
+}

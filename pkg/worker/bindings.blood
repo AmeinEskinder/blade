@@ -1,0 +1,43 @@
+/// Bindings of a Worker, by their names in the configuration. Each fails when there is none of that name.
+/// For one that is not here, or a method that is not: `worker.binding(name)?.wait(method, args)`.
+namespace worker
+
+/// A variable or secret.
+pub fn text(name: str) -> str needs { Host } fails { Error } {
+    HOST.call("binding", [Value.text(name)])?.as_text() ?? fail failure("There is no variable ${name}")
+}
+
+/// Whether `key` is still within the rate limit `name`; counts this time too.
+pub fn within_limit(name: str, key: str) -> bool needs { Host } fails { Error } {
+    let answer = binding(name)?.wait("limit", [options([("key", .Some(Value.text(key)))])])?
+    answer.get("success") is .Some(.Bool { value: true })
+}
+
+/// Writes a data point to the Analytics Engine dataset `name`.
+pub fn write_point(name: str, index: str, blobs: [str], doubles: [f64]) needs { Host } fails { Error } {
+    let _ = binding(name)?.call("writeDataPoint", [options([
+        ("indexes", .Some(Value.list([Value.text(index)]))),
+        ("blobs", .Some(Value.list([Value.text(b) for b in blobs]))),
+        ("doubles", .Some(Value.list([Value.float(d) for d in doubles]))),
+    ])])?
+}
+
+/// Runs `model` of Workers AI, bound as `name`.
+pub fn run_model(name: str, model: str, move input: Value) -> Value needs { Host } fails { Error } { binding(name)?.wait("run", [Value.text(model), input])? }
+
+/// A queue.
+@derive(Copy)
+pub struct Queue { priv object: Object }
+
+pub fn queue(name: str) -> Queue needs { Host } fails { Error } { Queue { object: binding(name)? } }
+
+pub fn Queue.send(q: Queue, move body: Value) needs { Host } fails { Error } { let _ = q.object.wait("send", [body])? }
+
+/// Sends `body` so that it arrives after `delay` at the earliest.
+pub fn Queue.send_later(q: Queue, move body: Value, delay: std.time.Duration) needs { Host } fails { Error } {
+    let _ = q.object.wait("send", [body, options([("delaySeconds", .Some(Value.int(delay.ns / 1_000_000_000)))])])?
+}
+
+pub fn Queue.send_batch(q: Queue, bodies: [Value]) needs { Host } fails { Error } {
+    let _ = q.object.wait("sendBatch", [Value.list([Value.map([Field { name: "body", value: b.clone() }]) for b in bodies])])?
+}

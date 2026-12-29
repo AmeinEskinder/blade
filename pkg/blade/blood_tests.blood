@@ -1,0 +1,25 @@
+namespace blade
+
+test "the entry has a class for each Durable Object" {
+    assert entry_of(["Room", "$$RateLimit"], false) == "import module from \"./app.wasm\";\nimport { handlers, object } from \"./blood.js\";\nexport default handlers(module);\nexport class Room extends object(module, \"Room\") {}\n"
+    let kept = entry_of(["Room"], true)
+    assert kept.contains("export default handlers(module, options);\n") && kept.contains("object(module, \"Room\", options)")
+}
+
+test "a built config is the app's but for its main" {
+    let options = std.json.Value.parse("{\"name\":\"app\",\"main\":\"src/main.blood\",\"compatibility_flags\":[\"other\"]}")?
+    assert is_blood(options)
+    assert built_config(options, true).encode() == "{\"name\":\"app\",\"main\":\"worker.js\",\"compatibility_flags\":[\"other\",\"nodejs_als\"]}"
+}
+
+test "a package is found above the main, and has a name" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.test.TempDir.with_prefix("blade-blood")?
+        defer { std.test.TempDir.close_quiet(move dir) }
+        std.sys.Fs.make_dir_all(dir.join("app/src")?)?
+        std.sys.Fs.write(dir.join("app/package.blood")?, std.bytes.of_str("// name: \"no\"\nPackage {\n    name: \"my-app\",\n}\n"))?
+        let package = package_of(dir.join("app/src/main.blood")?)
+        assert package == .Some(dir.join("app")?)
+        assert package_name(package ?? "")? == "my-app"
+    }
+}

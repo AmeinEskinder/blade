@@ -24,7 +24,8 @@ nodeconst() {
 
 out=pkg/cell/js.blood
 new=$(mktemp)
-trap 'rm -f "$new"' EXIT
+gluetmp=$(mktemp -d)
+trap 'rm -f "$new"; rm -rf "$gluetmp"' EXIT
 
 constant() {
     local name=$1
@@ -54,3 +55,17 @@ constant() {
 } >"$new"
 # An unchanged file keeps its time stamp and its place in the compiler's cache.
 cmp -s "$new" "$out" || cp "$new" "$out"
+
+# The glue of Workers in Blood, for hosts that take no TypeScript. `nub run check` checks its types.
+glueout=pkg/blade/blood_js.blood
+node_modules/.bin/tsc js/blood.ts --target es2022 --module es2022 --noCheck --outDir "$gluetmp"
+{
+    echo '/// Written by scripts/js.sh. Do not edit.'
+    echo 'namespace blade'
+    echo
+    echo '/// The Blood worker glue, as plain JavaScript.'
+    echo 'priv const BLOOD_JS: str = r####"'
+    cat "$gluetmp/blood.js"
+    echo '"####'
+} >"$gluetmp/blood_js.blood"
+cmp -s "$gluetmp/blood_js.blood" "$glueout" || cp "$gluetmp/blood_js.blood" "$glueout"

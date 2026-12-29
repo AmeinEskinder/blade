@@ -18,6 +18,7 @@ priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("                   [--service DIR]... [--allow-fetch HOST]... [--allow-connect HOST:PORT]... [--ai-endpoint URL]")
     std.sys.Stdio.eprintln("                   [--bucket s3://NAME --endpoint URL [--region NAME] [--advertise ADDR:PORT] [--confirm bucket|peers]]")
     std.sys.Stdio.eprintln("       blade deploy APP_DIR [--env NAME] [--service DIR]... --bucket s3://NAME[/PREFIX] --endpoint URL [--region NAME]")
+    std.sys.Stdio.eprintln("       blade build APP_DIR [--env NAME] [--out DIR]")
     std.sys.Stdio.eprintln("       blade --version")
     2
 }
@@ -145,12 +146,13 @@ priv fn run_jailed(role: str, link: i32, args: Vec<str>) -> u8 needs { std.os.Li
 priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, handover.Partitions, handover.ThreadTime, front.FrontServices, keeper.KeeperServices, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { config.AppError, front.StartError, keeper.StartError, std.sys.IoError } {
     // What follows the name of another process than this one is the number of its link's descriptor, and
     // what `keeper` has the process work with.
-    if args.len() >= 2 && args[0] != "serve" && args[0] != "deploy" && (std.num.parse_i32(args[1]) ?? -1) >= 0 { return run_jailed(args[0], std.num.parse_i32(args[1]) ?? 0, args[2..args.len()].to_vec())? }
+    if args.len() >= 2 && args[0] != "serve" && args[0] != "deploy" && args[0] != "build" && (std.num.parse_i32(args[1]) ?? -1) >= 0 { return run_jailed(args[0], std.num.parse_i32(args[1]) ?? 0, args[2..args.len()].to_vec())? }
     if args.len() == 1 && args[0] == "--version" {
         std.sys.Stdio.write_out(std.bytes.of_str("blade ${VERSION}\n"))?
         return 0
     }
-    if args.is_empty() || (args[0] != "serve" && args[0] != "deploy") { return usage() }
+    if args.is_empty() || (args[0] != "serve" && args[0] != "deploy" && args[0] != "build") { return usage() }
+    if args[0] == "build" { return build_command(args)? }
     let .Some(o) = parse_options(args) else { return usage() }
     if o.tls_key.is_some() != o.tls_cert.is_some() {
         fail keeper.StartError { message: "--tls-cert and --tls-key must be given together" }

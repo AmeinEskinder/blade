@@ -1,0 +1,206 @@
+/// What the events of a Worker hold, and how a request is answered.
+namespace worker
+
+/// A cron trigger.
+pub struct Scheduled {
+    /// The expression that made it, as the configuration has it.
+    pub cron: str
+    pub time: std.time.Timestamp
+}
+
+/// Messages of a queue.
+pub struct Batch { pub queue: str, pub messages: Vec<QueueMessage> }
+
+pub struct QueueMessage {
+    pub id: str
+    pub body: Value
+    pub time: std.time.Timestamp
+    /// How often it was delivered, this time included.
+    pub attempts: u64
+    priv object: Object
+}
+
+/// The message is done with, even if the handler fails later.
+pub fn QueueMessage.ack(m: QueueMessage) needs { Host } { let _ = try m.object.call("ack", []) }
+
+/// The message comes again, not before `delay`.
+pub fn QueueMessage.retry(m: QueueMessage, delay: std.time.Duration) needs { Host } {
+    let _ = try m.object.call("retry", [Value.map([Field { name: "delaySeconds", value: Value.int(delay.ns / 1000000000) }])])
+}
+
+/// An email that came in.
+pub struct Email {
+    /// The addresses of the envelope.
+    pub from: str
+    pub to: str
+    pub headers: bxum.HeaderMap
+    priv object: Object
+}
+
+/// The whole message as it came, with its headers.
+pub fn Email.raw(e: Email) -> Vec<u8> needs { Host } fails { Error } {
+    construct("Response", [e.object.call("raw", [])?])?.wait("arrayBuffer", [])?.into_bytes() ?? []
+}
+
+/// Sends the message on to `to`, a verified address.
+pub fn Email.forward(e: Email, to: str) needs { Host } fails { Error } { let _ = e.object.wait("forward", [Value.text(to)])? }
+
+/// Refuses the message: the sender is told `reason`.
+pub fn Email.reject(e: Email, reason: str) needs { Host } fails { Error } { let _ = e.object.call("setReject", [Value.text(reason)])? }
+
+/// A message on a WebSocket.
+pub enum Message { Text { text: str }, Binary { bytes: Vec<u8> } }
+
+/// What the host has and sends without its bytes coming here: a response, or the client's end of a WebSocket.
+@derive(Copy, bind.Pack)
+priv struct Passed { id: u32, is_socket: bool }
+impl bxum.ExtensionKey for Passed { fn extension_key() -> str { "worker.Passed" } }
+
+priv fn passed(object: Object, is_socket: bool) -> bxum.Response {
+    let res = if is_socket { bxum.Response.new(.SwitchingProtocols) } else { bxum.Response {} }
+    res.extensions.insert(Passed { id: object.id, is_socket })
+    res
+}
+
+/// Waits for the next event. Answers false when there is none.
+fn Events.next(mut e: Events) -> bool needs { Host } {
+    e.is_answered = false
+    // `js/blood.ts` says what each holds.
+    let v = Values.of((try HOST.wait("next", [])).ok() ?? .Null)
+    e.event = match v.text() {
+        "fetch" => {
+            let request = bxum.Request.new(bxum.Method.parse(v.text()), path_of(v.text()))
+            request.headers = v.headers()
+            .Fetch { request, source: v.value().as_object() }
+        },
+        "scheduled" => .Scheduled { event: Scheduled { cron: v.text(), time: v.time() } },
+        "queue" => {
+            let batch = Batch { queue: v.text(), messages: [] }
+            let items = v.value().into_items()
+    for item in move items {
+                let m = Values.of(move item)
+                batch.messages.push(QueueMessage { object: m.object(), id: m.text(), body: m.value(), time: m.time(), attempts: m.int(1).to_u64() })
+            }
+            .Queue { batch }
+        },
+        "email" => .Email { email: Email { object: v.object(), from: v.text(), to: v.text(), headers: v.headers() } },
+        "alarm" => .Alarm,
+        "message" => {
+            let socket = Socket { object: v.object() }
+            .Message { socket, message: match v.value() { .Text { value } => .Text { text: value }, other => .Binary { bytes: (move other).into_bytes() ?? [] } } }
+        },
+        "close" => .Close { socket: Socket { object: v.object() }, code: v.int(1006).to_u16(), reason: v.text() },
+        _ => .End,
+    }
+    !(e.event is .End)
+}
+
+/// An event that no handler took is an error, which the host logs and hands to who sent it.
+fn Events.finish(mut e: Events) needs { Host } { if !e.is_answered { e.refuse("This Worker has no handler for the event") } }
+
+fn Events.refuse(mut e: Events, message: str) needs { Host } {
+    e.is_answered = true
+    let _ = try HOST.call("refuse", [Value.text(message)])
+}
+
+/// The items of a list, one after the other.
+struct Values { left: Vec<Value> }
+
+fn Values.of(move v: Value) -> Values {
+    let left = (move v).into_items()
+    left.reverse()
+    Values { left }
+}
+
+fn Values.value(mut v: Values) -> Value { v.left.pop() ?? .Null }
+fn Values.text(mut v: Values) -> str { match v.value() { .Text { value } => value, _ => "" } }
+fn Values.object(mut v: Values) -> Object { v.value().as_object() ?? HOST }
+fn Values.int(mut v: Values, default: i64) -> i64 { v.value().as_i64() ?? default }
+fn Values.time(mut v: Values) -> std.time.Timestamp { time_of(v.value()) }
+
+fn Values.headers(mut v: Values) -> bxum.HeaderMap {
+    let out = bxum.HeaderMap.new()
+    let items = v.value().into_items()
+    for item in move items {
+        let pair = Values.of(move item)
+        out.append(pair.text(), pair.text())
+    }
+    out
+}
+
+/// A `Date` or a time in milliseconds.
+priv fn time_of(v: Value) -> std.time.Timestamp { std.time.Timestamp { ns: (v.as_i64() ?? 0) * 1_000_000 } }
+
+/// The path and query of a URL.
+priv fn path_of(url: str) -> str {
+    let start = (url.find("://") ?? return "/") + 3
+    let slash = url[start..].find("/") ?? return "/"
+    url[start + slash..].clone()
+}
+
+priv fn headers_value(headers: bxum.HeaderMap) -> Value {
+    let out: Vec<Value> = []
+    for f in headers.fields() { out.push(Value.list([Value.text(f.name), Value.text(f.value)])) }
+    Value.list(out)
+}
+
+/// Runs the handler of `target` and hands its response to the host.
+priv fn respond(move target: bxum.RouteMatch, move request: bxum.Request, source: Option<Object>, app: (mut bxum.Router) -> ())
+    needs { Host, std.sys.Net, std.sys.Poll } fails { Error } {
+    if target.kind is .Turns | .Responds { fail failure("${request.uri.path} takes the connection, which only a server has") }
+    let length = (try std.num.parse_u64(request.headers.get("content-length") ?? "")).ok()
+    let res = if source is .Some(object) && target.kind is .Receives {
+        let wire = wire_of(object.object("body", [])?.object("getReader", [])?)
+        let framing = if length is .Some(len) { bxum.BodyFraming.Length { len } } else { bxum.BodyFraming.UntilEnd }
+        let body = bxum.BodyStream.incoming(wire, framing, target.body_limit, 0, false)
+        let res = target.answer_reading(mut request, mut body, app)
+        body.into_wire().forget()
+        res
+    } else {
+        if source is .Some(object) {
+            let bytes = if (length ?? 0) > target.body_limit { Option<Vec<u8>>.None } else { object.wait("arrayBuffer", [])?.into_bytes() }
+            request.body = match move bytes {
+                .Some(bytes) if bytes.len() <= target.body_limit => .Ready { bytes },
+                _ => .TooLarge { limit: target.body_limit },
+            }
+        }
+        target.run(mut request, app)
+    }
+    if res.extensions.get<Error>() is .Some(error) { fail error }
+    if res.extensions.get<Passed>() is .Some(p) { return send_passed(res, p)? }
+    let body = match std.mem.replace(mut res.body, .Empty) {
+        .Empty => Value.Null,
+        .Bytes { bytes } => Value.Bytes { value: bytes },
+        .File { path, .. } => fail failure("${path} cannot be sent: a Worker has no files"),
+        .Stream => {
+            let stream = construct("TransformStream", [])?
+            send_head(res, Value.object(stream.object("readable", [])?), .Null)?
+            target.stream(mut request, wire_of(stream.object("writable", [])?.object("getWriter", [])?), app).close()
+            return
+        },
+    }
+    send_head(res, body, .Null)?
+}
+
+priv fn send_passed(res: bxum.Response, p: Passed) needs { Host } fails { Error } {
+    let object = Object { id: p.id }
+    if p.is_socket { return send_head(res, .Null, Value.object(object))? }
+    if !res.headers.is_empty() {
+        // What a middleware added; the headers of a response that was fetched cannot change.
+        object = construct("Response", [object.call("body", [])?, Value.object(object)])?
+        let headers = object.object("headers", [])?
+        for f in res.headers.fields() { let _ = headers.call("append", [Value.text(f.name), Value.text(f.value)])? }
+    }
+    let _ = HOST.call("settle", [Value.object(object)])?
+}
+
+/// Answers the request. A status without a body has none, also where the handler gave one.
+priv fn send_head(res: bxum.Response, move body: Value, move socket: Value) needs { Host } fails { Error } {
+    if res.headers.is_refused() { fail failure("A header of the response cannot be sent") }
+    let status = res.status.as_u16()
+    if status is 101 | 204 | 205 | 304 { body = .Null }
+    let _ = HOST.call("answer", [body, Value.int(status.to_i64()), headers_value(res.headers), socket])?
+}
+
+/// A stream of the host as a connection of bxum: see `System`.
+priv fn wire_of(stream: Object) -> bxum.Wire { bxum.Wire.of_socket(std.os.from_raw(stream.id.to_i32()), std.bytes.Bytes.new()) }

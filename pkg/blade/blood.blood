@@ -1,0 +1,111 @@
+/// Workers in Blood: an app whose `main` is a `.blood` file, from which `blood` makes a WebAssembly module.
+namespace blade
+
+priv const WASM_FILE: str = "app.wasm"
+priv const ENTRY_FILE: str = "worker.js"
+priv const GLUE_FILE: str = "blood.js"
+
+/// `wasm-ld` with what a package cannot ask of the linker: the host's functions stay imports, and the stack is small.
+priv const LINKER: str = "#!/bin/sh\nexec wasm-ld \"$@\" --allow-undefined -z stack-size=131072\n"
+
+priv fn is_blood(options: std.json.Value) -> bool { config.main_of(options).ends_with(".blood") }
+
+/// Makes an app of JavaScript and WebAssembly in `out` from the one in Blood. `keep` says that it is for BLADE,
+/// where one run of the module can answer many requests: see `Options` in `js/blood.ts`.
+priv fn build_blood(app: str, options: std.json.Value, out: str, keep: bool) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, keeper.StartError, std.sys.IoError } {
+    let main = config.main_of(options)
+    if main.starts_with("../") { fail config.AppError { message: "Bad main path ${main}" } }
+    let package = package_of(std.path.join(app, main)) ?? fail config.AppError { message: "${main} is in no Blood package: there is no package.blood" }
+    let module = std.path.join(out, WASM_FILE)
+    compile(package, module, std.path.join(out, "wasm-ld"))?
+    if std.sys.Fs.stat(module)?.len > config.MAX_APP_BYTES { fail config.AppError { message: "The module is larger than ${config.MAX_APP_BYTES} bytes" } }
+    std.sys.Fs.write(std.path.join(out, GLUE_FILE), std.bytes.of_str(BLOOD_JS))?
+    std.sys.Fs.write(std.path.join(out, ENTRY_FILE), std.bytes.of_str(entry_of(config.read(options)?.classes, keep)))?
+    std.sys.Fs.write(std.path.join(out, "wrangler.json"), std.bytes.of_str(built_config(options, keep).encode()))?
+}
+
+/// The nearest directory above `file` with a `package.blood`.
+priv fn package_of(file: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.parent(file) ?? return .None
+    if std.sys.Fs.exists(std.path.join(dir, "package.blood")) ?? false { .Some(dir) } else { package_of(dir) }
+}
+
+/// Compiles the package with the developer's own `blood`, which runs nothing of the app. It is made small, as
+/// that is as fast here, and with the names of its functions, which a trap then shows.
+priv fn compile(package: str, module: str, linker: str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, keeper.StartError, std.sys.IoError } {
+    let blood = std.sys.which(std.sys.Env.var("BLADE_BLOOD") ?? "blood", .BinaryOnly)
+        ?? fail keeper.StartError { message: "A Worker in Blood needs the compiler: there is no blood on PATH or in BLADE_BLOOD, see https://blood-lang.org" }
+    if std.sys.which("wasm-ld", .BinaryOnly) is .None { fail keeper.StartError { message: "A Worker in Blood needs wasm-ld on PATH: install lld" } }
+    let command = std.sys.argv_command([blood, "build", package_name(package)?, "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--opt", "z", "--symbols", "-o", module.clone()])
+    command.cwd = package.clone()
+    let env: Vec<str> = ["BLOOD_WASM_LD=${linker}"]
+    for (name, value) in std.sys.Env.vars() { env.push("${name}=${value}") }
+    command.env = .Some(env)
+    command.timeout_ns = 600_000_000_000
+    if (try std.os.replace_file_bytes_with_mode(std.bytes.of_str(linker), std.bytes.of_str(LINKER), .RenameOnly, 0o755)) is .Err(_) {
+        fail config.AppError { message: "Cannot write ${linker}" }
+    }
+    let made = try { std.sys.Process.run(command)? } catch {
+        std.sys.Nonzero { output } => fail config.AppError { message: "blood cannot build the app\n${std.text.from_utf8_lossy(output.stderr).trim()}" },
+        std.sys.IoError { .. } => fail config.AppError { message: "Cannot run ${command.program}" },
+    }
+    std.sys.Fs.remove(linker)?
+    let warnings = std.text.from_utf8_lossy(made.stderr).trim()
+    if !warnings.is_empty() { std.sys.Stdio.eprintln("[blade] ${warnings}") }
+}
+
+/// What a package calls itself: `blood build` takes no path to one that is a workspace of its own.
+priv fn package_name(dir: str) -> str needs { std.sys.Fs } fails { config.AppError, std.sys.IoError } {
+    let path = std.path.join(dir, "package.blood")
+    for line in std.text.from_utf8_lossy(std.sys.Fs.read(path)?).lines() {
+        if (try line.trim().strip_prefix("name: \"")) is .Ok(rest) { return rest[..rest.find("\"") ?? rest.len()].clone() }
+    }
+    fail config.AppError { message: "${path} has no line with the package's name" }
+}
+
+/// The program that starts the module, with a class for each Durable Object of the app: those with `$$` are BLADE's.
+priv fn entry_of(classes: [str], keep: bool) -> str {
+    let out = "import module from \"./${WASM_FILE}\";\nimport { handlers, object } from \"./${GLUE_FILE}\";\n"
+    let options = ""
+    if keep {
+        out.push("import { AsyncLocalStorage } from \"node:async_hooks\";\nconst options = { keep: () => AsyncLocalStorage.snapshot() };\n")
+        options = ", options"
+    }
+    out.push("export default handlers(module${options});\n")
+    for name in classes {
+        if !name.starts_with("$$") { out.push("export class ${name} extends object(module, \"${name}\"${options}) {}\n") }
+    }
+    out
+}
+
+/// The app's config with the new `main`, and with what `node:async_hooks` in the entry needs.
+priv fn built_config(options: std.json.Value, keep: bool) -> std.json.Value {
+    let flags = std.buf.new<std.json.Value>()
+    if options.get_view("compatibility_flags") is .Some(.List { items }) { for i in 0..items.len() { flags.push(items[i].clone()) } }
+    if keep { flags.push(.Str { value: "nodejs_als" }) }
+    let out = std.json.object()
+    if options is .Object { keys, values } {
+        for i in 0..keys.len() { if !(keys[i] is "main" | "compatibility_flags") { out.push(keys[i], values[i].clone()) } }
+    }
+    out.push("main", .Str { value: ENTRY_FILE })
+    out.push("compatibility_flags", .List { items: flags })
+    out.finish()
+}
+
+/// `blade build APP_DIR [--env NAME] [--out DIR]`: a Worker in Blood as files that Wrangler can deploy.
+priv fn build_command(args: [str]) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { config.AppError, keeper.StartError, std.sys.IoError } {
+    if args.len() % 2 != 0 || args[1].starts_with("--") { return usage() }
+    let env = ""
+    let out = std.path.join(args[1], "build")
+    for i in 1..args.len() / 2 {
+        let value = args[2 * i + 1]
+        match args[2 * i] { "--env" => { env = value.clone() }, "--out" => { out = value.clone() }, _ => { return usage() } }
+    }
+    let app = std.sys.Fs.resolve(args[1])?
+    let options = config.select(config.read_file(app)?, env)?
+    if !is_blood(options) { fail config.AppError { message: "blade build is for Workers in Blood, and \"main\" is no .blood file" } }
+    std.sys.Fs.make_dir_all(out)?
+    build_blood(app, options, std.sys.Fs.resolve(out)?, false)?
+    std.sys.Stdio.eprintln("[blade] built ${out}")
+    0
+}

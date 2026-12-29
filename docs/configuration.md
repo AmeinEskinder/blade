@@ -5,9 +5,9 @@ group: Use
 order: 4
 ---
 
-An app is a directory with JavaScript or TypeScript modules and a `wrangler.json` or `wrangler.jsonc`. A binding without
-an id goes by its name. Keys that only concern deploying to Cloudflare have no effect, and any other that BLADE doesn't
-know stops the start with its name:
+An app is a directory with JavaScript or TypeScript modules, or a [Blood package](blood.md), and a `wrangler.json` or
+`wrangler.jsonc`. A binding without an id goes by its name. Keys that only concern deploying to Cloudflare have no effect, and
+any other that BLADE doesn't know stops the start with its name:
 
 ```json
 {

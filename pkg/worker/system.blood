@@ -1,0 +1,87 @@
+/// What `std.sys` is in a Worker, so that ordinary Blood code runs in one.
+namespace worker
+
+/// The system of a Worker, for its export:
+///
+///     @export("worker") pub fn main() needs { worker.Host } {
+///         provide { worker.Live } { worker.run { mut w => w.fetch { mut r => app(mut r) } } }
+///     }
+///
+/// Clock, sleep and random numbers are the host's; standard output and error go to `console`. There are
+/// no files and no sockets: see [[worker.fetch]].
+pub bundle Live = { System, NoPoll }
+
+priv layer System: std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net needs { Host } {
+    fn now() -> u64 { (number("now") * 1000000.0).to_u64() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: number("time").to_i64() * 1000000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { let _ = try HOST.wait("sleep", [Value.float(d.ns.to_f64() / 1000000.0)]) }
+
+    fn bytes(count: u64) -> Vec<u8> {
+        let found = try HOST.call("random", [Value.int(count.to_i64())])
+        found.ok().and_then { move v => (move v).into_bytes() } ?? []
+    }
+
+    fn write_out(bytes: [u8]) -> () fails { std.sys.IoError } { print("log", bytes) }
+    fn write_err_bytes(bytes: [u8]) -> () fails { std.sys.IoError } { print("error", bytes) }
+    fn eprintln(s: str) -> () { print("error", s) }
+    fn is_tty(_fd: i32) -> bool { false }
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+
+    // A "socket" is an object of the host: the writer of a response that bxum streams, or the reader of
+    // a request's body. Its number is the descriptor's.
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if (try send_bytes(object_of(fd), "write", bytes)) is .Err(_) { fail std.sys.io(.BrokenPipe, "the client is gone") }
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, _max: u64) -> u64 fails { std.sys.IoError } {
+        let .Ok(got) = try object_of(fd).wait("read", []) else { fail std.sys.io(.UnexpectedEof, "the client is gone") }
+        let before = into.len()
+        if got.get("value") is .Some(.Bytes { value }) { into.push_bytes(value) }
+        into.len() - before
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = try object_of(fd).wait("close", [])
+        let _ = std.os.into_raw(move fd)
+    }
+
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail no_sockets() }
+    fn listen(_a: std.sys.SocketAddr, _o: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail no_sockets() }
+    fn accept(_fd: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail no_sockets() }
+    fn accept_nonblocking(_fd: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail no_sockets() }
+    fn connect(_a: std.sys.SocketAddr, _t: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail no_sockets() }
+    fn connect_start(_a: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail no_sockets() }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail no_sockets() }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { fail no_sockets() }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { fail no_sockets() }
+    fn bind(_fd: std.os.Fd, _a: std.sys.SocketAddr) fails { std.sys.IoError } { fail no_sockets() }
+    fn send_to(_fd: std.os.Fd, _a: std.sys.SocketAddr, _b: [u8]) -> u64 fails { std.sys.IoError } { fail no_sockets() }
+    fn recv_from(_fd: std.os.Fd, mut _b: std.bytes.Bytes, _m: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail no_sockets() }
+    fn send_from(_fd: std.os.Fd, _b: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } { fail no_sockets() }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail no_sockets() }
+    fn try_sendfile_os(_fd: std.os.Fd, _f: std.sys.NativeFileFd, _o: u64, _l: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+}
+
+/// bxum waits for sockets that block; those of a Worker never do.
+priv layer NoPoll: std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { fail no_sockets() }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _t: std.sys.Token, _i: std.sys.Interest) fails { std.sys.IoError } { fail no_sockets() }
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _t: std.sys.Token, _i: std.sys.Interest) fails { std.sys.IoError } { fail no_sockets() }
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } { fail no_sockets() }
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, _t: Option<u64>) -> u64 fails { std.sys.IoError } { fail no_sockets() }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } { fail no_sockets() }
+}
+
+priv fn no_sockets() -> std.sys.IoError { std.sys.io(.Invalid, "a Worker has no sockets") }
+
+priv fn object_of(fd: std.os.Fd) -> Object { Object { id: fd.borrow().raw_fd().to_u32() } }
+
+priv fn number(name: str) -> f64 needs { Host } { (try HOST.call(name, [])).ok().and_then { move v => v.as_f64() } ?? 0.0 }
+
+/// `console` ends the line itself.
+priv fn print(name: str, bytes: [u8]) needs { Host } {
+    let text = std.text.from_utf8_lossy(bytes)
+    let _ = try HOST.call(name, [Value.text(text.strip_suffix("\n") ?? text)])
+}

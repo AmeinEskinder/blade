@@ -1,0 +1,77 @@
+/// Requests that a Worker makes: to the network, to other Workers and to Durable Objects.
+namespace worker
+
+/// A request to send.
+pub struct Request {
+    pub method: bxum.Method
+    pub url: str
+    pub headers: bxum.HeaderMap
+    pub body: Vec<u8> = []
+}
+
+pub fn Request.new(method: bxum.Method, url: str) -> Request { Request { method: method.clone(), url: url.clone(), headers: bxum.HeaderMap.new() } }
+pub fn Request.get(url: str) -> Request { Request.new(.Get, url) }
+pub fn Request.post(url: str, body: [u8]) -> Request {
+    let r = Request.new(.Post, url)
+    r.body = body.to_vec()
+    r
+}
+
+/// A POST of `value` as JSON.
+pub fn Request.post_json<T: std.Json>(url: str, value: T) -> Request {
+    Request.post(url, std.text.into_bytes(std.json.encode(value)).into_vec()).with_header("content-type", "application/json")
+}
+
+pub fn Request.with_header(move r: Request, name: str, value: str) -> Request {
+    r.headers.append(name, value)
+    r
+}
+
+/// The answer to a request. Its body is still with the host.
+pub struct Response { pub status: u16, pub headers: bxum.HeaderMap, priv object: Object }
+
+/// Sends a request to the network.
+pub fn fetch(request: Request) -> Response needs { Host } fails { Error } { send(HOST, request)? }
+
+priv fn send(to: Object, request: Request) -> Response needs { Host } fails { Error } {
+    let body = if request.body.is_empty() { Option<Value>.None } else { Option.Some(Value.bytes(request.body)) }
+    let init = options([("method", .Some(Value.text(request.method.as_str().to_owned()))), ("headers", .Some(headers_value(request.headers))), ("body", body)])
+    let object = to.wait("fetch", [Value.text(request.url), init])?.as_object() ?? fail failure("fetch gave no response")
+    let headers = Values { left: [HOST.call("list", [object.call("headers", [])?])?] }
+    Response { status: (object.call("status", [])?.as_i64() ?? 0).to_u16(), headers: headers.headers(), object }
+}
+
+/// Reads the body.
+pub fn Response.bytes(r: Response) -> Vec<u8> needs { Host } fails { Error } { r.object.wait("arrayBuffer", [])?.into_bytes() ?? [] }
+pub fn Response.text(r: Response) -> str needs { Host } fails { Error } { std.text.from_utf8_lossy(r.bytes()?) }
+pub fn Response.json<T: std.Json>(r: Response) -> T needs { Host } fails { Error } { parse_json(r.text()?)? }
+
+/// The response as the handler's own, which passes the body on as it comes, or the WebSocket.
+pub fn Response.into_response(r: Response) -> bxum.Response { passed(r.object, false) }
+
+/// Another Worker, or a Durable Object.
+@derive(Copy)
+pub struct Peer { priv object: Object }
+
+/// The Worker that service binding `name` leads to.
+pub fn service(name: str) -> Peer needs { Host } fails { Error } { Peer { object: binding(name)? } }
+
+/// Sends it a request. The URL needs a host, which can be any.
+pub fn Peer.fetch(p: Peer, request: Request) -> Response needs { Host } fails { Error } { send(p.object, request)? }
+
+/// The objects of a Durable Object class.
+@derive(Copy)
+pub struct Objects { priv object: Object }
+
+pub fn objects(name: str) -> Objects needs { Host } fails { Error } { Objects { object: binding(name)? } }
+
+/// The object called `name`, which there is as soon as it is asked.
+pub fn Objects.named(o: Objects, name: str) -> Peer needs { Host } fails { Error } { o.at(o.object.object("idFromName", [Value.text(name)])?)? }
+
+/// The object with an id, as [[State.id]] gives it.
+pub fn Objects.with_id(o: Objects, id: str) -> Peer needs { Host } fails { Error } { o.at(o.object.object("idFromString", [Value.text(id)])?)? }
+
+/// A new object without a name.
+pub fn Objects.unique(o: Objects) -> Peer needs { Host } fails { Error } { o.at(o.object.object("newUniqueId", [])?)? }
+
+fn Objects.at(o: Objects, id: Object) -> Peer needs { Host } fails { Error } { Peer { object: o.object.object("get", [Value.object(id)])? } }

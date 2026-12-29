@@ -8,7 +8,10 @@ order: 3
 ```sh
 blade serve [APP] [options]
 blade deploy [APP] [options]
+blade build APP [--env NAME] [--out DIR]
 ```
+
+`blade build` makes an app that Wrangler can deploy from a [Worker in Blood](blood.md), in `APP/build` unless `--out` says where.
 
 `blade deploy` puts an app into a bucket, for [more than one machine](fleet.md).
 

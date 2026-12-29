@@ -8,6 +8,7 @@ order: 2
 - **Inbound TLS 1.3** with HTTP/2 multiplexing and HTTP/1.1 over ALPN. WebSockets use HTTP/1.1 Upgrade over
   `wss://`. The Worker sees an `https://` request URL for both protocols.
 - **Packages from npm**, with esbuild. TypeScript without it too.
+- **[Workers in Blood](blood.md)** instead of JavaScript, with bindings and Durable Objects.
 - **WebAssembly:** `.wasm` files that the app or a package imports, also as `x.wasm?module`; all of WebAssembly 2.0,
   and relaxed SIMD; memory, tables and globals survive hibernation. `@resvg/resvg-wasm`, `yoga-wasm-web`, `sql.js` and
   `@silvia-odwyer/photon` run as they are. It is interpreted: loops that only compute take

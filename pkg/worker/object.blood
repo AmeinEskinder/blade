@@ -1,0 +1,78 @@
+/// What a Durable Object has of its host: storage, an alarm and WebSockets.
+namespace worker
+
+/// The state of a Durable Object besides its own value.
+@derive(Copy)
+pub struct State { priv object: Object, priv storage: Object }
+
+/// The object's id, as 64 hexadecimal digits.
+pub fn State.id(s: State) -> str needs { Host } fails { Error } { s.object.object("id", [])?.call("toString", [])?.as_text() ?? "" }
+
+/// The value stored at `key`.
+pub fn State.get(s: State, key: str) -> Option<Value> needs { Host } fails { Error } {
+    match s.storage.wait("get", [Value.text(key)])? { .Null => .None, value => .Some(value) }
+}
+
+/// Stores `value`. What an event writes is stored as a whole or, if its handler traps, not at all.
+pub fn State.put(s: State, key: str, move value: Value) needs { Host } fails { Error } { let _ = s.storage.wait("put", [Value.text(key), value])? }
+
+/// Whether there was one.
+pub fn State.delete(s: State, key: str) -> bool needs { Host } fails { Error } { s.storage.wait("delete", [Value.text(key)])?.as_bool() ?? false }
+pub fn State.delete_all(s: State) needs { Host } fails { Error } { let _ = s.storage.wait("deleteAll", [])? }
+
+/// The values whose keys begin with `prefix`, in the order of the keys.
+pub fn State.list(s: State, prefix: str) -> Vec<Field> needs { Host } fails { Error } {
+    let found = HOST.call("list", [s.storage.wait("list", [options([("prefix", .Some(Value.text(prefix)))])])?])?
+    let out: Vec<Field> = []
+    let items = (move found).into_items()
+    for item in move items {
+        let pair = Values.of(move item)
+        out.push(Field { name: pair.text(), value: pair.value() })
+    }
+    out
+}
+
+/// Runs a statement on the object's own SQLite database, with a value for each `?`.
+pub fn State.sql(s: State, query: str, params: [Value]) -> Vec<Row> needs { Host } fails { Error } {
+    let args: Vec<Value> = [Value.text(query)]
+    for p in params { args.push(p.clone()) }
+    rows_of(s.storage.object("sql", [])?.object("exec", args)?.call("toArray", [])?)
+}
+
+/// Has the object woken at `time`, for [[Events.alarm]]. There is one alarm: a new one replaces it.
+pub fn State.set_alarm(s: State, time: std.time.Timestamp) needs { Host } fails { Error } { let _ = s.storage.wait("setAlarm", [Value.int(time.ns / 1_000_000)])? }
+pub fn State.alarm(s: State) -> Option<std.time.Timestamp> needs { Host } fails { Error } {
+    s.storage.wait("getAlarm", [])?.as_i64().map { move ms => std.time.Timestamp { ns: ms * 1_000_000 } }
+}
+pub fn State.delete_alarm(s: State) needs { Host } fails { Error } { let _ = s.storage.wait("deleteAlarm", [])? }
+
+/// Accepts the WebSocket that a request asks for: return the response from the handler. What the client
+/// sends comes to [[Events.message]], also after the object left memory in between. `tags` are names
+/// for [[State.sockets]].
+pub fn State.accept(s: State, tags: [str]) -> bxum.Response needs { Host } fails { Error } {
+    let pair = construct("WebSocketPair", [])?
+    let _ = s.object.call("acceptWebSocket", [Value.object(pair.object("1", [])?), Value.list([Value.text(t) for t in tags])])?
+    passed(pair.object("0", [])?, true)
+}
+
+/// The open sockets of the object: those with `tag`, or all of them.
+pub fn State.sockets(s: State, tag: Option<str>) -> Vec<Socket> needs { Host } fails { Error } {
+    let args: Vec<Value> = if tag is .Some(t) { [Value.text(t)] } else { [] }
+    let found = s.object.call("getWebSockets", args)?
+    let out: Vec<Socket> = []
+    let items = (move found).into_items()
+    for item in move items { if item.as_object() is .Some(object) { out.push(Socket { object }) } }
+    out
+}
+
+/// A WebSocket of a Durable Object.
+@derive(Copy)
+pub struct Socket { priv object: Object }
+
+pub fn Socket.send(s: Socket, text: str) needs { Host } fails { Error } { let _ = s.object.call("send", [Value.text(text)])? }
+pub fn Socket.send_bytes(s: Socket, bytes: [u8]) needs { Host } fails { Error } { let _ = s.object.call("send", [Value.bytes(bytes)])? }
+pub fn Socket.close(s: Socket, code: u16, reason: str) needs { Host } fails { Error } { let _ = s.object.call("close", [Value.int(code.to_i64()), Value.text(reason)])? }
+
+/// Keeps up to 2 KB with the socket, also while the object is not in memory.
+pub fn Socket.attach(s: Socket, move value: Value) needs { Host } fails { Error } { let _ = s.object.call("serializeAttachment", [value])? }
+pub fn Socket.attachment(s: Socket) -> Value needs { Host } fails { Error } { s.object.call("deserializeAttachment", [])? }

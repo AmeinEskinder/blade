@@ -1,0 +1,15 @@
+{
+  "name": "blood-app",
+  "main": "src/main.blood",
+  "compatibility_date": "2026-12-01",
+  "vars": { "GREETING": "Hello" },
+  "kv_namespaces": [{ "binding": "NOTES", "id": "notes" }],
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "files" }],
+  "d1_databases": [{ "binding": "DB", "database_name": "notes", "database_id": "notes" }],
+  "queues": { "producers": [{ "binding": "JOBS", "queue": "jobs" }], "consumers": [{ "queue": "jobs", "max_batch_timeout": 1 }] },
+  "durable_objects": { "bindings": [{ "name": "ROOMS", "class_name": "Room" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+  "ratelimits": [{ "name": "LOGIN", "namespace_id": "1", "simple": { "limit": 5, "period": 60 } }],
+  "analytics_engine_datasets": [{ "binding": "VISITS", "dataset": "visits" }],
+  "ai": { "binding": "AI" }
+}

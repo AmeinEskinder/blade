@@ -1,0 +1,79 @@
+/// R2 buckets.
+namespace worker
+
+/// An R2 bucket.
+@derive(Copy)
+pub struct Bucket { priv object: Object }
+
+pub fn bucket(name: str) -> Bucket needs { Host } fails { Error } { Bucket { object: binding(name)? } }
+
+/// What a bucket knows of an object.
+pub struct Stored {
+    pub key: str
+    pub size: u64
+    pub etag: str
+    pub uploaded: std.time.Timestamp
+    /// The metadata it was written with, as an object of text.
+    pub metadata: Value
+    priv object: Object
+}
+
+/// The object at `key`. Its body is read with [[Stored.bytes]], or sent on with [[Stored.into_response]].
+pub fn Bucket.get(b: Bucket, key: str) -> Option<Stored> needs { Host } fails { Error } { stored(b.object.wait("get", [Value.text(key)])?)? }
+
+/// `length` bytes of the object from `offset` on.
+pub fn Bucket.get_range(b: Bucket, key: str, offset: u64, length: u64) -> Option<Stored> needs { Host } fails { Error } {
+    let range = options([("offset", .Some(Value.int(offset.to_i64()))), ("length", .Some(Value.int(length.to_i64())))])
+    stored(b.object.wait("get", [Value.text(key), options([("range", .Some(range))])])?)?
+}
+
+/// The object without its body.
+pub fn Bucket.head(b: Bucket, key: str) -> Option<Stored> needs { Host } fails { Error } { stored(b.object.wait("head", [Value.text(key)])?)? }
+
+/// Writes an object with a content type, unless that is empty, and metadata, an object of text or `Null`.
+pub fn Bucket.put(b: Bucket, key: str, bytes: [u8], content_type: str, move metadata: Value) needs { Host } fails { Error } {
+    let http = if content_type.is_empty() { Option<Value>.None } else { Option.Some(options([("contentType", .Some(Value.text(content_type)))])) }
+    let _ = b.object.wait("put", [Value.text(key), Value.bytes(bytes), options([("httpMetadata", http), ("customMetadata", .Some(metadata))])])?
+}
+
+pub fn Bucket.delete(b: Bucket, key: str) needs { Host } fails { Error } { let _ = b.object.wait("delete", [Value.text(key)])? }
+
+/// Some of the objects of a bucket, in the order of their keys.
+pub struct BucketPage {
+    pub objects: Vec<Stored>
+    /// Where the next page begins, if there is one.
+    pub cursor: Option<str>
+}
+
+/// The objects whose keys begin with `prefix`, up to 1000 at once. `cursor` is that of the page before.
+pub fn Bucket.list(b: Bucket, prefix: str, move cursor: Option<str>) -> BucketPage needs { Host } fails { Error } {
+    let found = b.object.wait("list", [options([("prefix", .Some(Value.text(prefix))), ("cursor", cursor.map { move c => Value.text(c) })])])?
+    let page = BucketPage { objects: [], cursor: found.get("cursor").and_then { move c => c.as_text() } }
+    if found.get("objects") is .Some(.List { items }) {
+        for item in items { if stored(item)? is .Some(s) { page.objects.push(s) } }
+    }
+    page
+}
+
+priv fn stored(found: Value) -> Option<Stored> needs { Host } fails { Error } {
+    let object = found.as_object() ?? return .None
+    .Some(Stored {
+        key: object.call("key", [])?.as_text() ?? "",
+        size: (object.call("size", [])?.as_i64() ?? 0).to_u64(),
+        etag: object.call("httpEtag", [])?.as_text() ?? "",
+        uploaded: time_of(object.call("uploaded", [])?),
+        metadata: object.call("customMetadata", [])?,
+        object,
+    })
+}
+
+pub fn Stored.bytes(s: Stored) -> Vec<u8> needs { Host } fails { Error } { s.object.wait("arrayBuffer", [])?.into_bytes() ?? [] }
+
+/// The response that sends the object, which is not read into memory for it.
+pub fn Stored.into_response(s: Stored) -> bxum.Response needs { Host } fails { Error } {
+    let headers = construct("Headers", [])?
+    let _ = s.object.call("writeHttpMetadata", [Value.object(headers)])?
+    let _ = headers.call("set", [Value.text("etag"), Value.text(s.etag)])?
+    let body = s.object.call("body", [])?
+    passed(construct("Response", [body, options([("headers", .Some(Value.object(headers)))])])?, false)
+}
