@@ -132,7 +132,6 @@ priv fn calls_of(role: Role, dynamic: bool) -> Vec<Call> {
     // bwrap installs this *before* exec. jail.c revokes these startup calls after loading /blade.
     calls.push(on("execve", 59, 221))
     calls.push(Call { name: "seccomp", x86: 317, arm: 277, check: .Argument { index: 0, values: [1] } })
-    if role is .Cell { calls.push(on("sendmsg", 46, 211)) }
     if role is .Cell || role is .Fleet { calls.append_move(files()) }
     if role is .Front { nodes } {
         calls.append_move(given_sockets())

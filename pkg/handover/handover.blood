@@ -27,10 +27,7 @@ pub const REVERT: u8 = 64
 
 /// Implemented in handover.c.
 pub extern service Descriptors {
-    fn blade_quota_init(path: std.ffi.CStr, max_entries: u64, replicated: i32) -> i32 fails { std.os.Errno } = "blade_quota_init";
-    fn blade_quota_channel() -> i32 fails { std.os.Errno } = "blade_quota_channel";
-    fn blade_watch_creates(channel: i32) -> i32 fails { std.os.Errno } = "blade_watch_creates";
-    fn blade_lockdown(cell: i32) -> i32 fails { std.os.Errno } = "blade_lockdown";
+    fn blade_lockdown() -> i32 fails { std.os.Errno } = "blade_lockdown";
     fn blade_inherit(fd: i32) -> i32 fails { std.os.Errno } = "blade_inherit";
     fn blade_give(link: i32, what: u8, fd: i32) -> i32 fails { std.os.Errno } = "blade_give";
     fn blade_take(link: i32) -> i64 fails { std.os.Errno } = "blade_take";

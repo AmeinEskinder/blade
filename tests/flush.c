@@ -1,35 +1,46 @@
 // Loaded into the processes of BLADE by tests/flush.sh. Says "flush" when SQLite's log goes to the disk, which takes 5 ms
 // here, and "early" when an object answers while the disk lacks some of the log. Says "synced" for every file.
+//
+// Every file below the data directory opens with the system call `openat2`, or `openat` where the kernel has none,
+// so those say which descriptors hold a log.
+// The cell has no descriptor above its limit of files.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 static int missing;
 
-static char is_log[65536];
+static char is_log[4096];
 
 static int opened(int fd, const char *path) {
-    size_t n = strlen(path);
-    if (fd >= 0) is_log[fd] = n > 4 && !strcmp(path + n - 4, "-wal");
+    if (fd >= 0 && fd < 4096) {
+        size_t n = strlen(path);
+        is_log[fd] = n > 4 && !strcmp(path + n - 4, "-wal");
+    }
     return fd;
 }
-int open(const char *path, int flags, ...) {
+
+long syscall(long number, ...) {
     va_list rest;
-    va_start(rest, flags);
-    int mode = va_arg(rest, int);
+    va_start(rest, number);
+    long a[6];
+    for (int i = 0; i < 6; i++) a[i] = va_arg(rest, long);
     va_end(rest);
-    return opened(((int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open"))(path, flags, mode), path);
+    long result = ((long (*)(long, ...))dlsym(RTLD_NEXT, "syscall"))(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+    return number == SYS_openat2 ? opened(result, (const char *)a[1]) : result;
 }
-int openat(int dir, const char *path, int flags, ...) {
+
+int openat(int dirfd, const char *path, int flags, ...) {
     va_list rest;
     va_start(rest, flags);
     int mode = va_arg(rest, int);
     va_end(rest);
-    return opened(((int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat"))(dir, path, flags, mode), path);
+    return opened(((int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat"))(dirfd, path, flags, mode), path);
 }
 
 static int flushed(const char *name, int fd) {

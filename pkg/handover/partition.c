@@ -4,11 +4,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <linux/openat2.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
+/* From linux/openat2.h, which a build with musl does not have. */
+struct how { uint64_t flags, mode, resolve; };
+enum { NO_SYMLINKS = 4, BENEATH = 8 };
 
 static int beneath(int root, const char *path, int flags, unsigned mode, int make_dirs) {
     if (*path == '/' || !strcmp(path, "..") || !strncmp(path, "../", 3) ||
@@ -17,8 +21,8 @@ static int beneath(int root, const char *path, int flags, unsigned mode, int mak
         return -1;
     }
     flags |= O_NOFOLLOW | O_CLOEXEC;
-    struct open_how how = {.flags = flags, .mode = flags & O_CREAT ? mode : 0,
-                           .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS};
+    struct how how = {.flags = flags, .mode = flags & O_CREAT ? mode : 0,
+                           .resolve = BENEATH | NO_SYMLINKS};
     int fd = syscall(SYS_openat2, root, path, &how, sizeof how);
     if (fd >= 0 || (errno != ENOSYS && !(make_dirs && errno == ENOENT))) return fd;
 

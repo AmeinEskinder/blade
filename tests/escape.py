@@ -3,7 +3,7 @@
 
 blade runs with a `bwrap` that only writes down how it was called and the filter it got. Then the real
 one makes the same jails around tests/escape.c instead of blade."""
-import ctypes, os, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
+import os, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLADE = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else f"{ROOT}/bin/blade")
@@ -104,7 +104,7 @@ def static_probe(name, *sources):
 
 
 handover = f"{ROOT}/pkg/handover"
-static_probe("escape", f"{handover}/handover.c", f"{handover}/jail.c", f"{handover}/partition.c")
+static_probe("escape", f"{handover}/jail.c", f"{handover}/partition.c")
 # The data is in the app's directory, as it is by default, and so is that of an earlier run.
 shutil.copytree(f"{ROOT}/examples/counter", "app")
 write_probe("app/.blade/part-1/probe")
@@ -132,30 +132,6 @@ for role, args in recorded.items():
     killed.discard("run_shell")
     unfiltered = {n for n in killed if attempt(args, n, False, role).returncode == WORKED}
     check(f"{role}: the filter is what stops {len(killed)} of them", len(killed) >= 18 and killed == unfiltered, f"killed {sorted(killed)}, else worked {sorted(unfiltered)}")
-
-
-def quota():
-    """Direct syscalls in a cell, bypassing storage. The supervising process owns the budget."""
-    subprocess.run(["clang", "-shared", "-fPIC", "-pthread", "-o", "quota.so", f"{handover}/quota.c", f"{handover}/handover.c"], check=True)
-    lib = ctypes.CDLL("./quota.so")
-    data = os.path.abspath("app/state")
-    # The local keeper counts the partition roots and their descendants, excluding replicas.
-    count = sum(1 + sum(len(dirs) + len(files) for _, dirs, files in os.walk(f"{data}/{name}"))
-                for name in os.listdir(data) if name.startswith("part-"))
-    if lib.blade_quota_init(os.fsencode(data), ctypes.c_uint64(count + 16), 0): return False
-    channel = lib.blade_quota_channel()
-    try:
-        args = recorded["cell"]
-        cmd = args[:args.index("--") + 1] + ["/blade", "--quota", str(channel)]
-        cmd[cmd.index("/blade") - 1] = f"{work.name}/escape"
-        with open("cell.filter", "rb") as flt:
-            result = subprocess.run([BWRAP, *cmd], stdin=flt, env={}, pass_fds=(channel,), timeout=15)
-        return result.returncode == 0
-    finally:
-        os.close(channel)
-
-
-check("cell: kernel stops file and directory creation at the keeper quota", quota())
 
 
 def bundler():
@@ -316,19 +292,6 @@ for fallback in (0, 1):
     check(f"cell: no data links (fallback={fallback})", r.returncode == 0 and open(f"{base}/real/file").read() == "outside", r)
 os.unlink(f"{base}/link")
 os.unlink(f"{base}/real/link")
-
-def rejected_data(data):
-    result = subprocess.run([BLADE, "serve", "app", "--port", "0", "--data", data, "--max-data-bytes", "65536"],
-                            capture_output=True, timeout=15)
-    return result.returncode == 1 and b"file count" in result.stderr
-
-
-os.makedirs("unsafe/part-0")
-os.symlink("../part-1", "unsafe/part-0/Class")
-check("keeper refuses a nested link before opening storage", rejected_data("unsafe"))
-os.unlink("unsafe/part-0/Class")
-for i in range(1024): open(f"unsafe/part-0/empty-{i}", "w").close()
-check("keeper refuses too many empty files at startup", rejected_data("unsafe"))
 
 wrong = links()
 check("links that came with the app lead nowhere", not wrong, wrong)

@@ -21,7 +21,7 @@ Work that keeps the processor busy takes several times as long as on Cloudflare,
 
 ## Install
 
-Linux 5.5 or later on x86-64 or arm64, with seccomp user notification, `bwrap` (package `bubblewrap`) and `prlimit` (`util-linux`). With
+Linux on x86-64 or arm64, with `bwrap` (package `bubblewrap`) and `prlimit` (`util-linux`). With
 [mise](https://mise.jdx.dev):
 
 ```sh

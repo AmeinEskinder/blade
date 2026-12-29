@@ -24,7 +24,7 @@ blade deploy [APP] [options]
 | `--data DIR` | `APP/.blade` | Without a local app, `.blade` in the current directory |
 | `--cells N` | 4 | Processes that run the app, 1 to 16. May change between runs |
 | `--max-object-bytes N` | 10 GiB | What one object may keep. Then its writes fail with `SQLITE_FULL` |
-| `--max-data-bytes N` | 50 GiB | What all objects may keep, each cell an equal part of it. Also sets the [file and directory limit](architecture.md) |
+| `--max-data-bytes N` | 50 GiB | What all objects may keep, each cell an equal part of it |
 | `--allow-fetch HOST` | none | A host for `fetch` and client WebSockets, or `*.example.com`, or `*` for all public ones. Repeatable |
 | `--allow-connect HOST:PORT` | none | Where programs may open sockets, or `*.example.com:PORT`, `HOST:*`, or `*:*` for all public ones. Repeatable |
 | `--mtls-cert ID=CERT.pem,KEY.pem` | none | Leaf-first client chain and matching unencrypted key for `mtls_certificates`. Repeat with distinct IDs |

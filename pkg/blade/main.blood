@@ -112,14 +112,8 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
 
 /// Runs the process `role`, over `link`.
 priv fn run_jailed(role: str, link: i32, args: Vec<str>) -> u8 needs { std.os.Libc, handover.Partitions, handover.Descriptors, handover.ThreadTime, front.FrontServices, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks } fails { front.StartError, std.sys.IoError } {
-    if role == "cell" || role == "fleet" {
-        let channel = std.num.parse_i32(std.sys.Env.var("BLADE_QUOTA_FD") ?? "") ?? -1
-        if channel < 0 || (try handover.Descriptors.blade_watch_creates(channel)) is .Err(_) {
-            fail front.StartError { message: "Cannot enforce the data directory quota" }
-        }
-    }
-    if (try handover.Descriptors.blade_lockdown(if role == "cell" { 1 } else { 0 })) is .Err(_) {
-        fail front.StartError { message: "Cannot restrict the jailed process" }
+    if (try handover.Descriptors.blade_lockdown()) is .Err(_) {
+        fail front.StartError { message: "Cannot restrict the jailed process with seccomp" }
     }
     if role == "front" && args.len() == 6 { return front.run(link, std.num.parse_u64(args[0]) ?? 1, args[1] == "fetch", args[2] == "connect", args[3] == "replicated", std.num.parse_u64(args[4]) ?? 1000, args[5] == "ai")? }
     if role == "cell" && args.len() >= 12 {

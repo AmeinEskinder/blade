@@ -217,14 +217,7 @@ priv fn wait_or_abort(move running: Vec<Running>, signals: std.sys.SignalWatcher
 
 /// Serves `o.app`. It only returns when that has ended.
 pub fn serve(move o: Options) -> u8 needs { KeeperServices } fails { StartError, std.sys.IoError } requires o.cells > 0 && o.cells <= wire.PARTITIONS {
-    let replicated = o.bucket is .Some(_)
-    prepare_data(o.data, replicated)?
-    provide { std.mem.Arena } {
-        let path = std.ffi.CStr.from_str(o.data) ?? fail StartError { message: "Invalid data directory" }
-        if (try handover.Descriptors.blade_quota_init(path, wire.max_entries(o.max_data_bytes), if replicated { 1 } else { 0 })) is .Err(_) {
-            fail StartError { message: "Cannot use the data directory: check links, file count and free inodes" }
-        }
-    }
+    prepare_data(o.data, o.bucket is .Some(_))?
     // Of another user's terminal they can read what is typed, which is that user's choice.
     let _ = try handover.unread_terminal()
     let binary = Binary.find()?

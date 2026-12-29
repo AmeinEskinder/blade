@@ -33,8 +33,7 @@
 #include <unistd.h>
 
 extern int blade_open_beneath(const char *path, int flags, unsigned mode, int make_dirs);
-extern int blade_lockdown(int cell);
-extern int blade_watch_creates(int channel);
+extern int blade_lockdown(void);
 
 static char page[4096];
 
@@ -225,7 +224,7 @@ static int beneath(int fallback) {
         struct sock_fprog program = {4, code};
         if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program)) return 1;
     }
-    if (blade_lockdown(1)) return 1;
+    if (blade_lockdown()) return 1;
     int fd = blade_open_beneath("part-0/real/file", O_RDONLY, 0, 0);
     if (fd < 0) return 1;
     close(fd);
@@ -241,18 +240,7 @@ int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[1], "--jailed")) {
         argc -= 2;
         argv += 2;
-        if (blade_lockdown(!strcmp(argv[0], "cell"))) return 2;
-    }
-    if (argc == 3 && !strcmp(argv[1], "--quota")) {
-        if (blade_watch_creates(atoi(argv[2])) || blade_lockdown(1)) return 2;
-        for (int i = 0; i < 64; ++i) {
-            char path[64];
-            snprintf(path, sizeof path, "/data/part-0/quota-%d", i);
-            int fd = i % 2 ? mkdir(path, 0700) : open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
-            if (fd < 0) return errno == ENOSPC && i == 16 ? 0 : 1;
-            if (!(i % 2)) close(fd);
-        }
-        return 1;
+        if (blade_lockdown()) return 2;
     }
     if (argc == 3 && strcmp(argv[1], "--thread-limit") == 0) return thread_limit(atoi(argv[2]));
     if (argc == 3 && strcmp(argv[1], "--fsize-test") == 0) return fsize_test(atoll(argv[2]));

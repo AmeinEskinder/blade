@@ -227,22 +227,12 @@ priv fn start(jailed: Jailed, binary: Binary) -> (std.os.Fd, std.sys.IoChild) ne
     defer std.sys.Net.close_quiet(move theirs)
     let started: Result<std.sys.IoChild, StartError> = try {
         let inherited = handover.inherit(theirs)?
-        let command = jailed.command(binary, inherited)
-        let channels: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
-        defer channels.drain_with() { move fd => std.sys.Net.close_quiet(move fd) }
-        if jailed.max_file > 0 {
-            let channel = handover.Descriptors.blade_quota_channel()?
-            channels.push_linear(std.os.from_raw(channel))
-            let env = jailed.env.clone()
-            env.push("BLADE_QUOTA_FD=${channel}")
-            command.env = .Some(env)
-        }
         // `detached` gives the jail a session of its own, so it has no terminal to type into and one
         // kill of its process group reaches every process in it.
         let options = std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: true,
         }
-        Result<std.sys.IoChild, StartError>.Ok(move std.sys.spawn_io(command, options)?)
+        Result<std.sys.IoChild, StartError>.Ok(move std.sys.spawn_io(jailed.command(binary, inherited), options)?)
     } catch {
         std.os.Errno { .. } => .Err(StartError { message: "Cannot make a socket" }),
         std.sys.IoError { .. } => .Err(StartError { message: "Cannot start bwrap" }),
