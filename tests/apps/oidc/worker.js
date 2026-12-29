@@ -33,10 +33,10 @@ export default {
       }
       try {
         await env.AWS.fetch("https://api.openai.com/v1/models");
-        results["federated fails closed"] = "fetched";
+        results["federated refuses a non-AWS host"] = "fetched";
       } catch (e) {
         const message = String((e && e.message) || e);
-        results["federated fails closed"] = message === "env.AWS.fetch() is declared but OIDC minting is not served yet" ? "ok" : "other: " + message;
+        results["federated refuses a non-AWS host"] = message.includes("aws_host_not_allowed") ? "ok" : "other: " + message;
       }
       return Response.json(results);
     }
