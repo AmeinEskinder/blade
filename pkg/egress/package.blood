@@ -8,6 +8,7 @@ Package {
         Dep { name: "http.tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "keyless", caps: [.Fs] }
         Dep { name: "keyless.io", caps: [.Fs, .Net] }
+        Dep { name: "oidc", caps: [.Clock, .Fs, .Random] }
     ]
-    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
 }

@@ -502,6 +502,43 @@ pub fn Mint.token(mut m: Mint, audience: str, alg: str, subject: str, worker: st
     token
 }
 
+/// The extra claims a federated JWT carries for AWS: the role to assume,
+/// the session name and the session duration, like Cello's `federated_jwt`
+/// for the AWS provider. Other providers get the bare claims.
+pub fn federated_extra(worker_id: str, role_arn: str) -> str {
+    ",\"https://aws.amazon.com/roles\":[${std.json.encode<str>(role_arn)}],\"https://aws.amazon.com/role_session_name\":${std.json.encode<str>("worker-${worker_id}")},\"https://aws.amazon.com/session_duration\":900"
+}
+
+/// Mints the JWT for one `federated_credentials` binding: always ES256,
+/// the federated issuer, the provider audience, and the AWS role claims
+/// when the provider is AWS. The cell attaches it to the federated frame;
+/// it never enters the guest.
+pub fn Mint.federated_token(mut m: Mint, issuer: str, audience: str, subject: str, worker: str, version: str, role_arn: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    if issuer.is_empty() { fail Error { message: "The OIDC issuer is missing" } }
+    if audience.is_empty() { fail Error { message: "The OIDC binding has no audience" } }
+    let key = m.take_or_load()?
+    let now_s = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    let jti = try { uuid_v4()? } catch { _ => {
+        m.restore(move key)
+        fail Error { message: "No random source for the OIDC token id" }
+    } }
+    // The `worker_id` claim carries the Worker's name, like `token`: the
+    // derived id only names the AWS session, like Cello's `federated_jwt`.
+    // The issuer is the federated one, like Cello's `sign_jwt` for a
+    // federated binding, not the Mint's own.
+    let wid = worker_id(m.account, worker)
+    let claims = claims_json(issuer, subject, audience, now_s, jti, worker, version)
+    let body = claims[0..claims.len() - 1].clone()
+    let token = if role_arn.is_empty() {
+        sign_es256(key, claims)
+    } else {
+        sign_es256(key, "${body}${federated_extra(wid, role_arn)}}")
+    }
+    m.restore(move key)
+    if token.is_empty() { fail Error { message: "The OIDC token could not be signed" } }
+    token
+}
+
 /// The same mint with a fixed clock and id, for byte-exact vectors. Takes
 /// the key by value so tests can mint without a `Mint`.
 pub fn mint_at(key: Key, issuer: str, audience: str, now_s: u64, jti: str, subject: str, worker: str, version: str) -> str {

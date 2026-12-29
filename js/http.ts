@@ -493,7 +493,7 @@ const _REDIRECT_ERROR = 'Received a redirect response with redirect mode set to 
 const _BAD_LOCATION = "Invalid Location header; unable to follow redirect.";
 const _STREAM_REDIRECT = "A request with a one-time-use body (it was initialized from a stream, not a buffer) encountered a redirect requiring the body to be retransmitted. To avoid this error in the future, construct this request from a buffer-like body initializer.";
 
-type FetchService = ServiceOptions | { certificateId: string } | { kind: "mail-webhook" } | { kind: "ai"; model: string };
+type FetchService = ServiceOptions | { certificateId: string } | { kind: "mail-webhook" } | { kind: "ai"; model: string } | { kind: "federated"; binding: string };
 const _fetch = (to: ObjectAddress | string, request: Request, service?: FetchService): Promise<Response> =>
   _afterInput(_fetchThrough(to, request, service));
 

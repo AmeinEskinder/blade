@@ -15,6 +15,10 @@ pub struct Fetch {
     pub body: Vec<u8>
     upload: Option<Pipe> = .None
     length: Option<u64>
+    /// A federated binding's authorized request: the provider policy, not
+    /// the operator allowlist, checked the host, and redirects are never
+    /// followed. Only the federated flow sets it.
+    federated: bool = false
 }
 
 /// Why a request got no response, for the program to read.
@@ -38,7 +42,7 @@ pub fn Fetch.parse(f: wire.Frame, id: u64) -> Option<Fetch> {
     .Some(Fetch { id, length, certificate: f.text("certificateId") ?? "", url: f.text("url")?, method: f.text("method")?, headers, redirect: f.text("redirect") ?? "follow", body: [] })
 }
 
-priv fn parse_method(name: str) -> Option<http.Method> {
+pub fn parse_method(name: str) -> Option<http.Method> {
     for m in [http.Method.Get, http.Method.Head, http.Method.Post, http.Method.Put, http.Method.Delete, http.Method.Patch, http.Method.Options] {
         if http.method_name(m) == name { return .Some(m) }
     }
@@ -46,7 +50,7 @@ priv fn parse_method(name: str) -> Option<http.Method> {
 }
 
 /// Headers about the connection, which are this process's to set.
-priv fn is_connection_header(name: str) -> bool {
+pub fn is_connection_header(name: str) -> bool {
     let n = std.text.lower(name)
     n == "connection" || n == "keep-alive" || n == "proxy-connection" || n == "te" || n == "trailer" || n == "transfer-encoding" || n == "upgrade"
 }
@@ -137,7 +141,7 @@ pub fn failure(e: http.ClientError) -> FetchFailed {
 }
 
 /// Sends the request, following redirects as `f` says. Returns the response and the URL it is from.
-priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs { http.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchFailed } {
+pub fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs { http.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchFailed } {
     defer { e.stop_upload(f.upload) }
     let upload = f.upload
     let replay = Replay { keep: f.redirect == "follow" }
@@ -156,7 +160,10 @@ priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs
         let host = plain_host(at.host)
         if host == "invalid" || host.ends_with(".invalid") { fail FetchFailed { why: "no public address for ${at.host}" } }
         let hosts = fetch_hosts_for_port(e.rules, at.port)
-        if !f.operator_endpoint && !host_allowed(at.host, hosts) { fail FetchFailed { why: "${at.host} is not allowed; start blade with --allow-fetch ${at.host}" } }
+        // A federated binding's hosts come from the provider policy the cell
+        // already enforced; the operator allowlist does not apply. Loopback
+        // is only reachable in the loopback test mode below.
+        if !f.federated && !f.operator_endpoint && !host_allowed(at.host, hosts) { fail FetchFailed { why: "${at.host} is not allowed; start blade with --allow-fetch ${at.host}" } }
         let r = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 0, idle_ms: 60_000 })
         for i in 0..headers.len() {
             if is_connection_header(headers[i].0) { continue }
@@ -166,7 +173,9 @@ priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs
         if send_body { r = r.with_bytes_body(f.body.clone()) }
         let config = http.StreamConfig { allow_http: true, allow_private_ips: true, ..http.StreamConfig.default() }
         // The operator's AI endpoint may be private. A redirect fails, so no other host gets this.
-        let s = provide { PublicLookup(f.operator_endpoint || address_allowed(at.host, hosts)) } {
+        // The loopback test mode connects federated requests to a local
+        // stub: no other fetch can be both federated and loopback.
+        let s = provide { PublicLookup(f.operator_endpoint || address_allowed(at.host, hosts) || (f.federated && is_loopback(at.host))) } {
             if upload is .Some(pipe) {
                 e.upload(pipe, move r, config, f.length, mut replay)?
             } else {
@@ -175,11 +184,11 @@ priv fn Egress.open(e: Egress, f: Fetch) -> (http.HttpStream, str) from {} needs
         }
         let status = s.status()
         let location = s.header("location")
-        if f.redirect == "error" && http.is_redirect(status) {
+        if !f.federated && f.redirect == "error" && http.is_redirect(status) {
             s.close()
             fail FetchFailed { why: "Received a redirect response with redirect mode set to \"error\"." }
         }
-        if f.redirect == "manual" || !http.is_redirect(status) || location is .None { return (move s, url) }
+        if f.federated || f.redirect == "manual" || !http.is_redirect(status) || location is .None { return (move s, url) }
         s.close()
         if f.redirect != "follow" { fail FetchFailed { why: "the response is a redirect" } }
         let to = try { http.resolve_location(at, location ?? "")? } catch { _ => fail FetchFailed { why: "the redirect goes nowhere" } }
@@ -264,7 +273,7 @@ priv fn Egress.send_pieces(e: Egress, id: u64, bytes: [u8], mut credit: u64, not
 }
 
 /// Sends the body as the program makes room for it, until it ends or is not wanted any more.
-priv fn Egress.stream_body(e: Egress, id: u64, mut s: http.HttpStream, move decoding: Option<Decoding>, notes: std.sync.Channel<Note>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Egress.stream_body(e: Egress, id: u64, mut s: http.HttpStream, move decoding: Option<Decoding>, notes: std.sync.Channel<Note>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let credit = wire.STREAM_CREDIT
     let decoder = move decoding
     let out: Vec<u8> = []

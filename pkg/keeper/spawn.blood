@@ -33,6 +33,9 @@ pub struct Options {
     ceilings: config.Limits = config.Limits {}
     /// Hosts that programs may fetch from.
     allowed: Vec<str>
+    /// The app declares `federated_credentials` bindings, whose exchanges
+    /// need the egress process even with no `--allow-fetch` host.
+    federated: bool = false
     /// Where programs may open sockets, each a host and a port.
     connect_allowed: Vec<str>
     email_endpoint: str = ""
@@ -226,6 +229,9 @@ priv fn egress_jail(o: Options) -> Jailed needs { std.sys.Env } {
         args.push("ai:${o.ai_endpoint}")
         if std.sys.Env.var("BLADE_AI_TOKEN") is .Some(token) { env.push("AI_BEARER=${token}") }
     }
+    // The loopback stub federated exchanges point at in tests. Production
+    // never sets it; the egress process only honors loopback origins.
+    if std.sys.Env.var("BLADE_FEDERATED_TEST_BASE") is .Some(base) { env.push("BLADE_FEDERATED_TEST_BASE=${base}") }
     Jailed { role: .Egress, memory: NETWORK_MEMORY_BYTES, max_file: 0, binds, args, env }
 }
 

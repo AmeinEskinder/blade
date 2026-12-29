@@ -62,12 +62,6 @@ const _mtlsFetcher = (certificateId: string) => ({
   },
 });
 
-// Declared but not served yet: the minting slice gives these their bodies. They fail closed, so a
-// declared binding never hands out a token or credential it did not mint.
-const _unservedOidc = (binding: string, method: string): never => {
-  throw new Error(`env.${binding}.${method} is declared but OIDC minting is not served yet`);
-};
-
 const _BINDINGS: Record<string, (value: never) => unknown> = {
   mtls: _mtlsFetcher,
   loader: _workerLoader,
@@ -91,7 +85,16 @@ const _BINDINGS: Record<string, (value: never) => unknown> = {
   },
   federated_credentials(value: { binding?: unknown }): unknown {
     const binding = typeof value?.binding === "string" ? value.binding : "federated_credentials";
-    return { fetch: async (): Promise<Response> => _unservedOidc(binding, "fetch()") };
+    return {
+      // The cell resolves the binding from the Worker's own config, mints
+      // the federated JWT, and attaches both for the egress process, which
+      // exchanges and signs host-side. The provider answers as-is: a
+      // federated binding never follows a redirect.
+      fetch: (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        const request = _fetchRequest(input, init);
+        return _fetch("net", request, { kind: "federated", binding });
+      },
+    };
   },
   artifacts(value: { binding?: unknown; namespace?: unknown }): unknown {
     const binding = typeof value?.binding === "string" ? value.binding : "artifacts";
