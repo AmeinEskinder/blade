@@ -2,7 +2,7 @@
 """Runs several nodes on one bucket and takes them away in every way."""
 import hashlib, json, os, signal, socket, sqlite3, struct, subprocess, threading, time, urllib.request
 from pathlib import Path
-from nodes import BUCKET, ENDPOINT, ROOT, S3_PORT, Node, bucket, in_background, run, took, work
+from nodes import BUCKET, ENDPOINT, FIRST, ROOT, S3_PORT, Node, bucket, in_background, run, took, work
 from websocket import Socket
 
 failed = False
@@ -135,7 +135,7 @@ def rotation():
         return challenge.get("kid") == hashlib.sha256(record["secret"].encode()).hexdigest()
 
     publish()
-    check("both running listeners pick up the new key", eventually(lambda: current(8901) and current(8902)))
+    check("both running listeners pick up the new key", eventually(lambda: current(FIRST + 101) and current(FIRST + 102)))
     check("the existing session still works", b.get("add/rotate/y"), "2")
     del record["previous_secret"]
     publish()
@@ -415,7 +415,7 @@ def together():
     check("6 MB transformed over RPC between nodes", b.get("transform/stream", data) == b"*" * len(data))
     check("session, callback and object stub between nodes", json.loads(b.get("session/stream")), [3, 10, ["one", "x,y", 2, 5], 5])
 
-    stranger = socket.create_connection(("127.0.0.1", 8901), 5)
+    stranger = socket.create_connection(("127.0.0.1", FIRST + 101), 5)
     stranger.recv(1000)
     head = json.dumps({"t": "join", "node": "someone", "key": "11" * 32, "proof": "00" * 32}).encode()
     stranger.sendall(struct.pack(">II", len(head) + 4, len(head)) + head)
@@ -468,7 +468,7 @@ def together():
                 threading.Thread(target=pipe, args=(upstream, client, False), daemon=True).start()
 
         # Either node may be the one that connects.
-        taps = {port: socket.create_server(("127.0.0.1", 0)) for port in (8901, 8905)}
+        taps = {port: socket.create_server(("127.0.0.1", 0)) for port in (FIRST + 101, FIRST + 105)}
         for port, tap in taps.items(): threading.Thread(target=accept_tap, args=(tap, port), daemon=True).start()
         bucket(rewrite={f"127.0.0.1:{port}": f"127.0.0.1:{tap.getsockname()[1]}" for port, tap in taps.items()})
         a.get("add/confidential/plain-secret-value")
