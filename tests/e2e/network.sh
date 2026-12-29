@@ -18,6 +18,16 @@ echo "# binding sockets"
 fresh tests/apps/network
 check_app "binding sockets" ""
 
+echo "# HTTP keep-alive"
+peer=$((port + 4))
+node tests/keepalive.mjs "$peer" "$work/pool-ready" &
+server=$!
+for _ in $(seq 100); do [[ -e "$work/pool-ready" ]] && break; sleep 0.05; done
+fresh tests/apps/network --allow-fetch 127.0.0.1 --ai-endpoint "http://127.0.0.1:$peer/ai"
+check_app "HTTP keep-alive" "pool?port=$peer"
+kill "$server"
+server=
+
 echo "# IPv6"
 if ipv6_available; then
     fresh tests/tls/app --host ::1
