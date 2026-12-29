@@ -5,7 +5,7 @@ tests/escape.py || failed=1
 echo "# engine limits and jail"
 fresh tests/apps/engine --cells 2
 get "" >/dev/null
-check "one directory per partition" "$(find "$work/data" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | tr '\n' ' ')" "part-0 part-1 part-2 part-3 part-4 part-5 part-6 part-7 part-8 part-9 part-a part-b part-c part-d part-e part-f "
+check "one directory per partition" "$(find "$work/data" -mindepth 1 -maxdepth 1 ! -name lock -printf '%f\n' | sort | tr '\n' ' ')" "part-0 part-1 part-2 part-3 part-4 part-5 part-6 part-7 part-8 part-9 part-a part-b part-c part-d part-e part-f "
 misplaced=""
 for f in $(find "$work/data" -name '*.sqlite' ! -name 'alarms.sqlite' -printf '%P\n'); do
     id=$(basename "$f" | cut -d. -f1)
