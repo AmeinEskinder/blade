@@ -38,6 +38,29 @@ export const checks = [
       }
     }
   }],
+  ["encrypted private keys, edge cases", async () => {
+    const { privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const sealed = privateKey.export({ format: "der", type: "pkcs8", cipher: "aes-256-cbc", passphrase: "secret" });
+    // An empty password decrypts to nothing: every runtime refuses it.
+    await throws(() => crypto.createPrivateKey({ key: sealed, format: "der", type: "pkcs8", passphrase: "" }), Error);
+    // Truncated inputs never import, in either encoding.
+    await throws(() => crypto.createPrivateKey({ key: sealed.subarray(0, 40), format: "der", type: "pkcs8", passphrase: "secret" }), Error);
+    const pem = privateKey.export({ format: "pem", type: "pkcs8", cipher: "aes-256-cbc", passphrase: "secret" }).split("\n");
+    const cut = pem.slice(0, 3).join("\n") + "\n-----END ENCRYPTED PRIVATE KEY-----\n";
+    await throws(() => crypto.createPrivateKey({ key: cut, passphrase: "secret" }), Error);
+    // PKCS#8 v1 (PBES1) is not AES-CBC PBES2. The envelope below is well-formed
+    // (pbeWithMD5AndDES-CBC) but wraps random bytes, so no runtime can import it.
+    const seq = (...items) => {
+      const body = Buffer.concat(items);
+      return Buffer.concat([Buffer.from([0x30, body.length]), body]);
+    };
+    const v1 = seq(seq(Buffer.from("06092a864886f70d010503", "hex"),
+      seq(Buffer.concat([Buffer.from([0x04, 0x08]), randomBytes(8)]), Buffer.from([0x02, 0x02, 0x08, 0x00]))),
+      Buffer.concat([Buffer.from([0x04, 0x40]), randomBytes(64)]));
+    const v1pem = "-----BEGIN ENCRYPTED PRIVATE KEY-----\n" + v1.toString("base64").match(/.{1,64}/g).join("\n") + "\n-----END ENCRYPTED PRIVATE KEY-----\n";
+    await throws(() => crypto.createPrivateKey({ key: v1, format: "der", type: "pkcs8", passphrase: "secret" }), Error);
+    await throws(() => crypto.createPrivateKey({ key: v1pem, passphrase: "secret" }), Error);
+  }],
   ["asymmetric keys, encodings and signatures", async () => {
     for (const [kind, opts, hash] of [
       ["rsa", { modulusLength: 2048 }, "sha256"], ["ec", { namedCurve: "prime256v1" }, "sha256"],
