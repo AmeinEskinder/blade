@@ -28,6 +28,22 @@ priv struct Routed { port: u64, frame: wire.Frame }
 @derive(Copy)
 priv struct Violation {}
 
+/// Whether the client's request targets the node's OIDC discovery or JWKS.
+/// Only the shape is checked here: the cell confirms the account itself
+/// before answering.
+priv fn oidc_public_path(f: wire.Frame) -> bool {
+    let url = match f.text("url") {
+        .Some(url) => url,
+        .None => return false,
+    }
+    if !url.contains(oidc.ISSUER_PATH_PREFIX) { return false }
+    let parsed = match (try http.parse_url(url)).ok() {
+        .Some(parsed) => parsed,
+        .None => return false,
+    }
+    oidc.public_shape(parsed.target.split("?")[0].clone())
+}
+
 /// `from` waits for `to` to answer.
 @derive(Copy)
 priv struct Request {
@@ -88,9 +104,18 @@ pub struct Switch {
     fetch_ok: bool
     connect_ok: bool
     ai_ok: bool
+    queue_token: str = ""
+    data_token: str = ""
+    /// The largest smart-HTTP git request body the switch forwards: 32 MiB default,
+    /// `BLADE_ARTIFACTS_MAX_PUSH_BYTES` at boot, refusing the boot outside 1 MiB to 1 GiB.
+    artifacts_max_push: u64 = 33554432
+    /// The webhook endpoint and its HMAC secret, when the operator configured both.
+    webhook_url: str = ""
+    webhook_secret: str = ""
     /// Objects can be on other nodes.
     replicated: bool
     stopping: bool = false
+    hibernating: bool = false
     /// The port of each object that is found or being looked for, by `class/id`.
     routes: Map<str, u64>
     /// The cell that got the last request for a worker.
@@ -104,6 +129,7 @@ pub struct Switch {
     waiting: Set<u64>
     /// Requests to objects since the fleet process last asked.
     object_turns: u64
+    activity: Map<str, u64>
     last_number: u64
     /// By the switch's own numbers.
     requests: Map<u64, Request>
@@ -121,7 +147,7 @@ pub fn Switch.new(cells: u64, fetch_ok: bool, connect_ok: bool, replicated: bool
     Switch {
         operator: Operator.new(),
         links: [Link.new(MAX_HELD_MS) for _ in 0..=wire.fleet_port(cells)], cells, egress: fetch_ok || connect_ok || ai_ok, fetch_ok, connect_ok, ai_ok, replicated, routes: Map.new<str, u64>(), turn: 0, draining: .None, drain_since: .None, day_ms: 0, waiting: Set.new<u64>(), object_turns: 0, last_number: 0,
-        requests: Map.new<u64, Request>(), streams: Map.new<u64, Stream>(), senders: Map.new<Sender, u64>(),
+        activity: Map.new<str, u64>(), requests: Map.new<u64, Request>(), streams: Map.new<u64, Stream>(), senders: Map.new<Sender, u64>(),
         caps: Map.new<u64, Capability>(), exports: Map.new<Sender, u64>(),
         sockets: Map.new<str, u64>(), out: std.VecDeque.new<Routed>(),
     }
@@ -277,7 +303,7 @@ pub fn Switch.accept(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) 
 
 /// The port a request from `from` is for, or why it cannot go anywhere.
 priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64) -> Result<u64, str> {
-    if s.stopping { return .Err(STOPPED) }
+    if s.hibernating || (s.stopping && from >= s.cells) { return .Err(STOPPED) }
     let .Some(to) = f.head.get_view("to") else { return .Err(wire.NO_OBJECT) }
     // Tail requests are made only by the cell itself, under serial zero. A VM's link
     // number always includes its nonzero serial, even if it calls the host directly.
@@ -297,7 +323,10 @@ priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64)
     // Loader addresses are local to the originating cell. Keep the usual
     // request and stream numbering, credit and cancellation on this route.
     if from < s.cells && (target == "loader" || target.starts_with("dynamic:")) { return .Ok(from) }
-    if target == "worker" || target.starts_with("service:") {
+    // The operator cell listing goes to the fleet process, which owns the bucket the listing
+    // walks. Only front writes this target: clients address workers, loaders and objects.
+    if target == "fleet" { return .Ok(wire.fleet_port(s.cells)) }
+    if target == "worker" || target.starts_with("service:") || target == "oidc" {
         for _ in 0..s.cells {
             s.turn = (s.turn + 1) % s.cells
             if s.links[s.turn].ready { break }
@@ -306,6 +335,9 @@ priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64)
     }
     if f.text("kind") == .Some("event") { return .Err(wire.NO_OBJECT) }
     if target == "net" {
+        // A federated binding carries its own provider policy, checked by
+        // the cell and the egress process: it needs no operator allowlist.
+        if f.text("kind") == .Some("federated") { return .Ok(wire.egress_port(s.cells)) }
         if f.text("kind") == .Some("ai") {
             return if s.ai_ok { .Ok(wire.egress_port(s.cells)) } else { .Err("Workers AI needs --ai-endpoint URL") }
         }
@@ -318,13 +350,89 @@ priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64)
     let cls = match to.get_view("cls") { .Some(v) => v.as_str() ?? "", .None => "" }
     if !wire.valid_object_id(obj) || cls.is_empty() { return .Err(wire.NO_OBJECT) }
     let port = s.port_of(cls, obj, now_ms)
-    if port < s.cells { s.object_turns += 1 }
+    if s.replicated && port < s.cells { s.count_turn(cls, obj) }
     if s.links[port].finds is .None { s.redirect(from, port, Sought { cls, id: obj }, now_ms) }
     .Ok(port)
 }
 
 priv fn Switch.request(mut s: Switch, port: u64, move f: wire.Frame, now_ms: u64) fails { Violation } {
     let .Some(id) = f.number("id") else { fail Violation {} }
+    if port >= FIRST_CLIENT && queue_path(f) is .Some((queue, action)) {
+        let status: u64 = if s.queue_token.is_empty() { 404 } else if !queue_authorized(f, s.queue_token) { 401 } else if f.text("method") != .Some("POST") { 405 } else { 200 }
+        if status != 200 {
+            s.say(port, "{\"t\":\"res\",\"id\":${id},\"status\":${status},\"headers\":[]}", now_ms)
+            s.discard(port, f, now_ms)
+            return
+        }
+        f.head = queue_request(f, queue, action)
+    }
+    if port >= FIRST_CLIENT && host_rest(f.text("url") ?? "") is .Some(rest) {
+        let method = f.text("method") ?? ""
+        let status: u64 = if s.data_token.is_empty() { 404 } else if !artifacts_operator(f, s.data_token) { 401 } else if !(method == "GET" || method == "POST" || method == "DELETE") { 405 } else { 200 }
+        if status != 200 {
+            let challenge = if status == 401 { ",\"headers\":[[\"www-authenticate\",\"Bearer\"]]" } else { "" }
+            s.say(port, "{\"t\":\"res\",\"id\":${id},\"status\":${status}${challenge}}", now_ms)
+            s.discard(port, f, now_ms)
+            return
+        }
+        // The namespace is the segment after `namespaces`; anything else is not a host route.
+        let segments = rest.split("?")
+        let path = segments[0].split("/")
+        let shaped: u64 = if path.len() < 3 || path[0] != "namespaces" || path[1].is_empty() { 404 } else { 200 }
+        if shaped != 200 {
+            s.say(port, "{\"t\":\"res\",\"id\":${id},\"status\":404,\"headers\":[]}", now_ms)
+            s.discard(port, f, now_ms)
+            return
+        }
+        f.head = host_request(path[1], rest, f)
+    }
+    if port >= FIRST_CLIENT && git_route(f.text("url") ?? "") is .Some(route) {
+        let method = f.text("method") ?? ""
+        if !(method == "GET" || method == "POST") {
+            s.say(port, "{\"t\":\"res\",\"id\":${id},\"status\":405,\"headers\":[]}", now_ms)
+            s.discard(port, f, now_ms)
+            return
+        }
+        // A declared body past the push cap is refused before a byte is buffered; a chunked
+        // body with no length is capped by the object as it reads.
+        if method == "POST" && (f.number("bodyLength") ?? 0) > s.artifacts_max_push {
+            s.say(port, "{\"t\":\"res\",\"id\":${id},\"status\":413,\"headers\":[]}", now_ms)
+            s.discard(port, f, now_ms)
+            return
+        }
+        let operator = !s.data_token.is_empty() && artifacts_operator(f, s.data_token)
+        f.head = git_request(route, f, operator, s.webhook_url, s.webhook_secret)
+    }
+    if port >= FIRST_CLIENT && dataplane_path(f) is .Some((surface, name, action)) {
+        let status: u64 = if s.data_token.is_empty() { 404 } else if !queue_authorized(f, s.data_token) { 401 } else if f.text("method") != .Some("POST") { 405 } else { 200 }
+        if status != 200 {
+            s.say(port, "{\"t\":\"res\",\"id\":${id},\"status\":${status},\"headers\":[]}", now_ms)
+            s.discard(port, f, now_ms)
+            return
+        }
+        if surface == "cells" {
+            // Without a bucket no fleet process runs, so nothing could answer the listing.
+            if !s.replicated {
+                s.say(port, "{\"t\":\"res\",\"id\":${id},\"status\":503,\"headers\":[]}", now_ms)
+                s.discard(port, f, now_ms)
+                return
+            }
+            let dropped = f.number("body")
+            f.head = dataplane_cells_request(f)
+            if dropped is .Some(sid) { s.say(port, "{\"t\":\"cancel\",\"sid\":${sid}}", now_ms) }
+        } else {
+            f.head = dataplane_request(f, surface, name, action)
+        }
+    }
+    if port >= FIRST_CLIENT && oidc_public_path(f) {
+        // The node's OIDC discovery and JWKS: public, served by the cells
+        // from the shared key files. Any method routes: the cell answers
+        // 405 on anything else. A body would wait on nobody, so it is
+        // cancelled like the cell listing's.
+        let dropped = f.number("body")
+        f.head = wire.without(wire.with_target(f.head, "oidc"), "body")
+        if dropped is .Some(sid) { s.say(port, "{\"t\":\"cancel\",\"sid\":${sid}}", now_ms) }
+    }
     if s.replicated && port >= FIRST_CLIENT { f.head = wire.with_number(f.head, "since", now_ms + s.day_ms) }
     match s.destination(port, f, now_ms) {
         .Ok(to) => {

@@ -1,0 +1,350 @@
+/// The egress half of `federated_credentials` bindings: the credential
+/// cache, the provider token exchanges, and the authorized request. The
+/// cell resolved the binding from the Worker's own config and minted the
+/// JWT; both arrive in the frame's `federated` object, never from the
+/// guest. The provider credential stays in this process: the guest only
+/// sees the provider's response.
+///
+/// Transport: one HTTPS POST per exchange step with a five-second ceiling,
+/// no redirects, and a one-megabyte cap.
+/// `BLADE_FEDERATED_TEST_BASE` (a loopback `http://` origin) points every
+/// provider endpoint at a local stub instead; the policy, signing and
+/// response shaping stay exactly as in production. It only ever names a
+/// loopback address, so production traffic cannot be redirected anywhere.
+namespace egress
+
+/// A federated fetch with its host-side auth: the provider descriptor, the
+/// minted JWT, and the identity the cache key came from.
+pub struct FedFetch {
+    pub fetch: Fetch
+    pub provider: std.json.Value
+    pub jwt: str
+    pub audience: str
+    pub key: str
+    pub subject: str
+    pub worker: str
+    pub issuer: str
+}
+
+priv fn fed_text(auth: std.json.Value, key: str) -> Option<str> {
+    match auth.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+/// The federated fetch a frame asks for, or `None` when its fields make no
+/// sense. The `federated` object must hold the cell's auth: a frame without
+/// one did not come through the cell and fails closed.
+priv fn parse_federated(f: wire.Frame, id: u64) -> Option<FedFetch> {
+    if f.text("certificateId") is .Some(_) { return .None }
+    let auth = f.head.get_view("federated")?
+    let provider = auth.get_view("provider")?.to_owned()
+    let jwt = fed_text(auth, "jwt")?
+    let audience = fed_text(auth, "audience")?
+    let key = fed_text(auth, "key")?
+    let subject = fed_text(auth, "subject")?
+    let worker = fed_text(auth, "worker_id")?
+    let issuer = fed_text(auth, "issuer")?
+    if jwt.is_empty() || audience.is_empty() || key.is_empty() || subject.is_empty() || worker.is_empty() || issuer.is_empty() {
+        return .None
+    }
+    let fetch = Fetch.parse(f, id)?
+    .Some(FedFetch { fetch, provider, jwt: jwt.clone(), audience: audience.clone(), key: key.clone(), subject: subject.clone(), worker: worker.clone(), issuer: issuer.clone() })
+}
+
+priv fn Egress.enqueue_fed(e: Egress, move fed: FedFetch) needs { std.sys.Net } {
+    let id = fed.fetch.id
+    let body = fed.fetch.upload
+    if e.jobs.try_send(.Federated { fed: move fed }).is_err() {
+        e.stop_upload(body)
+        e.refuse(id, "too many requests are waiting")
+    }
+}
+
+/// Handles a federated frame: parses it, or refuses what makes no sense.
+pub fn Egress.receive_federated(e: Egress, f: wire.Frame, id: u64) needs { std.sys.Net } {
+    let fed = match parse_federated(f, id) {
+        .Some(fed) => fed,
+        .None => {
+            if f.number("body") is .Some(stream) { e.send("{\"t\":\"cancel\",\"sid\":${stream}}", []) }
+            return e.refuse(id, "the request is malformed")
+        },
+    }
+    if f.number("body") is .Some(stream) {
+        let .Some(pipe) = e.start_upload(stream) else {
+            e.send("{\"t\":\"cancel\",\"sid\":${stream}}", [])
+            return e.refuse(id, "too many bodies are being sent")
+        }
+        fed.fetch.upload = .Some(pipe)
+    } else {
+        fed.fetch.body = f.payload.clone()
+    }
+    e.enqueue_fed(move fed)
+}
+
+/// The provider endpoint base: production, or the loopback test stub.
+priv fn Egress.endpoint_base(e: Egress, production: str) -> str {
+    if e.fed_test.is_empty() { return production.clone() }
+    e.fed_test.clone()
+}
+
+/// The transport URL of an exchange or authorized request: the production
+/// endpoint, or the loopback test base with the original path and query.
+/// The logical URL (and its host) is what the policy checked and the
+/// signer signed; only the connection goes to the stub.
+priv fn Egress.transport_url(e: Egress, url: str) -> str {
+    if e.fed_test.is_empty() { return url.clone() }
+    let scheme_end = url.find("://") ?? return url.clone()
+    let after = url[scheme_end + 3..url.len()].clone()
+    let slash = after.find("/") ?? after.len()
+    let path = if slash < after.len() { after[slash..after.len()].clone() } else { "/" }
+    "${e.fed_test}${path}"
+}
+
+priv fn is_loopback(host: str) -> bool {
+    let h = plain_host(host)
+    h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+priv fn exchange_failed(code: str, err: http.ClientError) -> oidc.ProviderError { oidc.ProviderError { code: code.clone(), message: "token exchange request failed: ${failure(err).why}" } }
+
+/// One exchange POST: five seconds end to end, never a redirect, at most
+/// a megabyte back. Answers the status and the bounded body.
+priv fn Egress.post(e: Egress, endpoint: str, call: oidc.ExchangeCall, code: str) -> (u16, Vec<u8>) needs { http.Tls, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll } fails { oidc.ProviderError } {
+    let url = e.transport_url(endpoint)
+    if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") || url.starts_with("http://[::1]")) {
+        fail oidc.ProviderError { code: code.clone(), message: "the token exchange endpoint is not valid" }
+    }
+    let at = try { http.parse_url(url)? } catch { _ => fail oidc.ProviderError { code: code.clone(), message: "the token exchange endpoint is not valid" } }
+    let private = is_loopback(at.host)
+    if !(at.scheme is .Https) && !private {
+        fail oidc.ProviderError { code: code.clone(), message: "the token exchange endpoint is not valid" }
+    }
+    let r = http.ClientRequest.new(http.Method.Post, url).with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 5000, total_ms: 5000, idle_ms: 5000 })
+    for i in 0..call.headers.len() {
+        let bytes = wire.header_bytes(call.headers[i].1) ?? fail oidc.ProviderError { code: code.clone(), message: "the token exchange request is invalid" }
+        try { r.headers.append_bytes(call.headers[i].0, bytes)? } catch { _ => fail oidc.ProviderError { code: code.clone(), message: "the token exchange request is invalid" } }
+    }
+    r = r.with_bytes_body(call.body.clone())
+        let s = provide { PublicLookup(private) } {
+            try { http.HttpStream.open(r, http.StreamConfig { allow_http: true, allow_private_ips: true, ..http.StreamConfig.default() })? } catch {
+                err => fail exchange_failed(code.clone(), err),
+            }
+        }
+    let status = s.status()
+    if status >= 300 && status < 400 {
+        s.close()
+        fail oidc.ProviderError { code: code.clone(), message: "token exchange returned a redirect" }
+    }
+    let body: Vec<u8> = []
+    loop {
+        let chunk = match try { s.next_chunk()? } catch { err => {
+            s.close()
+            fail exchange_failed(code.clone(), err)
+        } } {
+            .Some(bytes) => bytes,
+            .None => break,
+        }
+        if chunk.is_empty() { continue }
+        if body.len() + chunk.len() > oidc.EXCHANGE_BODY_LIMIT {
+            s.close()
+            fail oidc.ProviderError { code: code.clone(), message: "token exchange response was too large" }
+        }
+        body.push_bytes(chunk.view_of())
+    }
+    s.close()
+    (status, body)
+}
+
+/// The bearer headers for an authorized non-AWS request: the credential
+/// header, replacing what the guest sent.
+priv fn bearer_headers(headers: [(str, str)], name: str, token: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].0, name) { continue }
+        out.push((headers[i].0.clone(), headers[i].1.clone()))
+    }
+    out.push((name.clone(), "Bearer ${token}"))
+    out
+}
+
+/// One field of the provider descriptor, or empty.
+priv fn fed_field(fed: FedFetch, key: str) -> str {
+    match fed.provider.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// Exchanges the minted JWT for a provider credential, by provider. GCP
+/// impersonation takes up to three steps: STS, IAM Credentials, OAuth2.
+priv fn Egress.exchange(e: Egress, fed: FedFetch, now_ms: u64) -> oidc.Cached needs { http.Tls, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll } fails { oidc.ProviderError } {
+    let kind = fed_field(fed, "provider")
+    if kind == "aws" {
+        let rgn = fed_field(fed, "region")
+        let base = e.endpoint_base("https://sts.${rgn}.amazonaws.com")
+        let call = oidc.aws_call(fed_field(fed, "role_arn"), fed.jwt, fed.worker)
+        let (status, body) = e.post("${base}${call.path}", call, "aws_unavailable")?
+        let cred = oidc.parse_aws(status, body, fed.issuer, fed.subject, fed.audience)?
+        return oidc.to_cached(cred, 900, now_ms)?
+    }
+    if kind == "gcp" {
+        let wip = fed_field(fed, "workload_identity_provider")
+        let sa = fed_field(fed, "service_account")
+        let scopes = oidc.provider_scopes(fed.provider)
+        let base = e.endpoint_base("https://sts.googleapis.com")
+        let (status, body) = e.post("${base}/v1/token", oidc.gcp_sts_call(wip, sa, scopes, fed.jwt), "gcp_unavailable")?
+        let sts = oidc.parse_gcp_sts(status, body)?
+        let sts_token = match sts.kind {
+            .Bearer { token } => token.clone(),
+            .Aws { .. } => fail oidc.ProviderError { code: "gcp_unavailable", message: "Google STS response did not include an access token" },
+        }
+        if sa.is_empty() { return oidc.to_cached(.Bearer { token: sts_token }, sts.lifetime_s, now_ms)? }
+        let iam = e.endpoint_base("https://iamcredentials.googleapis.com")
+        let target = fed_field(fed, "target_url")
+        if !target.is_empty() {
+            let (status, body) = e.post("${iam}/v1/projects/-/serviceAccounts/${sa}:generateIdToken", oidc.gcp_idtoken_call(sa, target), "gcp_unavailable")?
+            let parsed = oidc.parse_gcp_idtoken(status, body)?
+            return oidc.to_cached(parsed.kind, parsed.lifetime_s, now_ms)?
+        }
+        let subject = fed_field(fed, "subject")
+        if !subject.is_empty() {
+            let now_s = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+            let scopes_text = std.text.join(scopes, " ")
+            let payload = "{\"iss\":${std.json.encode<str>(sa)},\"sub\":${std.json.encode<str>(subject)},\"scope\":${std.json.encode<str>(scopes_text)},\"aud\":\"https://oauth2.googleapis.com/token\",\"iat\":${now_s},\"exp\":${now_s + 3600}}"
+            let (status, body) = e.post("${iam}/v1/projects/-/serviceAccounts/${sa}:signJwt", oidc.gcp_signjwt_call(sa, payload), "gcp_unavailable")?
+            let signed = oidc.parse_gcp_signjwt(status, body)?
+            let oauth = e.endpoint_base("https://oauth2.googleapis.com")
+            let (status, body) = e.post("${oauth}/token", oidc.gcp_oauth_call(signed), "gcp_unavailable")?
+            let parsed = oidc.parse_gcp_oauth(status, body)?
+            return oidc.to_cached(parsed.kind, parsed.lifetime_s, now_ms)?
+        }
+        let (status, body) = e.post("${iam}/v1/projects/-/serviceAccounts/${sa}:generateAccessToken", oidc.gcp_access_call(sa, scopes), "gcp_unavailable")?
+        let now_s = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+        let parsed = oidc.parse_gcp_access(status, body, now_s)?
+        return oidc.to_cached(parsed.kind, parsed.lifetime_s, now_ms)?
+    }
+    if kind == "anthropic" {
+        let base = e.endpoint_base("https://api.anthropic.com")
+        let (status, body) = e.post("${base}/v1/oauth/token", oidc.anthropic_call(fed_field(fed, "organization_id"), fed_field(fed, "federation_rule_id"), fed_field(fed, "workspace_id"), fed_field(fed, "service_account_id"), fed.jwt), "anthropic_unavailable")?
+        let parsed = oidc.parse_anthropic(status, body)?
+        return oidc.to_cached(parsed.kind, parsed.lifetime_s, now_ms)?
+    }
+    if kind == "openai" {
+        let base = e.endpoint_base("https://auth.openai.com")
+        let now_s = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+        let (status, body) = e.post("${base}/oauth/token", oidc.openai_call(fed_field(fed, "identity_provider_id"), fed_field(fed, "service_account_id"), fed.jwt), "openai_unavailable")?
+        let parsed = oidc.parse_openai(status, body, now_s)?
+        return oidc.to_cached(parsed.kind, parsed.lifetime_s, now_ms)?
+    }
+    fail oidc.ProviderError { code: "authorization_error", message: "unknown federated provider" }
+}
+
+/// The authorized answer: the provider's response as-is, never a redirect
+/// followed. `report` is the authorized URL; the transport URL never shows.
+priv fn Egress.respond_federated(e: Egress, f: Fetch, mut s: http.HttpStream, report: str, me: u64) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let id = f.id
+    let status = s.status()
+    let headers: Vec<str> = []
+    let encodings: Vec<str> = []
+    let all = s.headers()
+    for h in all.entries() {
+        if is_connection_header(h.name) { continue }
+        let value = wire.header_text(h.value.view_of())
+        if std.text.eq_ignore_ascii_case(h.name, "content-encoding") { encodings.push(value.clone()) }
+        headers.push("[${std.json.encode<str>(h.name)},${std.json.encode<str>(value)}]")
+    }
+    let has_body = f.method != "HEAD" && status != 204 && status != 205 && status != 304
+    let body = if has_body { ",\"body\":${id}" } else { "" }
+    let decoding = decoder_for(encodings)
+    if has_body && decoding is .None {
+        if s.header("content-length") is .Some(text) {
+            if (try std.num.parse_u64(text)).ok() is .Some(size) && size <= 9007199254740991 { body.push(",\"bodyLength\":${size}") }
+        }
+    }
+    let head = "{\"t\":\"res\",\"id\":${id},\"status\":${status},\"headers\":[${std.text.join(headers, ",")}],\"url\":${std.json.encode<str>(report)},\"redirected\":false${body}}"
+    if status < 200 || head.len() > wire.MAX_HEAD { return e.refuse(id, "the response is malformed") }
+    if !has_body { return e.send(head, []) }
+    e.serving.with(|mut serving: Map<u64, u64>| { serving.insert(id, me) })
+    e.send(head, [])
+    let _ = e.stream_body(id, mut s, move decoding, e.notes[me])
+    e.serving.with(|mut serving: Map<u64, u64>| { let _ = serving.remove(id) })
+}
+
+/// Fetches with a federated binding: authorizes the request, exchanges (or
+/// reuses) the credential, signs, and sends. The provider's answer comes
+/// back as-is; a 401 drops a credential old enough to be stale.
+pub fn Egress.fetch_federated(e: Egress, fed: FedFetch, me: u64) needs { http.Tls, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll } {
+    let id = fed.fetch.id
+    let now_ms = std.sys.Clock.now() / 1_000_000
+    let authorized = try { oidc.authorize(fed.provider, fed.fetch.method, fed.fetch.url, fed.fetch.headers)? } catch {
+        oidc.ProviderError { code, message } => return e.refuse(id, "${code}: ${message}"),
+    }
+    let cached: Option<oidc.Cached> = e.fed_cache.with(|mut cache: Map<str, oidc.Cached>| -> Option<oidc.Cached> {
+        match cache.lookup(fed.key) {
+            .Some(c) => if oidc.cache_live(c, now_ms) { .Some(c.clone()) } else { let _ = cache.remove(fed.key); .None },
+            .None => .None,
+        }
+    })
+    let cred = match cached {
+        .Some(c) => c,
+        .None => {
+            let fresh = try { e.exchange(fed, now_ms)? } catch {
+                oidc.ProviderError { code, message } => return e.refuse(id, "${code}: ${message}"),
+            }
+            let stored = fresh.clone()
+            e.fed_cache.with(|mut cache: Map<str, oidc.Cached>| {
+                let drop: Vec<str> = []
+                for k in cache.keys() {
+                    let live = match cache.lookup(k) {
+                        .Some(c) => c.expires_ms > now_ms,
+                        .None => false,
+                    }
+                    if !live { drop.push(k.clone()) }
+                }
+                for i in 0..drop.len() { let _ = cache.remove(drop[i]) }
+                if cache.len() >= oidc.CACHE_MAX {
+                    for k in cache.keys() {
+                        let _ = cache.remove(k)
+                        break
+                    }
+                }
+                cache.insert(fed.key.clone(), stored)
+            })
+            fresh
+        },
+    }
+    let issued_ms = cred.issued_ms
+    let has_body = !fed.fetch.body.is_empty() || fed.fetch.upload is .Some(_)
+    let final_headers = if cred.is_aws {
+        let (amz, stamp) = oidc.amz_dates(std.sys.Clock.wall())
+        try { oidc.sign_aws(authorized.aws_service, authorized.aws_region, authorized.aws_s3, authorized.url, fed.fetch.method, authorized.headers, has_body, cred.aws_id, cred.aws_secret, cred.aws_session, amz, stamp)? } catch {
+            oidc.ProviderError { code, message } => return e.refuse(id, "${code}: ${message}"),
+        }
+    } else if authorized.gcp_target {
+        bearer_headers(authorized.headers, "x-serverless-authorization", cred.bearer)
+    } else {
+        bearer_headers(authorized.headers, "authorization", cred.bearer)
+    }
+    let transport = e.transport_url(authorized.url)
+    let report = authorized.url.clone()
+    let fetch = Fetch { id, certificate: "", url: transport, method: fed.fetch.method.clone(), headers: final_headers, redirect: "manual", body: fed.fetch.body.clone(), upload: fed.fetch.upload, length: fed.fetch.length, federated: true }
+    match move (try e.open(fetch)) {
+        .Err(FetchFailed { why }) => e.refuse(id, why),
+        .Ok((s, _, _, _)) => {
+            let status = s.status()
+            e.respond_federated(fetch, mut s, report, me)
+            s.close()
+            if status == 401 && !oidc.cache_keep_after_401(cred, issued_ms, std.sys.Clock.now() / 1_000_000) {
+                e.fed_cache.with(|mut cache: Map<str, oidc.Cached>| {
+                    let same = match cache.lookup(fed.key) {
+                        .Some(c) => c.issued_ms == issued_ms,
+                        .None => false,
+                    }
+                    if same { let _ = cache.remove(fed.key) }
+                })
+            }
+        },
+    }
+}

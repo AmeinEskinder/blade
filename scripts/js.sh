@@ -5,8 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # In dependency order: a class must come after the one it extends.
-runtime=(web clone base streams form wire websocket sockets http html assets cache storage object tail workers loader bindings ai capability rpc pipeline stores workflow workflow_steps kv r2 d1 queue metrics email scheduled context intl facets fs modules main)
-system=(system/classes system/queue system/schedule system/cron system/blobs system/cache system/kv system/r2 system/d1 system/metrics system/start)
+runtime=(web clone base streams form jsg wire websocket sockets http html assets cache storage object tail workers loader bindings ai capability rpc pipeline stores workflow workflow_steps kv r2 d1 queue metrics email scheduled context intl facets fs modules main)
+system=(system/classes system/queue system/schedule system/cron system/blobs system/cache system/kv system/r2 system/d1 system/gitproto system/artifacts system/metrics system/start)
 # The node: modules, as app.blood's node_source names them: one constant per module, so that a
 # program holds only the modules it imports. Files under internal/ are shared pieces that no app
 # may import; their constants carry the INTERNAL_ mark.
@@ -24,7 +24,8 @@ nodeconst() {
 
 out=pkg/cell/js.blood
 new=$(mktemp)
-trap 'rm -f "$new"' EXIT
+gluetmp=$(mktemp -d)
+trap 'rm -f "$new"; rm -rf "$gluetmp"' EXIT
 
 constant() {
     local name=$1
@@ -43,7 +44,7 @@ constant() {
     echo "priv const ENGINE_PIN: str = \"$(cat package.lock vendor/.pin | sha256sum | cut -c1-16)\""
     echo
     echo '/// What every VM of an app starts with, before the modules of the program.'
-    constant RUNTIME_JS open "${runtime[@]}" global close
+    constant RUNTIME_JS open "${runtime[@]}" global webidl close
     echo
     echo '/// The program of the built-in objects, up to the call that starts it.'
     constant SYSTEM_JS "${runtime[@]}" "${system[@]}"
@@ -54,3 +55,17 @@ constant() {
 } >"$new"
 # An unchanged file keeps its time stamp and its place in the compiler's cache.
 cmp -s "$new" "$out" || cp "$new" "$out"
+
+# The glue of Workers in Blood, for hosts that take no TypeScript. `nub run check` checks its types.
+glueout=pkg/blade/blood_js.blood
+node_modules/.bin/tsc js/blood.ts --target es2022 --module es2022 --noCheck --outDir "$gluetmp"
+{
+    echo '/// Written by scripts/js.sh. Do not edit.'
+    echo 'namespace blade'
+    echo
+    echo '/// The Blood worker glue, as plain JavaScript.'
+    echo 'priv const BLOOD_JS: str = r####"'
+    cat "$gluetmp/blood.js"
+    echo '"####'
+} >"$gluetmp/blood_js.blood"
+cmp -s "$gluetmp/blood_js.blood" "$glueout" || cp "$gluetmp/blood_js.blood" "$glueout"

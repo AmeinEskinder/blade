@@ -1,0 +1,90 @@
+/// Calls from Blood to JavaScript, which every binding is made of.
+namespace worker
+
+/// The host: JavaScript's side of the module, in `js/blood.ts`.
+pub shareable extern service Host {
+    /// Calls method `name` of an object, or reads the property. Object 0 is the host itself, with the
+    /// global functions. Answers how long the answer is.
+    fn call(object: u32, name: [u8], args: [u8]) -> u32 = "worker_call";
+    /// The same, and waits for the promise.
+    fn wait(object: u32, name: [u8], args: [u8]) -> u32 = "worker_wait";
+    /// Fetches the answer to the last call.
+    fn take(mut out: [u8]) = "worker_take";
+}
+
+/// What JavaScript threw: the error's name and message. A handler may fail with it: the request then
+/// fails as it would in JavaScript, so the host logs the error and the client only learns that there was one.
+@derive(Eq, Show, bind.Pack)
+pub struct Error { pub name: str, pub message: str }
+
+impl bxum.ExtensionKey for Error { fn extension_key() -> str { "worker.Error" } }
+
+impl bxum.IntoResponse for Error {
+    fn into_response(move e: Error) -> bxum.Response {
+        let res = bxum.Response.new(.InternalServerError)
+        res.extensions.insert(e)
+        res
+    }
+}
+
+/// An error of this package, not of the host.
+priv fn failure(message: str) -> Error { Error { name: "Error", message: message.clone() } }
+
+/// Calls method `name` of `object`, or reads that property. For what this package has no function for.
+pub fn Object.call(object: Object, name: str, args: [Value]) -> Value needs { Host } fails { Error } {
+    let bytes = arguments(args)
+    answer(Host.call(object.id, name, bytes.view_of()))?
+}
+
+/// [[Object.call]] for a method that answers with a promise: waits until it is settled.
+pub fn Object.wait(object: Object, name: str, args: [Value]) -> Value needs { Host } fails { Error } {
+    let bytes = arguments(args)
+    answer(Host.wait(object.id, name, bytes.view_of()))?
+}
+
+/// The host itself: global functions such as `fetch`, and what `js/blood.ts` adds.
+priv const HOST: Object = Object { id: 0 }
+
+/// A binding of the Worker by its name in the configuration.
+pub fn binding(name: str) -> Object needs { Host } fails { Error } {
+    HOST.call("binding", [Value.text(name)])?.as_object() ?? fail failure("There is no binding ${name}")
+}
+
+/// Writes `text` to the console.
+pub fn log(text: str) needs { Host } { let _ = try HOST.call("log", [Value.text(text)]) }
+
+/// Calls `name`, which answers with an object.
+fn Object.object(object: Object, name: str, args: [Value]) -> Object needs { Host } fails { Error } {
+    object.call(name, args)?.as_object() ?? fail failure("${name} is no object")
+}
+
+/// Makes a `name`: `new Response(body, init)`.
+priv fn construct(name: str, move args: Vec<Value>) -> Object needs { Host } fails { Error } {
+    let all: Vec<Value> = [Value.text(name)]
+    all.append_move(move args)
+    HOST.object("new", all)?
+}
+
+priv fn arguments(args: [Value]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte(6)
+    push_values(mut out, args)
+    out
+}
+
+priv fn answer(len: u32) -> Value needs { Host } fails { Error } {
+    let bytes = Vec.filled<u8>(len.to_u64(), 0)
+    Host.take(mut bytes)
+    read_answer(move bytes)?
+}
+
+/// [[Object.wait]] with one argument, which is copied once.
+priv fn send_bytes(object: Object, name: str, bytes: [u8]) needs { Host } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 10)
+    out.push_byte(6)
+    out.push_u32_le(1)
+    out.push_byte(5)
+    out.push_u32_le(bytes.len().to_u32())
+    out.push_bytes(bytes)
+    let _ = answer(Host.wait(object.id, name, out.view_of()))?
+}

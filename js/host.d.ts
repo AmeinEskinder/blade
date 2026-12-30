@@ -54,6 +54,9 @@ declare function __blade_kv(
   reverse: boolean,
 ): [string, string][];
 declare function __blade_kv(op: "deleteAll"): null;
+declare function __blade_bookmark(op: "current"): string;
+declare function __blade_bookmark(op: "time", ms: number): string;
+declare function __blade_bookmark(op: "restore", bookmark: string): string;
 /// The running object's alarm: what `setAlarm` wrote, or null. Values pass
 /// through to the host, which refuses what is not a time or null.
 declare function __blade_alarm(op: "set", at: unknown): null;
@@ -63,6 +66,16 @@ declare function __blade_alarm(op: "delete"): null;
 declare function __blade_savepoint(op: "begin" | "release" | "rollback"): null;
 /// The id `idFromName` gives for `name` under class `cls`.
 declare function __blade_id(cls: string, name: string): string;
+/// Mints an OIDC token for the running Worker's declared binding: answers
+/// `{token}` or `{error}` as a value, which the guest binding returns or throws.
+declare function __blade_oidc(
+  op: "getToken",
+  binding: string,
+  audience: string,
+  alg: string,
+  worker: string,
+  version: string,
+): { token?: unknown; error?: unknown };
 /// Metadata, then at most 64 KiB of the same file, in base64.
 interface AssetFile { is_dir: false; tag: string; size: number }
 declare function __blade_asset(path: string): AssetFile | { is_dir: true } | null;
@@ -122,3 +135,20 @@ declare module "cloudflare:sockets" {
 
 /// Only the factory of node:internal/fs receives this argument, from js/main.ts.
 declare const __fsHost: FsHost;
+
+// Other native members provided by the pinned Bless runtime.
+interface TextEncoder {
+  readonly encoding: string;
+  encode(input?: string): Uint8Array<ArrayBuffer>;
+}
+interface FormData {
+  entries(): IterableIterator<[string, string | File]>;
+  keys(): IterableIterator<string>;
+  values(): IterableIterator<string | File>;
+  forEach<This = unknown>(callback: (this: This, value: string | File, key: string, parent: FormData) => void, thisArg?: This): void;
+  [Symbol.iterator](): IterableIterator<[string, string | File]>;
+}
+interface SubtleCrypto {
+  // ck_export_jwk writes kty for every algorithm.
+  exportKey(format: string, key: CryptoKey): Promise<ArrayBuffer | (JsonWebKey & { kty: string })>;
+}

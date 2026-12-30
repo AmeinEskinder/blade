@@ -1,0 +1,124 @@
+/// The operator cell listing: every object identity the bucket has claimed, page by page.
+/// Front gates the token and the method and routes here; only the fleet process can answer,
+/// because only it holds the bucket. The answer rides inline in the response frame: one page
+/// stays far below the frame limit, so no stream is needed.
+namespace fleet
+
+/// The most bucket pages one listing scans: a class filter over mostly other classes still ends.
+priv const MAX_LIST_PAGES: u64 = 32
+
+/// One listing the operator asked for: an optional class, a resumption scope, and a page size.
+priv struct CellsQuery { class: Option<str>, after: Option<str>, limit: u64 }
+
+/// A class is what the config names: letters, digits, `_` and the system `$`.
+priv fn valid_cell_class(class: str) -> bool {
+    if class.is_empty() { return false }
+    for i in 0..class.len() {
+        let b = class.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$') { return false }
+    }
+    true
+}
+
+/// The listing the frame asks for, or `None` when it names no cell listing. The fleet never
+/// reads bodies, so the filters ride the query string: `class`, `after` (a `class/id` scope)
+/// and `limit` (1 to 1000, default 1000). Values need no encoding: neither `$` nor `:` nor `/`
+/// is special in a query.
+priv fn cells_query(frame: wire.Frame) -> Option<CellsQuery> {
+    let url = frame.text("url")?
+    let rest = if url == "http://admin/cells" { "" } else if url.starts_with("http://admin/cells?") {
+        url["http://admin/cells?".len()..url.len()].clone()
+    } else {
+        return .None
+    }
+    let query = CellsQuery { class: .None, after: .None, limit: 1000 }
+    if rest.is_empty() { return .Some(query) }
+    for pair in rest.split("&") {
+        let halves = pair.split("=")
+        if halves.len() != 2 { return .None }
+        if halves[0] == "class" {
+            if !valid_cell_class(halves[1]) { return .None }
+            query.class = .Some(halves[1].clone())
+        } else if halves[0] == "after" {
+            if halves[1].is_empty() || halves[1].len() > 200 { return .None }
+            query.after = .Some(halves[1].clone())
+        } else if halves[0] == "limit" {
+            let limit = std.num.parse_u64(halves[1]) ?? return .None
+            if limit == 0 || limit > 1000 { return .None }
+            query.limit = limit
+        } else {
+            return .None
+        }
+    }
+    .Some(query)
+}
+
+/// Answers the cell listing the frame asks for. Anything else is not for this process.
+pub fn Fleet.serve_cells(f: Fleet, frame: wire.Frame) needs { FleetServices } {
+    let id = frame.number("id") ?? 0
+    let .Some(query) = cells_query(frame) else {
+        f.send_page("{\"t\":\"res\",\"id\":${id},\"status\":404}", "{\"error\":\"not_found\"}")
+        return
+    }
+    match f.list_cells(query) {
+        .Ok(body) => f.send_page("{\"t\":\"res\",\"id\":${id},\"status\":200}", body),
+        .Err(why) => f.send_page("{\"t\":\"res\",\"id\":${id},\"status\":503}", "{\"error\":${std.json.encode<str>(why)}}"),
+    }
+}
+
+priv fn Fleet.send_page(f: Fleet, head: str, body: str) needs { std.sys.Net } {
+    f.sending.with(|mut _held: ()| { send_frame_page(f.link, head, body) })
+}
+
+/// One page of claimed identities as JSON: `{cells: [{class, id}], truncated, cursor?}`.
+/// The walk skips everything but `own.json`: an object's changes sort beside it, and only the
+/// claim proves the identity was ever materialized.
+priv fn Fleet.list_cells(f: Fleet, query: CellsQuery) -> Result<str, str> needs { FleetServices } {
+    let prefix = match query.class { .Some(c) => "cells/${c.clone()}/", .None => "cells/" }
+    let resume: Option<str> = match query.after {
+        .Some(scope) => {
+            let halves = scope.split("/")
+            if halves.len() != 2 || !valid_cell_class(halves[0]) || !wire.valid_object_id(halves[1]) {
+                return .Err("after must be a class/id scope")
+            }
+            .Some("cells/${scope}/own.json")
+        },
+        .None => .None,
+    }
+    let cells: Vec<str> = []
+    let cursor = ""
+    let truncated = false
+    for _ in 0..MAX_LIST_PAGES {
+        let page = try { f.bucket.list(prefix, resume, 1000)? } catch {
+            bucket.Unavailable { .. } => return .Err("the bucket is not reachable"),
+        }
+        for entry in page.entries {
+            resume = .Some(entry.key.clone())
+            if !entry.key.ends_with("/own.json") { continue }
+            let scope = entry.key[prefix.len()..entry.key.len() - "/own.json".len()].clone()
+            let halves = scope.split("/")
+            if query.class is .Some(_) {
+                if halves.len() != 1 || !wire.valid_object_id(halves[0]) { continue }
+                cursor = "${query.class ?? ""}/${halves[0]}"
+                cells.push("{\"class\":${std.json.encode<str>(query.class ?? "")},\"id\":${std.json.encode<str>(halves[0])}}")
+            } else {
+                if halves.len() != 2 || !valid_cell_class(halves[0]) || !wire.valid_object_id(halves[1]) { continue }
+                cursor = "${halves[0]}/${halves[1]}"
+                cells.push("{\"class\":${std.json.encode<str>(halves[0])},\"id\":${std.json.encode<str>(halves[1])}}")
+            }
+            if cells.len() >= query.limit { break }
+        }
+        if cells.len() >= query.limit {
+            truncated = true
+            break
+        }
+        if !page.more { break }
+        truncated = true
+    }
+    let flag = if truncated { "true" } else { "false" }
+    let body = "{\"cells\":[${std.text.join(cells, ",")}],\"truncated\":${flag}}"
+    if truncated && !cursor.is_empty() {
+        body = "{\"cells\":[${std.text.join(cells, ",")}],\"truncated\":${flag},\"cursor\":${std.json.encode<str>(cursor)}}"
+    }
+    .Ok(body)
+}

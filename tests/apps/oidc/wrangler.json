@@ -1,0 +1,20 @@
+{
+  "name": "oidc",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "oidc_tokens": [
+    { "binding": "TOKEN", "audience": "api.example.com" },
+    { "binding": "TOKEN_RS", "audience": "api.example.com", "alg": "RS256" }
+  ],
+  "federated_credentials": [
+    { "binding": "AWS", "provider": "aws", "role_arn": "arn:aws:iam::123456789012:role/stub", "region": "eu-west-1" },
+    { "binding": "AWS_COUNT", "provider": "aws", "role_arn": "arn:aws:iam::123456789012:role/counted", "region": "eu-west-1" },
+    { "binding": "AWS_SLOW", "provider": "aws", "role_arn": "arn:aws:iam::123456789012:role/slow", "region": "eu-west-1" },
+    { "binding": "AWS_BIG", "provider": "aws", "role_arn": "arn:aws:iam::123456789012:role/big", "region": "eu-west-1" },
+    { "binding": "AWS_REDIR", "provider": "aws", "role_arn": "arn:aws:iam::123456789012:role/redir", "region": "eu-west-1" },
+    { "binding": "GCP", "provider": "gcp", "workload_identity_provider": "projects/123/locations/global/workloadIdentityPools/stub/providers/stub" },
+    { "binding": "GCP_T", "provider": "gcp", "workload_identity_provider": "projects/123/locations/global/workloadIdentityPools/stub/providers/stub", "service_account": "stub@proj.iam.gserviceaccount.com", "target_url": "https://run.example.com" },
+    { "binding": "ANTHROPIC", "provider": "anthropic", "organization_id": "123e4567-e89b-42d3-a456-426614174000", "federation_rule_id": "fdrl_stubrule0000000000000000000001" },
+    { "binding": "OPENAI", "provider": "openai", "identity_provider_id": "stub-idp", "service_account_id": "stub-sa" }
+  ]
+}

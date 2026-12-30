@@ -2,7 +2,9 @@
 Package {
     name: "front"
     deps: [
+        Dep { name: "artifact", caps: [] }
         Dep { name: "keyless", caps: [.Fs] }
+        Dep { name: "oidc", caps: [.Clock, .Fs, .Random] }
         Dep { name: "wire", caps: [] }
         Dep { name: "handover", allow_ffi: true, caps: [] }
         Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

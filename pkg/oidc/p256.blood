@@ -1,0 +1,556 @@
+/// P-256 (secp256r1) ECDSA: field and scalar arithmetic, deterministic
+/// RFC 6979 signing over SHA-256, and verification.
+///
+/// This is the signing half of the OIDC mint slice: every federated JWT
+/// is ES256 and `getToken` bindings default to ES256, so
+/// Blade must sign P-256 without calling out to another process. The other
+/// half (JWK/JWT encoding, key storage, the mint entry points) reuses
+/// `p256_sign`, `p256_pubkey` and `p256_verify` from here.
+///
+/// Representation: field and scalar values are four little-endian `u64`
+/// limbs. Products pass through eight limbs and reduce with Barrett
+/// (Handbook of Applied Cryptography 14.42, `b = 2^64`, `k = 4`), which
+/// works for both the field prime `p` and the group order `n`: with
+/// `qhat <= q <= qhat + 2` two conditional subtracts finish the job, and
+/// the true quotient never exceeds the estimate, so the wide subtract
+/// never borrows out. Points are Jacobian `(X, Y, Z)`; only the final
+/// conversion divides (one Fermat inversion, no traps on zero).
+///
+/// Constant-time discipline: the scalar ladder is double-and-add-always
+/// with mask selects, and the two inversions are fixed square-and-multiply
+/// ladders, so secret bits never steer a branch or an address. What Blood
+/// cannot promise is documented at the site: `p256_ladder` adds through
+/// the Jacobian formula, which is wrong for the negligible cases of
+/// doubling-via-add or opposite points (probability ~2^-256 per
+/// signature with a random RFC 6979 nonce), and the very first ladder
+/// steps select past a zero accumulator arithmetically but still spend a
+/// data-dependent amount of time only in the sense that any ladder does.
+/// Secret bytes are wiped where they rest (`std.mem.volatile_zero`);
+/// intermediate limb arrays live in the caller's frame and are dropped,
+/// not wiped, which matches what `std.crypto` does for its own limbs.
+///
+/// Provenance of the test vectors: `p256_tests.blood`.
+namespace oidc
+
+// The field prime `p = 2^256 - 2^224 + 2^192 + 2^96 - 1`, limbs little-end first.
+priv const P256_P: [u64; 4] = [0xFFFFFFFFFFFFFFFFu64, 0x00000000FFFFFFFFu64, 0x0000000000000000u64, 0xFFFFFFFF00000001u64]
+// The group order `n = FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551`.
+priv const P256_N: [u64; 4] = [0xF3B9CAC2FC632551u64, 0xBCE6FAADA7179E84u64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFF00000000u64]
+// The curve constant `b` of `y^2 = x^3 - 3x + b`.
+priv const P256_B: [u64; 4] = [0x3BCE3C3E27D2604Bu64, 0x651D06B0CC53B0F6u64, 0xB3EBBD55769886BCu64, 0x5AC635D8AA3A93E7u64]
+// The base point.
+priv const P256_GX: [u64; 4] = [0xF4A13945D898C296u64, 0x77037D812DEB33A0u64, 0xF8BCE6E563A440F2u64, 0x6B17D1F2E12C4247u64]
+priv const P256_GY: [u64; 4] = [0xCBB6406837BF51F5u64, 0x2BCE33576B315ECEu64, 0x8EE7EB4A7C0F9E16u64, 0x4FE342E2FE1A7F9Bu64]
+// `floor(2^512 / p)` and `floor(2^512 / n)` for the Barrett reductions.
+priv const P256_MU_P: [u64; 5] = [0x0000000000000003u64, 0xFFFFFFFEFFFFFFFFu64, 0xFFFFFFFEFFFFFFFEu64, 0x00000000FFFFFFFFu64, 0x0000000000000001u64]
+priv const P256_MU_N: [u64; 5] = [0x012FFD85EEDF9BFEu64, 0x43190552DF1A6C21u64, 0xFFFFFFFEFFFFFFFFu64, 0x00000000FFFFFFFFu64, 0x0000000000000001u64]
+
+/// A Jacobian point `(X, Y, Z)`; `Z == 0` is the point at infinity. Passed
+/// by borrow like every other parameter, so the 96 bytes never copy.
+priv struct Pt { x: [u64; 4], y: [u64; 4], z: [u64; 4] }
+
+// ---- Four limbs: add, subtract, select -----------------------------------
+
+@overflow(wrap) @inline
+priv fn add4(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let (s0, c) = std.u64.add_carry(a[0], b[0], 0u64)
+    let (s1, c) = std.u64.add_carry(a[1], b[1], c)
+    let (s2, c) = std.u64.add_carry(a[2], b[2], c)
+    let (s3, c) = std.u64.add_carry(a[3], b[3], c)
+    ([s0, s1, s2, s3], c)
+}
+
+@overflow(wrap) @inline
+priv fn sub4(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let (d0, bw) = std.u64.sub_borrow(a[0], b[0], 0u64)
+    let (d1, bw) = std.u64.sub_borrow(a[1], b[1], bw)
+    let (d2, bw) = std.u64.sub_borrow(a[2], b[2], bw)
+    let (d3, bw) = std.u64.sub_borrow(a[3], b[3], bw)
+    ([d0, d1, d2, d3], bw)
+}
+
+/// `a` where `pick` is all ones, `b` where it is zero. `pick` must be `0` or `~0`.
+@overflow(wrap) @inline
+priv fn select4(pick: u64, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let m = pick.black_box()
+    [b[0] ^ (m & (a[0] ^ b[0])), b[1] ^ (m & (a[1] ^ b[1])), b[2] ^ (m & (a[2] ^ b[2])), b[3] ^ (m & (a[3] ^ b[3]))]
+}
+
+/// `x mod m` for `x < 2m`: one conditional subtract, no branch.
+@overflow(wrap)
+priv fn cond_sub4(x: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let (d, bw) = sub4(x, m)
+    select4(0u64.wrapping_sub(1u64.wrapping_sub(bw)), d, x)
+}
+
+/// `(a + b) mod m` for `a, b < m`.
+@overflow(wrap)
+priv fn addmod(a: [u64; 4], b: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let (s, c) = add4(a, b)
+    let (d, _) = sub4(s, m)
+    let g = cond_sub4(s, m)
+    select4(0u64.wrapping_sub(c), d, g)
+}
+
+/// `(a - b) mod m` for `a, b < m`.
+@overflow(wrap)
+priv fn submod(a: [u64; 4], b: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let (d, bw) = sub4(a, b)
+    let (e, _) = sub4(b, a)
+    let (r, _) = sub4(m, e)
+    select4(0u64.wrapping_sub(bw), r, d)
+}
+
+// ---- Products -------------------------------------------------------------
+
+/// One schoolbook row `s + ai * b`, five limbs out; exact for every input
+/// because `ai * b + s < 2^320 - 2^64` always fits.
+@overflow(wrap) @inline
+priv fn mrow4(s0: u64, s1: u64, s2: u64, s3: u64, ai: u64, b0: u64, b1: u64, b2: u64, b3: u64) -> (u64, u64, u64, u64, u64) {
+    let p0 = ai.mul_wide(b0); let p1 = ai.mul_wide(b1); let p2 = ai.mul_wide(b2); let p3 = ai.mul_wide(b3)
+    let (r0, c) = std.u64.add_carry(s0, p0.lo, 0u64)
+    let (r1, c) = std.u64.add_carry(s1, p1.lo, c)
+    let (r2, c) = std.u64.add_carry(s2, p2.lo, c)
+    let (r3, c) = std.u64.add_carry(s3, p3.lo, c)
+    let r4 = p3.hi + c
+    let (r1, c) = std.u64.add_carry(r1, p0.hi, 0u64)
+    let (r2, c) = std.u64.add_carry(r2, p1.hi, c)
+    let (r3, c) = std.u64.add_carry(r3, p2.hi, c)
+    (r0, r1, r2, r3, r4 + c)
+}
+
+/// One schoolbook row over five limbs each side, six limbs out.
+@overflow(wrap) @inline
+priv fn mrow5(s0: u64, s1: u64, s2: u64, s3: u64, s4: u64, ai: u64, b0: u64, b1: u64, b2: u64, b3: u64, b4: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let p0 = ai.mul_wide(b0); let p1 = ai.mul_wide(b1); let p2 = ai.mul_wide(b2); let p3 = ai.mul_wide(b3); let p4 = ai.mul_wide(b4)
+    let (r0, c) = std.u64.add_carry(s0, p0.lo, 0u64)
+    let (r1, c) = std.u64.add_carry(s1, p1.lo, c)
+    let (r2, c) = std.u64.add_carry(s2, p2.lo, c)
+    let (r3, c) = std.u64.add_carry(s3, p3.lo, c)
+    let (r4, c) = std.u64.add_carry(s4, p4.lo, c)
+    let r5 = p4.hi + c
+    let (r1, c) = std.u64.add_carry(r1, p0.hi, 0u64)
+    let (r2, c) = std.u64.add_carry(r2, p1.hi, c)
+    let (r3, c) = std.u64.add_carry(r3, p2.hi, c)
+    let (r4, c) = std.u64.add_carry(r4, p3.hi, c)
+    (r0, r1, r2, r3, r4, r5 + c)
+}
+
+/// Four by four limbs to eight.
+@overflow(wrap)
+priv fn mul4(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
+    let (t0, t1, t2, t3, t4) = mrow4(0u64, 0u64, 0u64, 0u64, a[0], b[0], b[1], b[2], b[3])
+    let (u1, u2, u3, u4, u5) = mrow4(t1, t2, t3, t4, a[1], b[0], b[1], b[2], b[3])
+    let (v2, v3, v4, v5, v6) = mrow4(u2, u3, u4, u5, a[2], b[0], b[1], b[2], b[3])
+    let (w3, w4, w5, w6, w7) = mrow4(v3, v4, v5, v6, a[3], b[0], b[1], b[2], b[3])
+    [t0, u1, v2, w3, w4, w5, w6, w7]
+}
+
+/// Five by five limbs to ten.
+@overflow(wrap)
+priv fn mul5(a: [u64; 5], b: [u64; 5]) -> [u64; 10] {
+    let (t0, t1, t2, t3, t4, t5) = mrow5(0u64, 0u64, 0u64, 0u64, 0u64, a[0], b[0], b[1], b[2], b[3], b[4])
+    let (u1, u2, u3, u4, u5, u6) = mrow5(t1, t2, t3, t4, t5, a[1], b[0], b[1], b[2], b[3], b[4])
+    let (v2, v3, v4, v5, v6, v7) = mrow5(u2, u3, u4, u5, u6, a[2], b[0], b[1], b[2], b[3], b[4])
+    let (w3, w4, w5, w6, w7, w8) = mrow5(v3, v4, v5, v6, v7, a[3], b[0], b[1], b[2], b[3], b[4])
+    let (z4, z5, z6, z7, z8, z9) = mrow5(w4, w5, w6, w7, w8, a[4], b[0], b[1], b[2], b[3], b[4])
+    [t0, u1, v2, w3, z4, z5, z6, z7, z8, z9]
+}
+
+/// Five by four limbs to nine (the Barrett `qhat * m` step).
+@overflow(wrap)
+priv fn mul54(a: [u64; 5], b: [u64; 4]) -> [u64; 9] {
+    let (t0, t1, t2, t3, t4) = mrow4(0u64, 0u64, 0u64, 0u64, a[0], b[0], b[1], b[2], b[3])
+    let (u1, u2, u3, u4, u5) = mrow4(t1, t2, t3, t4, a[1], b[0], b[1], b[2], b[3])
+    let (v2, v3, v4, v5, v6) = mrow4(u2, u3, u4, u5, a[2], b[0], b[1], b[2], b[3])
+    let (w3, w4, w5, w6, w7) = mrow4(v3, v4, v5, v6, a[3], b[0], b[1], b[2], b[3])
+    let (z4, z5, z6, z7, z8) = mrow4(w4, w5, w6, w7, a[4], b[0], b[1], b[2], b[3])
+    [t0, u1, v2, w3, z4, z5, z6, z7, z8]
+}
+
+@overflow(wrap) @inline
+priv fn sub9(a: [u64; 9], b: [u64; 9]) -> ([u64; 9], u64) {
+    let (d0, bw) = std.u64.sub_borrow(a[0], b[0], 0u64)
+    let (d1, bw) = std.u64.sub_borrow(a[1], b[1], bw)
+    let (d2, bw) = std.u64.sub_borrow(a[2], b[2], bw)
+    let (d3, bw) = std.u64.sub_borrow(a[3], b[3], bw)
+    let (d4, bw) = std.u64.sub_borrow(a[4], b[4], bw)
+    let (d5, bw) = std.u64.sub_borrow(a[5], b[5], bw)
+    let (d6, bw) = std.u64.sub_borrow(a[6], b[6], bw)
+    let (d7, bw) = std.u64.sub_borrow(a[7], b[7], bw)
+    let (d8, bw) = std.u64.sub_borrow(a[8], b[8], bw)
+    ([d0, d1, d2, d3, d4, d5, d6, d7, d8], bw)
+}
+
+@overflow(wrap) @inline
+priv fn select9(pick: u64, a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let m = pick.black_box()
+    [b[0] ^ (m & (a[0] ^ b[0])), b[1] ^ (m & (a[1] ^ b[1])), b[2] ^ (m & (a[2] ^ b[2])), b[3] ^ (m & (a[3] ^ b[3])), b[4] ^ (m & (a[4] ^ b[4])), b[5] ^ (m & (a[5] ^ b[5])), b[6] ^ (m & (a[6] ^ b[6])), b[7] ^ (m & (a[7] ^ b[7])), b[8] ^ (m & (a[8] ^ b[8]))]
+}
+
+// ---- Barrett reduction -----------------------------------------------------
+
+/// `x mod m` for an eight-limb `x < 2^512`, with `mu = floor(2^512 / m)`.
+/// The estimate never exceeds the true quotient, so the wide subtract
+/// cannot borrow; at most two conditional subtracts remain.
+@overflow(wrap)
+priv fn barrett8(x: [u64; 8], m: [u64; 4], mu: [u64; 5]) -> [u64; 4] {
+    let xh: [u64; 5] = [x[3], x[4], x[5], x[6], x[7]]
+    let q2 = mul5(xh, mu)
+    let qh: [u64; 5] = [q2[5], q2[6], q2[7], q2[8], q2[9]]
+    let qm = mul54(qh, m)
+    let x9: [u64; 9] = [x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], 0u64]
+    let (r, _) = sub9(x9, qm)
+    let m9: [u64; 9] = [m[0], m[1], m[2], m[3], 0u64, 0u64, 0u64, 0u64, 0u64]
+    let (d, bw) = sub9(r, m9)
+    let r = select9(0u64.wrapping_sub(1u64.wrapping_sub(bw)), d, r)
+    let (d, bw) = sub9(r, m9)
+    let r = select9(0u64.wrapping_sub(1u64.wrapping_sub(bw)), d, r)
+    [r[0], r[1], r[2], r[3]]
+}
+
+/// `(a * b) mod p`.
+priv fn fmul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { barrett8(mul4(a, b), P256_P, P256_MU_P) }
+
+/// `(a * b) mod n`.
+priv fn nmul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { barrett8(mul4(a, b), P256_N, P256_MU_N) }
+
+/// `(a + b) mod p` and `(a - b) mod p` for reduced inputs.
+priv fn fadd(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { addmod(a, b, P256_P) }
+
+priv fn fsub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { submod(a, b, P256_P) }
+
+/// `(a + b) mod n` for reduced inputs.
+priv fn nadd(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { addmod(a, b, P256_N) }
+
+// ---- Powers -----------------------------------------------------------------
+
+/// All-ones mask when `a` is zero, else zero. Branchless.
+@overflow(wrap)
+priv fn is_zero_mask4(a: [u64; 4]) -> u64 {
+    let v = a[0] | a[1] | a[2] | a[3]
+    let nz = (v | 0u64.wrapping_sub(v)) >> 63u64
+    0u64.wrapping_sub(1u64.wrapping_sub(nz))
+}
+
+/// Whether all four limbs are zero. Branches; call only on public values.
+priv fn is_zero4(a: [u64; 4]) -> bool { a[0] == 0u64 && a[1] == 0u64 && a[2] == 0u64 && a[3] == 0u64 }
+
+/// `a^e` in the field (`mul`) or the scalar ring (`nmul`), fixed
+/// square-and-multiply-always from bit 255 down: no secret branch.
+@overflow(wrap)
+priv fn fpow(a: [u64; 4], e: [u64; 4]) -> [u64; 4] {
+    let one: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+    let acc = one
+    let base = a
+    for i in 0..256u64 {
+        let bit = 255u64 - i
+        let sq = fmul(acc, acc)
+        let mu = fmul(sq, base)
+        let pick = 0u64.wrapping_sub((e[bit >> 6u64] >> (bit & 63u64)) & 1u64)
+        acc = select4(pick, mu, sq)
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn npow(a: [u64; 4], e: [u64; 4]) -> [u64; 4] {
+    let one: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+    let acc = one
+    let base = a
+    for i in 0..256u64 {
+        let bit = 255u64 - i
+        let sq = nmul(acc, acc)
+        let mu = nmul(sq, base)
+        let pick = 0u64.wrapping_sub((e[bit >> 6u64] >> (bit & 63u64)) & 1u64)
+        acc = select4(pick, mu, sq)
+    }
+    acc
+}
+
+// ---- Jacobian point arithmetic -------------------------------------------------
+//
+// `padd` follows the textbook Jacobian addition for `P != Q` (neither the
+// point at infinity); `pdouble` is the generic-`a` doubling specialised to
+// `a = -3`. The ladder below only feeds them distinct non-infinity points,
+// except with negligible probability (~2^-256 per signature, when the
+// running multiple collides with the added point or its negative); see the
+// header docs. Branches on infinities use arithmetic masks, not jumps.
+
+/// Doubling `P`: `A = X^2`, `B = Y^2`, `C = B^2`, `D = 2((X+B)^2-A-C)`,
+/// `E = 3(A-Z^4)`, `F = E^2-2D`; `(F, E(D-F)-8C, 2YZ)`. Safe on infinity.
+priv fn pdouble(p: Pt) -> Pt {
+    let a = fmul(p.x, p.x)
+    let b = fmul(p.y, p.y)
+    let c = fmul(b, b)
+    let xb = fadd(p.x, b)
+    let t = fsub(fsub(fmul(xb, xb), a), c)
+    let d = fadd(t, t)
+    let z2 = fmul(p.z, p.z)
+    let z4 = fmul(z2, z2)
+    let e0 = fsub(a, z4)
+    let e = fadd(e0, fadd(e0, e0))
+    let f = fsub(fmul(e, e), fadd(d, d))
+    let df = fsub(d, f)
+    let c2 = fadd(c, c)
+    let c4 = fadd(c2, c2)
+    let y3 = fsub(fmul(e, df), fadd(c4, c4))
+    let z3 = fadd(fmul(p.y, p.z), fmul(p.y, p.z))
+    Pt { x: f, y: y3, z: z3 }
+}
+
+/// Adding distinct non-infinity `P + Q` (`P != Q`): `H = U2 - U1`,
+/// `R = 2(S2 - S1)`, `J = H(2H)^2`, `V = U1 J`.
+priv fn padd(p: Pt, q: Pt) -> Pt {
+    let z1z1 = fmul(p.z, p.z)
+    let z2z2 = fmul(q.z, q.z)
+    let u1 = fmul(p.x, z2z2)
+    let u2 = fmul(q.x, z1z1)
+    let z2c = fmul(q.z, z2z2)
+    let z1c = fmul(p.z, z1z1)
+    let s1 = fmul(p.y, z2c)
+    let s2 = fmul(q.y, z1c)
+    let h = fsub(u2, u1)
+    let r = fadd(fsub(s2, s1), fsub(s2, s1))
+    let hh = fadd(h, h)
+    let i = fmul(hh, hh)
+    let j = fmul(h, i)
+    let v = fmul(u1, i)
+    let r2 = fmul(r, r)
+    let j2v = fadd(j, fadd(v, v))
+    let x3 = fsub(r2, j2v)
+    let vx = fsub(v, x3)
+    let y3 = fsub(fmul(r, vx), fmul(s1, fadd(j, j)))
+    let z1pz2 = fadd(p.z, q.z)
+    let z1pz2 = fmul(z1pz2, z1pz2)
+    let z = fsub(fsub(z1pz2, z1z1), z2z2)
+    let z3 = fmul(z, h)
+    Pt { x: x3, y: y3, z: z3 }
+}
+
+/// `inf` is all ones when `p` is the point at infinity (`Z == 0`).
+priv fn pinf_mask(p: Pt) -> u64 { is_zero_mask4(p.z) }
+
+/// One ladder step: double the running point, then add `p` under the
+/// secret `bit` and repair the infinity cases, all with selects.
+@overflow(wrap)
+priv fn ladder_step(r: Pt, p: Pt, bit: u64) -> Pt {
+    let dbl = pdouble(r)
+    let t = padd(dbl, p)
+    let pick = 0u64.wrapping_sub(bit)
+    let s = Pt { x: select4(pick, t.x, dbl.x), y: select4(pick, t.y, dbl.y), z: select4(pick, t.z, dbl.z) }
+    // When `r` was infinity `t` is garbage: the right answer is `p` for
+    // `bit == 1` and infinity for `bit == 0`.
+    let inf = pinf_mask(dbl)
+    let keep = Pt { x: select4(pick, p.x, dbl.x), y: select4(pick, p.y, dbl.y), z: select4(pick, p.z, dbl.z) }
+    Pt { x: select4(inf, keep.x, s.x), y: select4(inf, keep.y, s.y), z: select4(inf, keep.z, s.z) }
+}
+
+/// `s * P` for a four-limb scalar, double-and-add-always from bit 255.
+/// The ladder shape is secret-independent; see the header docs for the
+/// residual `padd` caveat.
+@overflow(wrap)
+priv fn pmult(s: [u64; 4], p: Pt) -> Pt {
+    let zero: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let one: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+    let r = Pt { x: one, y: one, z: zero }
+    for i in 0..256u64 {
+        let bit = 255u64 - i
+        let b = (s[bit >> 6u64] >> (bit & 63u64)) & 1u64
+        r = ladder_step(r, p, b)
+    }
+    r
+}
+
+/// `(x, y)` with `z = 1`, or `(0, 0)` for the point at infinity.
+@overflow(wrap)
+priv fn to_affine(p: Pt) -> ([u64; 4], [u64; 4]) {
+    let zinv = fpow(p.z, P256_P_SUB2)
+    let zinv2 = fmul(zinv, zinv)
+    let x = fmul(p.x, zinv2)
+    let y = fmul(fmul(p.y, zinv2), zinv)
+    let inf = pinf_mask(p)
+    let zero: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    (select4(inf, zero, x), select4(inf, zero, y))
+}
+
+// `p - 2`, the Fermat exponent for field inversion.
+priv const P256_P_SUB2: [u64; 4] = [0xFFFFFFFFFFFFFFFDu64, 0x00000000FFFFFFFFu64, 0x0000000000000000u64, 0xFFFFFFFF00000001u64]
+// `n - 2`, the Fermat exponent for scalar inversion.
+priv const P256_N_SUB2: [u64; 4] = [0xF3B9CAC2FC63254Fu64, 0xBCE6FAADA7179E84u64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFF00000000u64]
+
+/// Whether `(x, y)` satisfies `y^2 == x^3 - 3x + b`. Branches; the key is public.
+priv fn on_curve(x: [u64; 4], y: [u64; 4]) -> bool {
+    let lhs = fmul(y, y)
+    let x2 = fmul(x, x)
+    let x3 = fmul(x2, x)
+    let ax = fadd(x, fadd(x, x))
+    let rhs = fadd(fsub(x3, ax), P256_B)
+    let (d, _) = sub4(lhs, rhs)
+    is_zero4(d)
+}
+
+// ---- Bytes ----------------------------------------------------------------------
+
+/// Big-endian bytes to four little-endian limbs. Traps `bounds_check` past 32 bytes.
+pub fn be_to_limbs(bytes: [u8]) -> [u64; 4] requires bytes.len == 32 {
+    [std.bytes.load_u64_be(bytes, 24u64), std.bytes.load_u64_be(bytes, 16u64), std.bytes.load_u64_be(bytes, 8u64), std.bytes.load_u64_be(bytes, 0u64)]
+}
+
+/// Four little-endian limbs to 32 big-endian bytes.
+pub fn limbs_to_be(a: [u64; 4], mut out: [u8]) requires out.len == 32 {
+    std.bytes.store_u64_be_slice(mut out, 0u64, a[3])
+    std.bytes.store_u64_be_slice(mut out, 8u64, a[2])
+    std.bytes.store_u64_be_slice(mut out, 16u64, a[1])
+    std.bytes.store_u64_be_slice(mut out, 24u64, a[0])
+}
+
+// ---- RFC 6979 --------------------------------------------------------------------
+//
+// Deterministic nonce per RFC 6979 §3.2 with `HMAC-SHA256`: `V = 0x01*32`,
+// `K = 0x00*32`, `K = MAC(K, V || 0x00 || priv || hash)`, `V = MAC(K, V)`,
+// `K = MAC(K, V || 0x01 || priv || hash)`, `V = MAC(K, V)`; each candidate
+// `T = MAC(K, V)` retries with `K = MAC(K, V || 0x00)`.
+
+/// One `HMAC-SHA256(key, parts...)` into 32 fresh bytes.
+priv fn hmac4(key: [u8], a: [u8], b: [u8], c: [u8], d: [u8]) -> [u8; 32] {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(a)
+    m.update(b)
+    m.update(c)
+    m.update(d)
+    m.finish()
+}
+
+priv fn hmac1(key: [u8], a: [u8]) -> [u8; 32] {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(a)
+    m.finish()
+}
+
+priv fn hmac2(key: [u8], a: [u8], b: [u8]) -> [u8; 32] {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(a)
+    m.update(b)
+    m.finish()
+}
+
+/// The RFC 6979 `K, V` state after the §3.2 `0x00`/`0x01` setup for this
+/// private key and message hash.
+priv fn rfc6979_init(privkey: [u8; 32], hash: [u8; 32]) -> ([u8; 32], [u8; 32]) {
+    let v: [u8; 32] = [1u8; 32]
+    let k: [u8; 32] = [0u8; 32]
+    let zero1: [u8; 1] = [0u8]
+    let one1: [u8; 1] = [1u8]
+    k = hmac4(k[0..32], v[0..32], zero1[0..1], privkey[0..32], hash[0..32])
+    v = hmac1(k[0..32], v[0..32])
+    k = hmac4(k[0..32], v[0..32], one1[0..1], privkey[0..32], hash[0..32])
+    v = hmac1(k[0..32], v[0..32])
+    (k, v)
+}
+
+/// One §3.2 candidate: `V = MAC(K, V)`, `T = V`, then rekey
+/// `K = MAC(K, V || 0x00)`, `V = MAC(K, V)` for the next draw.
+priv fn rfc6979_next(k: [u8; 32], v: [u8; 32]) -> ([u8; 32], [u8; 32], [u8; 32]) {
+    let zero1: [u8; 1] = [0u8]
+    let v1 = hmac1(k[0..32], v[0..32])
+    let k1 = hmac2(k[0..32], v1[0..32], zero1[0..1])
+    let v2 = hmac1(k1[0..32], v1[0..32])
+    (v1, k1, v2)
+}
+
+// ---- ECDSA -----------------------------------------------------------------------
+
+/// The public key for a 32-byte big-endian private scalar: `d * G`.
+/// Callers pass `1 <= d < n`; out-of-range scalars still return a point,
+/// which the mint slice must refuse before calling.
+pub fn p256_pubkey(privkey: [u8; 32]) -> ([u64; 4], [u64; 4]) {
+    let d = be_to_limbs(privkey[0..32])
+    let g = Pt { x: P256_GX, y: P256_GY, z: [1u64, 0u64, 0u64, 0u64] }
+    to_affine(pmult(d, g))
+}
+
+/// Deterministic RFC 6979 ECDSA over the SHA-256 `hash` of the message:
+/// `k` from above, `r = (kG).x mod n`, `s = k^-1 (z + rd) mod n`.
+/// Matches what `p256` verifies elsewhere; the nonce differs from
+/// random-`k` signatures byte-wise but verifies the same.
+pub fn p256_sign(privkey: [u8; 32], hash: [u8; 32]) -> ([u64; 4], [u64; 4]) {
+    let d = be_to_limbs(privkey[0..32])
+    let (e, bw) = sub4(be_to_limbs(hash[0..32]), P256_N)
+    let z = select4(0u64.wrapping_sub(1u64.wrapping_sub(bw)), e, be_to_limbs(hash[0..32]))
+    let g = Pt { x: P256_GX, y: P256_GY, z: [1u64, 0u64, 0u64, 0u64] }
+    let (k0, v0) = rfc6979_init(privkey, hash)
+    let kk = k0
+    let vv = v0
+    for _ in 0..8u64 {
+        let (t, k1, v1) = rfc6979_next(kk, vv)
+        kk = k1
+        vv = v1
+        let cand = be_to_limbs(t[0..32])
+        // Public-shaped checks: the candidate, `r` and `s` are public
+        // once signed, so branching on them leaks nothing.
+        if !is_zero4(cand) {
+            let (_, bw) = sub4(cand, P256_N)
+            if bw == 1u64 {
+                let (x1, _) = to_affine(pmult(cand, g))
+                let (r0, bwr) = sub4(x1, P256_N)
+                let r = select4(0u64.wrapping_sub(1u64.wrapping_sub(bwr)), r0, x1)
+                if !is_zero4(r) {
+                    let s = nmul(npow(cand, P256_N_SUB2), nadd(z, nmul(r, d)))
+                    if !is_zero4(s) {
+                        std.mem.volatile_zero(mut kk)
+                        std.mem.volatile_zero(mut vv)
+                        return (r, s)
+                    }
+                }
+            }
+        }
+    }
+    // Unreachable: eight independent `2^-256` misses in a row.
+    std.mem.volatile_zero(mut kk)
+    std.mem.volatile_zero(mut vv)
+    let one: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+    (one, one)
+}
+
+/// Whether `(r, s)` is a valid P-256 signature over `hash` for `(qx, qy)`.
+/// Range checks, on-curve check (cofactor 1, so that is the subgroup
+/// check), then `u1 G + u2 Q` with `u1 = zs^-1`, `u2 = rs^-1`.
+pub fn p256_verify(hash: [u8; 32], r: [u64; 4], s: [u64; 4], qx: [u64; 4], qy: [u64; 4]) -> bool {
+    if is_zero4(r) || is_zero4(s) {
+        return false
+    }
+    let (_, br) = sub4(r, P256_N)
+    let (_, bs) = sub4(s, P256_N)
+    if br == 0u64 || bs == 0u64 {
+        return false
+    }
+    if !on_curve(qx, qy) {
+        return false
+    }
+    let (e, bw) = sub4(be_to_limbs(hash[0..32]), P256_N)
+    let z = select4(0u64.wrapping_sub(1u64.wrapping_sub(bw)), e, be_to_limbs(hash[0..32]))
+    let w = npow(s, P256_N_SUB2)
+    let u1 = nmul(z, w)
+    let u2 = nmul(r, w)
+    let g = Pt { x: P256_GX, y: P256_GY, z: [1u64, 0u64, 0u64, 0u64] }
+    let a = pmult(u1, g)
+    let q = Pt { x: qx, y: qy, z: [1u64, 0u64, 0u64, 0u64] }
+    let b = pmult(u2, q)
+    // Either summand may be infinity (`u1 == 0` exactly when the hash is
+    // `0 mod n`): the textbook add is garbage then, so select the other
+    // summand (or stay infinite) with masks, no branch.
+    let inf_a = pinf_mask(a)
+    let inf_b = pinf_mask(b)
+    let sum = padd(a, b)
+    let sump = Pt { x: select4(inf_a, b.x, sum.x), y: select4(inf_a, b.y, sum.y), z: select4(inf_a, b.z, sum.z) }
+    let sump = Pt { x: select4(inf_b, a.x, sump.x), y: select4(inf_b, a.y, sump.y), z: select4(inf_b, a.z, sump.z) }
+    if !is_zero4(sump.z) {
+        let (x, _) = to_affine(sump)
+        let (r0, bw) = sub4(x, P256_N)
+        let r0 = select4(0u64.wrapping_sub(1u64.wrapping_sub(bw)), r0, x)
+        let (d, _) = sub4(r0, r)
+        return is_zero4(d)
+    }
+    false
+}

@@ -1,0 +1,825 @@
+/// The OIDC issuer of one Blade node: ES256 minting, key storage and the
+/// public discovery documents.
+///
+/// Key files live in `<data>/oidc/keys/` (bound to `/oidc/keys` in the cell
+/// jail), one JSON object per algorithm in the `StoredKey` shape, except
+/// that `private_key` is the base64 standard encoding of the raw 32-byte
+/// P-256 scalar rather than a PKCS#8 DER: Blade has no ASN.1 coder, and the
+/// files are node-local. The `kid` is the RFC 7638 thumbprint, so a file
+/// whose key does not match its `kid` or `public_jwk` is refused.
+///
+/// Only ES256 is served. RSA key generation and signing do not exist in
+/// Blood, so an `RS256` binding fails closed with an
+/// explicit `RS256 is not served yet` error at mint time, and the JWKS
+/// answers `no-cache` with the ES256 key alone. Nothing ever mints RS256.
+namespace oidc
+
+/// What the mint, the discovery documents and `deploy --json` get wrong.
+pub struct Error { pub message: str }
+
+/// How long a JWT lives, and how long a failed key load suppresses retries,
+/// both in seconds.
+pub const TOKEN_LIFETIME_SECONDS: u64 = 300
+pub const KEY_FAILURE_BACKOFF_SECONDS: u64 = 30
+
+/// The issuer path scheme: `{origin}/_blade/oidc/accounts/{account}`.
+/// Blade serves no operator routes on app origins, so these paths never
+/// shadow a Worker's own routes.
+pub const ISSUER_PATH_PREFIX: str = "/_blade/oidc/accounts"
+
+/// The manifest features the protocol names `oidc-tokens-v1` and
+/// `federated-credentials-v1`. Blade's binary serves both binding shapes
+/// (federated `fetch()` still fails closed until the exchange slice); an
+/// app naming any other feature needs a newer Blade and is refused up front.
+pub const FEATURE_OIDC_TOKENS_V1: str = "oidc-tokens-v1"
+pub const FEATURE_FEDERATED_CREDENTIALS_V1: str = "federated-credentials-v1"
+
+/// Lowercase hex of `data`, two digits a byte. `std.enc.push_hex` needs
+/// native execution; this loop runs anywhere, as in `bucket.sign`.
+pub fn hex_of(data: [u8]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..data.len() {
+        let hi = (data[i] / 16u8).to_u64()
+        let lo = (data[i] % 16u8).to_u64()
+        out.push(digits[hi..hi + 1u64])
+        out.push(digits[lo..lo + 1u64])
+    }
+    out
+}
+
+priv fn to32(v: [u8]) -> Option<[u8; 32]> {
+    if v.len() != 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = v[i] }
+    .Some(out)
+}
+
+/// Base64url without padding, after RFC 4648 §5: the standard alphabet with
+/// `+/` as `-_` and the `=` padding stripped.
+pub fn b64u_encode(data: [u8]) -> str {
+    let raw = std.enc.base64_str(data, .Standard)
+    let out: str = ""
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        // Padding is always trailing: the first `=` ends the output.
+        if c == '=' { break }
+        if c == '+' { out.push("-") } else if c == '/' { out.push("_") } else { out.push(raw[i..i + 1u64]) }
+    }
+    out
+}
+
+/// The inverse of `b64u_encode`. Rejects anything outside the URL-safe
+/// alphabet instead of skipping it.
+pub fn b64u_decode(s: str) -> Option<Vec<u8>> {
+    let tmp: str = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '-' { tmp.push("+") } else if c == '_' { tmp.push("/") } else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+            tmp.push(s[i..i + 1u64])
+        } else { return .None }
+    }
+    let rem = tmp.len() % 4u64
+    if rem == 1u64 { return .None }
+    if rem == 2u64 { tmp.push("==") } else if rem == 3u64 { tmp.push("=") }
+    match (try std.enc.base64_decode_vec(tmp, .Standard)).ok() {
+        .Some(bytes) => .Some(bytes),
+        .None => .None,
+    }
+}
+
+/// `sha256("cello-oidc-worker-v1:" || account || 0x00 || script)[..16]`,
+/// hex-encoded. The strings are fixed domain separators: changing them
+/// would invalidate every issued token, so they stay as they are. The NUL
+/// separator keeps `("ab", "c")` and `("a", "bc")` apart.
+pub fn worker_id(account: str, script: str) -> str {
+    let input = std.bytes.of_str("cello-oidc-worker-v1:")
+    input.push_bytes(std.bytes.of_str(account))
+    input.push_byte(0u8)
+    input.push_bytes(std.bytes.of_str(script))
+    let digest = hex_of(std.crypto.sha256(input.view_of()))
+    digest[0..32u64].clone()
+}
+
+/// `sha256("cello-oidc-account-v1:" || identity)[..16]`, hex-encoded.
+/// Fixed domain separator, like above.
+pub fn account_for_identity(identity: str) -> str {
+    let input = std.bytes.of_str("cello-oidc-account-v1:")
+    input.push_bytes(std.bytes.of_str(identity))
+    let digest = hex_of(std.crypto.sha256(input.view_of()))
+    digest[0..32u64].clone()
+}
+
+/// Account ids: 1 to 64 ASCII letters, digits, dots, underscores or hyphens.
+pub fn validate_account_id(value: str) -> Option<str> {
+    if value.is_empty() || value.len() > 64u64 { return .None }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if !ok { return .None }
+    }
+    .Some(value.clone())
+}
+
+/// Issuer URLs, without a URL parser: an `http(s)` URL with
+/// a host, a reserved path prefix below the origin (a bare origin would
+/// shadow a Worker's own `/.well-known` routes), and no userinfo, query,
+/// fragment or trailing slash.
+pub fn validate_issuer_url(value: str) -> Option<str> {
+    let rest = if value.starts_with("https://") { value[8..value.len()].clone() } else if value.starts_with("http://") {
+        value[7..value.len()].clone()
+    } else { return .None }
+    let host_end = for i in 0..rest.len() {
+        if rest[i..i + 1u64] == "/" { break i }
+    } else { return .None }
+    if host_end == 0u64 { return .None }
+    let host = rest[0..host_end].clone()
+    if host.contains("@") || host.contains("?") || host.contains("#") { return .None }
+    let path = rest[host_end..rest.len()].clone()
+    if path.is_empty() || path == "/" || path.ends_with("/") { return .None }
+    if path.contains("?") || path.contains("#") { return .None }
+    .Some(value.clone())
+}
+
+/// Trims ASCII slashes off the end, so `https://h/` and `https://h`
+/// give one issuer.
+priv fn trim_end_slash(s: str) -> str {
+    let out = s.clone()
+    while out.len() > 0u64 && out.ends_with("/") { out = out[0..out.len() - 1u64].clone() }
+    out
+}
+
+/// The issuer path below the origin: `/_blade/oidc/accounts/{account}`.
+pub fn issuer_path(account: str) -> str { "${ISSUER_PATH_PREFIX}/${account}" }
+
+/// The explicit issuer from `BLADE_OIDC_ISSUER`, or the public origin from
+/// `BLADE_PUBLIC_URL` joined with the issuer path, or `None` when neither
+/// tells this node its public URL.
+pub fn deploy_issuer(account: str) -> Option<str> needs { std.sys.Env } fails { Error } {
+    if std.sys.Env.var("BLADE_OIDC_ISSUER") is .Some(raw) {
+        let value = trim_end_slash(raw.trim().clone())
+        if validate_issuer_url(value) is .None { fail Error { message: "BLADE_OIDC_ISSUER must be an http(s) URL with a reserved path prefix and no trailing slash, query or fragment" } }
+        return .Some(value)
+    }
+    let origin = match std.sys.Env.var("BLADE_PUBLIC_URL") {
+        .Some(raw) => {
+            let trimmed = trim_end_slash(raw.trim().clone())
+            if trimmed.is_empty() { return .None }
+            trimmed
+        },
+        .None => return .None,
+    }
+    let issuer = "${origin}${issuer_path(account)}"
+    if validate_issuer_url(issuer) is .None { fail Error { message: "BLADE_PUBLIC_URL must be an http(s) origin" } }
+    .Some(issuer)
+}
+
+/// The account for `blade deploy`: the explicit `BLADE_OIDC_ACCOUNT_ID`, or
+/// the derivation over the bucket URL hashed as `scheme://name/prefix`.
+/// `None` without either is not an error: the deployment simply carries no
+/// OIDC identity. An explicit value that fails validation is.
+pub fn deploy_account(bucket_url: Option<str>) -> Option<str> needs { std.sys.Env } fails { Error } {
+    if std.sys.Env.var("BLADE_OIDC_ACCOUNT_ID") is .Some(explicit) {
+        if validate_account_id(explicit) is .None { fail Error { message: "BLADE_OIDC_ACCOUNT_ID must be 1 to 64 ASCII letters, digits, dots, underscores, or hyphens" } }
+        return .Some(explicit)
+    }
+    match bucket_url {
+        .Some(url) => .Some(account_for_identity(url)),
+        .None => .None,
+    }
+}
+
+/// The issuer for `blade serve`: the explicit issuer, or the public origin,
+/// or the listener URL the keeper passes in. Fails the same way as
+/// `deploy_issuer` on an explicit value that is not a URL.
+pub fn issuer_for(account: str, listen_url: str) -> str needs { std.sys.Env } fails { Error } {
+    if std.sys.Env.var("BLADE_OIDC_ISSUER") is .Some(raw) {
+        let value = trim_end_slash(raw.trim().clone())
+        if validate_issuer_url(value) is .None { fail Error { message: "BLADE_OIDC_ISSUER must be an http(s) URL with a reserved path prefix and no trailing slash, query or fragment" } }
+        return value
+    }
+    let origin = match std.sys.Env.var("BLADE_PUBLIC_URL") {
+        .Some(raw) => trim_end_slash(raw.trim().clone()),
+        .None => trim_end_slash(listen_url.clone()),
+    }
+    let issuer = "${origin}${issuer_path(account)}"
+    if validate_issuer_url(issuer) is .None { fail Error { message: "BLADE_PUBLIC_URL must be an http(s) origin" } }
+    issuer
+}
+
+/// Stores `bytes` at `path` so only the owner can read them: a fresh file
+/// created with mode 0600, renamed over the old one. There is no chmod in
+/// `std.sys.Fs`, so creating the replacement with `open_mode_os` keeps a
+/// world-readable umask from exposing the node signing key or the account
+/// id on a multi-user host.
+priv fn store_secret(path: str, bytes: [u8]) -> () needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let nonce = try { std.sys.Random.bytes(8u64)? } catch { _ => fail Error { message: "No random source for the OIDC secret file" } }
+    let tmp = "${path}.tmp-${hex_of(nonce.view_of())}"
+    let fd = match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp.clone()), .CreateNew, 0o600)) {
+        .Ok(fd) => fd,
+        .Err(_) => fail Error { message: "Cannot write the OIDC secret file" },
+    }
+    errdefer {
+        let _ = try std.sys.Fs.remove(tmp.clone())
+    }
+    match move (try std.sys.Fs.write_all(fd, bytes)) {
+        .Ok(_) => (),
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error { message: "Cannot write the OIDC secret file" }
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.rename(tmp.clone(), path)? } catch { _ => fail Error { message: "Cannot store the OIDC secret file" } }
+}
+
+/// Reads `path` the way `keeper.protected_file` reads TLS secrets: the open
+/// refuses a final-component symlink (`O_NOFOLLOW`), and a file with more
+/// than one hard link is refused, so a swapped path cannot smuggle another
+/// file's bytes in. The buffer is wiped before it is returned.
+priv fn load_secret(path: str, what: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let bad = Error { message: "Cannot read ${what}" }
+    let fd = match move (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) { .Ok(fd) => fd, .Err(_) => fail bad }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { _ => fail bad }
+    if st.kind != .File || st.len == 0 || st.len > 1_048_576u64 { fail bad }
+    if st.nlink > 1 { fail Error { message: "${what} must have no other hard links" } }
+    let bytes = std.bytes.Bytes.with_capacity(st.len)
+    errdefer bytes.zeroize()
+    if (try { std.sys.Fs.read_at(fd, 0, st.len, mut bytes)? } catch { _ => fail bad }) != st.len { fail bad }
+    bytes
+}
+
+/// Repairs a secret file a previous release left world-readable: the mode
+/// word is real POSIX bits on host filesystems and zero on virtual layers,
+/// so a zero mode is left alone. Best-effort: a repair failure keeps the
+/// old file rather than refusing to serve.
+priv fn tighten_secret(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return }
+    if st.mode == 0 || st.mode & 0o077 == 0 { return }
+    let _ = try store_secret(path, bytes)
+}
+
+/// Reads the account file the keeper maintains, or generates and stores one.
+/// The file holds 32 lowercase hex digits, like the derived account ids.
+/// Written 0600 and read with the link checks of `load_secret`: the account
+/// selects the node's issuer, so it is kept like the key.
+pub fn read_or_create_account(dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let path = "${dir}/account_id"
+    if std.sys.Fs.exists(path) ?? false {
+        let bytes = load_secret(path, "the OIDC account file")?
+        defer bytes.zeroize()
+        let text = std.text.from_utf8_lossy(bytes.view_of()).trim().clone()
+        if validate_account_hex(text) {
+            tighten_secret(path, std.bytes.of_str(text))
+            return text
+        }
+        fail Error { message: "The OIDC account file is corrupt" }
+    }
+    let raw = try { std.sys.Random.bytes(16u64)? } catch { _ => fail Error { message: "No random source for the OIDC account id" } }
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    let text = hex_of(raw.view_of())
+    store_secret(path, std.bytes.of_str(text))?
+    // Another keeper may have won the first-boot race: what is on disk is
+    // the account, whoever wrote it.
+    if std.sys.Fs.exists(path) ?? false {
+        let bytes = load_secret(path, "the OIDC account file")?
+        defer bytes.zeroize()
+        let back = std.text.from_utf8_lossy(bytes.view_of()).trim().clone()
+        if validate_account_hex(back) { return back }
+    }
+    text
+}
+
+priv fn validate_account_hex(text: str) -> bool {
+    if text.len() != 32u64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// A P-256 signing key: the scalar stays 32 bytes; the coordinates ride
+/// along so the JWK never recomputes the public key.
+pub struct Key {
+    pub kid: str
+    privkey: [u8; 32]
+    x: [u8; 32]
+    y: [u8; 32]
+}
+
+/// The public JWK: `kid`, `use: sig`, `alg: ES256`, in a fixed field order.
+pub fn Key.jwk(k: Key) -> str {
+    "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"${b64u_encode(k.x[0..32])}\",\"y\":\"${b64u_encode(k.y[0..32])}\",\"kid\":\"${k.kid}\",\"use\":\"sig\",\"alg\":\"ES256\"}"
+}
+
+/// The RFC 7638 thumbprint of the bare parameters: `{"crv","kty","x","y"}`
+/// in lexicographic order, hashed and base64url-encoded. This is the `kid`.
+priv fn thumbprint(x: [u8; 32], y: [u8; 32]) -> str {
+    let canonical = "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"${b64u_encode(x[0..32])}\",\"y\":\"${b64u_encode(y[0..32])}\"}"
+    b64u_encode(std.crypto.sha256(std.bytes.of_str(canonical).view_of()))
+}
+
+/// A fresh P-256 key: 32 random bytes rejection-sampled into `1 <= d < n`,
+/// the public key from `p256_pubkey`, the `kid` from the thumbprint.
+pub fn generate_key() -> Key needs { std.sys.Random } fails { Error } {
+    // The order of P-256, big-endian, lowercase hex.
+    let order = match (try std.enc.hex_decode_vec("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")).ok() {
+        .Some(bytes) => bytes,
+        .None => fail Error { message: "Bad P-256 order constant" },
+    }
+    for _ in 0..64u64 {
+        let bytes = try { std.sys.Random.bytes(32u64)? } catch { _ => fail Error { message: "No random source for the OIDC signing key" } }
+        if is_zero_32(bytes.view_of()) || !less_than(bytes.view_of(), order.view_of()) { continue }
+        let privkey = match to32(bytes.view_of()) {
+            .Some(key) => key,
+            .None => continue,
+        }
+        let (qx, qy) = p256_pubkey(privkey)
+        let xb: [u8; 32] = [0u8; 32]
+        limbs_to_be(qx, mut xb[0..32])
+        let yb: [u8; 32] = [0u8; 32]
+        limbs_to_be(qy, mut yb[0..32])
+        let kid = thumbprint(xb, yb)
+        std.mem.volatile_zero(mut bytes)
+        return Key { kid, privkey, x: xb, y: yb }
+    }
+    fail Error { message: "No P-256 signing key after 64 draws" }
+}
+
+priv fn is_zero_32(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() { if bytes[i] != 0u8 { return false } }
+    true
+}
+
+priv fn less_than(a: [u8], b: [u8]) -> bool {
+    for i in 0..a.len() {
+        if a[i] < b[i] { return true }
+        if a[i] > b[i] { return false }
+    }
+    false
+}
+
+/// The stored key file in the `StoredKey` shape, except that
+/// `private_key` is the raw 32-byte scalar: `{"version":1,"alg":"ES256",
+/// "kid","private_key","public_jwk"}`.
+pub fn stored_encode(k: Key) -> str {
+    let priv_bytes: [u8] = k.privkey[0..32].to_vec()
+    "{\"version\":1,\"alg\":\"ES256\",\"kid\":\"${k.kid}\",\"private_key\":\"${std.enc.base64_str(priv_bytes, .Standard)}\",\"public_jwk\":${k.jwk()}}"
+}
+
+/// Decodes and checks a stored key file: version 1, `alg` ES256, and the
+/// `kid` and `public_jwk` must match the private key. Anything else fails
+/// closed.
+pub fn stored_decode(text: str) -> Key fails { Error } {
+    let v = try { std.json.Value.parse(text)? } catch { _ => fail Error { message: "The OIDC key file is not JSON" } }
+    let version = match v.get_view("version") {
+        .Some(n) => n.as_u64() ?? fail Error { message: "The OIDC key file has no version" },
+        .None => fail Error { message: "The OIDC key file has no version" },
+    }
+    if version != 1u64 { fail Error { message: "The OIDC key file has an unsupported version" } }
+    let alg = match v.get_view("alg") {
+        .Some(a) => a.as_str() ?? fail Error { message: "The OIDC key file has no alg" },
+        .None => fail Error { message: "The OIDC key file has no alg" },
+    }
+    if alg != "ES256" { fail Error { message: "The OIDC key file is not an ES256 key" } }
+    let want_kid = match v.get_view("kid") {
+        .Some(k) => k.as_str() ?? fail Error { message: "The OIDC key file has no kid" },
+        .None => fail Error { message: "The OIDC key file has no kid" },
+    }
+    let encoded = match v.get_view("private_key") {
+        .Some(k) => k.as_str() ?? fail Error { message: "The OIDC key file has no private key" },
+        .None => fail Error { message: "The OIDC key file has no private key" },
+    }
+    let raw = match (try std.enc.base64_decode_vec(encoded, .Standard)).ok() {
+        .Some(bytes) => bytes,
+        .None => fail Error { message: "The OIDC key file has a bad private key" },
+    }
+    let privkey = match to32(raw.view_of()) {
+        .Some(key) => key,
+        .None => fail Error { message: "The OIDC key file has a bad private key" },
+    }
+    let (qx, qy) = p256_pubkey(privkey)
+    let xb: [u8; 32] = [0u8; 32]
+    limbs_to_be(qx, mut xb[0..32])
+    let yb: [u8; 32] = [0u8; 32]
+    limbs_to_be(qy, mut yb[0..32])
+    let kid = thumbprint(xb, yb)
+    if kid != want_kid { fail Error { message: "The OIDC key file kid does not match its private key" } }
+    let key = Key { kid, privkey, x: xb, y: yb }
+    let want_jwk = match v.get_view("public_jwk") {
+        .Some(jwk) => jwk.encode(),
+        .None => fail Error { message: "The OIDC key file has no public_jwk" },
+    }
+    if want_jwk != key.jwk() { fail Error { message: "The OIDC key file public_jwk does not match its private key" } }
+    key
+}
+
+/// The node's OIDC state: who it is, where its keys live, the cached ES256
+/// key, and when the last load last failed. One per cell process; the files
+/// keep the cells (and restarts) on the same key.
+///
+/// The cache never hands out an owned `Key` twice: `take_or_load` moves it
+/// out and the caller puts it back after use, so no clone of the scalar is
+/// ever needed.
+pub linear struct Mint {
+    pub account: str
+    pub issuer: str
+    dir: str
+    key: Option<Key>
+    failed_ms: Option<u64>
+}
+
+/// `dir` is `/oidc` in the cell jail, empty when the cell has no data:
+/// then keys live in memory only, as in a bucketless local run.
+pub fn Mint.new(account: str, issuer: str, dir: str) -> Mint {
+    Mint { account: account.clone(), issuer: issuer.clone(), dir: dir.clone(), key: .None, failed_ms: .None }
+}
+
+/// Drops the state, cached key included. The scalar is not wiped: it lives
+/// in process memory either way, like all memory-only keys.
+pub fn Mint.close(move m: Mint) {
+    let Mint { key, .. } = move m
+    let _ = move key
+}
+
+priv fn Mint.key_path(m: Mint) -> str { "${m.dir}/keys/es256.json" }
+
+/// False unless the last failure is still inside the 30s backoff: JWKS and
+/// issuance fail fast instead of regenerating per request.
+priv fn Mint.backed_off(m: Mint) -> bool needs { std.sys.Clock } {
+    match m.failed_ms {
+        .Some(at) => std.sys.Clock.now() / 1_000_000u64 - at < KEY_FAILURE_BACKOFF_SECONDS * 1000u64,
+        .None => false,
+    }
+}
+
+/// The signing key, moved out of the cache (or loaded, or generated).
+/// Whoever takes it puts it back with `restore` after use.
+priv fn Mint.take_or_load(mut m: Mint) -> Key needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    match std.mem.replace(mut m.key, .None) {
+        .Some(k) => k,
+        .None => {
+            if m.backed_off() { fail Error { message: "The OIDC signing key is unavailable (retry backoff)" } }
+            let key = try { m.load_or_generate()? } catch { _ => {
+                m.failed_ms = .Some(std.sys.Clock.now() / 1_000_000u64)
+                fail Error { message: "The OIDC signing key is unavailable" }
+            } }
+            m.failed_ms = .None
+            key
+        },
+    }
+}
+
+priv fn Mint.restore(mut m: Mint, move k: Key) { m.key = .Some(move k) }
+
+priv fn Mint.load_or_generate(m: Mint) -> Key needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    if m.dir.is_empty() {
+        // No data to keep it in: a memory-only key, as in a bucketless
+        // local run. It still caches above for the process.
+        // Anything else fails below instead of minting with a divergent
+        // key, so cells without the shared directory never serve.
+        return generate_key()?
+    }
+    try { std.sys.Fs.make_dir_all("${m.dir}/keys")? } catch { _ => fail Error { message: "Cannot make the OIDC key directory" } }
+    let path = m.key_path()
+    if std.sys.Fs.exists(path) ?? false {
+        let bytes = load_secret(path, "the OIDC signing key")?
+        defer bytes.zeroize()
+        let key = stored_decode(std.text.from_utf8_lossy(bytes.view_of()))?
+        tighten_secret(path, std.bytes.of_str(std.text.from_utf8_lossy(bytes.view_of())))
+        return key
+    }
+    let key = generate_key()?
+    // Write aside and rename: a reader never sees half a key, and two
+    // cells racing to generate converge on the renamed file, which both
+    // re-read below before using. The replacement is created 0600, so the
+    // scalar is never world-readable.
+    store_secret(path, std.bytes.of_str(stored_encode(key)))?
+    let bytes = load_secret(path, "the OIDC signing key")?
+    defer bytes.zeroize()
+    stored_decode(std.text.from_utf8_lossy(bytes.view_of()))?
+}
+
+/// A v4 UUID from 16 random bytes, the `jti` of a token.
+priv fn uuid_v4() -> str needs { std.sys.Random } fails { Error } {
+    let bytes = try { std.sys.Random.bytes(16u64)? } catch { _ => fail Error { message: "No random source for the OIDC token id" } }
+    if bytes.len() != 16u64 { fail Error { message: "Short random read for the OIDC token id" } }
+    let hex = hex_of(bytes.view_of())
+    // Version 4, variant 10: the nibbles at 12 and 16 are fixed.
+    "${hex[0..8u64]}-${hex[8..12u64]}-4${hex[13..16u64]}-${nibble_variant(hex[16..17u64])}${hex[17..20u64]}-${hex[20..32u64]}"
+}
+
+priv fn nibble_variant(c: str) -> str {
+    if c == "0" || c == "1" || c == "2" || c == "3" { "8" } else if c == "4" || c == "5" || c == "6" || c == "7" { "9" } else if c == "8" || c == "9" || c == "a" || c == "b" {
+        "a"
+    } else { "b" }
+}
+
+/// Signs `jwt(alg, kid, claims)` over ASCII: header and payload base64url,
+/// signature `r || s` from `p256_sign` over the SHA-256 of the input.
+priv fn sign_es256(key: Key, claims: str) -> str {
+    let header = "{\"alg\":\"ES256\",\"kid\":\"${key.kid}\",\"typ\":\"JWT\"}"
+    let input = "${b64u_encode(std.bytes.of_str(header).view_of())}.${b64u_encode(std.bytes.of_str(claims).view_of())}"
+    let bytes = std.crypto.sha256(std.bytes.of_str(input).view_of())
+    let hash = match to32(bytes[0..32u64]) {
+        .Some(h) => h,
+        .None => return "",
+    }
+    let (r, s) = p256_sign(key.privkey, hash)
+    let sig: [u8; 64] = [0u8; 64]
+    limbs_to_be(r, mut sig[0..32u64])
+    limbs_to_be(s, mut sig[32..64u64])
+    "${input}.${b64u_encode(sig[0..64u64])}"
+}
+
+/// The payload claims: `iss/sub/aud/iat/nbf/exp(+300s)/`
+/// `jti/execution/worker_id/version_id`.
+priv fn claims_json(issuer: str, subject: str, audience: str, now_s: u64, jti: str, worker: str, version: str) -> str {
+    "{\"iss\":${std.json.encode<str>(issuer)},\"sub\":${std.json.encode<str>(subject)},\"aud\":${std.json.encode<str>(audience)},\"iat\":${now_s},\"nbf\":${now_s},\"exp\":${now_s + TOKEN_LIFETIME_SECONDS},\"jti\":${std.json.encode<str>(jti)},\"execution\":\"deployed\",\"worker_id\":${std.json.encode<str>(worker)},\"version_id\":${std.json.encode<str>(version)}}"
+}
+
+/// Mints the JWT for one `oidc_tokens` binding: the binding's audience and
+/// `alg`, the Worker's identity. `alg` other than ES256 fails closed:
+/// RSA key generation and signing do not exist in Blood.
+pub fn Mint.token(mut m: Mint, audience: str, alg: str, subject: str, worker: str, version: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    if audience.is_empty() { fail Error { message: "The OIDC binding has no audience" } }
+    if alg != "ES256" { fail Error { message: "RS256 is not served yet: declare the OIDC binding with alg ES256" } }
+    let key = m.take_or_load()?
+    let now_s = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    let jti = try { uuid_v4()? } catch { _ => {
+        m.restore(move key)
+        fail Error { message: "No random source for the OIDC token id" }
+    } }
+    let token = sign_es256(key, claims_json(m.issuer, subject, audience, now_s, jti, worker, version))
+    m.restore(move key)
+    if token.is_empty() { fail Error { message: "The OIDC token could not be signed" } }
+    token
+}
+
+/// The extra claims a federated JWT carries for AWS: the role to assume,
+/// the session name and the session duration for the AWS provider.
+/// Other providers get the bare claims.
+pub fn federated_extra(worker_id: str, role_arn: str) -> str {
+    ",\"https://aws.amazon.com/roles\":[${std.json.encode<str>(role_arn)}],\"https://aws.amazon.com/role_session_name\":${std.json.encode<str>("worker-${worker_id}")},\"https://aws.amazon.com/session_duration\":900"
+}
+
+/// Mints the JWT for one `federated_credentials` binding: always ES256,
+/// the federated issuer, the provider audience, and the AWS role claims
+/// when the provider is AWS. The cell attaches it to the federated frame;
+/// it never enters the guest.
+pub fn Mint.federated_token(mut m: Mint, issuer: str, audience: str, subject: str, worker: str, version: str, role_arn: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    if issuer.is_empty() { fail Error { message: "The OIDC issuer is missing" } }
+    if audience.is_empty() { fail Error { message: "The OIDC binding has no audience" } }
+    let key = m.take_or_load()?
+    let now_s = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    let jti = try { uuid_v4()? } catch { _ => {
+        m.restore(move key)
+        fail Error { message: "No random source for the OIDC token id" }
+    } }
+    // The `worker_id` claim carries the Worker's name, like `token`.
+    // The derived id only names the AWS session. The issuer is the
+    // federated one for a federated binding, not the Mint's own.
+    let wid = worker_id(m.account, worker)
+    let claims = claims_json(issuer, subject, audience, now_s, jti, worker, version)
+    let body = claims[0..claims.len() - 1].clone()
+    let token = if role_arn.is_empty() {
+        sign_es256(key, claims)
+    } else {
+        sign_es256(key, "${body}${federated_extra(wid, role_arn)}}")
+    }
+    m.restore(move key)
+    if token.is_empty() { fail Error { message: "The OIDC token could not be signed" } }
+    token
+}
+
+/// The same mint with a fixed clock and id, for byte-exact vectors. Takes
+/// the key by value so tests can mint without a `Mint`.
+pub fn mint_at(key: Key, issuer: str, audience: str, now_s: u64, jti: str, subject: str, worker: str, version: str) -> str {
+    sign_es256(key, claims_json(issuer, subject, audience, now_s, jti, worker, version))
+}
+
+/// The JWKS: the ES256 key alone. `complete` stays false while RS256 is
+/// unserved, so answers carry `no-cache`: a verifier must never cache a
+/// one-algorithm document past the arrival of the other algorithm's key.
+pub fn Mint.jwks(mut m: Mint) -> (str, bool) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    let key = m.take_or_load()?
+    let body = "{\"keys\":[${key.jwk()}]}"
+    m.restore(move key)
+    (body, false)
+}
+
+/// The cache header for the JWKS: revalidation while the set is incomplete.
+pub fn Mint.jwks_cache(m: Mint, complete: bool) -> str {
+    if complete { "public, max-age=300" } else { "no-cache" }
+}
+
+/// The discovery document. The federated one names the federated issuer but
+/// points `jwks_uri` at the account JWKS.
+pub fn Mint.discovery(m: Mint, federated: bool) -> str {
+    let issuer = if federated { "${m.issuer}/federated" } else { m.issuer.clone() }
+    "{\"issuer\":${std.json.encode<str>(issuer)},\"jwks_uri\":${std.json.encode<str>("${m.issuer}/.well-known/jwks.json")},\"response_types_supported\":[\"id_token\"],\"subject_types_supported\":[\"public\"],\"id_token_signing_alg_values_supported\":[\"ES256\"],\"claims_supported\":[\"iss\",\"sub\",\"aud\",\"iat\",\"nbf\",\"exp\",\"jti\",\"execution\",\"worker_id\",\"version_id\"]}"
+}
+
+/// One public answer: status, JSON body and cache header. `None` when the
+/// path is not one of the four OIDC routes.
+pub struct Answer { pub status: u64, pub body: str, pub cache: str }
+
+/// Whether `path` (no query string) is one of the four public routes for
+/// this issuer: the account and federated discovery documents and the two
+/// JWKS spellings.
+pub fn Mint.is_public_path(m: Mint, path: str) -> bool {
+    let base = issuer_path(m.account)
+    path == "${base}/.well-known/openid-configuration" || path == "${base}/federated/.well-known/openid-configuration" || path == "${base}/.well-known/jwks.json" || path == "${base}/.well-known/jwks"
+}
+
+/// Whether `path` (no query string) has the shape of an OIDC public route
+/// for some account. The front listener answers only the shape: the cell
+/// checks the account with `is_public_path` before answering.
+pub fn public_shape(path: str) -> bool {
+    let prefix = "${ISSUER_PATH_PREFIX}/"
+    if !path.starts_with(prefix) { return false }
+    let rest = path[prefix.len()..path.len()].clone()
+    let at = rest.find("/") ?? return false
+    let seg = rest[0..at].clone()
+    if seg.is_empty() || validate_account_id(seg) is .None { return false }
+    let tail = rest[at..rest.len()].clone()
+    tail == "/.well-known/openid-configuration" || tail == "/federated/.well-known/openid-configuration" || tail == "/.well-known/jwks.json" || tail == "/.well-known/jwks"
+}
+
+/// The public answer for `method` and the full request-target `target`.
+/// GET and HEAD only; anything else on a public path is 405.
+pub fn Mint.answer(mut m: Mint, method: str, target: str) -> Option<Answer> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let path = target.split("?")[0].clone()
+    if !m.is_public_path(path) { return .None }
+    let base = issuer_path(m.account)
+    if path == "${base}/.well-known/jwks.json" || path == "${base}/.well-known/jwks" {
+        if method != "GET" && method != "HEAD" {
+            return .Some(Answer { status: 405u64, body: "{\"error\":\"method_not_allowed\"}", cache: "no-store" })
+        }
+        let pair = try { m.jwks()? } catch { Error => return .Some(Answer { status: 500u64, body: "{\"error\":\"oidc_unavailable\"}", cache: "no-store" }) }
+        let (body, complete) = pair
+        return .Some(Answer { status: 200u64, body, cache: m.jwks_cache(complete) })
+    }
+    if path != "${base}/.well-known/openid-configuration" && path != "${base}/federated/.well-known/openid-configuration" { return .None }
+    if method != "GET" && method != "HEAD" {
+        return .Some(Answer { status: 405u64, body: "{\"error\":\"method_not_allowed\"}", cache: "no-store" })
+    }
+    let federated = path == "${base}/federated/.well-known/openid-configuration"
+    .Some(Answer { status: 200u64, body: m.discovery(federated), cache: "public, max-age=300" })
+}
+
+/// The `oidc_tokens` descriptor for `binding` in the calling Worker's own
+/// config, or nothing when the worker did not declare it. The audience,
+/// worker and version all come from here — trusted config stamped at build —
+/// never from the guest's arguments, mirroring the federated path, which
+/// re-derives its provider descriptor from the same config.
+priv fn bound_token(config: str, binding: str) -> Option<std.json.Value> {
+    let v = try { std.json.Value.parse(config)? } catch { std.json.Bad { .. } => return .None }
+    let bindings = match v.get_view("bindings") {
+        .Some(bindings) => bindings,
+        .None => return .None,
+    }
+    let .List { items } = bindings else { return .None }
+    for i in 0..items.len() {
+        let is_token = match items[i].get_view("type") {
+            .Some(t) => t.as_str() ?? "",
+            .None => "",
+        } == "oidc_tokens"
+        let name = match items[i].get_view("name") {
+            .Some(n) => n.as_str() ?? "",
+            .None => "",
+        }
+        if is_token && name == binding {
+            return match items[i].get_view("value") {
+                .Some(descriptor) => .Some(descriptor.to_owned()),
+                .None => .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn token_field(descriptor: std.json.Value, key: str) -> str {
+    match descriptor.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// The host call behind `env.BINDING.getToken()`: `__blade_oidc("getToken",
+/// binding, audience, alg, worker, version)`. Answers JSON the guest parses:
+/// `{"token"}` or `{"error"}`. A refusal in the guest's global scope keeps
+/// top-level evaluation deterministic across snapshots.
+///
+/// `config` is the calling Worker's own `binding_config`, stashed by the
+/// cell before the turn: the named binding must exist there with type
+/// `oidc_tokens`, and the audience, alg, worker and version come from its
+/// descriptor, not from the guest's arguments. A worker with no such binding
+/// — or one naming a binding of another type — is refused, so nothing
+/// unguessable needs to stand in for a capability: `__blade_oidc` stays in
+/// the same JS realm as the other host functions.
+pub fn Mint.call(mut m: Mint, global: bool, config: str, args: [std.json.Value]) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if global { return "{\"error\":\"Disallowed operation called within global scope. getToken() needs a request or scheduled event.\"}" }
+    if args.len() != 6u64 { return "{\"error\":\"Bad OIDC host call\"}" }
+    let op = match args[0].as_str() {
+        .Some(op) => op,
+        .None => return "{\"error\":\"Bad OIDC host call\"}",
+    }
+    if op != "getToken" { return "{\"error\":\"Bad OIDC host call\"}" }
+    let binding = match args[1].as_str() {
+        .Some(s) => s,
+        .None => return "{\"error\":\"Bad OIDC host call\"}",
+    }
+    if binding.is_empty() { return "{\"error\":\"Bad OIDC host call\"}" }
+    if args[2].as_str() is .None || args[3].as_str() is .None || args[4].as_str() is .None || args[5].as_str() is .None {
+        return "{\"error\":\"Bad OIDC host call\"}"
+    }
+    let descriptor = match bound_token(config, binding) {
+        .Some(descriptor) => descriptor,
+        .None => return "{\"error\":${std.json.encode<str>("env.${binding}.getToken() names no oidc_tokens binding")}}",
+    }
+    // The guest's audience, alg, worker and version ride along for shape
+    // only: what is minted is the descriptor's. Forging another audience or
+    // worker identity changes nothing.
+    let audience = token_field(descriptor, "audience")
+    let alg = token_field(descriptor, "alg")
+    let worker = token_field(descriptor, "worker")
+    let version = token_field(descriptor, "version")
+    if audience.is_empty() { return "{\"error\":\"The OIDC binding has no audience\"}" }
+    if worker.is_empty() { return "{\"error\":\"The OIDC binding has no worker\"}" }
+    let subject = "worker:${worker_id(m.account, worker)}"
+    let token = try { m.token(audience, if alg.is_empty() { "ES256" } else { alg }, subject, worker, version)? } catch { Error { message } => return "{\"error\":${std.json.encode<str>(message)}}" }
+    "{\"token\":${std.json.encode<str>(token)}}"
+}
+
+/// The workload identity of one deployment for `blade deploy --json`.
+/// `issuer` is set exactly when `oidc_tokens` bindings are present and the
+/// origin is known; `federated_issuer` is `{issuer}/federated` exactly when
+/// `federated_credentials` bindings are present; `subject` is always
+/// `worker:{worker_id}`. The whole identity is null without OIDC bindings
+/// or without an account: the whole identity is null then.
+pub struct DeployIdentity { pub issuer: Option<str>, pub federated_issuer: Option<str>, pub subject: str }
+
+pub fn DeployIdentity.json(d: DeployIdentity) -> str {
+    let issuer = match d.issuer {
+        .Some(issuer) => std.json.encode<str>(issuer),
+        .None => "null",
+    }
+    let federated = match d.federated_issuer {
+        .Some(issuer) => std.json.encode<str>(issuer),
+        .None => "null",
+    }
+    "{\"issuer\":${issuer},\"federated_issuer\":${federated},\"subject\":${std.json.encode<str>(d.subject)}}"
+}
+
+pub fn deploy_identity(uses_tokens: bool, uses_federated: bool, account: Option<str>, issuer: Option<str>, script: str) -> Option<DeployIdentity> {
+    if !uses_tokens && !uses_federated { return .None }
+    let account = match account {
+        .Some(account) => account,
+        .None => return .None,
+    }
+    .Some(DeployIdentity {
+        issuer: if uses_tokens { issuer.clone() } else { .None },
+        federated_issuer: match issuer {
+            .Some(issuer) => if uses_federated { .Some("${issuer}/federated") } else { .None },
+            .None => .None,
+        },
+        subject: "worker:${worker_id(account, script)}",
+    })
+}
+
+/// The manifest features one deployment needs.
+/// `bindings_json` is the `bindings` array of a built config.
+pub fn features_of(bindings_json: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let v = try { std.json.Value.parse(bindings_json)? } catch { std.json.Bad { .. } => return found }
+    let bindings = match v.get_view("bindings") {
+        .Some(bindings) => bindings,
+        .None => return found,
+    }
+    let .List { items } = bindings else { return found }
+    for i in 0..items.len() {
+        let kind = match items[i].get_view("type") {
+            .Some(t) => t.as_str() ?? continue,
+            .None => continue,
+        }
+        if kind == "oidc_tokens" && !found.contains(FEATURE_OIDC_TOKENS_V1) { found.push(FEATURE_OIDC_TOKENS_V1.clone()) } else if kind == "federated_credentials" && !found.contains(FEATURE_FEDERATED_CREDENTIALS_V1) {
+            found.push(FEATURE_FEDERATED_CREDENTIALS_V1.clone())
+        }
+    }
+    found
+}
+
+/// Whether this binary serves every named feature. Anything else needs a
+/// newer Blade: the serve refuses the app up front instead of failing on
+/// the first `getToken()` or `fetch()`.
+pub fn check_served(features: [str]) -> Option<str> {
+    for f in features {
+        if f != FEATURE_OIDC_TOKENS_V1 && f != FEATURE_FEDERATED_CREDENTIALS_V1 {
+            return .Some("The app needs ${f}, which this blade does not serve")
+        }
+    }
+    .None
+}

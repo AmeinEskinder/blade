@@ -1,0 +1,8 @@
+/// `oidc`: the OIDC pieces of Blade that need no fleet: P-256 ECDSA for the
+/// tokens and federated exchanges, plus the node's issuer (minting, key
+/// files, discovery). Key files need the filesystem, minting the clock and
+/// randomness; the curves stay pure computation.
+Package {
+    name: "oidc"
+    caps: [.Clock, .Fs, .Random]
+}

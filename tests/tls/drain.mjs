@@ -1,0 +1,30 @@
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { connect, constants } from "node:http2";
+
+const [port, keeper] = process.argv.slice(2);
+const open = () => connect("https://127.0.0.1:" + port, { servername: "localhost", rejectUnauthorized: false });
+const idle = open();
+const busy = open();
+await Promise.all([once(idle, "remoteSettings"), once(busy, "remoteSettings")]);
+const stream = busy.request({ ":method": "POST", ":path": "/slow" });
+stream.write("a");
+const chunks = stream[Symbol.asyncIterator]();
+assert.equal((await chunks.next()).value.toString(), "a");
+const last = stream.id;
+const leaving = once(busy, "goaway");
+const closing = once(idle, "goaway");
+const closed = once(idle, "close");
+process.kill(Number(keeper), "SIGTERM");
+assert.deepEqual((await leaving).slice(0, 2), [constants.NGHTTP2_NO_ERROR, last]);
+assert.deepEqual((await closing).slice(0, 2), [constants.NGHTTP2_NO_ERROR, 0]);
+await closed;
+// Exercise both flow-control windows after GOAWAY.
+const tail = randomBytes(256 * 1024);
+stream.end(tail);
+const received = [];
+for await (const chunk of chunks) received.push(chunk);
+assert.deepEqual(Buffer.concat(received), tail);
+busy.close();
+console.log("ok    SIGTERM sends GOAWAY, closes idle h2 and finishes an in-flight echo");

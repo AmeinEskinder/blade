@@ -8,6 +8,7 @@ order: 2
 - **Inbound TLS 1.3** with HTTP/2 multiplexing and HTTP/1.1 over ALPN. WebSockets use HTTP/1.1 Upgrade over
   `wss://`. The Worker sees an `https://` request URL for both protocols.
 - **Packages from npm**, with esbuild. TypeScript without it too.
+- **[Workers in Blood](blood.md)** instead of JavaScript, with bindings and Durable Objects.
 - **WebAssembly:** `.wasm` files that the app or a package imports, also as `x.wasm?module`; all of WebAssembly 2.0,
   and relaxed SIMD; memory, tables and globals survive hibernation. `@resvg/resvg-wasm`, `yoga-wasm-web`, `sql.js` and
   `@silvia-odwyer/photon` run as they are. It is interpreted: loops that only compute take
@@ -20,6 +21,12 @@ order: 2
   `zlib` (gzip, deflate, Brotli and Zstandard) and a few smaller ones,
   with workerd's answers. `AsyncLocalStorage` with `nodejs_als` too. `pg`, `postgres`, `mysql2`, `ioredis` and `redis`
   reach their servers.
+- **Hyperdrive** exposes `connectionString`, `host`, `ip`, `port`, `user`, `password`, `database` and `connect()`.
+  For `postgres://` and `postgresql://` it supports cleartext password, MD5 and SCRAM-SHA-256 authentication.
+  The origin connection is plain by default or with `sslmode=disable`. With `require`, `verify-ca` or `verify-full`
+  blade requires TLS and verifies both certificate and name. These are the only URL options.
+  `mysql://` provides a TCP tunnel without pooling or password substitution. The server must accept the
+  synthetic login or the client must supply its own credentials.
 - **Keys and signatures:** `node:crypto` generates RSA, RSA-PSS, EC (P-256, P-384 and P-521), Ed25519 and X25519
   key pairs. It reads and writes PEM, DER and JWK, signs and verifies messages in one call or with `createSign`
   and `createVerify`, and computes shared secrets with `diffieHellman`. The same curves work in `crypto.subtle`.
@@ -96,7 +103,15 @@ order: 2
   `sql.exec`, `kv` and async storage, `transaction` and `transactionSync`; alarms; hibernating WebSockets with tags,
   attachments and automatic answers. SQL cursors support early `close()` and `using`.
   A failed `blockConcurrencyWhile` breaks pending calls and rolls back open transactions. Get a fresh
-  stub to reach the next instance. Point-in-time recovery is unavailable.
+  stub to reach the next instance.
+  `getCurrentBookmark()` and `getBookmarkForTime(number | Date)` give points in the root object's
+  history. Bookmarks sort in commit order within one object. `onNextSessionRestoreBookmark(point)`
+  returns the current bookmark for undo. The last choice takes effect on abort, hibernation or restart.
+  Choose the current point to cancel. A restore includes SQL, KV, alarms and all facets. Facets cannot
+  choose a point of their own. A bookmark cannot split an open transaction.
+  History is bounded by space and commits, with no guaranteed number of days. A time in the future
+  or before the retained history, and a foreign, damaged or expired bookmark, throw.
+  The pinned local workerd numbers bookmark requests and refuses time lookup and restore.
   `ctx.facets.get(name, () => ({ class: ctx.exports.Child }))` opens a child with its own SQL and KV storage.
   `abort(name, error)` resets it and keeps its data. `delete(name)` removes its data and descendants.
   `clone(source, target)` copies a subtree. Exported facet classes can set independent storage alarms.
@@ -112,7 +127,11 @@ order: 2
   Steps can register rollback handlers. Instances support partial restarts and status subscriptions.
 - **Worker Loaders:** each child has its own CPU and subrequest ceilings. A parent can delegate tail consumers
   and use `getDurableObjectClass` to start a class as a facet in the child's VM.
-- **Queues:** batches, delays, retries, dead letter queues. At least once. A bound service may consume a queue too.
+- **Queues:** at least once, with concurrent [Worker batches](configuration.md#queues) or [HTTP pull](cli.md#pulling-messages).
+  `send` and `sendBatch` take `json` (default), `text`, `bytes` or `v8` as `contentType`. BLADE uses its own
+  structured clone for `v8`. A message holds up to 128 KiB, a send batch up to 100 messages and 256 KiB.
+  Both return `metadata.metrics`. The binding also has `metrics()`. The first `ack` or `retry` stands,
+  including one from `ackAll` or `retryAll`. A failed handler retries the undecided messages.
 - **Cron triggers:** on the app and its services. A run that was due while BLADE was down happens once, at the next start.
 
 ## Compatibility dates

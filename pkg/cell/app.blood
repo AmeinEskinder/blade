@@ -25,6 +25,7 @@ priv struct WorkerProgram {
     allowed_workers: Vec<u64>
     tail_consumers: Vec<u64>
     certificates: Vec<str>
+    hyperdrive: Vec<str>
     mail_targets: Vec<str>
     ai_egress: bool
     build: str
@@ -34,6 +35,7 @@ priv struct WorkerProgram {
 priv struct App {
     /// Every Worker program: the main app first, then any `--service` Workers.
     programs: Vec<WorkerProgram>
+    migrations: config.Plan
     runtime: str
     /// The program of the built-in objects behind the other bindings.
     system: str
@@ -85,7 +87,11 @@ priv fn owner_of_class(app: App, cls: str) -> Option<u64> {
 priv fn build_of_class(app: App, cls: str) -> str {
     if is_system(cls) { return app.system_build.clone() }
     match owner_of_class(app, cls) {
-        .Some(i) => app.programs[i].build.clone(),
+        .Some(i) => {
+            let build = app.programs[i].build
+            if app.migrations.builds.get_view(cls) is .Some(tag) { return std.enc.hex_32(std.crypto.sha256("${build}\n${tag}")) }
+            build.clone()
+        },
         .None => app.programs[0].build.clone(),
     }
 }
@@ -105,9 +111,9 @@ pub fn Sources.add(mut s: Sources, at: u64, file: str, bytes: [u8]) fails { conf
 }
 
 /// Link exactly as a cell would, without running any of the program.
-pub fn sources(dir: str, services: [str], asset_dirs: [str], environment: str) -> (Vec<config.Source>, Vec<AssetMount>) needs { std.sys.Clock, std.sys.Fs } fails { config.AppError } {
+pub fn sources(dir: str, services: [str], asset_dirs: [str], environment: str) -> (Vec<config.Source>, Vec<AssetMount>, config.Plan) needs { std.sys.Clock, std.sys.Fs } fails { config.AppError } {
     let inputs = Sources.new(true)
-    let app = load_app(dir, services, asset_dirs, environment, config.Limits {}, false, false, "{}", mut inputs)?
+    let app = load_app(dir, services, asset_dirs, environment, config.Limits {}, false, false, "{}", "{}", mut inputs)?
     for program in app.programs {
         if program.source.len() > MAX_SOURCE_BYTES { fail config.AppError { message: "The program is too large" } }
         let rt = bless.rt_new()
@@ -115,7 +121,7 @@ pub fn sources(dir: str, services: [str], asset_dirs: [str], environment: str) -
             if bless.rt_add_wasm_bytes(mut rt, w.bytes) is .Err(why) { fail config.AppError { message: "${w.name}: ${why}" } }
         }
     }
-    (inputs.workers, inputs.mounts)
+    (inputs.workers, inputs.mounts, app.migrations)
 }
 
 /// Before linking, another Worker may name a class this one does not bind itself.
@@ -128,6 +134,7 @@ priv struct WorkerSpec {
     config: config.Config
     rules: str
     workflows: Vec<config.Workflow>
+    released: Vec<str> = []
 }
 
 priv fn with_secrets(options: std.json.Value, secrets: std.json.Value) -> std.json.Value fails { config.AppError } {
@@ -148,7 +155,7 @@ priv fn with_secrets(options: std.json.Value, secrets: std.json.Value) -> std.js
     out.finish()
 }
 
-priv fn read_worker(dir: str, assets: str, environment: str, main: bool, secrets: std.json.Value, mut inputs: Sources) -> WorkerSpec needs { std.sys.Fs } fails { config.AppError } {
+priv fn read_worker(dir: str, assets: str, environment: str, main: bool, secrets: std.json.Value, databases: std.json.Value, mut inputs: Sources) -> WorkerSpec needs { std.sys.Fs } fails { config.AppError } {
     let options = config.select(config.read_file(dir)?, environment)?
     if inputs.keep {
         let file = config.config_file(dir)
@@ -172,7 +179,7 @@ priv fn read_worker(dir: str, assets: str, environment: str, main: bool, secrets
     WorkerSpec {
         rules,
         name: config.text_of(options, "name"), dir: dir.clone(), main: config.main_of(options),
-        node: config.node_of(options), config: config.read(options)?, options, workflows: [],
+        node: config.node_of(options), config: config.read_with_databases(options, databases)?, options, workflows: [],
     }
 }
 
@@ -233,19 +240,29 @@ priv fn link_worker(spec: WorkerSpec, at: u64, runtime: str, to: str, ai_rest: b
         let exported = allowed_classes.contains(flow.actor)
         flows.push("{actor:${std.json.encode<str>(flow.actor)},name:${std.json.encode<str>(flow.name)},className:${std.json.encode<str>(flow.class_name)},exported:${exported}}")
     }
-    let metadata = if spec.options.get_view("version_metadata").is_some() {
+    let version = if spec.options.get_view("version_metadata").is_some() {
         let hash = std.crypto.Sha256.new()
         hash.update(bundle.source)
         hash.update(spec.options.encode())
         for wasm in bundle.wasms { hash.update(wasm.bytes) }
+        std.enc.hex_32(hash.finish())
+    } else { "" }
+    let metadata = if version.is_empty() {
+        ""
+    } else {
         let file = std.path.join(spec.dir, config.config_file(spec.dir))
         let stat = std.sys.Fs.stat(file) ?? fail config.AppError { message: "Cannot stat ${file}" }
-        ", \"${std.enc.hex_32(hash.finish())}\", ${stat.modified.ns / 1_000_000}"
-    } else { "" }
-    bundle.finish(spec.main, spec.config.json, to, own, "${spec.config.limits.subrequests}, ${spec.rules}, [${std.text.join(flows, ",")}], ${!spec.config.tail_consumers.is_empty()}, ${ai_rest}, ${email_webhook}${metadata}")?
+        ", \"${version}\", ${stat.modified.ns / 1_000_000}"
+    }
+    let unreleased = spec.config.json
+    let json = if spec.released.is_empty() { unreleased.clone() } else { "{\"released\":${std.json.encode<Vec<str>>(spec.released)},${unreleased[1..unreleased.len()]}" }
+    // The Worker's identity rides its OIDC descriptors, stamped at link
+    // time when the name and version are known.
+    let stamped = config.stamp_oidc(json, spec.name, version)
+    bundle.finish(spec.main, stamped, to, own, "${spec.config.limits.subrequests}, ${spec.rules}, [${std.text.join(flows, ",")}], ${!spec.config.tail_consumers.is_empty()}, ${ai_rest}, ${email_webhook}${metadata}")?
     WorkerProgram {
-        limits: spec.config.limits, name: spec.name.clone(), source: bundle.source, spans: bundle.spans, wasms: bundle.wasms, loaders: spec.config.loaders.clone(), binding_config: spec.config.json.clone(),
-        certificates: spec.config.certificates.clone(), mail_targets: spec.config.mail_targets.clone(),
+        limits: spec.config.limits, name: spec.name.clone(), source: bundle.source, spans: bundle.spans, wasms: bundle.wasms, loaders: spec.config.loaders.clone(), binding_config: stamped.clone(),
+        certificates: spec.config.certificates.clone(), hyperdrive: spec.config.hyperdrive.clone(), mail_targets: spec.config.mail_targets.clone(),
         classes: own, allowed_classes, allowed_workers, tail_consumers: [], ai_egress: spec.config.ai_egress, build: "",
     }
 }
@@ -253,7 +270,8 @@ priv fn link_worker(spec: WorkerSpec, at: u64, runtime: str, to: str, ai_rest: b
 /// Reads the app in `dir`, then the Workers in `service_dirs`. With secrets the build carries
 /// their hash, so a snapshot only loads where they still hold. It travels only with snapshots:
 /// whoever can read it can already read the heap beside it, secrets and all.
-priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], environment: str, ceilings: config.Limits, ai_rest: bool, email_webhook: bool, bindings: str, mut inputs: Sources) -> App needs { std.sys.Fs } fails { config.AppError } {
+priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], environment: str, ceilings: config.Limits, ai_rest: bool, email_webhook: bool, bindings: str, catalog: str, mut inputs: Sources) -> App needs { std.sys.Fs } fails { config.AppError } {
+    let databases = std.json.Value.parse(catalog) ?? fail config.AppError { message: "Invalid database bindings" }
     let secrets = std.json.Value.parse(bindings) ?? fail config.AppError { message: "Invalid secret bindings" }
     // Without secrets the plain build keeps snapshots moving between nodes, as on main.
     let tag_builds = true
@@ -261,10 +279,13 @@ priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], environment: 
     let runtime = strip_runtime(RUNTIME_JS, "the runtime")?
     let builtin = strip_runtime(SYSTEM_JS, "the built-in objects")?
     let specs: Vec<WorkerSpec> = []
+    // Every Worker's OIDC descriptors, for the serve-time feature gate below.
+    let uses_tokens = false
+    let uses_federated = false
     for at in 0..service_dirs.len() + 1 {
         let from = if at == 0 { dir } else { service_dirs[at - 1] }
         let assets = if inputs.keep { asset_dirs[at].clone() } else if at == 0 { "/assets" } else { "/service-assets/${at - 1}" }
-        let spec = match try read_worker(from, assets, if at == 0 { environment } else { "" }, at == 0, secrets, mut inputs) {
+        let spec = match try read_worker(from, assets, if at == 0 { environment } else { "" }, at == 0, secrets, databases, mut inputs) {
             .Ok(spec) => spec,
             .Err(config.AppError { message }) => fail config.AppError { message: if at == 0 { message } else { "--service number ${at}: ${message}" } },
         }
@@ -273,10 +294,34 @@ priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], environment: 
             if other.name == spec.name { fail config.AppError { message: "two Workers have the name \"${spec.name}\"" } }
         }
         spec.config.limits = spec.config.limits.capped(ceilings)
+        let (tokens, federated) = config.binding_uses(spec.options.clone())
+        uses_tokens = uses_tokens || tokens
+        uses_federated = uses_federated || federated
         specs.push(spec)
     }
     let (allowed_classes, allowed_workers) = resolve_bindings(mut specs)?
+    let migrations = config.plan([s.name.clone() for s in specs], [s.config.migrations.clone() for s in specs])?
+    for i in 0..specs.len() {
+        let name = specs[i].name.clone()
+        specs[i].released = migrations.released.get(name) ?? []
+        for cls in specs[i].config.classes {
+            if config.removed(migrations.steps, cls) { fail config.AppError { message: "The migrations remove the bound class ${cls}" } }
+            if migrations.owners.get_view(cls) is .Some(owner) && owner != name {
+                fail config.AppError { message: "Worker ${name} still claims the migrated class ${cls}" }
+            }
+        }
+        // A transfer can leave a class without a binding. Its alarms still need its export.
+        for cls in migrations.owners.keys() {
+            if migrations.owners.lookup(cls) == .Some(name.clone()) && !specs[i].config.classes.contains(cls) { specs[i].config.classes.push(cls.clone()) }
+        }
+    }
     let tails = config.resolve_tails([s.name.clone() for s in specs], [s.config.tail_consumers.clone() for s in specs])?
+    // An app naming a manifest feature this binary does not serve fails before any program
+    // starts.
+    let features: Vec<str> = []
+    if uses_tokens { features.push(oidc.FEATURE_OIDC_TOKENS_V1.clone()) }
+    if uses_federated { features.push(oidc.FEATURE_FEDERATED_CREDENTIALS_V1.clone()) }
+    if oidc.check_served(features) is .Some(why) { fail config.AppError { message: why } }
     let programs: Vec<WorkerProgram> = []
     let classes: Vec<str> = [config.CACHE_CLASS.clone()]
     let queues: Vec<str> = []
@@ -317,5 +362,5 @@ priv fn load_app(dir: str, service_dirs: [str], asset_dirs: [str], environment: 
         programs[i].build = if tag_builds { std.enc.hex_32(std.crypto.sha256("${plain}\n${bindings}")) } else { plain }
     }
     let system_build = std.enc.hex_32(std.crypto.sha256("${HOST_BUILD}\n${ENGINE_PIN}\n${intl.DATA_PIN}\n${system}"))
-    App { programs, runtime, system, classes, system_build }
+    App { programs, migrations, runtime, system, classes, system_build }
 }

@@ -59,7 +59,8 @@ pub fn Front.join_fleet(mut f: Front, frame: wire.Frame) {
 pub fn Front.take_from_fleet(mut f: Front, t: str, frame: wire.Frame) -> bool needs { FrontServices } {
     let port = frame.number("port") ?? 0
     let now = f.now.ms
-    if f.switch.stopping && t != "stored" && t != "durable" && t != "lost" && t != "hydrated" && t != "complete" { return true }
+    if f.switch.stopping && t == "quiesce" { return true }
+    if f.switch.hibernating && t != "stored" && t != "durable" && t != "lost" && t != "hydrated" && t != "complete" { return true }
     if t == "keys" {
         set_keys(mut f.fleet.membership, frame)
         std.sys.Stdio.eprintln("[blade] fleet keys updated")

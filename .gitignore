@@ -5,6 +5,7 @@ bin/
 .dev.vars*
 .bless/
 pkg/cell/js.blood
+pkg/blade/blood_js.blood
 __pycache__/
 dist/
 node_modules/

@@ -34,6 +34,7 @@ interface ResponseInit {
   headers?: HeadersInit | null;
   webSocket?: unknown;
   encodeBody?: string;
+  cf?: unknown;
 }
 
 type BodyData = string | Uint8Array | ReadableStream | null;
@@ -191,7 +192,7 @@ class Body {
     const stream = data instanceof ReadableStream ? data : _bytesStream(data === null ? new Uint8Array() : _utf8(data).slice());
     return stream.pipeThrough(new TextDecoderStream());
   }
-  async json(): Promise<unknown> { return JSON.parse(await this.text()); }
+  async json<T = unknown>(): Promise<T> { return JSON.parse(await this.text()); }
   async blob(): Promise<Blob> {
     const bytes = await this.bytes();
     const raw = (this as unknown as Request).headers.get("content-type") ?? "";
@@ -202,6 +203,7 @@ class Body {
   }
 }
 
+_bindingClass(Body);
 Object.defineProperty(Blob.prototype, "textStream", {
   configurable: true, enumerable: true, writable: true,
   value(this: Blob) { return this.stream().pipeThrough(new TextDecoderStream()); },
@@ -268,6 +270,7 @@ let _incomingMarker: "none" | "bare" | "framed" = "none";
 class Request extends Body {
   declare [Symbol.toStringTag]: string;
   constructor(input: string | Request | URL, init?: RequestInit) {
+    if (!arguments.length) throw new TypeError("Failed to construct 'Request': constructor parameter 1 is not of type 'Request or string'.");
     const incomingKind = _incomingMarker;
     const incoming = incomingKind !== "none";
     const incomingFramed = incomingKind === "framed";
@@ -348,7 +351,7 @@ class Request extends Body {
   get headers(): Headers { return _reqStateOf(this).headers; }
   set headers(_: never) { throw new TypeError("Cannot assign to read only property 'headers' of object '#<Request>'"); }
   get redirect(): string { return _reqStateOf(this).redirect; }
-  get signal(): AbortSignal { return _reqStateOf(this).signal ??= new AbortSignal(); }
+  get signal(): AbortSignal { return _reqStateOf(this).signal ??= new AbortController().signal; }
   get integrity(): string { return _reqStateOf(this).integrity; }
   get keepalive(): boolean { return _reqStateOf(this).keepalive; }
   get fetcher(): null { return _reqStateOf(this).fetcher; }
@@ -371,7 +374,7 @@ class Request extends Body {
     return req;
   }
 }
-_setTag(Request.prototype, "Request");
+_bindingClass(Request);
 
 // A private request made and dispatched in one synchronous call can take its snapshot in the cell.
 class _FetchRequest extends Request {}
@@ -384,9 +387,10 @@ interface ResponseState {
   statusText: string;
   headers: Headers;
   webSocket: unknown;
+  cf: unknown;
   url: string;
   redirected: boolean;
-  type: string;
+  type: "default" | "error" | "basic";
   encoded: boolean;
 }
 const _resStates = new WeakMap<Response, ResponseState>();
@@ -429,7 +433,7 @@ class Response extends Body {
     super();
     _initBody(this, actualBody, headers, false);
     _resStates.set(this, {
-      status, statusText, headers, webSocket,
+      status, statusText, headers, webSocket, cf: o.cf,
       url: "", redirected: false, type: "default", encoded: encode === "manual",
     });
   }
@@ -439,12 +443,13 @@ class Response extends Body {
   get webSocket(): unknown { return _resStateOf(this).webSocket; }
   get url(): string { return _resStateOf(this).url; }
   get redirected(): boolean { return _resStateOf(this).redirected; }
-  get type(): string { return _resStateOf(this).type; }
+  get type(): "default" | "error" | "basic" { return _resStateOf(this).type; }
+  get cf(): unknown { return _resStateOf(this).cf; }
   get ok(): boolean { const st = _resStateOf(this).status; return st >= 200 && st < 300; }
   clone(): Response {
     const s = _resStateOf(this);
     const copy = new Response(_splitBody(this), {
-      status: s.status, statusText: s.statusText, headers: s.headers,
+      status: s.status, statusText: s.statusText, headers: s.headers, cf: s.cf,
       encodeBody: s.encoded ? "manual" : "automatic",
     });
     const state = _resStateOf(copy);
@@ -481,13 +486,14 @@ class Response extends Body {
     return response;
   }
 }
-_setTag(Response.prototype, "Response");
+_bindingClass(Response);
+_bindingMethods(Response);
 
 const _REDIRECT_ERROR = 'Received a redirect response with redirect mode set to "error".';
 const _BAD_LOCATION = "Invalid Location header; unable to follow redirect.";
 const _STREAM_REDIRECT = "A request with a one-time-use body (it was initialized from a stream, not a buffer) encountered a redirect requiring the body to be retransmitted. To avoid this error in the future, construct this request from a buffer-like body initializer.";
 
-type FetchService = ServiceOptions | { certificateId: string } | { kind: "mail-webhook" } | { kind: "ai"; model: string };
+type FetchService = ServiceOptions | { certificateId: string } | { kind: "mail-webhook" } | { kind: "ai"; model: string } | { kind: "federated"; binding: string };
 const _fetch = (to: ObjectAddress | string, request: Request, service?: FetchService): Promise<Response> =>
   _afterInput(_fetchThrough(to, request, service));
 

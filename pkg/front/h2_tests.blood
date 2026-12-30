@@ -159,4 +159,45 @@ test "HTTP/2 enforces the concurrent stream limit before dispatch" {
     for _ in 0..65 { let _ = peer.open_stream(request_fields(), true, mut c.input)? }
     c.advance(h2_now())
     assert c.frames.len() == 64 && !c.h2[0].closed
+    c.output.clear()
+    c.go_away(2)
+    assert std.enc.hex_str(c.output.view_of()) == "0000080700000000000000007f00000000"
+}
+
+test "GOAWAY accepts no new streams but drains the upload and a window-blocked reply" {
+    let c = h2_client()
+    let peer = http.H2Conn.open(.Client, http.H2Config { mode: .Streaming, initial_stream_window: 1 }, mut c.input)
+    let id = peer.open_stream(request_fields(), false, mut c.input)?
+    let other = peer.open_stream(request_fields(), true, mut c.input)?
+    peer.cancel(other, mut c.input)
+    c.advance(h2_now())
+    c.frames.clear()
+    c.output.clear()
+    c.go_away(2)
+    c.go_away(2)
+    assert std.enc.hex_str(c.output.view_of()) == "0000080700000000000000000300000000"
+    c.sent(c.output.len(), 2)
+    let _ = peer.open_stream(request_fields(), true, mut c.input)?
+    peer.send_data(id, "tail", true, mut c.input)?
+    c.advance(h2_now())
+    assert c.frames.pop_front() is .Some(data) && data.text("t") == .Some("data") && std.bytes.eq(data.payload, "tail")
+    assert c.frames.pop_front() is .Some(end) && end.text("t") == .Some("end") && c.frames.is_empty()
+    c.receive(wire.Frame { head: std.json.Value.parse("{\"t\":\"res\",\"id\":1,\"status\":200}")?, payload: [65, 66] }, h2_now())
+    c.sent(c.output.len(), 3)
+    assert !c.is_finished() && c.h2[0].conn.queued_out(id) == 1
+    let _ = c.input.push_hex_decoded("00000408000000000100000001")?
+    c.advance(h2_now())
+    assert !c.is_finished() && c.state is .Closing
+    c.sent(c.output.len(), 4)
+    assert c.is_finished()
+}
+
+test "an idle HTTP/2 connection closes as soon as GOAWAY is written" {
+    let c = with_settings()?
+    c.go_away(2)
+    assert std.enc.hex_str(c.output.view_of()) == "0000080700000000000000000000000000"
+    c.sent(16, 3)
+    assert !c.is_finished()
+    c.sent(1, 4)
+    assert c.is_finished()
 }

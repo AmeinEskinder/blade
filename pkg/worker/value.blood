@@ -1,0 +1,210 @@
+/// The values that cross between Blood and JavaScript.
+namespace worker
+
+/// What JavaScript has in memory and Blood calls: a binding, a socket, a stream. One that came with an
+/// event is gone when the handler returns. What a Durable Object got while it was made stays.
+@derive(Copy, Eq, Show)
+pub struct Object { priv id: u32 }
+
+/// A JavaScript value. Plain data is copied, anything else is an [[Object]]. `undefined` is `Null`,
+/// a `Date` a number of milliseconds, a `BigInt` its digits.
+@derive(Eq)
+pub enum Value {
+    Null,
+    Bool { value: bool },
+    Number { value: f64 },
+    Text { value: str },
+    Bytes { value: Vec<u8> },
+    List { items: Vec<Value> },
+    Map { fields: Vec<Field> },
+    Object { value: Object },
+}
+
+@derive(Eq)
+pub struct Field { pub name: str, pub value: Value }
+
+pub fn Value.bool(value: bool) -> Value { .Bool { value } }
+/// JavaScript's numbers hold integers exactly up to 2^53.
+pub fn Value.int(value: i64) -> Value { .Number { value: value.to_f64() } }
+pub fn Value.float(value: f64) -> Value { .Number { value } }
+pub fn Value.text(value: str) -> Value { .Text { value: value.clone() } }
+pub fn Value.bytes(value: [u8]) -> Value { .Bytes { value: value.to_vec() } }
+pub fn Value.list(move items: Vec<Value>) -> Value { .List { items } }
+pub fn Value.map(move fields: Vec<Field>) -> Value { .Map { fields } }
+pub fn Value.object(value: Object) -> Value { .Object { value } }
+
+/// The field `name` of an object; `.None` for one that is missing or `null`.
+pub fn Value.get(v: Value, name: str) -> Option<view Value> from { v } {
+    if v is .Map { fields } {
+        for i in 0..fields.len() {
+            if fields[i].name == name { return if fields[i].value is .Null { .None } else { .Some(fields[i].value) } }
+        }
+    }
+    .None
+}
+
+/// The items of a list; empty for anything else.
+pub fn Value.into_items(move v: Value) -> Vec<Value> { match move v { .List { items } => items, _ => [] } }
+
+pub fn Value.as_text(v: Value) -> Option<str> { if v is .Text { value } { .Some(value.clone()) } else { .None } }
+pub fn Value.as_bool(v: Value) -> Option<bool> { if v is .Bool { value } { .Some(value) } else { .None } }
+pub fn Value.as_f64(v: Value) -> Option<f64> { if v is .Number { value } { .Some(value) } else { .None } }
+/// A number without a fraction.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    if v is .Number { value } && value.to_i64().to_f64() == value { .Some(value.to_i64()) } else { .None }
+}
+pub fn Value.as_object(v: Value) -> Option<Object> { if v is .Object { value } { .Some(value) } else { .None } }
+
+/// The bytes of a value that has some; those of a text are UTF-8.
+pub fn Value.into_bytes(move v: Value) -> Option<Vec<u8>> {
+    match move v {
+        .Bytes { value } => .Some(value),
+        .Text { value } => .Some(std.text.into_bytes(move value).into_vec()),
+        _ => .None,
+    }
+}
+
+/// The value as `T`, as if it were JSON: whole numbers are integers, and a field that is `null` is missing.
+pub fn Value.to<T: std.Json>(v: Value) -> T fails { Error } { parse_json(json_of(v).encode())? }
+
+/// Anything that has a JSON form as a value.
+pub fn Value.of<T: std.Json>(value: T) -> Value { of_json((try std.json.Value.parse(std.json.encode(value))).ok() ?? .Null) }
+
+priv fn parse_json<T: std.Json>(text: str) -> T fails { Error } {
+    match try std.json.decode<T>(text) {
+        .Ok(value) => value,
+        .Err(bad) => fail Error { name: "SyntaxError", message: bad.format() },
+    }
+}
+
+priv fn json_of(v: Value) -> std.json.Value {
+    match v {
+        .Null | .Object { .. } => .Null,
+        .Bool { value } => .Bool { value },
+        .Number { value } => if v.as_i64() is .Some(n) { std.json.Value.from_i64(n) } else { std.json.Value.from_f64(value) },
+        .Text { value } => .Str { value: value.clone() },
+        .Bytes { value } => {
+            let out = std.buf.new<std.json.Value>()
+            for b in value { out.push(std.json.Value.from_u64(b.to_u64())) }
+            .List { items: out }
+        },
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for item in items { out.push(json_of(item)) }
+            .List { items: out }
+        },
+        .Map { fields } => {
+            let out = std.json.object()
+            for f in fields { if !(f.value is .Null) { out.push(f.name, json_of(f.value)) } }
+            out.finish()
+        },
+    }
+}
+
+priv fn of_json(v: std.json.Value) -> Value {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Str { value } => .Text { value: value.clone() },
+        .List { items } => { let out: Vec<Value> = []; for i in 0..items.len() { out.push(of_json(items[i])) }; .List { items: out } },
+        .Object { keys, values } => {
+            let out: Vec<Field> = []
+            for i in 0..keys.len() { out.push(Field { name: keys[i].clone(), value: of_json(values[i]) }) }
+            .Map { fields: out }
+        },
+        _ => .Number { value: v.as_f64() ?? 0.0 },
+    }
+}
+
+/// The options of a call: a field for each value that there is. `Null` is none, as some of the host's options refuse it.
+priv fn options(move fields: Vec<(str, Option<Value>)>) -> Value {
+    let out: Vec<Field> = []
+    for pair in move fields {
+        let (name, found) = move pair
+        if found is .Some(value) && !(value is .Null) { out.push(Field { name, value }) }
+    }
+    Value.map(out)
+}
+
+// The bytes of a value: `js/blood.ts` is the other side and says what they are.
+
+priv fn push_value(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Null => out.push_byte(0),
+        .Bool { value } => out.push_byte(if value { 2 } else { 1 }),
+        .Number { value } => { out.push_byte(3); out.push_u64_le(value.to_bits()) },
+        .Text { value } => { out.push_byte(4); push_text(mut out, value) },
+        .Bytes { value } => {
+            out.push_byte(5)
+            out.push_u32_le(value.len().to_u32())
+            out.push_bytes(value)
+        },
+        .List { items } => { out.push_byte(6); push_values(mut out, items) },
+        .Map { fields } => {
+            out.push_byte(7)
+            out.push_u32_le(fields.len().to_u32())
+            for f in fields {
+                push_text(mut out, f.name)
+                push_value(mut out, f.value)
+            }
+        },
+        .Object { value } => { out.push_byte(8); out.push_u32_le(value.id) },
+    }
+}
+
+priv fn push_values(mut out: std.bytes.Bytes, items: [Value]) {
+    out.push_u32_le(items.len().to_u32())
+    for item in items { push_value(mut out, item) }
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+/// Reads what the host wrote, which is well formed.
+priv struct Reader { bytes: Vec<u8>, at: u64 = 0 }
+
+fn Reader.byte(mut r: Reader) -> u8 { r.at += 1; r.bytes[r.at - 1] }
+fn Reader.count(mut r: Reader) -> u32 { r.at += 4; std.bytes.load_u32_le(r.bytes, r.at - 4) }
+
+fn Reader.text(mut r: Reader) -> str {
+    let len = r.count().to_u64()
+    r.at += len
+    std.text.from_utf8_lossy(r.bytes[r.at - len..r.at])
+}
+
+fn Reader.value(mut r: Reader) -> Value {
+    match r.byte() {
+        1 => .Bool { value: false },
+        2 => .Bool { value: true },
+        3 => { r.at += 8; .Number { value: f64.from_bits(std.bytes.load_u64_le(r.bytes, r.at - 8)) } },
+        4 => .Text { value: r.text() },
+        5 => {
+            let len = r.count().to_u64()
+            r.at += len
+            .Bytes { value: r.bytes[r.at - len..r.at].to_vec() }
+        },
+        6 => {
+            let count = r.count()
+            let items: Vec<Value> = Vec.with_capacity(count.to_u64())
+            for _ in 0..count { items.push(r.value()) }
+            .List { items }
+        },
+        7 => {
+            let count = r.count()
+            let fields: Vec<Field> = Vec.with_capacity(count.to_u64())
+            for _ in 0..count { fields.push(Field { name: r.text(), value: r.value() }) }
+            .Map { fields }
+        },
+        8 => .Object { value: Object { id: r.count() } },
+        _ => .Null,
+    }
+}
+
+/// The answer to a call: whether there was an error, then its name and message, or the value.
+priv fn read_answer(move bytes: Vec<u8>) -> Value fails { Error } {
+    let r = Reader { bytes }
+    if r.value() is .Bool { value: true } { fail Error { name: r.value().as_text() ?? "Error", message: r.value().as_text() ?? "" } }
+    r.value()
+}

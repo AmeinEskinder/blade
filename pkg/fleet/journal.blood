@@ -87,18 +87,24 @@ priv fn upload_vote(b: bucket.Bucket, c: Change, bytes: [u8]) needs { FleetServi
 }
 
 /// A last resort for an alarm whose owner died, even when nobody asks for the object.
-priv fn repair(b: bucket.Bucket, dir: str, c: Change) needs { FleetServices } fails { std.sys.IoError, bucket.Unavailable } {
+priv fn repair(b: bucket.Bucket, dir: str, c: Change, voter: str) needs { FleetServices } fails { std.sys.IoError, bucket.Unavailable } {
     let bytes = read_change(dir, c)? ?? return
-    let record = b.get(c.object.owner_key())? ?? fail bucket.Unavailable { why: "a journal has no owner" }
+    let .Some(record) = b.get(c.object.owner_key())? else {
+        // A disk offline across a migration can hold an extra vote for the old name.
+        if b.etag_of("retired/${c.object.cls}")? is .None { fail bucket.Unavailable { why: "a journal has no owner" } }
+        let _ = try std.sys.Fs.remove("${dir}/${c.name()}")
+        return
+    }
     let owner = Owner.parse(record.body) ?? fail bucket.Unavailable { why: "damaged ownership record" }
-    if owner.base == c.epoch { upload_vote(b, c, bytes)? }
+    // A class that was removed and created again may be at epoch one again.
+    if owner.base == c.epoch && owner.voters.split(",").contains(voter) { upload_vote(b, c, bytes)? }
     let _ = try std.sys.Fs.remove("${dir}/${c.name()}")
 }
 
 /// Only after the last vote of this incarnation, under the data lock. Its receipt can stand in
 /// for this node in a later recovery, even though its next run has a different name.
 priv fn drain(b: bucket.Bucket, dir: str, node: str) needs { FleetServices } fails { std.sys.IoError, bucket.Unavailable } {
-    for c in scan(dir)? { repair(b, dir, c)? }
+    for c in scan(dir)? { repair(b, dir, c, node)? }
     if node_name(node) {
         let _ = b.put("drained/${node}", "", .Any)?
         b.delete(lease_key(node))?

@@ -5,8 +5,30 @@ namespace front
 
 /// How long to look for an object: until the lease of a node that died has expired, and more.
 priv const MAX_FINDING_MS: u64 = 25_000
+/// At most 166 bytes for class/id, plus the count and JSON punctuation, per entry.
+priv const MAX_SAMPLED: u64 = 4096
 
 priv fn route_key(cls: str, id: str) -> str { "${cls}/${id}" }
+
+/// Count a turn on the node that runs it, including a request that waited for locate.
+pub fn Switch.count_turn(mut s: Switch, cls: str, id: str) {
+    s.object_turns += 1
+    let key = route_key(cls, id)
+    if s.activity.len() < MAX_SAMPLED || s.activity.contains(key) {
+        let count = s.activity.lookup(key) ?? 0
+        s.activity.insert(key, count + 1)
+    }
+}
+
+/// Only the local fleet process gets the names.
+pub fn Switch.ping_fleet(mut s: Switch, mut out: std.bytes.Bytes) {
+    let turns = std.mem.replace(mut s.object_turns, 0)
+    let sample = std.json.object()
+    for key in s.activity.keys_view() { sample.push(key, std.json.Value.from_u64(s.activity.lookup(key) ?? 0)) }
+    s.activity.clear()
+    let data = sample.finish().encode()
+    wire.push(mut out, "{\"t\":\"ping\",\"turns\":${turns}}", data)
+}
 
 /// The key of the object that `f` names in its own head.
 priv fn named_key(f: wire.Frame) -> str { route_key(f.text("cls") ?? "", f.text("obj") ?? "") }
@@ -89,7 +111,7 @@ pub fn Switch.found(mut s: Switch, port: u64, to: u64, now_ms: u64) {
     s.routes.insert(route_key(sought.cls, sought.id), to)
     for number in s.requests.keys() {
         if s.requests.lookup(number) is .Some(r) && r.to == port {
-            if to < s.cells { s.object_turns += 1 }
+            if to < s.cells { s.count_turn(sought.cls, sought.id) }
             s.requests.insert(number, Request { to, ..r })
             s.redirect(r.from, to, sought, now_ms)
         }

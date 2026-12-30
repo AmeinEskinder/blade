@@ -147,6 +147,8 @@ test "list xml parses" {
     assert parsed.entries.len() == 2u64
     assert parsed.entries[0].key == "2006/February/sample.jpg"
     assert parsed.entries[0].size == 123u64
+    assert parsed.entries[0].modified is .Some(t) && t.ns == 1_767_225_600_000_000_000
+    assert parsed.entries[1].modified is .None
     assert parsed.entries[1].key == "2006/a&b.txt"
     assert parsed.entries[1].size == 0u64
     let flat = parse_list("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a</Key><Size>7</Size></Contents></ListBucketResult>")?
@@ -158,6 +160,8 @@ test "list xml parses" {
     assert garbage
     let short = try { parse_list("<ListBucketResult>")?; false } catch { Unavailable { .. } => true }
     assert short
+    assert (try parse_list("<ListBucketResult><IsTruncated>false</IsTruncated>")).is_err()
+    assert (try parse_list("<ListBucketResult><IsTruncated>false</IsTruncated><KeyCount>1</KeyCount></ListBucketResult>")).is_err()
 }
 
 test "an upload in parts ends with every etag" {

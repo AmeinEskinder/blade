@@ -39,6 +39,29 @@ def holds(node, keys):
     return all(now[k]["node"] == Path(node.data, "replicas/node").read_text() for k in keys)
 
 
+def bookmarks():
+    a = Node(1, prefix="bookmarks")
+    check("first version", a.get("add/pitr/first"), "1")
+    first = a.get("mark/pitr")
+    for i in range(18):
+        a.get(f"add/pitr/v{i}")
+    undo = a.get(f"restore/pitr/{first}")
+    check("a later undo point", undo > first and undo == a.get("mark/pitr"))
+    check("scheduling leaves the owner alone", a.get("count/pitr"), "19")
+    a.get("reset/pitr")
+    check("the owner publishes the restored database", a.get("list/pitr"), "first")
+    restored = a.get("mark/pitr")
+    check("restore advances the bookmark", restored > undo)
+    a.crash()
+    b = Node(2, prefix="bookmarks")
+    check("another node sees the restored state", b.get("list/pitr"), "first")
+    check("the old epoch's undo point still works", b.get(f"restore/pitr/{undo}") >= restored)
+    b.stop()
+    c = Node(3, prefix="bookmarks")
+    check("an unconsumed restore follows the object", c.get("count/pitr"), "19")
+    c.stop()
+
+
 def clean_hibernation():
     if ENDPOINT: return
     a, b = Node(1, prefix="sleep", peers=True), Node(2, prefix="sleep", peers=True)
@@ -303,6 +326,46 @@ def spreading():
     check("one new epoch per move", sorted(now[k]["epoch"] - owners[k]["epoch"] for k in keys), [0, 0, 0, 1, 1, 1])
     check("both routes see every change in order",
           all(n.get(f"list/{k}") == ",".join(history) for k, history in histories.items() for n in (a, b)))
+    a.stop()
+    b.stop()
+
+
+def hotspots():
+    if ENDPOINT: return
+    a, b = Node(1, prefix="hot"), Node(2, prefix="hot")
+    hot = created(a, "north") | created(a, "south")
+    cold = created(b, "east") | created(b, "west")
+    check("two objects each before the traffic", len(hot) == len(cold) == 2 and holds(a, hot) and holds(b, cold))
+    other = Path(b.data, "replicas/node").read_text()
+    errors = []
+    stop = threading.Event()
+
+    def drive():
+        try:
+            while not stop.is_set():
+                for name in ("north", "south"):
+                    answer = a.get(f"count/{name}")
+                    if answer != "1": raise ValueError((name, answer))
+                time.sleep(.01)
+        except Exception as e:
+            errors.append(str(e))
+
+    def split():
+        now = bucket()["owners"]
+        return sum(now[k]["node"] == other and now[k]["base"] == now[k]["epoch"] for k in hot) == 1
+
+    thread = threading.Thread(target=drive)
+    thread.start()
+    try:
+        check("equal counts still share the two busy objects", eventually(split, 15))
+        time.sleep(4)
+        now = bucket()["owners"]
+        check("count balancing never sends the busy object back", split() and sorted(now[k]["epoch"] for k in hot) == [1, 2])
+    finally:
+        stop.set()
+        thread.join()
+    check("every call finished through the handoff", errors, [])
+    check("both routes see the same writes", all(n.get(f"list/{k}") == "first" for n in (a, b) for k in ("north", "south")))
     a.stop()
     b.stop()
 
@@ -708,7 +771,7 @@ export default class extends WorkerEntrypoint {
         sha = pointer["sha256"]
         with urllib.request.urlopen(base + f"/test/deploy/apps/{sha}.bundle") as answer:
             data = answer.read()
-        assert pointer == {"format": 1, "services": 1, "sha256": hashlib.sha256(data).hexdigest()}
+        assert pointer["format"] == 1 and pointer["services"] == 1 and sha == hashlib.sha256(data).hexdigest()
         if check_secrets:
             check("deploy includes the AI declaration without the token", b'"ai":{"binding":"AI"}' in data.replace(b" ", b"") and b"SECRET_AI_TOKEN" not in data)
             check("deploy lists uploaded files and excludes secrets",
@@ -899,6 +962,193 @@ export default class extends WorkerEntrypoint {
     for n in nodes: n.stop()
 
 
+def class_migrations():
+    app, service = Path(work, "move"), Path(work, "source")
+    app.mkdir()
+    service.mkdir()
+    template = Path(ROOT, "tests/migrations/worker.js").read_text()
+    base = f"http://127.0.0.1:{S3_PORT}"
+    env = dict(os.environ, AWS_ACCESS_KEY_ID="key", AWS_SECRET_ACCESS_KEY=S3_SECRET)
+    cmd = [f"{ROOT}/bin/blade", "deploy", app, "--service", service, "--bucket", "s3://test/move", "--endpoint", base]
+    source = [{"tag": "one", "new_sqlite_classes": ["Room"]}]
+    target = []
+
+    def prepare(version, cls, remote):
+        binding = {"name": "ROOMS", "class_name": cls}
+        if remote: binding["script_name"] = "svc"
+        config = {"migrations": target, "vars": {"VERSION": version}}
+        if cls: config["durable_objects"] = {"bindings": [binding]}
+        (app / "wrangler.json").write_text(json.dumps(config))
+        (service / "wrangler.json").write_text(json.dumps({"name": "svc", "migrations": source}))
+        worker = template.replace("Room", cls or "Unused")
+        (app / "worker.js").write_text(worker[worker.index("export default"):] if remote else worker)
+        (service / "worker.js").write_text(worker if remote else "export default {};")
+
+    def deploy(ok=True):
+        result = subprocess.run(cmd, env=env, capture_output=True, timeout=40)
+        if ok and result.returncode: raise RuntimeError(result.stderr.decode())
+        return result
+
+    def record(name):
+        with urllib.request.urlopen(f"{base}/test/move/{name}.json") as response:
+            return json.load(response)
+
+    def running(version):
+        try: return all(node.get("up", timeout=2) == version for node in nodes)
+        except OSError: return False
+
+    prepare("one", "Room", True)
+    deploy()
+    nodes = [Node(i, prefix="move", app=None, cells=1, peers=True) for i in [6, 7]]
+    a, b = nodes
+    saved = json.loads(a.get("write"))
+    check("the service wrote SQL, KV, an alarm and live memory", saved[1:3] == ["sql", "kv"] and saved[3] > 0 and saved[4] == 1)
+    saved[4] = 0
+    source.append({"tag": "two", "renamed_classes": [{"from": "Room", "to": "Hall"}]})
+    prepare("two", "Hall", True)
+    # Kill the writer before its first ledger write. A replacement must still be able
+    # to reopen the previous app when the destination turns out to be occupied.
+    prior = record("app")
+    occupied = f"{base}/test/move/cells/Hall/taken"
+    with urllib.request.urlopen(urllib.request.Request(occupied, b"existing", method="PUT")): pass
+    a.signal(signal.SIGSTOP)
+    try:
+        writer = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            check("the writer fenced the fleet before checking destinations", eventually(lambda: "migrating" in record("app")))
+        finally:
+            writer.kill()
+            writer.wait()
+        expired = record("app")
+        expired["until"] = 0
+        with urllib.request.urlopen(urllib.request.Request(
+                f"{base}/test/move/app.json", json.dumps(expired).encode(), method="PUT")): pass
+    finally:
+        a.signal(signal.SIGCONT)
+    conflict = deploy(False)
+    with urllib.request.urlopen(occupied) as response:
+        check("a conflicting rename after a crash reopens the old app and keeps both classes",
+              conflict.returncode == 1 and b"destination already has data" in conflict.stderr and response.read() == b"existing"
+              and record("app") == prior and record("migrations")["tags"] == ["one"] and eventually(lambda: running("one"), 20)
+              and json.loads(b.get("read"))[:4] == saved[:4])
+    with urllib.request.urlopen(urllib.request.Request(occupied, method="DELETE")): pass
+    key, = [k for k in bucket()["owners"] if k.startswith("move/cells/Room/")]
+    voters = {Path(n.data, "replicas/node").read_text() for n in nodes}
+    check("both disks can confirm before the rename", eventually(
+        lambda: set(bucket()["owners"][key]["voters"].split(",")) == voters))
+    rejected = bucket()["requests"].get("rejected", 0)
+    bucket(reject_ltx=True)
+    try:
+        saved[2] = "on peers"
+        change = json.loads(a.get("change", timeout=4))
+        check("both disks confirm a change while the bucket refuses it", change[:4] == saved[:4]
+              and eventually(lambda: bucket()["requests"].get("rejected", 0) > rejected))
+        thread, result = in_background(deploy)
+        check("a migration closes admission", eventually(lambda: "migrating" in record("app")))
+        rival = deploy(False)
+    finally:
+        bucket(reject_ltx=False)
+    thread.join(40)
+    check("only the holder of the deployment fence moves objects",
+          getattr(result.get("result"), "returncode", 1) == 0 and (rival.returncode == 0 or b"migration is in progress" in rival.stderr))
+    check("both nodes rejoin after the rename", eventually(lambda: running("two"), 20))
+    check("a peer reads the same named id, SQL, KV and alarm with a fresh heap", json.loads(b.get("read")), saved)
+    keys = [k for k in bucket()["keys"] if k.startswith("move/")]
+    check("the wake hint moved with the LTX files",
+          any("/cells/Hall/" in k and k.endswith(".ltx") for k in keys)
+          and any("/wake/" in k and "-Hall-" in k for k in keys)
+          and not any("/cells/Room/" in k or "-Room-" in k for k in keys))
+    deploy()
+    check("repeating the deploy preserves the data", json.loads(a.get("read")), saved)
+    target.append({"tag": "three", "transferred_classes": [{"from": "Hall", "from_script": "svc", "to": "Hall"}]})
+    prepare("three", "Hall", False)
+    deploy()
+    check("the main Worker owns the service's class", eventually(lambda: running("three"), 20))
+    check("a same-name transfer keeps its data", json.loads(a.get("read")), saved)
+    source[0]["tag"] = "changed"
+    prepare("bad", "Hall", False)
+    bad = deploy(False)
+    check("mutating an applied tag leaves the deployment alone",
+          bad.returncode == 1 and b"migrations.json" in bad.stderr and running("three"))
+    source[0]["tag"] = "one"
+    for node in nodes: node.stop()
+    prior = record("app")
+    target.append({"tag": "four", "renamed_classes": [{"from": "Hall", "to": "Meeting"}]})
+    prepare("four", "Meeting", False)
+    bucket(reject_wake=True)
+    try:
+        broken = deploy(False)
+    finally:
+        bucket(reject_wake=False)
+    keys = bucket()["keys"]
+    check("an interrupted move leaves the tag pending after copying the database",
+          broken.returncode == 1 and "pending" in record("migrations") and "migrating" in record("app")
+          and any(k.startswith("move/cells/Meeting/") and k.endswith(".ltx") for k in keys)
+          and any(k.startswith("move/wake/") and "-Hall-" in k for k in keys))
+    deploy()
+    nodes = [Node(i, prefix="move", app=None, cells=1, peers=True) for i in [6, 7]]
+    check("the interrupted move resumes with the same id and alarm", json.loads(nodes[0].get("read")), saved)
+    resumed = record("app")
+    check("the resumed writer kept the rollback bundle", resumed["previous"], prior["sha256"])
+    target.append({"tag": "five", "deleted_classes": ["Meeting"]})
+    prepare("five", "", False)
+    deploy()
+    check("the app runs after dropping the class", eventually(lambda: running("five"), 20))
+    check("no deleted objects or alarms remain", not any(
+        k.startswith("move/") and ("/cells/Meeting/" in k or "-Meeting-" in k or "-Hall-" in k) for k in bucket()["keys"]))
+    check("the shared ledger records each step once", record("migrations")["tags"], ["one", "two", "three", "four", "five"])
+    for node in nodes: node.stop()
+
+
+def artifacts():
+    base = f"http://127.0.0.1:{S3_PORT}"
+    prefix = "collect/"
+    app = Path(work, "collect")
+    app.mkdir()
+    (app / "wrangler.json").write_text(json.dumps({"main": "worker.js", "migrations": [
+        {"tag": "one", "new_sqlite_classes": ["Old"]}, {"tag": "two", "deleted_classes": ["Old"]},
+    ]}))
+
+    def put(key, body):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        with urllib.request.urlopen(urllib.request.Request(base + "/test/" + prefix + key, data, method="PUT")): pass
+
+    def deploy(version):
+        (app / "worker.js").write_text(f'export default {{ fetch() {{ return new Response("{version}"); }} }};')
+        subprocess.run([f"{ROOT}/bin/blade", "deploy", app, "--bucket", "s3://test/collect", "--endpoint", base],
+                       env={**os.environ, "AWS_ACCESS_KEY_ID": "key", "AWS_SECRET_ACCESS_KEY": S3_SECRET},
+                       check=True, capture_output=True, timeout=30)
+        with urllib.request.urlopen(base + "/test/collect/app.json") as answer: return json.load(answer)
+
+    old, active, recent, rollback, current = [deploy(i)["sha256"] for i in range(5)]
+    check("redeploying the same app preserves rollback", deploy(4)["previous"], rollback)
+    with urllib.request.urlopen(base + "/test/collect/migrations.json") as answer: history = answer.read()
+    absent, voter, leased, fresh, owner = [c * 32 for c in "abfcd"]
+    for name in (absent, voter, leased, fresh): put("drained/" + name, b"")
+    put(f"nodes/{leased}.json", {"node": leased, "address": "127.0.0.1:1", "app": active,
+                                "expires_ms": int(time.time() * 1000) + 60_000})
+    for i in range(3):
+        put(f"cells/Thing/{i:064x}/own.json", {"node": owner, "epoch": 2, "base": 1,
+                                             "voters": f"{owner},{voter}" if i == 2 else ""})
+    put("apps/other.bundle", b"unrelated")
+    bundle = lambda sha: prefix + f"apps/{sha}.bundle"
+    marker = lambda name: prefix + "drained/" + name
+    keep = {bundle(s) for s in (active, recent, rollback, current)} | {marker(n) for n in (voter, leased, fresh)}
+    keep.update(prefix + key for key in ("apps/other.bundle", "migrations.json", "retired/Old"))
+    remove = {bundle(old), marker(absent)}
+    bucket(age=sorted((keep | remove) - {bundle(recent), marker(fresh)}), page_size=2)
+    try:
+        node = Node(1, prefix="collect", app=None)
+        check("old bundle and unreferenced receipt disappear", eventually(lambda: remove.isdisjoint(bucket()["keys"]), 15))
+        check("the current, rollback, live and recent files survive a paginated sweep", keep.issubset(bucket()["keys"]))
+        with urllib.request.urlopen(base + "/test/collect/migrations.json") as answer:
+            check("collection leaves the migration journal unchanged", answer.read(), history)
+        check("the current app still runs", node.get("up"), "4")
+        node.stop()
+    finally:
+        bucket(page_size=1000)
+
+
 def deployed_tails():
     fixture = Path(ROOT) / "tests/services/tails"
     subprocess.run([f"{ROOT}/bin/blade", "deploy", fixture / "observer", "--service", fixture / "producer",
@@ -942,7 +1192,10 @@ def everything():
     if not ENDPOINT:
         ipv6()
         deployments()
+        artifacts()
         deployed_tails()
+        class_migrations()
+    bookmarks()
     clean_hibernation()
     frozen_reads()
     bucket_blip()
@@ -950,6 +1203,7 @@ def everything():
     quorum()
     majority()
     spreading()
+    hotspots()
     connecting()
     hydration()
     outages(merging(restarts(together())))

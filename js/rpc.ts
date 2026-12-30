@@ -51,8 +51,11 @@ const _ownField = (value: unknown): PropertyDescriptor => {
 class LoopbackServiceStub extends Fetcher {}
 Object.defineProperty(DurableObjectStub, "name", { value: "DurableObject" });
 _bindingClass(Fetcher);
+_illegalConstructor(Fetcher);
 _bindingClass(DurableObjectStub);
+_illegalConstructor(DurableObjectStub);
 _bindingClass(LoopbackServiceStub);
+_illegalConstructor(LoopbackServiceStub);
 
 // Byte streams and HTTP bodies go over the link as they are. In a stream of values the
 // length of each chunk comes first, its high bit set for a Uint8Array sent as bytes.

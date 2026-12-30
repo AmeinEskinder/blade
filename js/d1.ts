@@ -57,12 +57,16 @@ interface D1Answer {
 type D1Query = (statements: D1PreparedStatement[], session?: D1SessionState) => Promise<D1Answer[]>;
 
 class D1PreparedStatement {
-  declare _query: D1Query;
-  declare _sql: string;
-  declare _params: unknown[];
-  constructor(query: D1Query, sql: unknown, params: unknown[]) { this._query = query; this._sql = String(sql); this._params = params; }
-  bind(...params: unknown[]): D1PreparedStatement { return new D1PreparedStatement(this._query, this._sql, params.map(_d1Param)); }
-  async all(): Promise<D1Result> { return (await this._query([this]))[0]._result(); }
+  #query: D1Query;
+  declare statement: string;
+  declare params: unknown[];
+  constructor(query: D1Query, sql: unknown, params: unknown[]) {
+    this.#query = query;
+    this.statement = String(sql);
+    this.params = params;
+  }
+  bind(...params: unknown[]): D1PreparedStatement { return new D1PreparedStatement(this.#query, this.statement, params.map(_d1Param)); }
+  async all(): Promise<D1Result> { return (await this.#query([this]))[0]._result(); }
   run(): Promise<D1Result> { return this.all(); }
   async first(column?: unknown): Promise<unknown> {
     const [row] = (await this.all()).results;
@@ -73,8 +77,9 @@ class D1PreparedStatement {
     }
     return row[column as string];
   }
-  async raw({ columnNames = false }: { columnNames?: unknown } = {}): Promise<unknown> {
-    const [{ columns, rows }] = await this._query([this]);
+  async raw(options?: { columnNames?: unknown }): Promise<unknown> {
+    const { columnNames = false } = options ?? {};
+    const [{ columns, rows }] = await this.#query([this]);
     return columnNames ? [columns, ...rows] : rows;
   }
 }
@@ -119,9 +124,13 @@ class D1DatabaseSession {
   }
 }
 
-_BINDINGS.d1 = ({ database_id }: { database_id: string }): unknown => {
-  const stub = _systemStub("$D1", database_id, ["query", "script", "dump"]);
-  const reported = async (call: Promise<unknown>, prefix: string = "D1_ERROR", line?: string): Promise<unknown> => {
+class D1Database extends WrappedBinding {
+  #stub: ReturnType<typeof _systemStub>;
+  constructor(stub: ReturnType<typeof _systemStub>) {
+    super();
+    this.#stub = stub;
+  }
+  async #reported(call: Promise<unknown>, prefix: string = "D1_ERROR", line?: string): Promise<unknown> {
     try { return await call; } catch (e) {
       let msg = String((e as { message?: unknown }).message ?? e);
       if (msg === "SQL code did not contain a statement.") msg = "No SQL statements detected.";
@@ -129,11 +138,11 @@ _BINDINGS.d1 = ({ database_id }: { database_id: string }): unknown => {
       if (line !== undefined) return Promise.reject(_d1Error("D1_EXEC_ERROR", `Error in line 1: ${line}: ${msg}`));
       throw _d1Error(prefix, msg);
     }
-  };
-  const query: D1Query = async (statements, session) => {
+  }
+  #query: D1Query = async (statements, session) => {
     if (statements.length === 0) throw _d1Error("D1_ERROR", "No SQL statements detected.");
-    const { answers, bookmark } = await reported(stub.query(
-      statements.map(({ _sql, _params }) => [_sql, _params]), session?.bookmark ?? null,
+    const { answers, bookmark } = await this.#reported(this.#stub.query(
+      statements.map(({ statement, params }) => [statement, params]), session?.bookmark ?? null,
     )) as { answers: D1RawAnswer[]; bookmark: string };
     // Two requests can finish out of order. Never move a session backwards.
     if (session && (session.bookmark === null || bookmark > session.bookmark)) session.bookmark = bookmark;
@@ -145,21 +154,23 @@ _BINDINGS.d1 = ({ database_id }: { database_id: string }): unknown => {
       },
     }));
   };
-  const database = {
-    prepare: (sql: unknown): D1PreparedStatement => new D1PreparedStatement(query, sql, []),
-    batch: async (statements: D1PreparedStatement[]): Promise<D1Result[]> => (await query(statements)).map((answer) => answer._result()),
-    async dump(): Promise<ArrayBuffer> {
-      const image = await reported(stub.dump(), "D1_DUMP_ERROR");
-      if (!(image instanceof ArrayBuffer)) throw _d1Error("D1_DUMP_ERROR", "Invalid database image");
-      return image;
-    },
-    async exec(sql: unknown): Promise<unknown> {
-      const { text, count, firstLine } = _d1ExecLines(String(sql));
-      if (count === 0) throw _d1Error("D1_EXEC_ERROR", `Error in line 1: ${firstLine}: No SQL statements detected.`);
-      const result = await reported(stub.script(text), "D1_EXEC_ERROR", firstLine) as { duration: number };
-      return { count, duration: result.duration };
-    },
-  };
+  prepare(sql: unknown): D1PreparedStatement { return new D1PreparedStatement(this.#query, sql, []); }
+  query(sql: unknown): Promise<D1Result> { return this.prepare(sql).all(); }
+  async batch(statements: D1PreparedStatement[]): Promise<D1Result[]> {
+    return (await this.#query(statements)).map((answer) => answer._result());
+  }
+  async dump(): Promise<ArrayBuffer> {
+    const image = await this.#reported(this.#stub.dump(), "D1_DUMP_ERROR");
+    if (!(image instanceof ArrayBuffer)) throw _d1Error("D1_DUMP_ERROR", "Invalid database image");
+    return image;
+  }
+  async exec(sql: unknown): Promise<unknown> {
+    const { text, count, firstLine } = _d1ExecLines(String(sql));
+    if (count === 0) throw _d1Error("D1_EXEC_ERROR", `Error in line 1: ${firstLine}: No SQL statements detected.`);
+    const result = await this.#reported(this.#stub.script(text), "D1_EXEC_ERROR", firstLine) as { duration: number };
+    return { count, duration: result.duration };
+  }
   // Both initial constraints can read from the one primary.
-  return { ...database, withSession: (constraint?: unknown): unknown => new D1DatabaseSession(query, constraint) };
-};
+  withSession(constraint?: unknown): D1DatabaseSession { return new D1DatabaseSession(this.#query, constraint); }
+}
+_BINDINGS.d1 = ({ database_id }: { database_id: string }) => new D1Database(_systemStub("$D1", database_id, ["query", "script", "dump"]));

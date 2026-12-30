@@ -225,66 +225,76 @@ interface R2MultipartUpload {
   complete: (parts: unknown, options?: R2Options) => Promise<R2Object>;
   abort: () => Promise<void>;
 }
-const _r2Bucket = ({ bucket_name }: { bucket_name: string }) => {
-  const stub = _systemStub("$R2", bucket_name, ["head", "remove", "list", "begin", "complete", "abort"]);
-  const orNull = (object: unknown): R2Object | null => object === null ? null : new R2Object(object as R2ObjectData);
-  const upload = (key: string, uploadId: string, ssec: string | null): R2MultipartUpload => ({
-    key,
-    uploadId,
-    async uploadPart(number: unknown, value: unknown, options: { ssecKey?: unknown } = {}): Promise<R2UploadedPart> {
-      if (typeof number !== "number" || !Number.isInteger(number) || number < 1 || number > 10000) throw new RangeError("Part numbers go from 1 to 10000");
-      const secret = _r2Ssec(options.ssecKey) ?? ssec;
-      const { result } = await _callStore(stub, "part", [key, uploadId, number, secret], _storable(value, Infinity));
-      if (!result || typeof result !== "object" || !("etag" in result) || typeof result.etag !== "string") throw new Error("Missing part etag");
-      ssec = secret;
-      return { partNumber: number, etag: result.etag };
-    },
-    complete: async (parts: unknown, options: R2Options = {}): Promise<R2Object> =>
-      new R2Object(await stub.complete(key, uploadId, parts, _r2Checksum(options), _r2Ssec(options.ssecKey) ?? ssec) as R2ObjectData),
-    abort: async (): Promise<void> => { await stub.abort(key, uploadId); },
-  });
-  return {
-    head: async (key: unknown, options?: R2Options): Promise<R2Object | null> => orNull(await stub.head(_checkR2Key(key, "head"), _r2Ssec(options?.ssecKey))),
-    async get(key: unknown, rawOptions?: unknown): Promise<R2Object | R2ObjectBody | null> {
-      const options = _checkDict(rawOptions, "get", "R2Bucket", 2, "GetOptions");
-      const { result, response } = await _callStore(stub, "read", [_checkR2Key(key, "get"), _r2Condition(options.onlyIf), _r2Range(options.range), _r2Ssec(options.ssecKey)]);
-      // Without a range the condition was not met, and there is only the object to report.
-      return (result as { range?: unknown } | null)?.range === undefined ? orNull(result) : new R2ObjectBody(result as R2ObjectData, response);
-    },
-    async put(key: unknown, value: unknown, rawOptions?: unknown): Promise<R2Object | null> {
-      const options = _checkDict(rawOptions, "put", "R2Bucket", 3, "PutOptions");
-      const { http, custom } = _r2Options(options, "put");
-      const { result } = await _callStore(stub, "write", [_checkR2Key(key, "put"), http, custom, _r2Condition(options.onlyIf), _r2Checksum(options), _r2Ssec(options.ssecKey)], _storable(value ?? "", Infinity));
-      return orNull(result);
-    },
-    delete: async (keys: unknown): Promise<void> => { await stub.remove([keys].flat().map((key) => _checkR2Key(key, "delete"))); },
-    async list(rawOptions?: unknown): Promise<{ objects: R2Object[]; delimitedPrefixes: string[] } & ({ truncated: false; cursor: undefined } | { truncated: true; cursor: string })> {
-      const options = _checkDict(rawOptions, "list", "R2Bucket", 1, "ListOptions");
-      const prefix = _checkOptString(options.prefix, "prefix") ?? "";
-      const delimiter = _checkOptString(options.delimiter, "delimiter") ?? null;
-      const cursor = _checkOptString(options.cursor, "cursor") || null;
-      const startAfter = _checkOptString(options.startAfter, "startAfter") ?? null;
-      if (options.include !== undefined && !Array.isArray(options.include)) {
-        throw new TypeError("Incorrect type for the 'include' field on 'ListOptions': the provided value is not of type 'Array'.");
-      }
-      const limit = _r2ListLimit(options.limit);
-      const result = await stub.list(prefix, delimiter, limit, cursor, startAfter) as {
-        objects: R2ObjectData[]; truncated: boolean; cursor?: string | null; delimitedPrefixes: string[];
-      };
-      const objects = result.objects.map((object) => new R2Object(object));
-      const { delimitedPrefixes } = result;
-      if (result.truncated && result.cursor) return { objects, truncated: true, cursor: result.cursor, delimitedPrefixes };
-      return { objects, truncated: false, cursor: undefined, delimitedPrefixes };
-    },
-    async createMultipartUpload(key: unknown, rawOptions?: unknown): Promise<R2MultipartUpload> {
-      const options = _checkDict(rawOptions, "createMultipartUpload", "R2Bucket", 2, "MultipartOptions");
-      const { http, custom } = _r2Options(options, "createMultipartUpload");
-      const checked = _checkR2Key(key, "createMultipartUpload");
-      const secret = _r2Ssec(options.ssecKey);
-      return upload(checked, String(await stub.begin(checked, http, custom, _r2Checksum(options), secret)), secret);
-    },
-    resumeMultipartUpload: (key: unknown, uploadId: unknown, options?: R2Options): R2MultipartUpload =>
-      upload(_checkR2Key(key, "resumeMultipartUpload"), String(uploadId), _r2Ssec(options?.ssecKey)),
-  };
-};
+const _r2Object = (object: unknown): R2Object | null => object === null ? null : new R2Object(object as R2ObjectData);
+class R2Bucket {
+  #stub: ReturnType<typeof _systemStub>;
+  constructor(key: symbol, name: string) {
+    _requireInternal(key);
+    this.#stub = _systemStub("$R2", name, ["head", "remove", "list", "begin", "complete", "abort"]);
+  }
+  #upload(key: string, uploadId: string, ssec: string | null): R2MultipartUpload {
+    const stub = this.#stub;
+    return {
+      key,
+      uploadId,
+      async uploadPart(number: unknown, value: unknown, options: { ssecKey?: unknown } = {}): Promise<R2UploadedPart> {
+        if (typeof number !== "number" || !Number.isInteger(number) || number < 1 || number > 10000) throw new RangeError("Part numbers go from 1 to 10000");
+        const secret = _r2Ssec(options.ssecKey) ?? ssec;
+        const { result } = await _callStore(stub, "part", [key, uploadId, number, secret], _storable(value, Infinity));
+        if (!result || typeof result !== "object" || !("etag" in result) || typeof result.etag !== "string") throw new Error("Missing part etag");
+        ssec = secret;
+        return { partNumber: number, etag: result.etag };
+      },
+      complete: async (parts: unknown, options: R2Options = {}): Promise<R2Object> =>
+        new R2Object(await stub.complete(key, uploadId, parts, _r2Checksum(options), _r2Ssec(options.ssecKey) ?? ssec) as R2ObjectData),
+      abort: async (): Promise<void> => { await stub.abort(key, uploadId); },
+    };
+  }
+  async head(key: unknown, options?: R2Options): Promise<R2Object | null> {
+    return _r2Object(await this.#stub.head(_checkR2Key(key, "head"), _r2Ssec(options?.ssecKey)));
+  }
+  async get(key: unknown, rawOptions?: unknown): Promise<R2Object | R2ObjectBody | null> {
+    const options = _checkDict(rawOptions, "get", "R2Bucket", 2, "GetOptions");
+    const { result, response } = await _callStore(this.#stub, "read", [_checkR2Key(key, "get"), _r2Condition(options.onlyIf), _r2Range(options.range), _r2Ssec(options.ssecKey)]);
+    // Without a range the condition was not met, and there is only the object to report.
+    return (result as { range?: unknown } | null)?.range === undefined ? _r2Object(result) : new R2ObjectBody(result as R2ObjectData, response);
+  }
+  async put(key: unknown, value: unknown, rawOptions?: unknown): Promise<R2Object | null> {
+    const options = _checkDict(rawOptions, "put", "R2Bucket", 3, "PutOptions");
+    const { http, custom } = _r2Options(options, "put");
+    const { result } = await _callStore(this.#stub, "write", [_checkR2Key(key, "put"), http, custom, _r2Condition(options.onlyIf), _r2Checksum(options), _r2Ssec(options.ssecKey)], _storable(value ?? "", Infinity));
+    return _r2Object(result);
+  }
+  async delete(keys: unknown): Promise<void> { await this.#stub.remove([keys].flat().map((key) => _checkR2Key(key, "delete"))); }
+  async list(rawOptions?: unknown): Promise<{ objects: R2Object[]; delimitedPrefixes: string[] } & ({ truncated: false; cursor: undefined } | { truncated: true; cursor: string })> {
+    const options = _checkDict(rawOptions, "list", "R2Bucket", 1, "ListOptions");
+    const prefix = _checkOptString(options.prefix, "prefix") ?? "";
+    const delimiter = _checkOptString(options.delimiter, "delimiter") ?? null;
+    const cursor = _checkOptString(options.cursor, "cursor") || null;
+    const startAfter = _checkOptString(options.startAfter, "startAfter") ?? null;
+    if (options.include !== undefined && !Array.isArray(options.include)) {
+      throw new TypeError("Incorrect type for the 'include' field on 'ListOptions': the provided value is not of type 'Array'.");
+    }
+    const limit = _r2ListLimit(options.limit);
+    const result = await this.#stub.list(prefix, delimiter, limit, cursor, startAfter) as {
+      objects: R2ObjectData[]; truncated: boolean; cursor?: string | null; delimitedPrefixes: string[];
+    };
+    const objects = result.objects.map((object) => new R2Object(object));
+    const { delimitedPrefixes } = result;
+    if (result.truncated && result.cursor) return { objects, truncated: true, cursor: result.cursor, delimitedPrefixes };
+    return { objects, truncated: false, cursor: undefined, delimitedPrefixes };
+  }
+  async createMultipartUpload(key: unknown, rawOptions?: unknown): Promise<R2MultipartUpload> {
+    const options = _checkDict(rawOptions, "createMultipartUpload", "R2Bucket", 2, "MultipartOptions");
+    const { http, custom } = _r2Options(options, "createMultipartUpload");
+    const checked = _checkR2Key(key, "createMultipartUpload");
+    const secret = _r2Ssec(options.ssecKey);
+    return this.#upload(checked, String(await this.#stub.begin(checked, http, custom, _r2Checksum(options), secret)), secret);
+  }
+  resumeMultipartUpload(key: unknown, uploadId: unknown, options?: R2Options): R2MultipartUpload {
+    return this.#upload(_checkR2Key(key, "resumeMultipartUpload"), String(uploadId), _r2Ssec(options?.ssecKey));
+  }
+}
+_bindingClass(R2Bucket);
+const _r2Bucket = ({ bucket_name }: { bucket_name: string }) => new R2Bucket(_internal, bucket_name);
 _BINDINGS.r2 = _r2Bucket;

@@ -14,6 +14,15 @@ pub const WORKER_CLASS: str = "@"
 /// What a call to an object that cannot exist is refused with.
 pub const NO_OBJECT: str = "No such Durable Object"
 
+/// The id `idFromName` gives: a hash, so every name is a valid file name.
+pub fn name_id(cls: str, name: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(cls)
+    h.update(b"\0")
+    h.update(name)
+    std.enc.hex_32(h.finish())
+}
+
 /// Whether `id` is 64 lowercase hex digits. Everything else about it is free, but it becomes part
 /// of a path.
 pub fn valid_object_id(id: str) -> bool {

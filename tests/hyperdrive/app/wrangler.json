@@ -1,0 +1,12 @@
+{
+  "compatibility_flags": ["nodejs_compat"],
+  "hyperdrive": [
+    { "binding": "DB", "id": "hd-1", "localConnectionString": "postgres://plain:unused@localhost/sample" },
+    { "binding": "TLS", "id": "hd-2" },
+    { "binding": "MD5", "id": "hd-3" },
+    { "binding": "MYSQL", "id": "hd-4" },
+    { "binding": "LOCAL", "id": "hd-5", "localConnectionString": "mysql://plain:unused@localhost/local" }
+  ],
+  "durable_objects": { "bindings": [{ "name": "STATE", "class_name": "State" }] },
+  "services": [{ "binding": "UNBOUND", "service": "unbound" }]
+}

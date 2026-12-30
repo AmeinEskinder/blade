@@ -81,7 +81,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-        parts: [basics apps assets events network jail fleet tails, limits]
+        parts: [basics apps assets events network jail fleet tails blood oidc, limits]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -90,6 +90,10 @@ jobs:
         with:
           node-version: 24
       - uses: nubjs/setup-nub@d2c61935b3f915d28be5bf551ba146cac40c1586 # v0.7.1
+      - uses: ./.github/actions/blood
+        if: contains(matrix.parts, 'blood')
+        with:
+          job: e2e
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: blade-${{ matrix.arch }}

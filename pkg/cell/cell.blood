@@ -139,7 +139,7 @@ priv struct Started {
 }
 
 bundle VmServices = { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock }
-bundle CellServices = { VmServices, std.sys.Fs, std.sys.Net, std.sys.Stdio }
+bundle CellServices = { VmServices, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio }
 
 priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 pub fn mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
@@ -209,6 +209,7 @@ pub fn Cell.activate(c: Cell, at: u64, processor_ns: u64) -> std.time.Timestamp 
     let owner = c.storage_owner(at)
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
         h.log_lines = 0
+        h.bookmarked = false
         h.subrequests_left = if at < c.vms.len() { c.vms[at].limits.subrequests } else { 0 }
         h.assets = if at < c.vms.len() { owner_of_class(c.app, c.vms[at].cls) } else { .None }
         h.active = if at < workers { .None } else { .Some(at - workers) }
@@ -216,8 +217,18 @@ pub fn Cell.activate(c: Cell, at: u64, processor_ns: u64) -> std.time.Timestamp 
         // The top level runs before any VM exists; streams it opens wait under serial zero.
         // They belong to no VM: the worker that runs the module keeps using them.
         h.vm_serial = if at < c.vms.len() { c.vms[at].serial } else { 0 }
+        // The calling Worker's own bindings, for the OIDC mint's check: the
+        // same owner the federated path re-derives its descriptor from, so a
+        // worker only mints for bindings it declared as `oidc_tokens`.
+        h.binding_config = if at < c.vms.len() {
+            match owner_of_class(c.app, c.vms[at].cls) {
+                .Some(owner) => c.app.programs[owner].binding_config.clone(),
+                .None => "",
+            }
+        } else { "" }
         // bsqlite's own clock is a constant unless it is set.
         if owner is .Some(root) {
+            h.active_key = c.vms[root].name()
             h.stores[root - workers].db.set_clock_wall_ns(now.ns)
             h.limit_disk(root - workers)
             // End SQL at 90% of the turn so the program can catch the error.
@@ -274,7 +285,7 @@ priv fn Cell.take_posted(c: Cell) -> Vec<Posted> {
     })
 }
 
-priv fn Cell.finish_turn(mut c: Cell, at: u64, out: bless.OutcomeData, posted: [Posted]) needs { CellServices } {
+priv fn Cell.finish_turn(mut c: Cell, at: u64, out: bless.OutcomeData, posted: [Posted]) needs { handover.ThreadTime, CellServices } {
     if is_limit(out) {
         c.stop_vm(at, "The program exceeded a limit: ${out.error.message}")
         return
@@ -380,7 +391,7 @@ priv fn Cell.fail_owed(mut c: Cell, serial: u64, why: str) needs { std.sys.Net }
 
 /// Every pending call saw this incarnation. Keep the exception's class and
 /// tell each stub that later calls through it must fail too.
-priv fn Cell.break_gate(mut c: Cell, at: u64, head: std.json.Value) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+priv fn Cell.break_gate(mut c: Cell, at: u64, head: std.json.Value) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     let serial = c.vms[at].serial
     let why = head_text(head, "message")
     let name = head_text(head, "name")
@@ -455,6 +466,11 @@ priv fn head_number(head: std.json.Value, key: str) -> Option<u64> {
 
 pub fn Cell.may_send_req(c: Cell, at: u64, head: std.json.Value) -> bool {
     let cls = c.vms[at].cls
+    if head.get_view("hyperdrive").is_some() {
+        let owner = owner_of_class(c.app, cls) ?? return false
+        return c.vms[at].parent == 0 && head_text(head, "kind") == "tcp" && head_text(head, "to") == "net"
+            && c.app.programs[owner].hyperdrive.contains(head_text(head, "hyperdrive"))
+    }
     if head.get_view("certificateId").is_some() {
         let owner = owner_of_class(c.app, cls) ?? return false
         return head_text(head, "kind") == "http" && head_text(head, "to") == "net"
@@ -480,6 +496,11 @@ pub fn Cell.may_send_req(c: Cell, at: u64, head: std.json.Value) -> bool {
     }
     if head_text(head, "kind") == "event" { return false }
     let .Some(to) = head.get_view("to") else { return false }
+    // Only front can send HTTP to a queue. Producers may send and read metrics.
+    if to.is_object() && head_text(to, "cls") == config.QUEUE_CLASS {
+        let method = head_text(head, "method")
+        if head_text(head, "kind") != "rpc" || head.get_view("pipeline").is_some() || (method != "push" && method != "metrics") { return false }
+    }
     // Workflow actors run untrusted app code with the script's grants, just like its objects.
     // Only the binding's RPC protocol may address them.
     if to.is_object() && head_text(to, "cls").starts_with(config.WORKFLOW_PREFIX) && head_text(head, "kind") != "rpc" { return false }
@@ -520,10 +541,100 @@ priv fn grants(head: std.json.Value) -> Vec<str> {
     [items[i].as_str() ?? "" for i in 0..items.len()]
 }
 
+/// The federated frame for the VM's request: the provider descriptor from
+/// the Worker's own config and a freshly minted JWT under `federated`.
+/// `binding` names the declaration; the descriptor, audience, worker and
+/// version all come from the linked config, never the frame. Fails closed
+/// when the binding is missing or cannot be minted.
+priv fn Cell.federated_head(mut c: Cell, at: u64, head: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let cls = c.vms[at].cls.clone()
+    let owner = match owner_of_class(c.app, cls) {
+        .Some(i) => i,
+        .None => return .Err("the worker is unknown"),
+    }
+    let binding = head_text(head, "binding")
+    if binding.is_empty() { return .Err("the federated binding is missing") }
+    let config = try { std.json.Value.parse(c.app.programs[owner].binding_config)? } catch {
+        _ => return .Err("the worker config is not JSON"),
+    }
+    let bindings = match config.get_view("bindings") {
+        .Some(b) => b,
+        .None => return .Err("the worker has no bindings"),
+    }
+    let .List { items } = bindings else { return .Err("the worker has no bindings") }
+    let found: Option<std.json.Value> = .None
+    for i in 0..items.len() {
+        let item = items[i]
+        let is_fed = match item.get_view("type") {
+            .Some(t) => t.as_str() ?? "",
+            .None => "",
+        } == "federated_credentials"
+        let name = match item.get_view("name") {
+            .Some(n) => n.as_str() ?? "",
+            .None => "",
+        }
+        if is_fed && name == binding {
+            found = match item.get_view("value") {
+                .Some(v) => .Some(v.to_owned()),
+                .None => .None,
+            }
+        }
+    }
+    let provider = match found {
+        .Some(v) => v,
+        .None => return .Err("env.${binding}.fetch() names no federated_credentials binding"),
+    }
+    let kind = match provider.get_view("provider") {
+        .Some(k) => k.as_str() ?? "",
+        .None => "",
+    }
+    if kind != "aws" && kind != "gcp" && kind != "anthropic" && kind != "openai" {
+        return .Err("env.${binding}.fetch() names an unknown federated provider")
+    }
+    let worker = match provider.get_view("worker") {
+        .Some(w) => w.as_str() ?? "",
+        .None => "",
+    }
+    let worker = if worker.is_empty() { c.app.programs[owner].name.clone() } else { worker }
+    let version = match provider.get_view("version") {
+        .Some(w) => w.as_str() ?? "",
+        .None => "",
+    }
+    let role = if kind == "aws" {
+        match provider.get_view("role_arn") {
+            .Some(r) => r.as_str() ?? "",
+            .None => "",
+        }
+    } else {
+        ""
+    }
+    if kind == "aws" && role.is_empty() { return .Err("env.${binding}.fetch() has no role_arn") }
+    let minted: Result<(str, str, str, str, str), str> = std.sync.Shared.with_mutex<Host, Result<(str, str, str, str, str), str>>(c.host, |mut h: Host| -> Result<(str, str, str, str, str), str> {
+        let audience = oidc.provider_audience(provider)
+        if audience.is_empty() { return .Err("env.${binding}.fetch() has no audience") }
+        let wid = oidc.worker_id(h.oidc.account.clone(), worker)
+        let subject = "worker:${wid}"
+        let issuer = "${h.oidc.issuer}/federated"
+        let jwt: str = try { h.oidc.federated_token(issuer, audience, subject, worker, version, role)? } catch {
+            oidc.Error { message } => return .Err(message),
+        }
+        .Ok((jwt, audience, wid, subject, issuer))
+    })
+    let (jwt, audience, wid, subject, issuer) = match minted {
+        .Ok(t) => t,
+        .Err(why) => return .Err(why),
+    }
+    let key = oidc.cache_key(provider.encode(), audience, wid, subject, version)
+    let auth = try { std.json.Value.parse(oidc.attach(provider, jwt, audience, key, subject, wid, issuer))? } catch {
+        _ => return .Err("the federated auth could not be attached"),
+    }
+    .Ok(wire.with_value(head, "federated", auth))
+}
+
 /// Puts a frame of the VM's on the link, with the link's numbers for its own. A frame about
 /// something the VM does not have (any more) is dropped: a request it was failed for, a stream
 /// whose reader left.
-pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) needs { std.sys.Clock, std.sys.Net } {
+pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) needs { handover.ThreadTime, CellServices } {
     let t = head_text(head, "t")
     let serial = c.vms[at].serial
     if t == "req" || t == "res" {
@@ -534,6 +645,23 @@ pub fn Cell.dispatch(mut c: Cell, at: u64, head: std.json.Value, payload: [u8]) 
         let own = own_number(head_number(head, "id") ?? 0)
         c.vms[at].calls.insert(own)
         let to = head_text(head, "to")
+        if to == "net" && head_text(head, "kind") == "federated" {
+            // The federated exchange: the provider descriptor comes from
+            // the Worker's own config and the JWT is minted here, so
+            // whatever the guest put under `federated` is replaced. A
+            // refusal fails the fetch instead of hanging it.
+            match c.federated_head(at, head) {
+                .Ok(auth) => c.send_with_body(at, auth, link_number(serial, own), payload),
+                .Err(why) => {
+                    let _ = c.vms[at].calls.remove(own)
+                    if head_number(head, "body") is .Some(sid) {
+                        c.send("{\"t\":\"cancel\",\"sid\":${link_number(serial, sid)}}", [])
+                    }
+                    c.deliver(at, "{\"t\":\"res\",\"id\":${own},\"error\":{\"name\":\"TypeError\",\"message\":${std.json.encode<str>("fetch failed: ${why}")}}}", "")
+                },
+            }
+            return
+        }
         if (to == "loader" || to.starts_with("dynamic:")) && head_text(head, "kind") != "cap-rpc" {
             c.send_with_body(at, wire.with_number(head, "parent", serial), link_number(serial, own), payload)
             return
@@ -716,6 +844,10 @@ priv fn Cell.handle_request(mut c: Cell, f: wire.Frame) needs { handover.ThreadT
         c.load_worker(f)
         return
     }
+    if f.text("to") == .Some("oidc") {
+        c.serve_oidc(f)
+        return
+    }
     let opened: Result<u64, str> = match f.head.get_view("to") {
         .Some(to) => if to.is_object() {
             c.open_object(head_text(to, "cls"), head_text(to, "obj"), head_text(to, "name"))
@@ -737,7 +869,7 @@ priv fn Cell.handle_request(mut c: Cell, f: wire.Frame) needs { handover.ThreadT
             if f.text("kind") == .Some("wake") && at >= workers {
                 c.discard(f)
                 let _ = c.replicate(at)
-                let due = std.sync.Shared.with_mutex<Host, Option<i64>>(c.host, |mut h: Host| -> Option<i64> { h.stores[at - workers].alarm() ?? .None })
+                let due = std.sync.Shared.with_mutex<Host, Option<i64>>(c.host, |mut h: Host| -> Option<i64> { h.stores[at - workers].wake_time() ?? .None })
                 return c.send("{\"t\":\"res\",\"id\":${id},\"alarm\":${std.json.encode<Option<i64>>(due)}}", [])
             }
             let serial = c.vms[at].serial
@@ -747,6 +879,41 @@ priv fn Cell.handle_request(mut c: Cell, f: wire.Frame) needs { handover.ThreadT
         },
         .Err(why) => {
             c.refuse(id, why)
+            c.discard(f)
+        },
+    }
+}
+
+/// The node's OIDC discovery and JWKS, answered from the shared key files
+/// without waking any program. What is not the node's own path 404s.
+priv fn Cell.serve_oidc(c: Cell, f: wire.Frame) needs { handover.ThreadTime, CellServices } {
+    let id = f.number("id") ?? 0
+    let method = f.text("method") ?? "GET"
+    // The frame carries the full URL; the mint answers paths. The front
+    // already checked the shape, so an unparseable target simply misses.
+    let url = (f.text("url") ?? "").clone()
+    let scheme = url.find("://") ?? url.len()
+    let after = if scheme < url.len() { url[scheme + 3..url.len()].clone() } else { url.clone() }
+    let slash = after.find("/") ?? after.len()
+    let bare = if slash < after.len() { after[slash..after.len()].clone() } else { "/" }
+    let path = bare.split("?")[0].clone()
+    let head_only = method == "HEAD"
+    let answer = std.sync.Shared.with_mutex<Host, Option<oidc.Answer>>(c.host, |mut h: Host| -> Option<oidc.Answer> {
+        h.oidc.answer(method, path)
+    })
+    match answer {
+        .Some(a) => {
+            let headers = "[[\"content-type\",\"application/json\"],[\"cache-control\",${std.json.encode<str>(a.cache)}]]"
+            let head = "{\"t\":\"res\",\"id\":${id},\"status\":${a.status},\"headers\":${headers},\"length\":${std.bytes.of_str(a.body).len()}}"
+            if head_only { c.send(head, []) } else { c.send(head, std.bytes.of_str(a.body)) }
+            c.discard(f)
+        },
+        .None => {
+            // Not this node's path: a 404 of its own, since a cell refusal
+            // would come back as a 500.
+            let body = "{\"error\":\"not_found\"}"
+            let head = "{\"t\":\"res\",\"id\":${id},\"status\":404,\"headers\":[[\"content-type\",\"application/json\"],[\"cache-control\",\"no-store\"]],\"length\":${std.bytes.of_str(body).len()}}"
+            if head_only { c.send(head, []) } else { c.send(head, std.bytes.of_str(body)) }
             c.discard(f)
         },
     }
@@ -970,18 +1137,27 @@ priv fn Cell.open_object(mut c: Cell, cls: str, id: str, name: str) -> Result<u6
         .Ok(s) => s,
         .Err(e) => return .Err("Storage could not be opened: ${bsqlite.error_text(e)}"),
     }
+    store.journal = !is_system(cls)
+    let restored = store.restored
     let saved = store.load_snapshot(build_of_class(c.app, cls)) ?? .None
     let known = store.name() ?? .None
-    let (_, bytes) = store.measure()
+    let (before, bytes) = store.measure()
     std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
-        if !exists { h.disk.used += bytes }
+        if !exists { h.disk.used += bytes } else if restored { h.disk.used = std.u64.saturating_sub(h.disk.used + bytes, before) }
         h.stores.push_linear(move store)
     })
     let at = c.vms.len()
     let vm = c.add_vm(cls, id, move fresh)
     c.vms.push(move vm)
     // Without a bucket the index files had it from the start.
-    if c.replicated { c.refresh_alarm(at) }
+    if c.replicated || restored { c.refresh_alarm(at) }
+    if restored {
+        let key = c.vms[at].name()
+        let due = c.alarms.lookup(key)
+        std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
+            if (try h.stores[at - workers].flush()).is_ok() { let _ = h.index_alarm(key, due) }
+        })
+    }
     if saved is .Some(bytes) {
         match c.restore_vm(at, bytes) {
             .None => return .Ok(at),
@@ -1021,7 +1197,12 @@ priv fn Cell.make_room(mut c: Cell) -> bool needs { std.sys.Clock, std.sys.Fs, s
 pub fn Cell.close_object(mut c: Cell, at: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     let workers = c.workers()
     if at < workers { return }
-    let saved = c.vms[at].dead is .None && !c.vms[at].restart && c.is_idle(at) && c.save_vm(at)
+    let restoring = std.sync.Shared.with_mutex<Host, bool>(c.host, |mut h: Host| -> bool { h.stores[at - workers].restoring })
+    if restoring && c.file_of(c.vms[at].cls, c.vms[at].obj).is_some() {
+        let key = c.vms[at].name()
+        c.expect_alarm(key, .Some(0))
+    }
+    let saved = !restoring && c.vms[at].dead is .None && !c.vms[at].restart && c.is_idle(at) && c.save_vm(at)
     // Also what a VM committed before it was stopped. Never half a transaction.
     if c.replicated && c.file_of(c.vms[at].cls, c.vms[at].obj) is .Some(_) && !c.store_pending(at) && c.has_changes(at) { let _ = c.capture(at) }
     if saved { c.hibernated += 1; std.sys.Stdio.eprintln("[blade] hibernated ${c.vms[at].name()}") }
@@ -1108,7 +1289,7 @@ priv fn Cell.sweep(mut c: Cell) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, 
 // ---------------------------------------------------------------------------
 
 /// Records in the index when `key`'s alarm is due. With a bucket the index is there, not here.
-priv fn Host.index_alarm(mut h: Host, key: str, due: Option<i64>) -> bool needs { std.sys.Fs } {
+pub fn Host.index_alarm(mut h: Host, key: str, due: Option<i64>) -> bool needs { std.sys.Fs } {
     if h.alarms.is_empty() { return true }
     let slash = key.find("/") ?? 0
     let partition = wire.partition_of(key[slash + 1..key.len()])
@@ -1127,7 +1308,7 @@ priv fn Host.index_alarm(mut h: Host, key: str, due: Option<i64>) -> bool needs 
 /// The index is a second file, and must not be late whatever fails between the two: an entry too early costs a
 /// look at the object, one too late delays its alarm. So an alarm that is new or moves earlier is noted before the
 /// commit, and one that moves later after it. That a deleted one goes from the index shows when it would be due.
-priv fn Host.commit(mut h: Host, at: u64, key: str) -> (bool, Option<i64>) needs { std.sys.Fs } {
+pub fn Host.commit(mut h: Host, at: u64, key: str) -> (bool, Option<i64>) needs { std.sys.Clock, std.sys.Fs } {
     if h.stores[at].pending() { return (true, .None) }
     let .Ok(moved) = try h.stores[at].alarm_move() else { return (false, .None) }
     let due: Option<i64> = .None
@@ -1136,23 +1317,27 @@ priv fn Host.commit(mut h: Host, at: u64, key: str) -> (bool, Option<i64>) needs
         due = next
         later = was is .Some(a) && next is .Some(b) && a < b
     }
-    if due.is_some() && !later && !h.index_alarm(key, due) { return (false, .None) }
+    let keep_wake = h.stores[at].restoring
+    if !keep_wake && due.is_some() && !later && !h.index_alarm(key, due) { return (false, .None) }
     let committed = (try h.stores[at].commit()).is_ok()
     // The file still has what did not commit, until the rollback.
     if !committed { return (false, .None) }
     h.stores[at].shrink()
     h.count_disk(at)
     // Nor may the machine lose the commit and keep the entry.
-    if later && (try h.stores[at].flush()).is_ok() { let _ = h.index_alarm(key, due) }
+    if !keep_wake && later && (try h.stores[at].flush()).is_ok() { let _ = h.index_alarm(key, due) }
     (true, due)
 }
 
 /// Makes an object's writes one transaction. `Cell.replicate` keeps their effect inside until they are durable.
-priv fn Cell.commit(mut c: Cell, at: u64) -> bool needs { std.sys.Fs } {
+priv fn Cell.commit(mut c: Cell, at: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
     let key = c.vms[at].name()
     let workers = c.workers()
-    let (ok, due) = std.sync.Shared.with_mutex<Host, (bool, Option<i64>)>(c.host, |mut h: Host| -> (bool, Option<i64>) { h.commit(at - workers, key) })
-    if due.is_some() { c.expect_alarm(key, due) }
+    let (ok, due, refresh) = std.sync.Shared.with_mutex<Host, (bool, Option<i64>, bool)>(c.host, |mut h: Host| -> (bool, Option<i64>, bool) {
+        let (committed, alarm) = h.commit(at - workers, key)
+        (committed, alarm, std.mem.replace(mut h.bookmarked, false))
+    })
+    if refresh { c.refresh_alarm(at) } else if due.is_some() { c.expect_alarm(key, due) }
     ok
 }
 
@@ -1215,7 +1400,7 @@ priv fn Cell.refresh_alarm(mut c: Cell, at: u64) needs { std.sys.Fs } {
     c.expect_alarm(key, next)
     if next is .None {
         std.sync.Shared.with_mutex<Host, ()>(c.host, |mut h: Host| {
-            if (try h.stores[at - workers].flush()).is_ok() { let _ = h.index_alarm(key, .None) }
+            if !h.stores[at - workers].restoring && (try h.stores[at - workers].flush()).is_ok() { let _ = h.index_alarm(key, .None) }
         })
     }
 }
@@ -1238,7 +1423,7 @@ priv fn Cell.run_due(mut c: Cell, draining: bool) needs { handover.ThreadTime, C
 /// alarm. Nobody has a VM of serial 0, so the answer is dropped.
 priv fn Cell.start_cron(mut c: Cell) needs { std.sys.Net } {
     if !c.app.classes.contains(config.CRON_CLASS) || c.shard != 0 { return }
-    c.send("{\"t\":\"req\",\"id\":1,\"kind\":\"wake\",\"to\":{\"cls\":${std.json.encode<str>(config.CRON_CLASS)},\"obj\":\"${name_id(config.CRON_CLASS, "")}\"}}", [])
+    c.send("{\"t\":\"req\",\"id\":1,\"kind\":\"wake\",\"to\":{\"cls\":${std.json.encode<str>(config.CRON_CLASS)},\"obj\":\"${wire.name_id(config.CRON_CLASS, "")}\"}}", [])
 }
 
 /// Nanoseconds until something is due, at most a second.
@@ -1405,13 +1590,13 @@ priv fn bytes_below(dir: str) -> u64 needs { std.sys.Fs } {
 
 /// The `blade cell` process: shard `shard` of `cells`, over its link to `front`.
 /// `replicated` ones own only the objects that `front` gives them.
-pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, ceilings: config.Limits, environment: str, ai_rest: bool, email_webhook: bool, bindings: str, service_dirs: Vec<str>) -> u8 needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, ceilings: config.Limits, environment: str, ai_rest: bool, email_webhook: bool, bindings: str, catalog: str, service_dirs: Vec<str>, oidc_account: str, oidc_issuer: str) -> u8 needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
     let link = std.os.from_raw(link_fd)
     let inbox = std.sync.Shared.new_mutex<Inbox>(Inbox { input: std.bytes.Bytes.new(), waiting: std.VecDeque.new<wire.Frame>() })
     let pages = std.sync.Shared.new_mutex<bsqlite.PagedFiles>(bsqlite.PagedFiles.new())
     // Also where no page is ever missing: with a second set of files, all of Bless and SQLite would be compiled twice.
     let done = provide { PageProvider.Link(link, inbox), bsqlite.PagedFs(pages) } {
-        try run_shard(link, inbox, pages, dir, data, shard, cells, replicated, max_object_bytes, max_data_bytes, ceilings, environment, ai_rest, email_webhook, bindings, service_dirs)
+        try run_shard(link, inbox, pages, dir, data, shard, cells, replicated, max_object_bytes, max_data_bytes, ceilings, environment, ai_rest, email_webhook, bindings, catalog, service_dirs, oidc_account, oidc_issuer)
     }
     std.sync.Shared.release_mutex(move inbox)
     std.sync.Shared.release_mutex(move pages)
@@ -1420,9 +1605,9 @@ pub fn run(link_fd: i32, dir: str, data: str, shard: u64, cells: u64, replicated
     if done.is_ok() { 0 } else { 1 }
 }
 
-priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, pages: std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, ceilings: config.Limits, environment: str, ai_rest: bool, email_webhook: bool, bindings: str, service_dirs: [str]) needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
+priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, pages: std.sync.Shared<std.sync.Mutex<bsqlite.PagedFiles>>, dir: str, data: str, shard: u64, cells: u64, replicated: bool, max_object_bytes: u64, max_data_bytes: u64, ceilings: config.Limits, environment: str, ai_rest: bool, email_webhook: bool, bindings: str, catalog: str, service_dirs: [str], oidc_account: str, oidc_issuer: str) needs { std.os.Libc, handover.ThreadTime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { config.AppError } {
     let inputs = Sources.new(false)
-    let app = load_app(dir, service_dirs, [], environment, ceilings, ai_rest, email_webhook, bindings, mut inputs)?
+    let app = load_app(dir, service_dirs, [], environment, ceilings, ai_rest, email_webhook, bindings, catalog, mut inputs)?
     let num_workers = app.programs.len()
     let index: Vec<bsqlite.Database> = Vec.new_linear<bsqlite.Database>()
     let alarms: Map<str, i64> = Map.new<str, i64>()
@@ -1430,7 +1615,7 @@ priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>
     let disk = Disk { max_object_bytes, max_bytes: 0, used: 0 }
     let opened = try {
         for partition in 0..wire.PARTITIONS {
-            if partition % cells != shard { continue }
+            if data.is_empty() || partition % cells != shard { continue }
             // Objects are spread evenly over the partitions, so each gets the same share.
             disk.max_bytes += max_data_bytes / wire.PARTITIONS
             disk.used += bytes_below(wire.part_dir(data, partition))
@@ -1441,7 +1626,10 @@ priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>
             index.push_linear(move db)
         }
     }
-    let host = std.sync.Shared.new_mutex<Host>(Host.new(move index, cells, disk, inputs.mounts))
+    // `/oidc` is the shared key directory every cell jail binds. The migration
+    // check runs without data: its mint stays memory-only and never serves.
+    let oidc_dir = if data.is_empty() { "" } else { "/oidc" }
+    let host = std.sync.Shared.new_mutex<Host>(Host.new(move index, cells, disk, inputs.mounts, app.migrations.origins, oidc.Mint.new(oidc_account, oidc_issuer, oidc_dir)))
     let ran = try {
         opened?
         provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs } {
@@ -1471,8 +1659,10 @@ priv fn run_shard(link: std.os.Fd, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>
                     c.vms.push(move slot)
                 }
                 c.send("{\"t\":\"ready\"}", [])
-                c.start_cron()
-                c.serve()?
+                if !data.is_empty() {
+                    c.start_cron()
+                    c.serve()?
+                }
             }
         }
     }

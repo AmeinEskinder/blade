@@ -18,6 +18,8 @@ priv const SECRET_BYTES: u64 = 32
 /// This node's lease.
 pub struct Held {
     etag: str
+    /// Unknown while joining, then the running digest or an empty string for a local app.
+    app: Option<str> = .None
     /// Until when this node relies on it. By both clocks: one stops while the machine sleeps, the
     /// other can be set back.
     until_ms: u64
@@ -54,25 +56,44 @@ pub struct Settings {
     pub secret: str
     pub token: Option<str>
     pub local: bool
+    pub history: str = ""
     /// Other nodes may confirm a change before the bucket has it.
     pub peers: bool
     pub address: str
 }
 
 /// Joins the fleet of `s`, with `data` as the place for local copies.
-pub fn join(s: Settings, data: str) -> Member needs { FleetServices } fails { CannotJoin } {
+pub fn join(s: Settings, data: str, link: std.os.Fd) -> Member needs { FleetServices } fails { CannotJoin } {
     let b = bucket.Bucket.new(s.url, s.endpoint, s.zone, s.access_key, s.secret, s.token.clone())
         ?? fail CannotJoin { why: "The bucket's address or its credentials make no sense" }
     let node = random_hex(NAME_BYTES)?
     let lock = lock_data(data)?
+    let registered = false
     let joined: Result<(Keys, Held, Option<Deployment>, str), str> = try {
         probe(b, node)?
         let keys = fleet_keys(b, s.peers)?
+        // Register before reading the pointer. Either the deploy sees this lease or this
+        // node sees its fence. A waiting node has no lease and touches no object.
+        let (held, etag, pointer) = loop {
+            let held = Held.starting_now()
+            let .Stored(etag) = b.put(lease_key(node), held.record(node, s.address), .New)? else { fail CannotJoin { why: "Another node has the same name" } }
+            registered = true
+            let pointer = b.get(APP_KEY)?
+            if pointer is .Some(o) && migrating(o) {
+                b.delete(lease_key(node))?
+                registered = false
+                while b.get(APP_KEY)? is .Some(next) && migrating(next) {
+                    send_frame(link, "{\"t\":\"waiting\"}")
+                    pause(RETRY_MS)
+                }
+                continue
+            }
+            break (held, etag, pointer)
+        }
         let journal = open_journal(b, data, keys, node)?
         clear_data(b, data, node)?
-        let initial = initial_app(b, data, s.local)?
-        let held = Held.starting_now()
-        let .Stored(etag) = b.put(lease_key(node), held.record(node, s.address), .New)? else { fail CannotJoin { why: "Another node has the same name" } }
+        let initial = initial_app(b, data, s, pointer)?
+        held.app = .Some(match initial { .Some(d) => d.sha.clone(), .None => "" })
         Result.Ok((keys, Held { etag, ..held }, initial, journal))
     } catch {
         CannotJoin { why } => Result.Err(why),
@@ -82,6 +103,7 @@ pub fn join(s: Settings, data: str) -> Member needs { FleetServices } fails { Ca
     match joined {
         .Ok((keys, lease, initial, journal)) => Member { bucket: b, initial, node, journal, address: s.address.clone(), keys, lease, lock: move lock },
         .Err(why) => {
+            if registered { let _ = try b.delete(lease_key(node)) }
             std.sys.Fs.close_quiet(move lock)
             fail CannotJoin { why }
         },
@@ -105,7 +127,7 @@ priv fn lock_data(data: str) -> std.os.Fd needs { std.sys.Clock, std.sys.Fs } fa
 }
 
 /// Makes sure that the bucket refuses a write whose condition does not hold. Everything rests on it.
-priv fn probe(b: bucket.Bucket, node: str) needs { FleetServices } fails { CannotJoin, bucket.Unavailable } {
+priv fn probe(b: bucket.Bucket, node: str) needs { DeployServices } fails { CannotJoin, bucket.Unavailable } {
     let key = "probe/${node}"
     let first = b.put(key, "1", .New)?
     let second = b.put(key, "2", .New)?
@@ -120,11 +142,13 @@ priv fn probe(b: bucket.Bucket, node: str) needs { FleetServices } fails { Canno
 
 /// Deletes the copies of the last run, whose process has ended: this one has its lock. With that
 /// its lease has no meaning either, and what it owned need not wait for the lease to end. The
-/// partition directories stay, emptied: cells have them bound into their jails.
+/// partition directories stay, emptied: cells have them bound into their jails. The OIDC
+/// directory stays too, with its keys: every cell binds it, and new keys each start would
+/// invalidate every token the last start minted.
 priv fn clear_data(b: bucket.Bucket, data: str, node: str) needs { FleetServices } fails { bucket.Unavailable, std.sys.IoError } {
     let last = std.sys.Fs.read_text("${data}/node") ?? ""
     for entry in std.sys.Fs.list(data)? {
-        if entry.name == "lock" || entry.name == "peer-wal" { continue }
+        if entry.name == "lock" || entry.name == "peer-wal" || entry.name == "oidc" { continue }
         if entry.name.starts_with("part-") {
             for inner in std.sys.Fs.list("${data}/${entry.name}")? { std.sys.Fs.remove_tree("${data}/${entry.name}/${inner.name}")? }
         } else { std.sys.Fs.remove_tree("${data}/${entry.name}")? }
@@ -134,7 +158,7 @@ priv fn clear_data(b: bucket.Bucket, data: str, node: str) needs { FleetServices
 }
 
 priv fn Held.record(h: Held, node: str, address: str) -> str {
-    Lease { node: node.clone(), address: address.clone(), expires_ms: h.until_wall_ms + (LEASE_MS - RELY_MS) }.encode()
+    Lease { node: node.clone(), address: address.clone(), expires_ms: h.until_wall_ms + (LEASE_MS - RELY_MS), app: h.app.clone() }.encode()
 }
 
 /// Back off between batches of S3 retries. No failed attempt extends either deadline.
@@ -165,14 +189,15 @@ pub fn Fleet.keep_lease(f: Fleet) needs { FleetServices } {
 /// `false` means it is not known whether that worked.
 priv fn Fleet.renew(f: Fleet) -> bool needs { FleetServices } {
     f.check_lease()
-    let etag = f.lease.with(|mut h: Held| -> str { h.etag.clone() })
+    let (etag, app) = f.lease.with(|mut h: Held| -> (str, Option<str>) { (h.etag.clone(), h.app.clone()) })
     let next = Held.starting_now()
+    next.app = app
     let body = next.record(f.node, f.address)
     match (try f.bucket.put(lease_key(f.node), body, .Matches { etag })) {
         .Ok(.Stored(new)) => {
             // A late answer must never revive a node that missed its previous deadline.
             f.check_lease()
-            f.lease.with(|mut h: Held| { h = Held { etag: new.clone(), ..next } })
+            f.lease.with(|mut h: Held| { h = Held { etag: new.clone(), app: h.app.clone(), ..next } })
             f.send("{\"t\":\"lease\",${next.fields()}}")
             true
         },

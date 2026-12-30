@@ -2,7 +2,7 @@
 namespace blade
 
 /// A release has this in its tag.
-priv const VERSION: str = "0.1.0-beta.6"
+priv const VERSION: str = "0.1.0-beta.8"
 priv const DEFAULT_CELLS: u64 = 4
 priv const DEFAULT_NODE_PORT: u16 = 8788
 /// As on Cloudflare.
@@ -15,9 +15,10 @@ priv const MAX_STORAGE_LIMIT_BYTES: u64 = 1_099_511_627_776
 priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: blade serve [APP_DIR] [--env NAME] [--port N] [--host ADDR] [--data DIR] [--cells N] [--max-object-bytes N] [--max-data-bytes N]")
     std.sys.Stdio.eprintln("                   [--admin ADDR:PORT] [--secrets FILE] [--tls-cert FILE --tls-key FILE] [--mtls-cert ID=CERT,KEY]... [--email-endpoint URL] [--max-cpu-ms N] [--max-subrequests N]")
-    std.sys.Stdio.eprintln("                   [--service DIR]... [--allow-fetch HOST]... [--allow-connect HOST:PORT]... [--ai-endpoint URL]")
+    std.sys.Stdio.eprintln("                   [--service DIR]... [--allow-fetch HOST]... [--allow-connect HOST:PORT]... [--ai-endpoint URL] [--hyperdrive ID=URL]...")
     std.sys.Stdio.eprintln("                   [--bucket s3://NAME --endpoint URL [--region NAME] [--advertise ADDR:PORT] [--confirm bucket|peers]]")
-    std.sys.Stdio.eprintln("       blade deploy APP_DIR [--env NAME] [--service DIR]... --bucket s3://NAME[/PREFIX] --endpoint URL [--region NAME]")
+    std.sys.Stdio.eprintln("       blade deploy APP_DIR [--env NAME] [--service DIR]... --bucket s3://NAME[/PREFIX] --endpoint URL [--region NAME] [--json]")
+    std.sys.Stdio.eprintln("       blade build APP_DIR [--env NAME] [--out DIR]")
     std.sys.Stdio.eprintln("       blade --version")
     2
 }
@@ -41,11 +42,37 @@ priv fn worker(dir: str) -> keeper.ServiceApp {
     keeper.ServiceApp { code: keeper.Directory { dir: dir.clone(), hidden: [] }, assets: .None }
 }
 
+/// Whether the app or one service declares `federated_credentials`.
+priv fn uses_federated(o: keeper.Options) -> bool needs { std.sys.Fs } fails { config.AppError } {
+    if !o.app.code.dir.is_empty() {
+        let options = config.select(config.read_file(o.app.code.dir)?, o.app.environment)?
+        let (_, federated) = config.binding_uses(options)
+        if federated { return true }
+    }
+    for i in 0..o.services.len() {
+        if o.services[i].code.dir.is_empty() { continue }
+        let options = config.select(config.read_file(o.services[i].code.dir)?, o.services[i].environment)?
+        let (_, federated) = config.binding_uses(options)
+        if federated { return true }
+    }
+    false
+}
+
 /// The options of serve or deploy, or `None` when they make no sense. The bucket's credentials are in
 /// the environment, under the names every S3 tool uses.
-priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env } {
-    if args.len() < 2 { return .None }
+priv fn parse_options(raw: [str]) -> Option<keeper.Options> needs { std.sys.Env } {
+    if raw.len() < 2 { return .None }
+    // `--json` is a bare flag among paired options: lift it out before pairing.
+    let flat: Vec<str> = []
+    for a in raw {
+        if a == "--json" { continue }
+        flat.push(a.clone())
+    }
+    let json = flat.len() != raw.len()
+    if flat.len() < 2 { return .None }
+    let args = flat
     let deploy = args[0] == "deploy"
+    if json && !deploy { return .None }
     let local = !args[1].starts_with("--")
     if local && args[1].is_empty() { return .None }
     let i: u64 = if local { 2 } else { 1 }
@@ -54,7 +81,7 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
     let o = keeper.Options {
         app: worker(app), data: default_data(app), address: .V4(std.sys.Ipv4Addr.LOCALHOST), port: 8787,
         services: [], cells: DEFAULT_CELLS, max_object_bytes: DEFAULT_MAX_OBJECT_BYTES, max_data_bytes: DEFAULT_MAX_DATA_BYTES,
-        allowed: [], connect_allowed: [], ai_endpoint: "", ca_file: .None, bucket: .None,
+        allowed: [], connect_allowed: [], ai_endpoint: "", ca_file: .None, bucket: .None, json: json,
     }
     let b = keeper.BucketOptions {
         url: "", endpoint: "", zone: std.sys.Env.var("AWS_REGION") ?? "auto", access_key: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "",
@@ -84,6 +111,13 @@ priv fn parse_options(args: [str]) -> Option<keeper.Options> needs { std.sys.Env
         else if args[i] == "--max-data-bytes" { o.max_data_bytes = number(value, MIN_STORAGE_LIMIT_BYTES, MAX_STORAGE_LIMIT_BYTES) ?? return .None }
         else if args[i] == "--service" { o.services.push(worker(value)) }
         else if args[i] == "--allow-fetch" { o.allowed.push(value.clone()) }
+        else if args[i] == "--hyperdrive" {
+            let at = value.find("=") ?? return .None
+            let id = value[0..at].clone()
+            let url = value[at + 1..value.len()].clone()
+            if id.trim().is_empty() || o.hyperdrive.lookup(id).is_some() || egress.database(url).is_none() { return .None }
+            o.hyperdrive.insert(id, url)
+        }
         else if args[i] == "--mtls-cert" {
             let pair = value.split("=")
             if pair.len() != 2 || pair[0].trim().is_empty() || o.mtls.any(|cert: keeper.ClientCertificate| -> bool { cert.id == pair[0] }) { return .None }
@@ -120,21 +154,21 @@ priv fn run_jailed(role: str, link: i32, args: Vec<str>) -> u8 needs { std.os.Li
     if (try handover.Descriptors.blade_lockdown()) is .Err(_) {
         fail front.StartError { message: "Cannot restrict the jailed process with seccomp" }
     }
-    if role == "front" && args.len() == 6 { return front.run(link, std.num.parse_u64(args[0]) ?? 1, args[1] == "fetch", args[2] == "connect", args[3] == "replicated", std.num.parse_u64(args[4]) ?? 1000, args[5] == "ai")? }
+    if role == "front" && args.len() == 6 { return front.run(link, std.num.parse_u64(args[0]) ?? 1, args[1] == "fetch", args[2] == "connect", args[3] == "replicated", std.num.parse_u64(args[4]) ?? 1000, args[5] == "ai", std.sys.Env.var("BLADE_QUEUE_TOKEN") ?? "", std.sys.Env.var("BLADE_DATA_TOKEN") ?? "", std.sys.Env.var("BLADE_ARTIFACTS_MAX_PUSH_BYTES") ?? "", std.sys.Env.var("BLADE_ARTIFACTS_WEBHOOK_URL") ?? "", std.sys.Env.var("BLADE_ARTIFACTS_WEBHOOK_SECRET") ?? "")? }
     if role == "cell" && args.len() >= 12 {
         let max_object_bytes = std.num.parse_u64(args[5]) ?? DEFAULT_MAX_OBJECT_BYTES
         let max_data_bytes = std.num.parse_u64(args[6]) ?? DEFAULT_MAX_DATA_BYTES
         let ceilings = config.Limits { cpu_ms: std.num.parse_u64(args[7]) ?? 1000, subrequests: std.num.parse_u64(args[8]) ?? 10_000 }
-        return provide { PartitionFs } { cell.run(link, args[0], args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 1, args[4] == "replicated", max_object_bytes, max_data_bytes, ceilings, args[9], args[10] == "rest", args[11] == "webhook", std.sys.Env.var("BLADE_BINDINGS") ?? "{}", args[12..args.len()].to_vec()) }
+        return provide { PartitionFs } { cell.run(link, args[0], args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 1, args[4] == "replicated", max_object_bytes, max_data_bytes, ceilings, args[9], args[10] == "rest", args[11] == "webhook", std.sys.Env.var("BLADE_BINDINGS") ?? "{}", std.sys.Env.var("BLADE_HYPERDRIVE") ?? "{}", args[12..args.len()].to_vec(), std.sys.Env.var("BLADE_OIDC_ACCOUNT_ID") ?? "", std.sys.Env.var("BLADE_OIDC_ISSUER") ?? "") }
     }
     if role == "egress" {
         if (try handover.limit_threads(egress.MAX_THREADS)) is .Err(_) { fail front.StartError { message: "Cannot limit threads" } }
         return egress.run(link, args, std.sys.Env.var("AI_BEARER") ?? "")
     }
-    if role == "fleet" && args.len() == 8 {
+    if role == "fleet" && args.len() == 9 {
         if (try handover.limit_threads(fleet.MAX_THREADS)) is .Err(_) { fail front.StartError { message: "Cannot limit threads" } }
         let settings = fleet.Settings {
-            local: args[6] == "local", peers: args[7] == "peers", url: args[2].clone(), endpoint: args[3].clone(), zone: args[4].clone(), address: args[5].clone(), access_key: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "",
+            history: args[8].clone(), local: args[6] == "local", peers: args[7] == "peers", url: args[2].clone(), endpoint: args[3].clone(), zone: args[4].clone(), address: args[5].clone(), access_key: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "",
             secret: std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? "", token: std.sys.Env.var("AWS_SESSION_TOKEN"),
         }
         return provide { PartitionFs } { fleet.run(link, args[0], std.num.parse_u64(args[1]) ?? 1, settings)? }
@@ -145,12 +179,13 @@ priv fn run_jailed(role: str, link: i32, args: Vec<str>) -> u8 needs { std.os.Li
 priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, handover.Partitions, handover.ThreadTime, front.FrontServices, keeper.KeeperServices, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { config.AppError, front.StartError, keeper.StartError, std.sys.IoError } {
     // What follows the name of another process than this one is the number of its link's descriptor, and
     // what `keeper` has the process work with.
-    if args.len() >= 2 && args[0] != "serve" && args[0] != "deploy" && (std.num.parse_i32(args[1]) ?? -1) >= 0 { return run_jailed(args[0], std.num.parse_i32(args[1]) ?? 0, args[2..args.len()].to_vec())? }
+    if args.len() >= 2 && args[0] != "serve" && args[0] != "deploy" && args[0] != "build" && (std.num.parse_i32(args[1]) ?? -1) >= 0 { return run_jailed(args[0], std.num.parse_i32(args[1]) ?? 0, args[2..args.len()].to_vec())? }
     if args.len() == 1 && args[0] == "--version" {
         std.sys.Stdio.write_out(std.bytes.of_str("blade ${VERSION}\n"))?
         return 0
     }
-    if args.is_empty() || (args[0] != "serve" && args[0] != "deploy") { return usage() }
+    if args.is_empty() || (args[0] != "serve" && args[0] != "deploy" && args[0] != "build") { return usage() }
+    if args[0] == "build" { return build_command(args)? }
     let .Some(o) = parse_options(args) else { return usage() }
     if o.tls_key.is_some() != o.tls_cert.is_some() {
         fail keeper.StartError { message: "--tls-cert and --tls-key must be given together" }
@@ -175,7 +210,11 @@ priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, handover.Partitions, hand
     }
     keeper.check_tools()?
     if args[0] == "deploy" { return deploy(o, data)? }
-    o.bindings = startup_bindings(o)?
+    startup_bindings(mut o)?
+    // The egress process the federated exchanges need starts with the
+    // node, even with no `--allow-fetch` host. A missing config reads as
+    // absent here; loading the app reports it.
+    o.federated = uses_federated(o)?
     let app = o.app.clone()
     let services: Vec<keeper.ServiceApp> = []
     if !app.code.dir.is_empty() {
@@ -194,7 +233,20 @@ priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, handover.Partitions, hand
         .Some(p) => if p.is_empty() { .None } else { .Some(std.sys.Fs.resolve(p)?) },
         .None => .None,
     }
-    keeper.serve(move keeper.Options { app, data, services, ca_file, ..o })?
+    let ready = keeper.Options { app, data, services, ca_file, ..o }
+    if ready.bucket is .Some(b) && !ready.app.code.dir.is_empty() {
+        let plan = keeper.local_plan(ready)?
+        if !plan.steps.is_empty() {
+            keeper.check_workers(ready)?
+            let settings = fleet.Settings {
+                url: b.url.clone(), endpoint: b.endpoint.clone(), zone: b.zone.clone(), access_key: b.access_key.clone(),
+                secret: b.secret.clone(), token: b.token.clone(), address: "", local: true, peers: false,
+            }
+            ready.history = plan.history()
+            let _ = fleet.publish(settings, ready.history, ready.services.len(), plan)?
+        }
+    }
+    keeper.serve(move ready)?
 }
 
 pub fn main() -> u8 {

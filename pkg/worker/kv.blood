@@ -1,0 +1,65 @@
+/// KV namespaces.
+namespace worker
+
+/// A KV namespace.
+@derive(Copy)
+pub struct Kv { priv object: Object }
+
+pub fn kv(name: str) -> Kv needs { Host } fails { Error } { Kv { object: binding(name)? } }
+
+pub fn Kv.get(k: Kv, key: str) -> Option<str> needs { Host } fails { Error } { k.object.wait("get", [Value.text(key)])?.as_text() }
+
+pub fn Kv.get_bytes(k: Kv, key: str) -> Option<Vec<u8>> needs { Host } fails { Error } {
+    k.object.wait("get", [Value.text(key), Value.text("arrayBuffer")])?.into_bytes()
+}
+
+/// The value as JSON.
+pub fn Kv.get_json<T: std.Json>(k: Kv, key: str) -> Option<T> needs { Host } fails { Error } {
+    if k.get(key)? is .Some(text) { .Some(parse_json(text)?) } else { .None }
+}
+
+/// What the key was written with, `Null` for nothing.
+pub fn Kv.metadata(k: Kv, key: str) -> Value needs { Host } fails { Error } {
+    k.object.wait("getWithMetadata", [Value.text(key)])?.get("metadata").map { move m => m.to_owned() } ?? .Null
+}
+
+pub struct KvPut {
+    /// The key is gone after this, which is at least a minute.
+    pub ttl: Option<std.time.Duration> = .None
+    /// Up to 1024 bytes that [[Kv.list]] gives without reading the value.
+    pub metadata: Value = Value.Null
+}
+
+pub fn Kv.put(k: Kv, key: str, value: str) needs { Host } fails { Error } { k.put_with(key, Value.text(value), KvPut {})? }
+
+/// Writes text or bytes with options.
+pub fn Kv.put_with(k: Kv, key: str, move value: Value, move with: KvPut) needs { Host } fails { Error } {
+    let ttl = with.ttl.map { move d => Value.int(d.ns / 1_000_000_000) }
+    let _ = k.object.wait("put", [Value.text(key), value, options([("expirationTtl", ttl), ("metadata", .Some(with.metadata))])])?
+}
+
+pub fn Kv.delete(k: Kv, key: str) needs { Host } fails { Error } { let _ = k.object.wait("delete", [Value.text(key)])? }
+
+pub struct KvKey { pub name: str, pub metadata: Value }
+
+/// Some of the keys of a namespace, in order.
+pub struct KvPage {
+    pub keys: Vec<KvKey>
+    /// Where the next page begins, if there is one.
+    pub cursor: Option<str>
+}
+
+/// The keys that begin with `prefix`, up to 1000 at once. `cursor` is that of the page before.
+pub fn Kv.list(k: Kv, prefix: str, move cursor: Option<str>) -> KvPage needs { Host } fails { Error } {
+    let found = k.object.wait("list", [options([("prefix", .Some(Value.text(prefix))), ("cursor", cursor.map { move c => Value.text(c) })])])?
+    let page = KvPage { keys: [], cursor: found.get("cursor").and_then { move c => c.as_text() } }
+    if found.get("keys") is .Some(.List { items }) {
+        for item in items {
+            page.keys.push(KvKey {
+                name: item.get("name").and_then { move n => n.as_text() } ?? "",
+                metadata: item.get("metadata").map { move m => m.to_owned() } ?? .Null,
+            })
+        }
+    }
+    page
+}

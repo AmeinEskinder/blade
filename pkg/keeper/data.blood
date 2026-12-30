@@ -10,9 +10,64 @@ namespace keeper
 /// finish. A file that would be overwritten fails instead, so nothing is ever lost quietly.
 pub fn prepare_data(data: str, replicated: bool) needs { std.sys.Fs } fails { StartError } {
     for partition in 0..wire.PARTITIONS { own_dir(wire.part_dir(data, partition))? }
-    if replicated { return }
-    move_alarms(data)?
-    move_classes(data)?
+    if !replicated {
+        move_alarms(data)?
+        move_classes(data)?
+    }
+    // After the legacy moves: an empty OIDC directory is not an empty class directory,
+    // and `move_classes` removes those. Every cell jail binds this read-write.
+    own_dir("${data}/oidc")?
+}
+
+/// Keep the outer lock until shutdown. After a crash a cell may still hold a partition.
+priv fn data_lock(path: str) -> std.os.Fd needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, StartError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    let end = now_ms() + 2000
+    while now_ms() < end {
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() { return move fd }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+    }
+    std.sys.Fs.close_quiet(move fd)
+    fail StartError { message: "Another blade uses this data directory" }
+}
+
+pub fn local_plan(o: Options) -> config.Plan needs { std.sys.Fs } fails { config.AppError } {
+    let names: Vec<str> = []
+    let histories: Vec<Vec<config.Migration>> = []
+    for i in 0..=o.services.len() {
+        let worker = if i == 0 { o.app } else { o.services[i - 1] }
+        let options = config.select(config.read_file(worker.config_dir ?? worker.code.dir)?, worker.environment)?
+        names.push(config.text_of(options, "name"))
+        histories.push(config.migrations_of(options)?)
+    }
+    config.plan(names, histories)?
+}
+
+priv fn prepare_local(o: Options) needs { KeeperServices } fails { StartError } {
+    let locks = Vec.new_linear<std.os.Fd>()
+    let failure: Option<StartError> = try {
+        for partition in 0..wire.PARTITIONS {
+            let dir = wire.part_dir(o.data, partition)
+            own_dir(dir)?
+            locks.push_linear(data_lock("${dir}/lock")?)
+        }
+        let plan = local_plan(o)?
+        let path = "${o.data}/migrations.json"
+        let progress = if std.sys.Fs.exists(path)? {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, config.MAX_APP_BYTES)?
+            plan.progress(bytes.view_of())?
+        } else { config.Progress { done: 0, pending: false } }
+        if progress.done < plan.steps.len() { check_workers(o)? }
+        prepare_data(o.data, false)?
+        migrate(o.data, plan, progress)?
+        Option<StartError>.None
+    } catch {
+        config.AppError { message } => .Some(StartError { message }),
+        StartError { message } => .Some(StartError { message }),
+        std.sys.IoError { path, .. } => .Some(StartError { message: "I/O error: ${path}" }),
+    }
+    locks.drain_with() { move fd => std.sys.Fs.close_quiet(move fd) }
+    if failure is .Some(e) { fail e }
 }
 
 /// Makes `path` a directory. A link there may have come with the app, which could have what follows

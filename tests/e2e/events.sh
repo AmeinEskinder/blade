@@ -1,4 +1,4 @@
-# Cron triggers and outgoing fetch.
+# Cron triggers, queues and outgoing fetch.
 echo "# cron"
 cp -r tests/cron "$work/cron"
 { cat js/system/schedule.ts; echo 'export { _nextRun, _parseCron };'; } >"$work/cron/schedule.ts"
@@ -27,6 +27,55 @@ PY
 start "$work/cron"
 for _ in $(seq 50); do [[ $(get runs | jq length) -ge 3 ]] && break; sleep 0.1; done
 check "an overdue run survives the upgrade from beta.1" "$(get runs | jq '.[-1][1]')" 0
+
+echo "# queues"
+fresh tests/apps/queues --cells 4
+check "pull is off without a token" "$(curl -s -o /dev/null -w '%{http_code}' -d '{}' "localhost:$port/queues/pull/messages/pull")" 404
+check "the exact sendBatch byte limit" "$(get limits | jq -c '[.backlogCount,.backlogBytes]')" '[2,262144]'
+check "four messages waiting for pull" "$(get seed | jq .backlogCount)" 4
+stop
+# Restore the messages table of a release before leases.
+python3 - "$work/data" <<'PY' || failed=1
+import pathlib, sqlite3, sys
+for path in pathlib.Path(sys.argv[1]).glob("part-*/$Queue/*.sqlite"):
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE _blade_meta SET build = NULL, snapshot = NULL")
+        db.execute("DROP INDEX messages_lease")
+        db.execute("DROP INDEX messages_expiry")
+        for column in ("lease_id", "leased_until", "size"):
+            db.execute("ALTER TABLE messages DROP COLUMN " + column)
+PY
+echo 'BLADE_QUEUE_TOKEN=test-token' >"$work/secrets"
+start tests/apps/queues --cells 4 --secrets "$work/secrets"
+check "the queue token stays out of env" "$(get secret)" undefined
+python3 tests/apps/queues/pull.py "$port" || failed=1
+check_app queues concurrent
+check "a Worker that takes over 30 seconds acknowledges its message once" "$(get slow)" '[true,[1],0]'
+check_app queues ""
+check "stop with a batch on its way" "$(get interrupt)" '[1]'
+crash
+# Let the lease expire while the node is down.
+python3 - "$work/data" <<'PY' || failed=1
+import pathlib, sqlite3, sys, time
+past = int(time.time() * 1000) - 1
+for path in pathlib.Path(sys.argv[1]).glob("part-*/$Queue/*.sqlite"):
+    with sqlite3.connect(path) as db:
+        if db.execute("SELECT name FROM _blade_meta").fetchone()[0] != "jobs":
+            continue
+        lease, expiry, sent = db.execute("SELECT lease_id, leased_until, sent FROM messages WHERE body LIKE '%interrupted%'").fetchone()
+        assert lease and expiry - sent >= 30000
+        db.execute("UPDATE messages SET leased_until = ? WHERE lease_id = ?", (past, lease))
+        db.execute("UPDATE _blade_meta SET alarm = ?", (past,))
+        break
+else:
+    raise AssertionError("no jobs queue")
+for path in pathlib.Path(sys.argv[1]).glob("part-*/alarms.sqlite"):
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE alarms SET due = ? WHERE k LIKE '$Queue/%'", (past,))
+PY
+BLADE_QUEUE_TOKEN=test-token start tests/apps/queues
+check "the expired batch resumes with the same id" "$(get redelivered)" '[true,2]'
+check "a token from the process environment" "$(curl -s -w '%{http_code}' -o /dev/null -H 'Authorization: Bearer test-token' -d '{}' "localhost:$port/queues/pull/messages/pull")" 200
 
 echo "# fetch"
 python3 tests/fetch/server.py 8790 &

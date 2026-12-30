@@ -1,0 +1,180 @@
+/// One frontend at a time owns a backend. Startup and DISCARD ALL end here. Once authenticated,
+/// count through the messages in both directions without buffering a row or query.
+namespace egress
+
+priv const PG_LIMIT: u64 = 65_536
+priv const PG_ERROR: str = "Hyperdrive: PostgreSQL connection failed"
+
+@derive(Copy, Eq)
+priv enum Frontend { Startup, Password, Accepted, Live, Gone }
+@derive(Copy, Eq)
+priv enum Backend { New, Ssl, Login, Session, Discard, Reset, Idle }
+
+priv struct PgFrame {
+    header: std.bytes.Bytes = std.bytes.Bytes.new()
+    tag: u8 = 0
+    left: u64 = 0
+}
+
+pub struct Pg {
+    id: str
+    db: Database
+    token: str
+    front: Frontend = .Startup
+    back: Backend = .New
+    auth: PgAuth = .First
+    login: std.bytes.Bytes = std.bytes.Bytes.new()
+    reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    params: std.bytes.Bytes = std.bytes.Bytes.new()
+    request: PgFrame = PgFrame {}
+    response: PgFrame = PgFrame {}
+    cycles: u64 = 0
+    extended: bool = false
+    idle: bool = false
+    terminate: bool = false
+}
+
+pub fn Pg.clean(p: Pg) -> bool {
+    p.front == .Live && p.idle && p.cycles == 0 && !p.extended && p.request.left == 0 && p.response.left == 0
+        && p.request.header.is_empty() && p.response.header.is_empty()
+}
+
+/// Q and Sync each owe one ReadyForQuery. A partial message, or an unfinished extended
+/// query, rules out reuse even if the last answer said idle. Do not relay Terminate.
+priv fn Pg.relay(mut p: Pg, server: bool, bytes: [u8], mut out: std.bytes.Bytes) -> bool {
+    let f = if server { std.mem.replace(mut p.response, PgFrame {}) } else { std.mem.replace(mut p.request, PgFrame {}) }
+    let at: u64 = 0
+    while at < bytes.len {
+        if f.left == 0 {
+            let n = std.num.min(5 - f.header.len(), bytes.len - at)
+            f.header.push_bytes(bytes[at..at + n])
+            at += n
+            if f.header.len() < 5 { break }
+            let h = f.header.view_of()
+            let len = std.bytes.load_u32_be(h, 1).to_u64()
+            if len < 4 || len > 1_073_741_824 { return false }
+            f.left = len - 4
+            f.tag = h[0]
+            if server {
+                if f.tag == 'Z' && (len != 5 || p.cycles == 0) { return false }
+            } else if f.tag == 'X' {
+                if len != 4 || at != bytes.len { return false }
+                p.terminate = true
+                f.header.clear()
+                break
+            } else if f.tag == 'Q' || f.tag == 'S' {
+                p.cycles += 1
+                p.extended = false
+            } else if f.tag != 'H' && f.tag != 'd' && f.tag != 'c' && f.tag != 'f' {
+                p.extended = true
+            }
+            out.push_bytes(h)
+            f.header.clear()
+        }
+        let n = std.num.min(f.left, bytes.len - at)
+        if server && f.tag == 'Z' && n == 1 {
+            p.idle = bytes[at] == 'I'
+            p.cycles -= 1
+        }
+        out.push_bytes(bytes[at..at + n])
+        f.left -= n
+        at += n
+    }
+    if server { p.response = f } else { p.request = f }
+    true
+}
+
+priv fn Pg.welcome(mut p: Pg, mut rx: std.bytes.Bytes) {
+    p.front = .Live
+    p.back = .Session
+    p.idle = true
+    pg_message(mut rx, 'R', [0, 0, 0, 0])
+    rx.push_bytes(p.params.view_of())
+    // Never pass through a backend PID and cancel key that could outlive this client.
+    pg_message(mut rx, 'Z', ['I'])
+}
+
+/// A driver may probe for TLS on the private leg. TLS to the database is the operator's choice.
+pub fn Pg.client(mut p: Pg, bytes: [u8], mut tx: std.bytes.Bytes, mut rx: std.bytes.Bytes) -> bool {
+    if p.front == .Live { return p.relay(false, bytes, mut tx) }
+    if p.front != .Startup && p.front != .Password { return false }
+    if p.login.len() + bytes.len > PG_LIMIT { return false }
+    p.login.push_bytes(bytes)
+    let msg = p.login.view_of()
+    let prefix: u64 = if p.front == .Startup { 0 } else { 1 }
+    if msg.len < prefix + 4 { return true }
+    let size = std.bytes.load_u32_be(msg, prefix).to_u64() + prefix
+    if size > PG_LIMIT || size < 6 || msg.len > size { return false }
+    if msg.len < size { return true }
+    if p.front == .Startup {
+        if size < 8 { return false }
+        let version = std.bytes.load_u32_be(msg, 4)
+        if size == 8 && version == 80877103 {
+            rx.push_byte('N')
+        } else {
+            if version != 196608 || size < 9 || msg[size - 1] != 0 { return false }
+            pg_message(mut rx, 'R', [0, 0, 0, 3])
+            p.front = .Password
+        }
+    } else {
+        if msg[0] != 'p' || msg[size - 1] != 0 || !std.crypto.ct_eq(msg[5..size - 1], p.token) { return false }
+        p.token = ""
+        p.front = .Accepted
+        if p.back == .Idle { p.welcome(mut rx) }
+        else if p.back == .New {
+            if p.db.tls {
+                tx.push_u32_be(8)
+                tx.push_u32_be(80877103)
+                p.back = .Ssl
+            } else {
+                p.db.startup(mut tx)
+                p.back = .Login
+            }
+        }
+    }
+    p.login.clear()
+    true
+}
+
+priv fn Pg.control(mut p: Pg, tag: u8, body: [u8], mut tx: std.bytes.Bytes, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Random } {
+    if p.back == .Login {
+        if tag == 'R' { return p.auth.answer(p.db, body, mut tx) }
+        if !(p.auth is .Done) { return false }
+        if tag == 'S' {
+            if p.params.len() + body.len + 5 > PG_LIMIT { return false }
+            pg_message(mut p.params, tag, body)
+            return true
+        }
+        if tag == 'K' || tag == 'N' { return true }
+        if tag != 'Z' || body.len != 1 || body[0] != 'I' { return false }
+        p.welcome(mut rx)
+        return true
+    }
+    if p.back != .Discard && p.back != .Reset { return false }
+    if tag == 'S' || tag == 'N' { return true }
+    if tag == 'C' && p.back == .Discard && std.crypto.ct_eq(body, "DISCARD ALL\0") {
+        p.back = .Reset
+        return true
+    }
+    if p.back != .Reset || tag != 'Z' || body.len != 1 || body[0] != 'I' { return false }
+    p.back = .Idle
+    if p.front == .Accepted { p.welcome(mut rx) }
+    true
+}
+
+pub fn Pg.server(mut p: Pg, bytes: [u8], mut tx: std.bytes.Bytes, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Random } {
+    if p.back == .Session { return p.relay(true, bytes, mut rx) }
+    if p.reply.len() + bytes.len > 2 * PG_LIMIT { return false }
+    p.reply.push_bytes(bytes)
+    let at: u64 = 0
+    while p.reply.len() - at >= 5 {
+        let msg = p.reply.view_of()
+        let n = std.bytes.load_u32_be(msg, at + 1).to_u64()
+        if n < 4 || n > PG_LIMIT { return false }
+        if n + 1 > msg.len - at { break }
+        if !p.control(msg[at], msg[at + 5..at + n + 1], mut tx, mut rx) { return false }
+        at += n + 1
+    }
+    p.reply.consume(at)
+    p.back != .Session && p.back != .Idle || p.reply.is_empty()
+}

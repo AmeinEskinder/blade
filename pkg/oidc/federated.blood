@@ -1,0 +1,1005 @@
+/// Federated credential exchanges: the host side of `federated_credentials`
+/// bindings, without the network. URL/host allowlists, header/query stripping, SigV4
+/// signing, exchange request building and response parsing are pure, so the
+/// cell (which mints the JWT) and the egress process (which owns the only
+/// network) share them. The egress process holds the credential cache and
+/// performs the HTTP calls with its own client; the JWT and the exchanged
+/// credentials never cross into a guest.
+///
+/// Errors carry a machine-readable `code` (provider error codes,
+/// e.g. `aws_host_not_allowed`) and a message that never holds provider
+/// bodies, tokens or the JWT: providers may echo the submitted JWT in an
+/// error, so only the status and static text are ever returned.
+namespace oidc
+
+/// Why an exchange or an authorized request was refused or failed.
+pub struct ProviderError { pub code: str, pub message: str }
+
+/// The guest-visible text of a refusal: the code, then what happened.
+pub fn ProviderError.text(e: ProviderError) -> str { "${e.code}: ${e.message}" }
+
+/// The exchange transport rules: one HTTPS POST per step, five
+/// seconds end to end, never a redirect, at most a megabyte back.
+pub const EXCHANGE_TIMEOUT_MS: u64 = 5000
+pub const EXCHANGE_BODY_LIMIT: u64 = 1048576
+
+/// The credential cache bound (entries) and the 401 rule: a credential that
+/// has been in use for sixty seconds is dropped after an unauthorized answer.
+pub const CACHE_MAX: u64 = 4096
+pub const EVICT_AFTER_401_MS: u64 = 60000
+
+/// No credential lives past a day, whatever a provider says.
+pub const MAX_LIFETIME_S: u64 = 86400
+
+/// The SHA-256 of nothing, for bodiless AWS requests.
+priv const EMPTY_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+/// A request the binding may send: the cleaned URL and headers, and, for
+/// AWS, the derived service target. `aws_service` is empty for the bearer
+/// providers; `gcp_target` picks the Cloud Run `x-serverless-authorization`
+/// header over `authorization`.
+pub struct Authorized {
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub aws_service: str
+    pub aws_region: str
+    pub aws_s3: bool
+    pub gcp_target: bool
+}
+
+/// What an exchange returns: a bearer token, or the AWS triple.
+pub enum CredKind {
+    Bearer { token: str },
+    Aws { id: str, secret: str, session: str },
+}
+
+/// A parsed exchange answer with the lifetime the cache windows come from.
+pub struct ParsedCred { pub kind: CredKind, pub lifetime_s: u64 }
+
+/// One cache entry: the credential and its millisecond windows.
+pub struct Cached {
+    pub bearer: str
+    pub aws_id: str
+    pub aws_secret: str
+    pub aws_session: str
+    pub is_aws: bool
+    pub refresh_ms: u64
+    pub expires_ms: u64
+    pub issued_ms: u64
+}
+
+/// One exchange POST: the path below the provider base, with headers and
+/// body. The base is the provider's production endpoint, or the loopback test base
+/// the egress process was given.
+pub struct ExchangeCall { pub path: str, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
+
+priv fn field(provider: std.json.Value, key: str) -> str {
+    match provider.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn field_list(provider: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = provider.get_view(key) else { return out }
+    let .List { items } = v else { return out }
+    for i in 0..items.len() { out.push(items[i].as_str() ?? "") }
+    out
+}
+
+priv fn body_bytes(s: str) -> Vec<u8> {
+    let bs: [u8] = s
+    bs.to_vec()
+}
+
+/// The scope list of a GCP binding.
+pub fn provider_scopes(provider: std.json.Value) -> Vec<str> { field_list(provider, "scopes") }
+
+/// The audience the federated JWT is minted for: the binding's, or the
+/// provider default the config fills in.
+pub fn provider_audience(provider: std.json.Value) -> str {
+    let configured = field(provider, "audience")
+    if !configured.is_empty() { return configured }
+    let kind = field(provider, "provider")
+    if kind == "gcp" { return "https://iam.googleapis.com/${field(provider, "workload_identity_provider")}" }
+    if kind == "anthropic" { return "https://api.anthropic.com" }
+    if kind == "openai" { return "https://api.openai.com/v1" }
+    "sts.amazonaws.com"
+}
+
+priv fn host_code(kind: str) -> str {
+    if kind == "gcp" { return "gcp_host_not_allowed" }
+    if kind == "anthropic" { return "anthropic_host_not_allowed" }
+    if kind == "openai" { return "openai_host_not_allowed" }
+    "aws_host_not_allowed"
+}
+
+priv fn invalid_url(code: str) -> (str, u16, str, str) fails { ProviderError } {
+    fail ProviderError { code: code.clone(), message: "the request URL is not valid" }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - 48u8) }
+    if b >= 'a' && b <= 'f' { return .Some(b - 87u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 55u8) }
+    .None
+}
+
+priv fn percent_decode(raw: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b != '%' {
+            out.push(b)
+            i += 1
+            continue
+        }
+        if i + 2 >= raw.len() { return .None }
+        let hi = hex_val(raw.byte(i + 1)) ?? return .None
+        let lo = hex_val(raw.byte(i + 2)) ?? return .None
+        out.push(hi * 16u8 + lo)
+        i += 3
+    }
+    .Some(out)
+}
+
+/// Splits `url` into host, port, path and query. Only `https` on the
+/// default port without userinfo passes.
+/// `code` is the provider's host refusal code for the error.
+priv fn split_url(url: str, code: str) -> (str, u16, str, str) fails { ProviderError } {
+    let scheme = url[0..std.num.min(8, url.len())].clone()
+    if !std.text.eq_ignore_ascii_case(scheme, "https://") { invalid_url(code)? }
+    let rest = url[8..url.len()].clone()
+    let hash = rest.find("#") ?? rest.len()
+    let no_frag = rest[0..hash].clone()
+    let query_at = no_frag.find("?") ?? no_frag.len()
+    let authority = no_frag[0..query_at].clone()
+    let query = if query_at < no_frag.len() { no_frag[query_at + 1..no_frag.len()].clone() } else { "" }
+    let slash = no_frag.find("/") ?? no_frag.len()
+    let host_port = no_frag[0..std.num.min(slash, query_at)].clone()
+    if host_port.is_empty() || host_port.contains("@") { invalid_url(code)? }
+    let path = if slash < query_at { no_frag[slash..query_at].clone() } else { "/" }
+    if authority.is_empty() { invalid_url(code)? }
+    // An IPv6 literal in brackets; anything else splits the port off the last colon.
+    let (host, port_text) = if host_port.starts_with("[") {
+        let close = host_port.find("]") ?? fail ProviderError { code: code.clone(), message: "the request URL is not valid" }
+        let after = if close + 1 < host_port.len() { host_port[close + 1..host_port.len()].clone() } else { "" }
+        let port_text = if after.starts_with(":") {
+            after[1..after.len()].clone()
+        } else if after.is_empty() {
+            ""
+        } else {
+            fail ProviderError { code: code.clone(), message: "the request URL is not valid" }
+        }
+        (host_port[0..close + 1].clone(), port_text)
+    } else {
+        let at = host_port.find(":") ?? host_port.len()
+        let extra = if at < host_port.len() { host_port[at + 1..host_port.len()].clone() } else { "" }
+        if extra.contains(":") { invalid_url(code)? }
+        (host_port[0..at].clone(), extra)
+    }
+    if host.is_empty() { invalid_url(code)? }
+    for i in 0..host_port.len() {
+        let b = host_port.byte(i)
+        if b < 33 || b == 127 { invalid_url(code)? }
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32 || b == 127 { invalid_url(code)? }
+    }
+    let port: u16 = if port_text.is_empty() {
+        443u16
+    } else {
+        let n = (try std.num.parse_u64(port_text)).ok() ?? fail ProviderError { code: code.clone(), message: "the request URL is not valid" }
+        if n < 1 || n > 65535 { invalid_url(code)? }
+        n.to_u16()
+    }
+    if port != 443u16 { fail ProviderError { code: code.clone(), message: "the request URL must use the default port without userinfo" } }
+    (std.text.lower(host), port, path, query)
+}
+
+priv fn is_forbidden_header(name: str) -> bool {
+    name == "host" || name == "connection" || name == "keep-alive" || name == "proxy-authenticate" || name == "proxy-authorization" || name == "te" || name == "trailer" || name == "transfer-encoding" || name == "upgrade" || name == "content-length"
+}
+
+/// `headers` without the connection headers and those `drop` names.
+/// A `Connection`-nominated header goes too.
+priv fn strip_headers(headers: [(str, str)], drop: [str]) -> Vec<(str, str)> {
+    let nominated: Vec<str> = []
+    for i in 0..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].0, "connection") {
+            for token in headers[i].1.split(",") {
+                let t = token.trim().clone()
+                if !t.is_empty() { nominated.push(std.text.lower(t)) }
+            }
+        }
+    }
+    let out: Vec<(str, str)> = []
+    for i in 0..headers.len() {
+        let lower = std.text.lower(headers[i].0)
+        if nominated.contains(lower) { continue }
+        if is_forbidden_header(lower) { continue }
+        let dropped = false
+        for j in 0..drop.len() { dropped = dropped || lower == drop[j] }
+        if dropped { continue }
+        out.push((headers[i].0.clone(), headers[i].1.clone()))
+    }
+    out
+}
+
+/// `query` without the provider's credential parameters: the X-Amz-*
+/// signature set for AWS, the token parameters for Google. Kept pairs keep
+/// their original encoding.
+priv fn strip_query(query: str, aws: bool) -> str {
+    if query.is_empty() { return "" }
+    let kept: Vec<str> = []
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let parts = pair.split("=")
+        let raw_name = parts[0]
+    let decoded = match percent_decode(raw_name) {
+        .Some(bytes) => {
+            let text = try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => raw_name.clone() }
+            std.text.lower(text.clone())
+        },
+        .None => std.text.lower(raw_name),
+    }
+        let drop = if aws {
+            decoded == "x-amz-algorithm" || decoded == "x-amz-credential" || decoded == "x-amz-date" || decoded == "x-amz-expires" || decoded == "x-amz-signedheaders" || decoded == "x-amz-signature" || decoded == "x-amz-security-token"
+        } else {
+            decoded == "access_token" || decoded == "key" || decoded == "oauth_token" || decoded == "signature" || decoded == "googleaccessid" || decoded.starts_with("x-goog-")
+        }
+        if !drop { kept.push(pair.clone()) }
+    }
+    std.text.join(kept, "&")
+}
+
+priv fn decoded_segments(path: str) -> Vec<str> fails { ProviderError } {
+    if path.contains("//") || path.contains("\\") { fail ProviderError { code: "path_not_allowed", message: "ambiguous path" } }
+    let rest = if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }
+    let segs: Vec<str> = []
+    for raw in rest.split("/") {
+        if raw.is_empty() {
+            segs.push("")
+            continue
+        }
+        let bytes = percent_decode(raw) ?? fail ProviderError { code: "path_not_allowed", message: "invalid percent encoding" }
+        for i in 0..bytes.len() {
+            let b = bytes[i]
+            if b == '/' || b == '\\' || b == 0u8 { fail ProviderError { code: "path_not_allowed", message: "encoded path separator" } }
+        }
+        let seg = try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => fail ProviderError { code: "path_not_allowed", message: "path is not valid UTF-8" } }
+        if seg == "." || seg == ".." { fail ProviderError { code: "path_not_allowed", message: "ambiguous path encoding" } }
+        let lower = std.text.lower(raw)
+        if lower.contains("%2f") || lower.contains("%5c") { fail ProviderError { code: "path_not_allowed", message: "ambiguous path encoding" } }
+        segs.push(seg.clone())
+    }
+    segs
+}
+
+priv fn starts_with(segs: [str], prefix: [str]) -> bool {
+    if segs.len() < prefix.len() { return false }
+    for i in 0..prefix.len() { if segs[i] != prefix[i] { return false } }
+    true
+}
+
+priv fn looks_like_region(label: str) -> bool {
+    let parts: Vec<str> = label.split("-")
+    if parts.len() < 3 { return false }
+    if parts[0].is_empty() { return false }
+    for i in 0..parts[0].len() {
+        let b = parts[0].byte(i)
+        if !(b >= 'a' && b <= 'z') { return false }
+    }
+    for k in 1..parts.len() - 1 {
+        if parts[k].is_empty() { return false }
+        for i in 0..parts[k].len() {
+            let b = parts[k].byte(i)
+            if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { return false }
+        }
+    }
+    let last = parts[parts.len() - 1]
+    if last.is_empty() { return false }
+    for i in 0..last.len() {
+        let b = last.byte(i)
+        if !(b >= '0' && b <= '9') { return false }
+    }
+    true
+}
+
+/// The service and region for `host`, which ends in `.amazonaws.com`:
+/// region-looking labels decide, and a region-free host (a global
+/// endpoint) takes the binding's region.
+priv fn aws_target(host: str, rgn: str) -> (str, str, bool) fails { ProviderError } {
+    let prefix = host[0..host.len() - 14].clone()
+    let labels: Vec<str> = prefix.split(".")
+    for i in 0..labels.len() {
+        if labels[i].starts_with("s3express") {
+            fail ProviderError { code: "aws_s3express_session_unsupported", message: "S3 Express session requests are not supported by this binding" }
+        }
+    }
+    let at: Option<u64> = .None
+    for i in 0..labels.len() {
+        if looks_like_region(labels[i]) { at = .Some(i) }
+    }
+    let (raw_service, rgn) = match at {
+        .Some(i) => {
+            let r = labels[i].clone()
+            if r.starts_with("us-gov-") || r.starts_with("cn-") {
+                fail ProviderError { code: "aws_host_not_allowed", message: "AWS GovCloud and China partitions are not supported" }
+            }
+            if i == 0 { fail ProviderError { code: "aws_service_unknown", message: "the AWS service cannot be derived from this hostname" } }
+            let sidx = if labels[i - 1] == "dualstack" && i >= 2 { i - 2 } else { i - 1 }
+            (labels[sidx].clone(), r)
+        },
+        .None => (labels[labels.len() - 1].clone(), rgn.clone()),
+    }
+    if raw_service.is_empty() { fail ProviderError { code: "aws_service_unknown", message: "the AWS service cannot be derived from this hostname" } }
+    for i in 0..raw_service.len() {
+        let b = raw_service.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') {
+            fail ProviderError { code: "aws_service_unknown", message: "the AWS service cannot be derived from this hostname" }
+        }
+    }
+    let raw_s3 = raw_service == "s3"
+    let service = if raw_service == "s3-accelerate" { "s3" } else { raw_service }
+    let is_s3 = raw_s3 || service == "s3"
+    (service, rgn, is_s3)
+}
+
+/// Whether `url` may be fetched with `provider`: the allowlist
+/// `authorize_request`, byte for byte in policy. Answers the cleaned URL
+/// and headers plus the signing target.
+pub fn authorize(provider: std.json.Value, method: str, url: str, headers: [(str, str)]) -> Authorized fails { ProviderError } {
+    let kind = field(provider, "provider")
+    let code = host_code(kind)
+    let (host, _, path, query) = split_url(url, code)?
+    if kind == "aws" {
+        if host.ends_with(".api.aws") || host.ends_with(".on.aws") {
+            fail ProviderError { code: "aws_service_unknown", message: "the AWS service cannot be derived from this hostname; use an AWS SDK host" }
+        }
+        if !host.ends_with(".amazonaws.com") {
+            fail ProviderError { code, message: "${host} is not an AWS service host" }
+        }
+        for i in 0..host.split(".").len() {
+            let label = host.split(".")[i]
+            if label == "sts" || label.starts_with("sts-") {
+                fail ProviderError { code, message: "AWS STS hosts are never reachable through a federated credential binding" }
+            }
+        }
+        let (service, rgn, s3) = aws_target(host, field(provider, "region"))?
+        let cleaned = strip_headers(headers, ["authorization", "x-amz-date", "x-amz-security-token", "accept-encoding"])
+        let kept = strip_query(query, true)
+        let clean = "https://${host}${path}${if kept.is_empty() { "" } else { "?${kept}" }}"
+        return Authorized { url: clean, headers: cleaned, aws_service: service, aws_region: rgn, aws_s3: s3, gcp_target: false }
+    }
+    if kind == "gcp" {
+        let target_url = field(provider, "target_url")
+        if !target_url.is_empty() {
+            let (thost, _, _, _) = split_url(target_url, code)?
+            if host != thost {
+                fail ProviderError { code, message: "only the configured target_url host ${thost} is allowed" }
+            }
+            let cleaned = strip_headers(headers, ["x-serverless-authorization"])
+            let kept = strip_query(query, false)
+            let clean = "https://${host}${path}${if kept.is_empty() { "" } else { "?${kept}" }}"
+            return Authorized { url: clean, headers: cleaned, aws_service: "", aws_region: "", aws_s3: false, gcp_target: true }
+        }
+        if !(host.len() > ".googleapis.com".len() && host.ends_with(".googleapis.com")) {
+            fail ProviderError { code, message: "${host} is not a *.googleapis.com host" }
+        }
+        let inner = host[0..host.len() - 14].clone()
+        for i in 0..inner.split(".").len() {
+            let label = inner.split(".")[i]
+            if label == "sts" || label.starts_with("sts-") || label == "iamcredentials" || label.starts_with("iamcredentials-") || label == "oauth2" || label.starts_with("oauth2-") {
+                fail ProviderError { code, message: "Google credential endpoints are not reachable through a federated credential binding" }
+            }
+        }
+        let cleaned = strip_headers(headers, ["authorization", "x-goog-api-key", "x-goog-iam-authority-selector", "x-goog-iam-authorization-token"])
+        let kept = strip_query(query, false)
+        let clean = "https://${host}${path}${if kept.is_empty() { "" } else { "?${kept}" }}"
+        return Authorized { url: clean, headers: cleaned, aws_service: "", aws_region: "", aws_s3: false, gcp_target: false }
+    }
+    if kind == "anthropic" {
+        if host != "api.anthropic.com" {
+            fail ProviderError { code, message: "Anthropic requests must use https://api.anthropic.com" }
+        }
+        let segs = try { decoded_segments(path)? } catch { ProviderError { message, .. } => fail ProviderError { code: "anthropic_path_not_allowed", message } }
+        if starts_with(segs, ["v1", "oauth"]) || starts_with(segs, ["v1", "organizations"]) {
+            fail ProviderError { code: "anthropic_path_not_allowed", message: "the Anthropic path is blocked or cannot be decoded unambiguously" }
+        }
+        let cleaned = strip_headers(headers, ["authorization", "x-api-key"])
+        return Authorized { url: "https://${host}${path}${if query.is_empty() { "" } else { "?${query}" }}", headers: cleaned, aws_service: "", aws_region: "", aws_s3: false, gcp_target: false }
+    }
+    if kind == "openai" {
+        if host != "api.openai.com" {
+            fail ProviderError { code, message: "OpenAI requests must use https://api.openai.com" }
+        }
+        let segs = try { decoded_segments(path)? } catch { ProviderError { message, .. } => fail ProviderError { code: "openai_path_not_allowed", message } }
+        if starts_with(segs, ["v1", "organization"]) || starts_with(segs, ["v1", "realtime", "client_secrets"]) || starts_with(segs, ["v1", "realtime", "sessions"]) || starts_with(segs, ["v1", "realtime", "transcription_sessions"]) || starts_with(segs, ["v1", "chatkit", "sessions"]) {
+            fail ProviderError { code: "openai_path_not_allowed", message: "the OpenAI path is blocked or cannot be decoded unambiguously" }
+        }
+        let cleaned = strip_headers(headers, ["authorization", "openai-organization", "openai-project"])
+        return Authorized { url: "https://${host}${path}${if query.is_empty() { "" } else { "?${query}" }}", headers: cleaned, aws_service: "", aws_region: "", aws_s3: false, gcp_target: false }
+    }
+    fail ProviderError { code: "authorization_error", message: "unknown federated provider" }
+}
+
+/// The cache key for one binding, identity and audience: the sha256 of the
+/// descriptor and the identity fields.
+pub fn cache_key(provider_json: str, audience: str, worker_id: str, subject: str, version: str) -> str {
+    let input = "{\"audience\":${std.json.encode<str>(audience)},\"binding\":${provider_json},\"subject\":${std.json.encode<str>(subject)},\"version_id\":${std.json.encode<str>(version)},\"worker_id\":${std.json.encode<str>(worker_id)}}"
+    hex_of(std.crypto.sha256(std.bytes.of_str(input).view_of()))
+}
+
+/// The `federated` object the cell attaches to a federated frame: the
+/// provider descriptor from the Worker's own config (never the guest's),
+/// the freshly minted JWT, and the identity the cache key came from.
+pub fn attach(provider: std.json.Value, jwt: str, audience: str, key: str, subject: str, worker_id: str, issuer: str) -> str {
+    "{\"provider\":${provider.encode()},\"jwt\":${std.json.encode<str>(jwt)},\"audience\":${std.json.encode<str>(audience)},\"key\":${std.json.encode<str>(key)},\"subject\":${std.json.encode<str>(subject)},\"worker_id\":${std.json.encode<str>(worker_id)},\"issuer\":${std.json.encode<str>(issuer)}}"
+}
+
+/// The refresh/expiry windows for a credential that lives `lifetime_s`
+/// seconds from `now_ms`: a third of the lifetime, at most five minutes,
+/// early, bound to the credential's lifetime.
+pub fn credential_window(lifetime_s: u64, now_ms: u64) -> (u64, u64) fails { ProviderError } {
+    if lifetime_s == 0 || lifetime_s > MAX_LIFETIME_S {
+        fail ProviderError { code: "unavailable", message: "token response carried an invalid lifetime" }
+    }
+    let margin = std.num.min(lifetime_s / 3, 300)
+    (now_ms + (lifetime_s - margin) * 1000, now_ms + lifetime_s * 1000)
+}
+
+/// Whether the cached credential may still be used.
+pub fn cache_live(c: Cached, now_ms: u64) -> bool { now_ms < c.refresh_ms }
+
+/// Whether a 401 keeps the cached credential: only one in use for sixty
+/// seconds is dropped at the eviction boundary.
+pub fn cache_keep_after_401(c: Cached, issued_ms: u64, now_ms: u64) -> bool {
+    if c.issued_ms != issued_ms { return true }
+    now_ms.saturating_sub(c.issued_ms) < EVICT_AFTER_401_MS
+}
+
+pub fn to_cached(kind: CredKind, lifetime_s: u64, now_ms: u64) -> Cached fails { ProviderError } {
+    let (refresh_ms, expires_ms) = credential_window(lifetime_s, now_ms)?
+    match kind {
+        .Bearer { token } => Cached { bearer: token.clone(), aws_id: "", aws_secret: "", aws_session: "", is_aws: false, refresh_ms, expires_ms, issued_ms: now_ms },
+        .Aws { id, secret, session } => Cached { bearer: "", aws_id: id.clone(), aws_secret: secret.clone(), aws_session: session.clone(), is_aws: true, refresh_ms, expires_ms, issued_ms: now_ms },
+    }
+}
+
+/// `application/x-www-form-urlencoded`: alphanumerics and `* - . _` stay, a
+/// space is `+`, the rest is uppercase `%XX`, after WHATWG.
+priv fn form_encode(s: str) -> str {
+    let digits: str = "0123456789ABCDEF"
+    let out: str = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '*' || b == '-' || b == '.' || b == '_' {
+            out.push(s[i..i + 1u64].clone())
+        } else if b == ' ' {
+            out.push("+")
+        } else {
+            out.push("%")
+            out.push(digits[(b / 16u8).to_u64()..(b / 16u8).to_u64() + 1u64].clone())
+            out.push(digits[(b % 16u8).to_u64()..(b % 16u8).to_u64() + 1u64].clone())
+        }
+    }
+    out
+}
+
+/// The AWS `AssumeRoleWithWebIdentity` call: `path` is `/` below the
+/// regional STS base.
+pub fn aws_call(role_arn: str, jwt: str, worker_id: str) -> ExchangeCall {
+    let name = "worker-${worker_id}"
+    let session = if name.len() > 64 { name[0..64].clone() } else { name.clone() }
+    let body = "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=${form_encode(role_arn)}&RoleSessionName=${form_encode(session)}&WebIdentityToken=${form_encode(jwt)}&DurationSeconds=900"
+    ExchangeCall { path: "/", headers: [("content-type", "application/x-www-form-urlencoded")], body: body_bytes(body) }
+}
+
+/// The Google STS token exchange. With a service account the STS scope
+/// stays the platform one; custom scopes go to `generateAccessToken`.
+pub fn gcp_sts_call(wip: str, service_account: str, scopes: Vec<str>, jwt: str) -> ExchangeCall {
+    let scope = if !service_account.is_empty() || scopes.is_empty() {
+        "https://www.googleapis.com/auth/cloud-platform"
+    } else {
+        std.text.join(scopes, " ")
+    }
+    let body = "{\"audience\":${std.json.encode<str>("//iam.googleapis.com/${wip}")},\"grantType\":\"urn:ietf:params:oauth:grant-type:token-exchange\",\"requestedTokenType\":\"urn:ietf:params:oauth:token-type:access_token\",\"scope\":${std.json.encode<str>(scope)},\"subjectToken\":${std.json.encode<str>(jwt)},\"subjectTokenType\":\"urn:ietf:params:oauth:token-type:jwt\"}"
+    ExchangeCall { path: "/v1/token", headers: [("content-type", "application/json")], body: body_bytes(body) }
+}
+
+pub fn gcp_access_call(service_account: str, scopes: [str]) -> ExchangeCall {
+    let items: Vec<str> = []
+    for i in 0..scopes.len() { items.push(std.json.encode<str>(scopes[i])) }
+    let body = "{\"scope\":[${std.text.join(items, ",")}]}"
+    ExchangeCall { path: "/v1/projects/-/serviceAccounts/${service_account}:generateAccessToken", headers: [("content-type", "application/json")], body: body_bytes(body) }
+}
+
+pub fn gcp_idtoken_call(service_account: str, target_url: str) -> ExchangeCall {
+    let body = "{\"audience\":${std.json.encode<str>(target_url)}}"
+    ExchangeCall { path: "/v1/projects/-/serviceAccounts/${service_account}:generateIdToken", headers: [("content-type", "application/json")], body: body_bytes(body) }
+}
+
+pub fn gcp_signjwt_call(service_account: str, payload: str) -> ExchangeCall {
+    let body = "{\"payload\":${std.json.encode<str>(payload)}}"
+    ExchangeCall { path: "/v1/projects/-/serviceAccounts/${service_account}:signJwt", headers: [("content-type", "application/json")], body: body_bytes(body) }
+}
+
+pub fn gcp_oauth_call(signed_jwt: str) -> ExchangeCall {
+    let body = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${form_encode(signed_jwt)}"
+    ExchangeCall { path: "/token", headers: [("content-type", "application/x-www-form-urlencoded")], body: body_bytes(body) }
+}
+
+pub fn anthropic_call(organization_id: str, rule_id: str, workspace_id: str, service_account_id: str, jwt: str) -> ExchangeCall {
+    let body = "{\"assertion\":${std.json.encode<str>(jwt)},\"federation_rule_id\":${std.json.encode<str>(rule_id)},\"grant_type\":\"urn:ietf:params:oauth:grant-type:jwt-bearer\",\"organization_id\":${std.json.encode<str>(organization_id)}${if workspace_id.is_empty() { "" } else { ",\"workspace_id\":${std.json.encode<str>(workspace_id)}" }}${if service_account_id.is_empty() { "" } else { ",\"service_account_id\":${std.json.encode<str>(service_account_id)}" }}}"
+    ExchangeCall { path: "/v1/oauth/token", headers: [("content-type", "application/json")], body: body_bytes(body) }
+}
+
+pub fn openai_call(idp: str, sa: str, jwt: str) -> ExchangeCall {
+    let body = "{\"grant_type\":\"urn:ietf:params:oauth:grant-type:token-exchange\",\"identity_provider_id\":${std.json.encode<str>(idp)},\"service_account_id\":${std.json.encode<str>(sa)},\"subject_token\":${std.json.encode<str>(jwt)},\"subject_token_type\":\"urn:ietf:params:oauth:token-type:jwt\"}"
+    ExchangeCall { path: "/oauth/token", headers: [("content-type", "application/json")], body: body_bytes(body) }
+}
+
+priv fn parse_json(body: [u8]) -> Option<std.json.Value> {
+    (try std.json.Value.parse(std.text.from_utf8_lossy(body))).ok()
+}
+
+/// The worker-visible detail of a provider failure: the status only, never
+/// the body, which may echo the federated JWT.
+priv fn oauth_detail(status: u16) -> str { "provider returned HTTP ${status}" }
+
+/// Classification-only view of a provider error body: the `error` name,
+/// lowercased. Never returned to a worker or logged.
+priv fn oauth_name(body: [u8]) -> str {
+    let .Some(v) = parse_json(body) else { return "" }
+    let name = ""
+    match v.get_view("error") {
+        .Some(e) => {
+            name = e.as_str() ?? ""
+            if name.is_empty() {
+                let t = match e.get_view("type") {
+                    .Some(t) => t.as_str() ?? "",
+                    .None => "",
+                }
+                let c = match e.get_view("code") {
+                    .Some(c) => c.as_str() ?? "",
+                    .None => "",
+                }
+                let s = match e.get_view("status") {
+                    .Some(s) => s.as_str() ?? "",
+                    .None => "",
+                }
+                if !t.is_empty() { name = t } else if !c.is_empty() { name = c } else { name = s }
+            }
+        },
+        .None => {
+            name = match v.get_view("code") {
+                .Some(c) => c.as_str() ?? "",
+                .None => "",
+            }
+        },
+    }
+    std.text.lower(name)
+}
+
+priv fn oauth_text(body: [u8]) -> str { std.text.lower(std.text.from_utf8_lossy(body)) }
+
+priv fn json_u64(v: std.json.Value) -> Option<u64> {
+    if v.as_u64() is .Some(n) { return .Some(n) }
+    if v.as_str() is .Some(s) { return (try std.num.parse_u64(s)).ok() }
+    if v.as_i64() is .Some(n) && n >= 0 { return .Some(n.to_u64()) }
+    .None
+}
+
+priv fn xml_tag(xml: str, tag: str) -> Option<str> {
+    let start = "<${tag}>"
+    let end = "</${tag}>"
+    let at = xml.find(start) ?? return .None
+    let from = at + start.len()
+    let close = xml[from..xml.len()].find(end) ?? return .None
+    let text = xml[from..from + close].clone()
+    .Some(text.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+}
+
+/// The STS answer: the triple on success, the denial shape on failure. The
+/// denial names the trust policy coordinates (`iss`/`sub`/`aud`), never the
+/// request or response bodies.
+pub fn parse_aws(status: u16, body: [u8], issuer: str, subject: str, audience: str) -> CredKind fails { ProviderError } {
+    let text = std.text.from_utf8_lossy(body)
+    if status >= 200 && status < 300 {
+        let id = xml_tag(text, "AccessKeyId") ?? fail ProviderError { code: "aws_unavailable", message: "STS response did not include temporary credentials" }
+        let secret = xml_tag(text, "SecretAccessKey") ?? fail ProviderError { code: "aws_unavailable", message: "STS response did not include temporary credentials" }
+        let session = xml_tag(text, "SessionToken") ?? fail ProviderError { code: "aws_unavailable", message: "STS response did not include temporary credentials" }
+        return .Aws { id: id.clone(), secret: secret.clone(), session: session.clone() }
+    }
+    let code = xml_tag(text, "Code") ?? "HTTP_${status}"
+    if code == "AccessDenied" || code == "IDPRejectedClaim" {
+        fail ProviderError { code: "aws_assume_role_denied", message: "AWS STS rejected the role assumption; check the trust policy matches iss=${issuer}, sub=${subject}, aud=${audience}" }
+    }
+    if code == "InvalidIdentityToken" || code == "OpenIdIdpCommunicationError" {
+        fail ProviderError { code: "aws_identity_provider_invalid", message: "AWS STS did not accept the configured OIDC identity provider or audience (iss=${issuer}, aud=${audience})" }
+    }
+    if status == 429 || status >= 500 {
+        fail ProviderError { code: "aws_unavailable", message: "AWS STS returned HTTP ${status}" }
+    }
+    if status >= 400 && status < 500 {
+        fail ProviderError { code: "aws_assume_role_failed", message: "AWS STS returned HTTP ${status}" }
+    }
+    fail ProviderError { code: "aws_unavailable", message: "AWS STS returned HTTP ${status}" }
+}
+
+/// The Google STS answer: a bearer token with its lifetime.
+pub fn parse_gcp_sts(status: u16, body: [u8]) -> ParsedCred fails { ProviderError } {
+    if !(status >= 200 && status < 300) {
+        if status == 429 || status >= 500 {
+            fail ProviderError { code: "gcp_unavailable", message: oauth_detail(status) }
+        }
+        let name = oauth_name(body)
+        let text = oauth_text(body)
+        if name == "invalid_grant" || name == "invalid_token" || name == "unauthenticated" || text.contains("invalid_grant") || text.contains("invalid jws") || text.contains("invalid jwt") {
+            fail ProviderError { code: "gcp_exchange_denied", message: oauth_detail(status) }
+        }
+        if text.contains("workload identity provider") || text.contains("identity provider") || text.contains("not found") || text.contains("not_found") || text.contains("disabled") || (text.contains("audience") && text.contains("invalid")) {
+            fail ProviderError { code: "gcp_identity_provider_invalid", message: oauth_detail(status) }
+        }
+        fail ProviderError { code: "gcp_exchange_denied", message: oauth_detail(status) }
+    }
+    let parsed = parse_json(body) ?? fail ProviderError { code: "gcp_unavailable", message: "Google STS response did not include an access token" }
+    let token = match parsed.get_view("access_token") {
+        .Some(t) => t.as_str() ?? fail ProviderError { code: "gcp_unavailable", message: "Google STS response did not include an access token" },
+        .None => fail ProviderError { code: "gcp_unavailable", message: "Google STS response did not include an access token" },
+    }
+    if token.is_empty() { fail ProviderError { code: "gcp_unavailable", message: "Google STS response did not include an access token" } }
+    let expires = match parsed.get_view("expires_in") {
+        .Some(e) => json_u64(e) ?? 3600,
+        .None => 3600,
+    }
+    ParsedCred { kind: .Bearer { token: token.clone() }, lifetime_s: expires }
+}
+
+pub fn parse_gcp_iam_error(status: u16, body: [u8]) -> ProviderError {
+    if status == 429 || status >= 500 {
+        return ProviderError { code: "gcp_unavailable", message: oauth_detail(status) }
+    }
+    ProviderError { code: "gcp_impersonation_denied", message: oauth_detail(status) }
+}
+
+/// The IAM `generateAccessToken` answer: the token, living until
+/// `expireTime`. `now_s` is the current Unix time.
+pub fn parse_gcp_access(status: u16, body: [u8], now_s: u64) -> ParsedCred fails { ProviderError } {
+    if !(status >= 200 && status < 300) { fail parse_gcp_iam_error(status, body) }
+    let parsed = parse_json(body) ?? fail ProviderError { code: "gcp_unavailable", message: "IAM Credentials returned an unreadable token response" }
+    let token = match parsed.get_view("accessToken") {
+        .Some(t) => t.as_str() ?? fail ProviderError { code: "gcp_unavailable", message: "IAM Credentials returned no access token" },
+        .None => fail ProviderError { code: "gcp_unavailable", message: "IAM Credentials returned no access token" },
+    }
+    if token.is_empty() { fail ProviderError { code: "gcp_unavailable", message: "IAM Credentials returned no access token" } }
+    let expire = match parsed.get_view("expireTime") {
+        .Some(t) => t.as_str() ?? fail ProviderError { code: "gcp_unavailable", message: "IAM Credentials returned no token expiry" },
+        .None => fail ProviderError { code: "gcp_unavailable", message: "IAM Credentials returned no token expiry" },
+    }
+    let end = rfc3339_to_unix(expire) ?? fail ProviderError { code: "gcp_unavailable", message: "IAM Credentials returned an invalid token expiry" }
+    if end <= now_s { fail ProviderError { code: "gcp_unavailable", message: "IAM Credentials returned an already expired token" } }
+    ParsedCred { kind: .Bearer { token: token.clone() }, lifetime_s: end - now_s }
+}
+
+/// The IAM `generateIdToken` answer: the token, with a fixed hour.
+pub fn parse_gcp_idtoken(status: u16, body: [u8]) -> ParsedCred fails { ProviderError } {
+    if !(status >= 200 && status < 300) { fail parse_gcp_iam_error(status, body) }
+    let parsed = parse_json(body) ?? fail ProviderError { code: "gcp_unavailable", message: "IAM Credentials returned no ID token" }
+    let token = match parsed.get_view("token") {
+        .Some(t) => t.as_str() ?? fail ProviderError { code: "gcp_unavailable", message: "IAM Credentials returned no ID token" },
+        .None => fail ProviderError { code: "gcp_unavailable", message: "IAM Credentials returned no ID token" },
+    }
+    if token.is_empty() { fail ProviderError { code: "gcp_unavailable", message: "IAM Credentials returned no ID token" } }
+    ParsedCred { kind: .Bearer { token: token.clone() }, lifetime_s: 3600 }
+}
+
+/// The IAM `signJwt` answer: the signed JWT to trade at OAuth2.
+pub fn parse_gcp_signjwt(status: u16, body: [u8]) -> str fails { ProviderError } {
+    if !(status >= 200 && status < 300) { fail parse_gcp_iam_error(status, body) }
+    let parsed = parse_json(body) ?? fail ProviderError { code: "gcp_unavailable", message: "IAM Credentials returned no signed JWT" }
+    let jwt = match parsed.get_view("signedJwt") {
+        .Some(t) => t.as_str() ?? fail ProviderError { code: "gcp_unavailable", message: "IAM Credentials returned no signed JWT" },
+        .None => fail ProviderError { code: "gcp_unavailable", message: "IAM Credentials returned no signed JWT" },
+    }
+    if jwt.is_empty() { fail ProviderError { code: "gcp_unavailable", message: "IAM Credentials returned no signed JWT" } }
+    jwt.clone()
+}
+
+/// The Google OAuth2 answer after a domain-wide delegation: the token.
+pub fn parse_gcp_oauth(status: u16, body: [u8]) -> ParsedCred fails { ProviderError } {
+    if !(status >= 200 && status < 300) {
+        if status == 429 || status >= 500 {
+            fail ProviderError { code: "gcp_unavailable", message: oauth_detail(status) }
+        }
+        fail ProviderError { code: "gcp_delegation_denied", message: oauth_detail(status) }
+    }
+    let parsed = parse_json(body) ?? fail ProviderError { code: "gcp_unavailable", message: "Google OAuth2 returned no access token" }
+    let token = match parsed.get_view("access_token") {
+        .Some(t) => t.as_str() ?? fail ProviderError { code: "gcp_unavailable", message: "Google OAuth2 returned no access token" },
+        .None => fail ProviderError { code: "gcp_unavailable", message: "Google OAuth2 returned no access token" },
+    }
+    if token.is_empty() { fail ProviderError { code: "gcp_unavailable", message: "Google OAuth2 returned no access token" } }
+    let expires = match parsed.get_view("expires_in") {
+        .Some(e) => json_u64(e) ?? fail ProviderError { code: "gcp_unavailable", message: "Google OAuth2 response carried an invalid lifetime" },
+        .None => fail ProviderError { code: "gcp_unavailable", message: "Google OAuth2 response carried an invalid lifetime" },
+    }
+    ParsedCred { kind: .Bearer { token: token.clone() }, lifetime_s: expires }
+}
+
+/// The Anthropic token answer: the token, granted a serving scope. Any
+/// other scope, or none, fails closed.
+pub fn parse_anthropic(status: u16, body: [u8]) -> ParsedCred fails { ProviderError } {
+    if !(status >= 200 && status < 300) {
+        if status == 429 || status >= 500 {
+            fail ProviderError { code: "anthropic_unavailable", message: oauth_detail(status) }
+        }
+        if status == 400 || status == 404 || status == 422 {
+            fail ProviderError { code: "anthropic_config_invalid", message: oauth_detail(status) }
+        }
+        fail ProviderError { code: "anthropic_exchange_denied", message: oauth_detail(status) }
+    }
+    let parsed = parse_json(body) ?? fail ProviderError { code: "anthropic_unavailable", message: "Anthropic returned an unreadable token response" }
+    let scope = match parsed.get_view("scope") {
+        .Some(s) => s.as_str() ?? fail ProviderError { code: "anthropic_scope_not_allowed", message: "Anthropic token response did not include a granted OAuth scope" },
+        .None => fail ProviderError { code: "anthropic_scope_not_allowed", message: "Anthropic token response did not include a granted OAuth scope" },
+    }
+    let scopes: Vec<str> = []
+    for i in 0..scope.split(" ").len() {
+        let s = scope.split(" ")[i]
+        if s.is_empty() { continue }
+        if s != "workspace:inference" && s != "workspace:developer" {
+            fail ProviderError { code: "anthropic_scope_not_allowed", message: "the federation rule granted an unsupported OAuth scope" }
+        }
+        scopes.push(s.clone())
+    }
+    if scopes.is_empty() { fail ProviderError { code: "anthropic_scope_not_allowed", message: "the federation rule granted an unsupported OAuth scope" } }
+    let token = match parsed.get_view("access_token") {
+        .Some(t) => t.as_str() ?? fail ProviderError { code: "anthropic_unavailable", message: "Anthropic returned no access token" },
+        .None => fail ProviderError { code: "anthropic_unavailable", message: "Anthropic returned no access token" },
+    }
+    if token.is_empty() { fail ProviderError { code: "anthropic_unavailable", message: "Anthropic returned no access token" } }
+    let expires = match parsed.get_view("expires_in") {
+        .Some(e) => json_u64(e) ?? fail ProviderError { code: "anthropic_unavailable", message: "Anthropic returned an invalid token lifetime" },
+        .None => fail ProviderError { code: "anthropic_unavailable", message: "Anthropic returned no token lifetime" },
+    }
+    ParsedCred { kind: .Bearer { token: token.clone() }, lifetime_s: expires }
+}
+
+/// The OpenAI token answer: the token, with `expires_in` or a future
+/// `expires_at`.
+pub fn parse_openai(status: u16, body: [u8], now_s: u64) -> ParsedCred fails { ProviderError } {
+    if !(status >= 200 && status < 300) {
+        if status == 429 || status >= 500 {
+            fail ProviderError { code: "openai_unavailable", message: oauth_detail(status) }
+        }
+        let text = oauth_text(body)
+        if status == 404 || text.contains("identity provider") || text.contains("service account") || text.contains("mapping") || text.contains("not found") || text.contains("unknown") || text.contains("invalid_request") {
+            fail ProviderError { code: "openai_config_invalid", message: oauth_detail(status) }
+        }
+        fail ProviderError { code: "openai_exchange_denied", message: oauth_detail(status) }
+    }
+    let parsed = parse_json(body) ?? fail ProviderError { code: "openai_unavailable", message: "OpenAI returned an unreadable token response" }
+    let token = match parsed.get_view("access_token") {
+        .Some(t) => t.as_str() ?? fail ProviderError { code: "openai_unavailable", message: "OpenAI returned no access token" },
+        .None => fail ProviderError { code: "openai_unavailable", message: "OpenAI returned no access token" },
+    }
+    if token.is_empty() { fail ProviderError { code: "openai_unavailable", message: "OpenAI returned no access token" } }
+    let lifetime = match parsed.get_view("expires_in") {
+        .Some(e) => json_u64(e) ?? fail ProviderError { code: "openai_unavailable", message: "OpenAI returned no token lifetime" },
+        .None => match parsed.get_view("expires_at") {
+            .Some(e) => {
+                let end = json_u64(e) ?? fail ProviderError { code: "openai_unavailable", message: "OpenAI returned no token lifetime" }
+                if end <= now_s { fail ProviderError { code: "openai_unavailable", message: "OpenAI returned no token lifetime" } }
+                end - now_s
+            },
+            .None => fail ProviderError { code: "openai_unavailable", message: "OpenAI returned no token lifetime" },
+        },
+    }
+    ParsedCred { kind: .Bearer { token: token.clone() }, lifetime_s: lifetime }
+}
+
+priv fn digits_u64(part: str) -> Option<u64> {
+    if part.is_empty() { return .None }
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if !(b >= '0' && b <= '9') { return .None }
+    }
+    (try std.num.parse_u64(part)).ok()
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.frac]Z` to Unix seconds. IAM answers are UTC Zulu;
+/// anything else fails closed.
+priv fn rfc3339_to_unix(s: str) -> Option<u64> {
+    if s.len() < 20 { return .None }
+    if !s.ends_with("Z") { return .None }
+    if s.byte(4) != '-' || s.byte(7) != '-' || s.byte(10) != 'T' || s.byte(13) != ':' || s.byte(16) != ':' { return .None }
+    let year = digits_u64(s[0..4])?
+    let month = digits_u64(s[5..7])?
+    let day = digits_u64(s[8..10])?
+    let hour = digits_u64(s[11..13])?
+    let minute = digits_u64(s[14..16])?
+    let sec_end = for i in 18..s.len() {
+        let b = s.byte(i)
+        if b == '.' || b == 'Z' { break i }
+        if !(b >= '0' && b <= '9') { break 0u64 }
+    } else { s.len() }
+    if sec_end == 0 { return .None }
+    let second = digits_u64(s[17..sec_end])?
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 { return .None }
+    let days = days_from_civil(year.to_i64(), month, day)?
+    let secs = days * 86400 + hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64()
+    if secs < 0 { return .None }
+    .Some(secs.to_u64())
+}
+
+/// Days since the Unix epoch for a civil date (Howard Hinnant's algorithm).
+priv fn days_from_civil(year: i64, month: u64, day: u64) -> Option<i64> {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y } else { y - 399 } / 400
+    let yoe = y - era * 400
+    let mp = (month + 9) % 12
+    let doy = ((153 * mp + 2) / 5 + day - 1).to_i64()
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    .Some(era * 146097 + doe - 719468)
+}
+
+/// The two date strings SigV4 stamps on a request, from one wall-clock
+/// reading.
+pub fn amz_dates(t: std.time.Timestamp) -> (str, str) {
+    let dt = std.time.utc(t)
+    (std.time.format_civil(dt, "%Y%m%dT%H%M%SZ"), std.time.format_civil(dt, "%Y%m%d"))
+}
+
+priv fn normalize_header_value(value: str) -> str {
+    let out: str = ""
+    let blank = true
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if !blank { blank = true }
+            continue
+        }
+        if blank && !out.is_empty() { out.push(" ") }
+        blank = false
+        out.push(value[i..i + 1u64].clone())
+    }
+    out
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else if b < 128 {
+            out.push_byte(b)
+        } else {
+            out.push(s[i..i + 1u64].clone())
+        }
+    }
+    out
+}
+
+priv fn aws_encode(bytes: [u8], encode_slash: bool) -> str {
+    let digits: str = "0123456789ABCDEF"
+    let out: str = ""
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~' || (b == '/' && !encode_slash) {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            out.push(digits[(b / 16u8).to_u64()..(b / 16u8).to_u64() + 1u64].clone())
+            out.push(digits[(b % 16u8).to_u64()..(b % 16u8).to_u64() + 1u64].clone())
+        }
+    }
+    out
+}
+
+priv fn canonical_uri(path: str) -> str {
+    let rest = if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }
+    let out: str = "/"
+    let first = true
+    for i in 0..rest.split("/").len() {
+        let raw = rest.split("/")[i]
+        if !first { out.push("/") }
+        first = false
+        let bytes = match percent_decode(raw) {
+            .Some(decoded) => decoded,
+            .None => body_bytes(raw),
+        }
+        out.push(aws_encode(bytes.view_of(), true))
+    }
+    out
+}
+
+priv fn canonical_query(query: str) -> str {
+    if query.is_empty() { return "" }
+    let pairs: Vec<(str, str)> = []
+    for i in 0..query.split("&").len() {
+        let part = query.split("&")[i]
+        if part.is_empty() { continue }
+        let at = part.find("=") ?? part.len()
+        let raw_key = part[0..at].clone()
+        let raw_value = if at < part.len() { part[at + 1..part.len()].clone() } else { "" }
+        let key = match percent_decode(raw_key) {
+            .Some(decoded) => decoded,
+            .None => body_bytes(raw_key),
+        }
+        let value = match percent_decode(raw_value) {
+            .Some(decoded) => decoded,
+            .None => body_bytes(raw_value),
+        }
+        pairs.push((aws_encode(key.view_of(), true), aws_encode(value.view_of(), true)))
+    }
+    pairs.sort()
+    let out: Vec<str> = []
+    for i in 0..pairs.len() { out.push("${pairs[i].0}=${pairs[i].1}") }
+    std.text.join(out, "&")
+}
+
+/// The SigV4 `Authorization` header for an authorized AWS request, after
+/// The SigV4 signer. `headers` are the cleaned guest headers; the
+/// credential headers join them, and the returned list is what is sent.
+/// `amz`/`stamp` come from `amz_dates`: the signer stays pure.
+pub fn sign_aws(service: str, rgn: str, is_s3: bool, url: str, method: str, headers: [(str, str)], has_body: bool, access_id: str, secret: str, session: str, amz: str, stamp: str) -> Vec<(str, str)> fails { ProviderError } {
+    let scheme_end = url.find("://") ?? fail ProviderError { code: "authorization_error", message: "AWS request URL is invalid" }
+    let after = url[scheme_end + 3..url.len()].clone()
+    let slash = after.find("/") ?? after.len()
+    let query_at = after.find("?") ?? after.len()
+    let host = after[0..std.num.min(slash, query_at)].clone()
+    if host.is_empty() { fail ProviderError { code: "authorization_error", message: "AWS request URL is invalid" } }
+    let path = if slash < query_at { after[slash..query_at].clone() } else { "/" }
+    let query = if query_at < after.len() { after[query_at + 1..after.len()].clone() } else { "" }
+    let caller_hash = ""
+    for i in 0..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].0, "x-amz-content-sha256") { caller_hash = headers[i].1.trim().clone() }
+    }
+    let out: Vec<(str, str)> = []
+    for i in 0..headers.len() {
+        let lower = std.text.lower(headers[i].0)
+        if lower == "authorization" || lower == "host" || lower == "x-amz-date" || lower == "x-amz-security-token" || lower == "x-amz-content-sha256" { continue }
+        out.push((headers[i].0.clone(), headers[i].1.clone()))
+    }
+    let payload_hash = if !caller_hash.is_empty() {
+        caller_hash.clone()
+    } else if !has_body {
+        EMPTY_SHA256.clone()
+    } else if is_s3 {
+        "UNSIGNED-PAYLOAD"
+    } else {
+        fail ProviderError { code: "aws_payload_hash_required", message: "requests with a body to non-S3 AWS services need X-Amz-Content-Sha256" }
+    }
+    out.push(("host", host.clone()))
+    out.push(("x-amz-date", amz.clone()))
+    out.push(("x-amz-security-token", session.clone()))
+    out.push(("x-amz-content-sha256", payload_hash.clone()))
+    let canonical: Vec<(str, str)> = []
+    for i in 0..out.len() {
+        let lower = std.text.lower(out[i].0)
+        if lower == "authorization" || lower == "content-length" || lower == "expect" || lower == "connection" || lower == "keep-alive" || lower == "proxy-authenticate" || lower == "proxy-authorization" || lower == "te" || lower == "trailer" || lower == "transfer-encoding" || lower == "upgrade" { continue }
+        canonical.push((lower, normalize_header_value(out[i].1)))
+    }
+    canonical.sort()
+    let signed: Vec<str> = []
+    for i in 0..canonical.len() { signed.push(canonical[i].0.clone()) }
+    let signed_headers = std.text.join(signed, ";")
+    let head: str = ""
+    for i in 0..canonical.len() { head.push("${canonical[i].0}:${canonical[i].1}\n") }
+    let canonical_request = "${ascii_upper(method)}\n${canonical_uri(path)}\n${canonical_query(query)}\n${head}\n${signed_headers}\n${payload_hash}"
+    let scope = "${stamp}/${rgn}/${service}/aws4_request"
+    let to_sign = "AWS4-HMAC-SHA256\n${amz}\n${scope}\n${hex_of(std.crypto.sha256(std.bytes.of_str(canonical_request).view_of()))}"
+    let date_key = std.crypto.hmac_sha256("AWS4${secret}", stamp)
+    let region_key = std.crypto.hmac_sha256(date_key, rgn)
+    let service_key = std.crypto.hmac_sha256(region_key, service)
+    let signing_key = std.crypto.hmac_sha256(service_key, "aws4_request")
+    let signature = hex_of(std.crypto.hmac_sha256(signing_key, to_sign))
+    out.push(("authorization", "AWS4-HMAC-SHA256 Credential=${access_id}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"))
+    out
+}

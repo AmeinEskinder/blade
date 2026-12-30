@@ -1,0 +1,35 @@
+namespace worker
+
+@derive(Eq, std.Json)
+struct Order { id: u64, note: Option<str>, tags: Vec<str>, price: f64 }
+
+test "what a call sends reads back as it was" {
+    let sent = Value.list([
+        .Null, .Bool { value: true }, Value.float(-0.5), Value.text("zażółć"), Value.bytes([0, 255]), Value.object(Object { id: 7 }),
+        Value.map([Field { name: "in", value: Value.list([Value.int(9007199254740991)]) }]),
+    ])
+    let out = std.bytes.Bytes.new()
+    push_value(mut out, .Bool { value: false })
+    push_value(mut out, sent)
+    assert read_answer(out.into_vec())? == sent
+}
+
+test "an answer can be an error" {
+    let out = std.bytes.Bytes.new()
+    for v in [Value.Bool { value: true }, Value.text("TypeError"), Value.text("no")] { push_value(mut out, v) }
+    assert (try read_answer(out.into_vec())) == .Err(Error { name: "TypeError", message: "no" })
+}
+
+test "structs are values and back" {
+    let order = Order { id: 3, note: .None, tags: ["a", "b"], price: 1.25 }
+    let v = Value.of(order)
+    assert v.get("id").and_then { move id => id.as_i64() } == .Some(3)
+    assert v.to<Order>()? == order
+    assert (try Value.text("3").to<Order>()) is .Err(_)
+}
+
+test "a row reads a column by its type" {
+    let found = d1_result(Value.of(std.json.Value.parse("{\"results\":[{\"id\":4,\"name\":null}],\"meta\":{\"changes\":2,\"last_row_id\":9}}")?))
+    assert found.changes == 2 && found.last_row_id == 9
+    assert found.rows[0].int("id") == .Some(4) && found.rows[0].text("name") is .None
+}

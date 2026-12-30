@@ -14,6 +14,16 @@ const until = async (env, tag, n) => {
   }
   return await env.SEEN.getByName(tag).all();
 };
+// The dead-letter consumer can run before the source queue has removed the message.
+const waitForEmpty = async (queue, interval = 25) => {
+  let count;
+  for (let i = 0; i < 100; i++) {
+    count = (await queue.metrics()).backlogCount;
+    if (count === 0) break;
+    await scheduler.wait(interval);
+  }
+  return count;
+};
 const equal = (got, want) => JSON.stringify(got) === JSON.stringify(want) ? "ok" : "got " + JSON.stringify(got);
 const refused = async (run, type) => { try { await run(); } catch (e) { return e instanceof type; } return false; };
 
@@ -25,6 +35,20 @@ const checks = {
     await env.JOBS.send(new Map([["tag", tag]]), { contentType: "v8" });
     const seen = await until(env, tag, 4);
     return equal(seen.map((m) => m.kind).sort(), ["ArrayBuffer", "Map", "Object", "String"]);
+  },
+  async "a dead letter keeps its content type and body"(env, tag) {
+    await env.FORWARD.sendBatch([
+      { body: { tag, value: 42 }, contentType: "json" },
+      { body: tag + " text", contentType: "text" },
+      { body: new TextEncoder().encode(tag), contentType: "bytes" },
+      { body: new Map([["tag", tag], ["date", new Date(7)]]), contentType: "v8" },
+    ]);
+    const seen = await until(env, tag, 4);
+    const types = equal(seen.map(m => [m.queue, m.kind, m.attempts]), [
+      ["dead", "Object", 1], ["dead", "String", 1], ["dead", "ArrayBuffer", 1], ["dead", "Map", 1],
+    ]);
+    if (types !== "ok") return types;
+    return equal([seen[0].body.value, seen[1].body, seen[3].body.get("date").getTime()], [42, tag + " text", 7]);
   },
   async "messages carry an id, a time and their attempt"(env, tag) {
     const before = Date.now();
@@ -72,10 +96,14 @@ const checks = {
       refused(() => JOBS.sendBatch(Array(101).fill({ body: 1 })), RangeError),
       refused(() => JOBS.sendBatch(Array(3).fill({ body: "x".repeat(100000) })), RangeError),
       refused(() => JOBS.send("x", { contentType: "yaml" }), TypeError),
+      refused(() => JOBS.sendBatch([{ body: "x", contentType: null }]), TypeError),
+      refused(() => JOBS.sendBatch([{ body: {}, contentType: "bytes" }]), TypeError),
+      refused(() => JOBS.send("é".repeat(65537), { contentType: "text" }), RangeError),
+      refused(() => JOBS.send(new Uint8Array(131073), { contentType: "bytes" }), RangeError),
       refused(() => JOBS.send(5, { contentType: "text" }), TypeError),
       refused(() => JOBS.send(undefined), TypeError),
       refused(() => JOBS.send("x", { delaySeconds: -1 }), RangeError),
-    ]), Array(7).fill(true));
+    ]), Array(11).fill(true));
   },
 };
 
@@ -85,8 +113,55 @@ const tagOf = (body) => {
   return typeof body === "string" ? body.split(" ")[0] : body.tag;
 };
 
+// Each of the four handlers must see the others before it can return.
+let cell;
+async function parallel(batch, env) {
+  const [a, b] = batch.messages;
+  const { tag, i } = a.body;
+  const seen = env.SEEN.getByName(tag);
+  cell ??= crypto.randomUUID();
+  if (a.attempts > 1) {
+    for (const m of batch.messages) {
+      await seen.add({ i: m.body.i, attempt: m.attempts, at: Date.now() });
+      if (m.body.i === 5) m.retry();
+    }
+    return;
+  }
+  await seen.add({ i, cell, ids: batch.messages.map(m => m.id), attempt: a.attempts, at: Date.now() });
+  for (let n = 0; n < 100; n++) {
+    if ((await seen.all()).length >= 4) break;
+    await scheduler.wait(25);
+    if (n === 99) await seen.add({ timeout: true });
+  }
+  if (i === 0) { a.ack(); batch.retryAll({ delaySeconds: 1 }); b.ack(); }
+  if (i === 2) { b.retry({ delaySeconds: 1 }); batch.ackAll(); }
+  if (i === 4) { a.ack(); throw new Error("only the unacknowledged message retries"); }
+  if (i === 6) { batch.ackAll(); batch.retryAll(); }
+}
+
+async function concurrent(env) {
+  const tag = crypto.randomUUID();
+  const result = await env.PARALLEL.sendBatch(Array.from({ length: 8 }, (_, i) => ({ body: { tag, i } })));
+  const seen = await until(env, tag, 8);
+  const first = seen.filter(m => m.attempt === 1);
+  const retries = seen.filter(m => m.attempt === 2);
+  const ids = first.flatMap(m => m.ids);
+  const metrics = result.metadata.metrics;
+  return Response.json({
+    "four batches overlap on four cells": equal([first.length, new Set(first.map(m => m.cell)).size, seen.some(m => m.timeout)], [4, 4, false]),
+    "each id belongs to just one batch": equal([ids.length, new Set(ids).size], [8, 8]),
+    "explicit decisions survive a throw and batch decisions": equal(retries.map(m => m.i).sort(), [1, 3, 5]),
+    "both retry delays apply": equal(retries.filter(m => m.i !== 5).every(m => m.at - first.find(f => f.i === m.i - 1).at >= 1000), true),
+    "only the exhausted message reaches the dead letter queue": equal(seen.filter(m => m.queue === "dead").map(m => m.body.i), [5]),
+    "send metadata and live metrics": equal([metrics.backlogCount, metrics.backlogBytes > 0, metrics.oldestMessageTimestamp instanceof Date,
+      await waitForEmpty(env.PARALLEL)], [8, true, true, 0]),
+  });
+}
+
 export default {
   async queue(batch, env, ctx) {
+    if (batch.queue === "forward") return batch.retryAll();
+    if (batch.queue === "parallel") return parallel(batch, env);
     for (const m of batch.messages) {
       const kind = Object.prototype.toString.call(m.body).slice(8, -1);
       await env.SEEN.getByName(tagOf(m.body)).add({
@@ -99,6 +174,7 @@ export default {
     for (const m of batch.messages) if (!ordered.includes(m)) m.ack();
     for (const m of ordered) {
       if (m.attempts > 1 && m.body.order !== "throw") m.ack();
+      else if (m.body.order === "wait") await scheduler.wait(31000);
       else if (m.body.order === "retry once") m.retry({ delaySeconds: 1 });
       else if (m.body.order === "ack and throw") m.ack();
       else if (m.body.order === "reject later") ctx.waitUntil(Promise.reject(new Error("later")));
@@ -107,7 +183,41 @@ export default {
   },
 
   async fetch(request, env) {
-    if (new URL(request.url).pathname === "/after-restart") {
+    const path = new URL(request.url).pathname;
+    if (path === "/up") return new Response("up");
+    if (path === "/slow") {
+      const tag = crypto.randomUUID();
+      const start = Date.now();
+      await env.JOBS.send({ tag, order: "wait" });
+      const backlog = await waitForEmpty(env.JOBS, 400);
+      const seen = await env.SEEN.getByName(tag).all();
+      return Response.json([Date.now() - start > 30000, seen.map(m => m.attempts), backlog]);
+    }
+    if (path === "/interrupt") {
+      await env.JOBS.send({ tag: "interrupted", order: "wait" });
+      return Response.json((await until(env, "interrupted", 1)).map(m => m.attempts));
+    }
+    if (path === "/redelivered") {
+      const [first, next] = await until(env, "interrupted", 2);
+      return Response.json([first.id === next.id, next.attempts]);
+    }
+    if (path === "/concurrent") return concurrent(env);
+    if (path === "/seed") {
+      const result = await env.PULL.sendBatch([
+        { body: { job: 1 }, contentType: "json" },
+        { body: "two", contentType: "text" },
+        { body: Uint8Array.of(42, 0, 255, 7).subarray(1, 3), contentType: "bytes" },
+        { body: new Map([["job", 4]]), contentType: "v8" },
+      ]);
+      return Response.json(result.metadata.metrics);
+    }
+    if (path === "/limits") {
+      const body = "é".repeat(65536);
+      const result = await env.UNREAD.sendBatch(new Set([{ body, contentType: "text" }, { body: new Uint8Array(131072), contentType: "bytes" }]));
+      return Response.json(result.metadata.metrics);
+    }
+    if (path === "/secret") return new Response(String(env.BLADE_QUEUE_TOKEN));
+    if (path === "/after-restart") {
       return Response.json({ "a message outlives a crash": equal((await until(env, "restart", 1)).length > 0, true) });
     }
     const run = crypto.randomUUID();

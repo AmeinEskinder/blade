@@ -1,0 +1,96 @@
+namespace artifact
+
+test "namespaces start alnum and hold dots, underscores and dashes" {
+    for good in ["ns", "a1", "my.ns_1-2", "AB", "x.y_z-0"] { assert validate_namespace(good) is .None }
+    for bad in ["", "a", "-x", "_x", ".x", "a b", "a/b", "a:b", "x!"] {
+        assert validate_namespace(bad) is .Some(_)
+    }
+    let roomy = "n"
+    for i in 0..62 { roomy = "${roomy}s" }
+    assert roomy.len() == 63 && validate_namespace(roomy) is .None
+    assert validate_namespace("${roomy}s") is .Some(_)
+}
+
+test "repository names start alnum and hold dots, underscores and dashes" {
+    for good in ["r", "repo_abc123", "a.b_c-d", "0", "repo_0123456789abcdef01234567"] { assert validate_repo_name(good) is .None }
+    for bad in ["", "-x", ".x", "_x", "a b", "a/b", "repo!", "café"] { assert validate_repo_name(bad) is .Some(_) }
+    let long = "r"
+    for i in 0..100 { long = "${long}0" }
+    assert long.len() == 101 && validate_repo_name(long) is .Some(_)
+}
+
+test "branch names follow git's refusal rules" {
+    for good in ["main", "feature/x", "v1.2", "a-b_c", "x.y/z"] { assert validate_branch_name(good) is .None }
+    for bad in ["", "-x", "x.", "HEAD", "a..b", "a@{b}", "a b", "a~b", "a^b", "a:b", "a?b", "a*b", "a[b", "a\\b", ".x", "x.lock", "a/", "/a", "a//b", "a/./b", "a/../b"] {
+        assert validate_branch_name(bad) is .Some(_)
+    }
+    let branchy = "b"
+    for i in 0..255 { branchy = "${branchy}0" }
+    assert branchy.len() == 256 && validate_branch_name(branchy) is .Some(_)
+}
+
+test "object ids are forty lowercase hex digits" {
+    assert validate_oid("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") is .None
+    assert validate_oid("0123456789abcdef0123456789abcdef01234567") is .None
+    for bad in ["", "abc", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "0123456789abcdef0123456789abcdef0123456Z", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+        assert validate_oid(bad) is .Some(_)
+    }
+}
+
+test "refs are non-empty and carry no control characters" {
+    for good in ["main", "HEAD", "refs/heads/main", "refs/tags/v1"] { assert validate_ref(good) is .None }
+    for bad in ["", "-x", "a\nb", "a\rb", "-"] { assert validate_ref(bad) is .Some(_) }
+}
+
+test "paths stay relative and inside the repository" {
+    assert validate_path("src/index.ts") is .None
+    assert validate_path("hello.txt") is .None
+    for bad in ["", "/abs", "a/", "a\\b", "../x", "a/./b", "a/../b", "a//b", ".", ".."] { assert validate_path(bad) is .Some(_) }
+}
+
+test "limits match the documented caps" {
+    assert LIST_DEFAULT == 50 && LIST_MAX == 200
+    assert REFS_MAX == 100 && LOG_MAX == 1000
+    assert TREE_MAX == 1000 && TREE_DEPTH_MAX == 64
+    assert CONTENT_MAX == 33554432
+}
+
+test "lifecycle states follow the documented states" {
+    assert STATUS_READY == "ready" && STATUS_CREATING == "creating"
+    assert STATUS_IMPORTING == "importing" && STATUS_FORKING == "forking"
+    assert is_ready(STATUS_READY, false) && !is_ready(STATUS_READY, true)
+    assert !is_ready(STATUS_CREATING, false) && !is_ready(STATUS_IMPORTING, false) && !is_ready(STATUS_FORKING, false)
+    assert !is_ready("bogus", false)
+}
+
+test "error codes match the documented codes" {
+    assert error_code("invalid_input") == Code { code: "INVALID_INPUT", numeric: 10100 }
+    assert error_code("invalid_repo_name") == Code { code: "INVALID_REPO_NAME", numeric: 10101 }
+    assert error_code("not_found") == Code { code: "NOT_FOUND", numeric: 10200 }
+    assert error_code("already_exists") == Code { code: "ALREADY_EXISTS", numeric: 10201 }
+    assert error_code("branch_not_found") == Code { code: "BRANCH_NOT_FOUND", numeric: 10105 }
+    assert error_code("create_in_progress") == Code { code: "CREATE_IN_PROGRESS", numeric: 10304 }
+    assert error_code("import_in_progress") == Code { code: "IMPORT_IN_PROGRESS", numeric: 10302 }
+    assert error_code("fork_in_progress") == Code { code: "FORK_IN_PROGRESS", numeric: 10303 }
+    assert error_code("memory_limit") == Code { code: "MEMORY_LIMIT", numeric: 10402 }
+    assert error_code("internal") == Code { code: "INTERNAL_ERROR", numeric: 10400 }
+}
+
+test "the push cap defaults to 32 MiB and spans 1 MiB to 1 GiB" {
+    assert PUSH_DEFAULT == 33554432 && PUSH_MIN == 1048576 && PUSH_MAX == 1073741824
+    assert parse_push_cap(.None) == .Ok(33554432)
+    assert parse_push_cap(.Some("")) == .Ok(33554432)
+    assert parse_push_cap(.Some("  ")) == .Ok(33554432)
+    assert parse_push_cap(.Some("1048576")) == .Ok(1048576)
+    assert parse_push_cap(.Some("1073741824")) == .Ok(1073741824)
+    assert parse_push_cap(.Some("1048575")).is_err()
+    assert parse_push_cap(.Some("1073741825")).is_err()
+    assert parse_push_cap(.Some("thirty-two")).is_err()
+    assert parse_push_cap(.Some("-1")).is_err()
+}
+
+test "the store layout is one system object per namespace" {
+    assert STORE_PREFIX == "artifacts/"
+    assert store_name("acme") == "artifacts/acme"
+    assert TABLE_REPOS == "artifact_repos" && TABLE_REFS == "artifact_refs" && TABLE_BLOBS == "artifact_blobs"
+}

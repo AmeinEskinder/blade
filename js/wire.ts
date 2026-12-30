@@ -32,6 +32,7 @@ interface EventState {
   run?: Invocation;
   /// Its `/tmp`, if the program has `node:fs`.
   files?: FsScope;
+  hyperdrive?: Map<string, DatabaseAddress>;
   /// The handler, and what it gave to `waitUntil`, which can grow while one waits for it.
   handler?: unknown;
   waiting?: Promise<unknown>[];
@@ -120,7 +121,7 @@ const _sendBody = (head: FrameHead, body: BodyData | undefined, signal?: AbortSi
   if (body === null || body === undefined) return _send(head);
   const bytes = typeof body === "string" ? _utf8(body) : body;
   const response = head.t === "res" && head.headers !== undefined;
-  if (head.kind === "http" || response) head.bodyLength = bytes instanceof Uint8Array ? bytes.length : _expectedLength(bytes);
+  if (head.kind === "http" || head.kind === "federated" || response) head.bodyLength = bytes instanceof Uint8Array ? bytes.length : _expectedLength(bytes);
   if (bytes instanceof Uint8Array && bytes.length <= _INLINE) return _send({ ...head, body: true }, bytes);
   const sid = ++_lastId;
   _send({ ...head, body: sid });

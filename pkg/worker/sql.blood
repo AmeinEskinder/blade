@@ -1,0 +1,62 @@
+/// Rows, which D1 and the SQL of Durable Objects share, and D1.
+namespace worker
+
+/// A row of a result.
+pub struct Row { priv columns: Value }
+
+/// The value in column `name`; `.None` for NULL and for a column that is not there.
+pub fn Row.get(r: Row, name: str) -> Option<view Value> from { r } { r.columns.get(name) }
+pub fn Row.text(r: Row, name: str) -> Option<str> { r.get(name).and_then { move v => v.as_text() } }
+pub fn Row.int(r: Row, name: str) -> Option<i64> { r.get(name).and_then { move v => v.as_i64() } }
+pub fn Row.float(r: Row, name: str) -> Option<f64> { r.get(name).and_then { move v => v.as_f64() } }
+
+/// The row as a struct with `@derive(std.Json)`: a field for each column.
+pub fn Row.to<T: std.Json>(r: Row) -> T fails { Error } { r.columns.to<T>()? }
+
+priv fn rows_of(move found: Value) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let items = (move found).into_items()
+    for item in move items { out.push(Row { columns: item }) }
+    out
+}
+
+/// A D1 database.
+@derive(Copy)
+pub struct D1 { priv object: Object }
+
+pub fn d1(name: str) -> D1 needs { Host } fails { Error } { D1 { object: binding(name)? } }
+
+/// What a statement did.
+pub struct D1Result {
+    pub rows: Vec<Row>
+    /// How many rows it wrote.
+    pub changes: u64
+    pub last_row_id: i64
+}
+
+/// A statement with its parameters, for [[D1.batch]].
+@derive(Copy)
+pub struct Statement { priv object: Object }
+
+/// Runs `sql` with a value for each `?`: `db.run("SELECT * FROM users WHERE id = ?", [worker.Value.int(7)])`.
+pub fn D1.run(d: D1, sql: str, params: [Value]) -> D1Result needs { Host } fails { Error } { d1_result(d.prepare(sql, params)?.object.wait("all", [])?) }
+
+pub fn D1.prepare(d: D1, sql: str, params: [Value]) -> Statement needs { Host } fails { Error } {
+    Statement { object: d.object.object("prepare", [Value.text(sql)])?.object("bind", params)? }
+}
+
+/// Runs the statements as one transaction.
+pub fn D1.batch(d: D1, statements: [Statement]) -> Vec<D1Result> needs { Host } fails { Error } {
+    let found = d.object.wait("batch", [Value.list([Value.object(s.object) for s in statements])])?
+    let out: Vec<D1Result> = []
+    let items = (move found).into_items()
+    for item in move items { out.push(d1_result(move item)) }
+    out
+}
+
+priv fn d1_result(move found: Value) -> D1Result {
+    let meta = found.get("meta").map { move m => m.to_owned() } ?? .Null
+    let rows = rows_of(found.get("results").map { move r => r.to_owned() } ?? .Null)
+    let meta = Row { columns: meta }
+    D1Result { rows, changes: (meta.int("changes") ?? 0).to_u64(), last_row_id: meta.int("last_row_id") ?? 0 }
+}

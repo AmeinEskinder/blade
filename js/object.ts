@@ -41,21 +41,6 @@ const _jurisdiction = (value: unknown): Jurisdiction | undefined => {
 const _scopedHex = (hex: string, scope?: Jurisdiction): string =>
   scope === undefined ? hex : hex.slice(0, 48) + _scopeTags.get(scope);
 
-// WebIDL methods are enumerable and have no formal arguments on Workers.
-const _bindingMethods = (obj: object): void => {
-  for (const name of Object.getOwnPropertyNames(obj)) {
-    if (name === "constructor") continue;
-    const desc = Object.getOwnPropertyDescriptor(obj, name);
-    if (!desc) continue;
-    if (typeof desc.value === "function") Object.defineProperty(desc.value, "length", { value: 0 });
-    if (!desc.enumerable) Object.defineProperty(obj, name, { ...desc, enumerable: true });
-  }
-};
-const _bindingClass = (ctor: { prototype: object; name: string }): void => {
-  _bindingMethods(ctor.prototype);
-  Object.defineProperty(ctor.prototype, Symbol.toStringTag, { value: ctor.name, writable: true, configurable: true });
-};
-
 class DurableObjectId {
   #hex: string;
   declare readonly name: string | undefined;
@@ -247,7 +232,9 @@ class DurableObjectNamespace {
   }
 }
 _bindingClass(DurableObjectId);
+_illegalConstructor(DurableObjectId);
 _bindingClass(DurableObjectNamespace);
+_illegalConstructor(DurableObjectNamespace);
 
 // A stub for the built-in object that serves a binding; js/system/ has their classes.
 const _systemStub = (cls: string, name: string, methods: string[]): RpcStub & Record<string, (...args: unknown[]) => Promise<unknown>> => {

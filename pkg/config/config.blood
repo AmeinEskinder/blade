@@ -26,10 +26,12 @@ pub struct Config {
     rules: Vec<ModuleRule>
     loaders: Vec<str>
     classes: Vec<str>
+    migrations: Vec<Migration>
     services: Vec<BoundWorker>
     workflows: Vec<Workflow>
     tail_consumers: Vec<str>
     certificates: Vec<str>
+    hyperdrive: Vec<str>
     mail_targets: Vec<str>
     ai_egress: bool
     consumers: Vec<std.json.Value>
@@ -37,10 +39,11 @@ pub struct Config {
 }
 
 /// What BLADE reads at the top level.
-priv const TOP_LEVEL: [str; 26] = [
-    "mtls_certificates", "send_email", "ratelimits", "unsafe", "version_metadata", "analytics_engine_datasets",
+priv const TOP_LEVEL: [str; 30] = [
+    "hyperdrive", "mtls_certificates", "send_email", "ratelimits", "unsafe", "version_metadata", "analytics_engine_datasets",
     "main", "assets", "ai", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "triggers",
-    "worker_loaders", "services", "workflows", "tail_consumers", "compatibility_date", "compatibility_flags", "migrations", "rules", "define", "limits",
+    "worker_loaders", "services", "workflows", "tail_consumers", "oidc_tokens", "federated_credentials", "artifacts",
+    "compatibility_date", "compatibility_flags", "migrations", "rules", "define", "limits",
 ]
 /// Only about how Wrangler builds, deploys or serves a program: without them it does the same.
 priv const HARMLESS: [str; 25] = [
@@ -79,7 +82,8 @@ priv const RUNTIME_FLAGS: [str; 34] = [
     "offpeak_location_hint", "fetch_redirect_error", "rpc_dispose_cancels_call", "no_rpc_dispose_cancels_call",
     "service_binding_extra_handlers", "websocket_standard_url_and_extensions", "websocket_legacy_url_and_extensions",
 ]
-priv const CONSUMER: [str; 7] = ["queue", "type", "max_batch_size", "max_batch_timeout", "max_retries", "retry_delay", "dead_letter_queue"]
+priv const CONSUMER: [str; 8] = ["queue", "type", "max_batch_size", "max_batch_timeout", "max_concurrency", "max_retries", "retry_delay", "dead_letter_queue"]
+priv const PULL_CONSUMER: [str; 5] = ["queue", "type", "visibility_timeout_ms", "max_retries", "dead_letter_queue"]
 /// Without effect if the list is empty. Else BLADE would keep or lose data that the author did not mean to.
 priv const CLASS_CHANGES: [str; 3] = ["renamed_classes", "deleted_classes", "transferred_classes"]
 
@@ -199,6 +203,29 @@ priv fn check_fields(v: std.json.Value, path: str, names: [str]) fails { AppErro
 /// Resolve before looking for the entry point, assets or esbuild. Never keep other environments
 /// in a deployment, including when deploying the default configuration.
 pub fn select(root: std.json.Value, name: str) -> std.json.Value fails { AppError } {
+    let selected = select_local(root, name)?
+    if selected.get_view("hyperdrive").is_none() { return selected }
+    let entries = std.buf.new<std.json.Value>()
+    for entry in list_of(selected, "", "hyperdrive")? {
+        check_drive(entry)?
+        let clean = std.json.object()
+        for key in ["binding", "id", "caching"] {
+            if entry.get_view(key) is .Some(v) { clean.push(key.clone(), v.to_owned()) }
+        }
+        entries.push(clean.finish())
+    }
+    let out = std.json.object()
+    if selected is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "hyperdrive" { out.push(keys[i].clone(), values[i].clone()) }
+        }
+    }
+    out.push("hyperdrive", .List { items: entries })
+    out.finish()
+}
+
+/// Only the operator reads localConnectionString, before bundling or starting any jail.
+pub fn select_local(root: std.json.Value, name: str) -> std.json.Value fails { AppError } {
     let .Object { keys, values } = root else { fail refused("the config must be an object") }
     if root.get_view("env") is .Some(env) && !env.is_object() { fail refused("env must be an object") }
     let overrides = if name.is_empty() { std.json.object().finish() } else {
@@ -209,9 +236,10 @@ pub fn select(root: std.json.Value, name: str) -> std.json.Value fails { AppErro
         section.to_owned()
     }
     // What Wrangler does not let an environment inherit.
-    let scoped: [str; 18] = [
-        "mtls_certificates", "send_email", "ratelimits", "unsafe", "version_metadata", "analytics_engine_datasets",
+    let scoped: [str; 22] = [
+        "hyperdrive", "mtls_certificates", "send_email", "ratelimits", "unsafe", "version_metadata", "analytics_engine_datasets",
         "vars", "define", "durable_objects", "workflows", "kv_namespaces", "r2_buckets", "d1_databases", "queues", "services", "tail_consumers", "ai", "worker_loaders",
+        "oidc_tokens", "federated_credentials", "artifacts",
     ]
     let out = std.json.object()
     for i in 0..keys.len() {
@@ -236,10 +264,10 @@ pub fn Limits.capped(l: Limits, max: Limits) -> Limits {
     Limits { cpu_ms: std.num.min(l.cpu_ms, max.cpu_ms), subrequests: std.num.min(l.subrequests, max.subrequests) }
 }
 
-priv fn limit(v: std.json.Value, key: str, least: u64, most: u64, fallback: u64) -> u64 fails { AppError } {
+priv fn limit(v: std.json.Value, path: str, key: str, least: u64, most: u64, fallback: u64) -> u64 fails { AppError } {
     let .Some(field) = v.get_view(key) else { return fallback }
     if field.as_u64() is .Some(n) && n >= least && n <= most { return n }
-    fail refused("\"limits.${key}\" must be an integer from ${least} to ${most}")
+    fail refused("\"${path}.${key}\" must be an integer from ${least} to ${most}")
 }
 
 priv fn limits_of(options: std.json.Value) -> Limits fails { AppError } {
@@ -247,8 +275,8 @@ priv fn limits_of(options: std.json.Value) -> Limits fails { AppError } {
     let .Some(v) = options.get_view("limits") else { return defaults }
     check_fields(v, "limits", ["cpu_ms", "subrequests"])?
     Limits {
-        cpu_ms: limit(v, "cpu_ms", 10, 300_000, defaults.cpu_ms)?,
-        subrequests: limit(v, "subrequests", 1, 10_000_000, defaults.subrequests)?,
+        cpu_ms: limit(v, "limits", "cpu_ms", 10, 300_000, defaults.cpu_ms)?,
+        subrequests: limit(v, "limits", "subrequests", 1, 10_000_000, defaults.subrequests)?,
     }
 }
 
@@ -443,12 +471,6 @@ priv fn check_config(config: std.json.Value) fails { AppError } {
     for flag in list_of(config, "", "compatibility_flags")? {
         if !holds(FLAGS, flag.as_str() ?? "") { fail refused("compatibility flag ${flag.encode()} is not supported") }
     }
-    let migrations = list_of(config, "", "migrations")?
-    for i in 0..migrations.len() {
-        let names: Vec<str> = ["tag", "new_classes", "new_sqlite_classes"]
-        for change in CLASS_CHANGES { if list_of(migrations[i], "", change)?.is_empty() { names.push(change.clone()) } }
-        check_fields(migrations[i], "migrations[${i}]", names)?
-    }
 }
 
 /// Whether `text` is a real date, as `YYYY-MM-DD`.
@@ -465,6 +487,98 @@ priv fn is_date(text: str) -> bool {
 
 priv fn binding_json(type_name: str, name: str, value: std.json.Value) -> str {
     "{\"type\":\"${type_name}\",\"name\":${std.json.encode<str>(name)},\"value\":${value.encode()}}"
+}
+
+/// The Worker's own identity on its OIDC descriptors: `worker` is the
+/// Worker's name, `version` its version metadata or empty. The mint reads
+/// both from the binding value, which is trusted config like the audience,
+/// never script input. Stamping keeps `read()` free of link-time knowledge.
+pub fn stamp_oidc(json: str, worker: str, version: str) -> str {
+    let parsed = try { std.json.Value.parse(json)? } catch { std.json.Bad { .. } => return json.clone() }
+    let out = std.json.object()
+    let stamped = std.buf.new<std.json.Value>()
+    if parsed is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "bindings" {
+                out.keys.push(keys[i].clone())
+                out.values.push(values[i].clone())
+                continue
+            }
+            let .List { items } = values[i] else { continue }
+            for j in 0..items.len() { stamped.push(stamp_binding(move items[j].clone(), worker, version)) }
+        }
+    }
+    out.keys.push("bindings")
+    out.values.push(.List { items: stamped })
+    out.finish().encode()
+}
+
+/// One binding with the Worker's identity on its value, when it is an OIDC
+/// descriptor. Anything else rides through untouched.
+priv fn stamp_binding(move item: std.json.Value, worker: str, version: str) -> std.json.Value {
+    if !is_oidc_binding(item) { return item }
+    let entry = std.json.object()
+    if item is .Object { keys, values } {
+        for j in 0..keys.len() {
+            if keys[j] == "value" { continue }
+            entry.keys.push(keys[j].clone())
+            entry.values.push(values[j].clone())
+        }
+    }
+    let value = match binding_value(item) {
+        .Some(v) => v,
+        .None => return item,
+    }
+    let descriptor = std.json.object()
+    if value is .Object { keys, values } {
+        for j in 0..keys.len() {
+            descriptor.keys.push(keys[j].clone())
+            descriptor.values.push(values[j].clone())
+        }
+    }
+    descriptor.keys.push("worker")
+    descriptor.values.push(.Str { value: worker.clone() })
+    descriptor.keys.push("version")
+    descriptor.values.push(.Str { value: version.clone() })
+    entry.keys.push("value")
+    entry.values.push(descriptor.finish())
+    entry.finish()
+}
+
+/// The binding's configured value, if it has one. A separate call so the
+/// borrow of `item` ends before the rebuild borrows it again.
+priv fn binding_value(item: std.json.Value) -> Option<std.json.Value> {
+    match item.get_view("value") {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Whether the binding is an OIDC descriptor. A separate call so the
+/// borrow of `item` ends before the rebuild borrows it again.
+priv fn is_oidc_binding(item: std.json.Value) -> bool {
+    let kind = match item.get_view("type") {
+        .Some(t) => t.as_str() ?? "",
+        .None => return false,
+    }
+    kind == "oidc_tokens" || kind == "federated_credentials"
+}
+
+/// Whether the Worker's options declare OIDC minting or federated exchanges: the two halves of
+/// the identity `blade deploy --json` prints and the serve-time `oidc.check_served` gate in
+/// `cell.load_app` reads. A present but empty list uses nothing.
+pub fn binding_uses(options: std.json.Value) -> (bool, bool) {
+    (uses_list(options, "oidc_tokens"), uses_list(options, "federated_credentials"))
+}
+
+priv fn uses_list(options: std.json.Value, key: str) -> bool {
+    match options.get_view(key) {
+        .Some(list) => match list {
+            .List { items } => items.len() != 0u64,
+            _ => false,
+        },
+        .None => false,
+    }
 }
 
 /// `b` with what it binds in the field `service.target`.
@@ -484,10 +598,26 @@ priv fn with_target(b: std.json.Value, service: Service) -> std.json.Value {
     out.finish()
 }
 
+priv fn check_drive(entry: std.json.Value) fails { AppError } {
+    check_fields(entry, "hyperdrive", ["binding", "id", "localConnectionString", "caching"])?
+    let id = text_of(entry, "id")
+    if !is_identifier(text_of(entry, "binding")) || id.trim().is_empty() || id.contains("\0") {
+        fail refused("hyperdrive needs a binding and id")
+    }
+    if entry.get_view("localConnectionString") is .Some(v) && v.as_str().is_none() {
+        fail refused("hyperdrive.localConnectionString must be a string")
+    }
+}
+
 pub fn read(config: std.json.Value) -> Config fails { AppError } {
+    read_with_databases(config, std.json.object().finish())?
+}
+
+pub fn read_with_databases(config: std.json.Value, databases: std.json.Value) -> Config fails { AppError } {
     check_config(config)?
     let _ = assets_of(config)?
     let own_name = text_of(config, "name")
+    let migrations = migrations_of(config)?
     let bindings: Vec<str> = []
     let classes: Vec<str> = []
     let bound: Vec<BoundWorker> = []
@@ -505,6 +635,16 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
         .Some(.Object { keys, values }) => { for i in 0..keys.len() { bindings.push(binding_json("var", keys[i], values[i])) } },
         .Some(_) => fail refused("vars must be an object"),
     }
+    let hyperdrive: Vec<str> = []
+    for entry in list_of(config, "", "hyperdrive")? {
+        check_drive(entry)?
+        let id = text_of(entry, "id")
+        let info = std.json.object()
+        info.push("id", .Str { value: id.clone() })
+        if databases.get_view(id) is .Some(db) { info.push("database", db.to_owned()) }
+        bindings.push(binding_json("hyperdrive", text_of(entry, "binding"), info.finish()))
+        hyperdrive.push(id)
+    }
     let certificates: Vec<str> = []
     for entry in list_of(config, "", "mtls_certificates")? {
         check_fields(entry, "mtls_certificates", ["binding", "certificate_id"])?
@@ -519,6 +659,68 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
         let name = text_of(entry, "binding")
         if !is_identifier(name) { fail refused("version_metadata needs a binding") }
         bindings.push(binding_json("version", name, .Str { value: own_name.clone() }))
+    }
+    // Descriptors only: what the token is for, and which provider exchanges it. The minting
+    // slice serves them; no secrets travel here.
+    let tokens = list_of(config, "", "oidc_tokens")?
+    for i in 0..tokens.len() {
+        let path = "oidc_tokens[${i}]"
+        check_fields(tokens[i], path, ["binding", "audience", "alg"])?
+        let name = text_of(tokens[i], "binding")
+        if !is_identifier(name) { fail refused("\"${path}\" needs a binding") }
+        let audience = required_field(tokens[i], path, "audience")?
+        if !valid_audience(audience) { fail refused("\"${path}.audience\" must be 1 to 2048 printable ASCII bytes without whitespace") }
+        let alg = match tokens[i].get_view("alg") {
+            .None => "ES256",
+            .Some(v) => v.as_str() ?? fail refused("\"${path}.alg\" must be a string"),
+        }
+        if alg != "ES256" && alg != "RS256" { fail refused("\"${path}.alg\" must be \"ES256\" or \"RS256\"") }
+        bindings.push(binding_json("oidc_tokens", name, tokens[i]))
+    }
+    let federated = list_of(config, "", "federated_credentials")?
+    for i in 0..federated.len() {
+        let path = "federated_credentials[${i}]"
+        let entry = federated[i]
+        let name = text_of(entry, "binding")
+        if !is_identifier(name) { fail refused("\"${path}\" needs a binding") }
+        let provider = required_field(entry, path, "provider")?
+        if provider != "aws" && provider != "gcp" && provider != "anthropic" && provider != "openai" {
+            fail refused("\"${path}.provider\" must be one of \"aws\", \"gcp\", \"anthropic\" or \"openai\"")
+        }
+        if provider == "aws" { check_aws(entry, path)? }
+        else if provider == "gcp" { check_gcp(entry, path)? }
+        else if provider == "anthropic" { check_anthropic(entry, path)? }
+        else { check_openai(entry, path)? }
+        bindings.push(binding_json("federated_credentials", name, entry))
+    }
+    // Namespaces, not credentials: what a repository is called and where Blade keeps it.
+    // Artifacts are local, so `remote` stays absent or false; anything else is refused.
+    // The store is the `$D1` object of the namespace, granted with the binding; the host-API slice
+    // adds tokens, forks and webhooks on top of these rows.
+    let found_artifacts = list_of(config, "", "artifacts")?
+    for i in 0..found_artifacts.len() {
+        let path = "artifacts[${i}]"
+        check_fields(found_artifacts[i], path, ["binding", "namespace", "remote"])?
+        let name = text_of(found_artifacts[i], "binding")
+        if !is_identifier(name) { fail refused("\"${path}\" needs a binding") }
+        let ns = required_field(found_artifacts[i], path, "namespace")?
+        match artifact.validate_namespace(ns) {
+            .Some(why) => fail refused("\"${path}.namespace\" ${why}"),
+            .None => (),
+        }
+        match found_artifacts[i].get_view("remote") {
+            .None => (),
+            .Some(v) => if v.as_bool() != .Some(false) {
+                fail refused("\"${path}.remote\" must be absent or false: Blade serves Artifacts locally")
+            },
+        }
+        let val = std.json.object()
+        val.keys.push("binding")
+        val.values.push(.Str { value: name.clone() })
+        val.keys.push("namespace")
+        val.values.push(.Str { value: ns.clone() })
+        bindings.push(binding_json("artifacts", name, val.finish()))
+        if !classes.contains("$$D1") { classes.push("$$D1") }
     }
     let mail_targets: Vec<str> = []
     for entry in list_of(config, "", "send_email")? {
@@ -577,6 +779,7 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
         check_fields(objects[i], "durable_objects.bindings[${i}]", ["name", "class_name", "script_name"])?
         let name = text_of(objects[i], "name")
         let class_name = text_of(objects[i], "class_name")
+        if removed(migrations, class_name) { fail refused("the migrations remove the bound class ${class_name}") }
         if name.is_empty() || !is_identifier(class_name) { fail AppError { message: "A Durable Object binding needs a name and a class_name" } }
         let script = text_of(objects[i], "script_name")
         if objects[i].get_view("script_name") is .Some(_) && script.is_empty() {
@@ -683,9 +886,29 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
     }
     let consumers = list_of(config, "queues", "consumers")?
     for i in 0..consumers.len() {
-        check_fields(consumers[i], "queues.consumers[${i}]", CONSUMER)?
-        if text_of(consumers[i], "queue").is_empty() { fail refused("every entry of consumers needs a queue") }
-        if consumers[i].get_view("type") is .Some(t) && t.as_str() != .Some("worker") { fail refused("\"queues.consumers[${i}].type\" is not supported") }
+        let c = consumers[i]
+        let path = "queues.consumers[${i}]"
+        if text_of(c, "type") == "http_pull" {
+            check_fields(c, path, PULL_CONSUMER)?
+            let _ = limit(c, path, "visibility_timeout_ms", 1, 43_200_000, 30_000)?
+        } else {
+            check_fields(c, path, CONSUMER)?
+            if c.get_view("type") is .Some(t) && t.as_str() != .Some("worker") { fail refused("\"${path}.type\" is not supported") }
+            let _ = limit(c, path, "max_concurrency", 1, 32, 1)?
+            let _ = limit(c, path, "max_batch_size", 1, 100, 10)?
+            let _ = limit(c, path, "retry_delay", 0, 86_400, 0)?
+            if c.get_view("max_batch_timeout") is .Some(t) {
+                let seconds = t.as_f64() ?? -1.0
+                if seconds < 0.0 || seconds > 60.0 { fail refused("\"${path}.max_batch_timeout\" must be from 0 to 60 seconds") }
+            }
+        }
+        let _ = limit(c, path, "max_retries", 0, 100, 3)?
+        let queue = text_of(c, "queue")
+        if queue.is_empty() { fail refused("every entry of consumers needs a queue") }
+        let dead = text_of(c, "dead_letter_queue")
+        if c.get_view("dead_letter_queue").is_some() && (dead.is_empty() || dead == queue) {
+            fail refused("\"${path}.dead_letter_queue\" must name another queue")
+        }
     }
     if !consumers.is_empty() && !classes.contains(QUEUE_CLASS) { classes.push(QUEUE_CLASS.clone()) }
     let crons = list_of(config, "triggers", "crons")?
@@ -707,7 +930,7 @@ pub fn read(config: std.json.Value) -> Config fails { AppError } {
     let mode = if node_of(config) == .AsyncContext { ",\"als\":true" } else if node_of(config) == .All && !v2 { ",\"legacyNode\":true" } else { "" }
     let registry = if modern_registry(config) { ",\"modern\":true" } else { "" }
     let json = "{\"bindings\":[${std.text.join(bindings, ",")}]${registry}${mode}${assets_json}${flags_json}${date_json}${node_json(config)}}"
-    Config { json, limits: limits_of(config)?, defines: defines_of(config)?, rules, loaders, classes, services: bound, workflows, tail_consumers, certificates, mail_targets, ai_egress, consumers, crons }
+    Config { json, limits: limits_of(config)?, defines: defines_of(config)?, rules, loaders, classes, migrations, services: bound, workflows, tail_consumers, certificates, hyperdrive, mail_targets, ai_egress, consumers, crons }
 }
 
 priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
@@ -720,6 +943,286 @@ priv fn is_identifier(s: str) -> bool {
         if !(is_letter(b) || b == '_' || (i > 0 && b >= '0' && b <= '9')) { return false }
     }
     true
+}
+/// The required string field of a binding entry: present, a string, and not blank.
+priv fn required_field(entry: std.json.Value, path: str, field: str) -> str fails { AppError } {
+    match entry.get_view(field) {
+        .Some(v) => {
+            let text = v.as_str() ?? fail refused("\"${path}.${field}\" must be a string")
+            if text.trim().is_empty() { fail refused("\"${path}.${field}\" must not be empty") }
+            text.clone()
+        },
+        .None => fail refused("\"${path}\" needs \"${field}\""),
+    }
+}
+
+/// The optional string field of a binding entry: missing is nothing, present must be a non-blank string.
+priv fn maybe_field(entry: std.json.Value, path: str, field: str) -> Option<str> fails { AppError } {
+    match entry.get_view(field) {
+        .None => .None,
+        .Some(v) => {
+            let text = v.as_str() ?? fail refused("\"${path}.${field}\" must be a string")
+            if text.trim().is_empty() { fail refused("\"${path}.${field}\" must not be empty") }
+            .Some(text.clone())
+        },
+    }
+}
+
+/// The optional string field, or `default` when missing. Present must be a non-blank string.
+priv fn field_or(entry: std.json.Value, path: str, field: str, default: str) -> str fails { AppError } {
+    match maybe_field(entry, path, field)? {
+        .Some(text) => text,
+        .None => default.clone(),
+    }
+}
+
+/// Printable ASCII without whitespace, 1 to 2048 bytes: a JWT audience.
+priv fn valid_audience(audience: str) -> bool {
+    valid_printable(audience) && audience.len() <= 2048
+}
+
+/// 1 to 256 printable ASCII bytes without whitespace: an OpenAI identifier.
+priv fn valid_openai_id(value: str) -> bool {
+    valid_printable(value) && value.len() <= 256
+}
+
+priv fn valid_printable(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 33 || b > 126 { return false }
+    }
+    true
+}
+
+priv fn valid_role_arn(arn: str) -> bool {
+    if !arn.starts_with("arn:aws:iam::") { return false }
+    // A role never holds a colon, so the ARN holds `:role/` exactly once.
+    let suffix = arn[13..arn.len()].clone()
+    let parts: Vec<str> = suffix.split(":role/")
+    if parts.len() != 2 { return false }
+    let account = parts[0]
+    if account.len() != 12 { return false }
+    for i in 0..12 {
+        if !(account.byte(i) >= '0' && account.byte(i) <= '9') { return false }
+    }
+    let role = parts[1]
+    if role.is_empty() || role.len() > 512 { return false }
+    for segment in role.split("/") {
+        if segment.is_empty() || segment.len() > 64 { return false }
+        for i in 0..segment.len() {
+            let b = segment.byte(i)
+            if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '=' || b == ',' || b == '.' || b == '@' || b == '_' || b == '-') {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn valid_region(value: str) -> bool {
+    if value.is_empty() || value.len() > 32 { return false }
+    if value.starts_with("cn-") || value.starts_with("us-gov-") { return false }
+    let parts: Vec<str> = value.split("-")
+    if parts.len() < 3 { return false }
+    for i in 0..parts.len() {
+        if parts[i].is_empty() { return false }
+        for j in 0..parts[i].len() {
+            let b = parts[i].byte(j)
+            if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { return false }
+        }
+    }
+    let last = parts[parts.len() - 1]
+    for i in 0..last.len() {
+        if !(last.byte(i) >= '0' && last.byte(i) <= '9') { return false }
+    }
+    true
+}
+
+priv fn valid_pool_id(id: str) -> bool {
+    if id.len() < 4 || id.len() > 32 || id.starts_with("gcp-") { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    true
+}
+
+priv fn valid_wip(value: str) -> bool {
+    let parts: Vec<str> = value.split("/")
+    if parts.len() != 8 { return false }
+    if parts[0] != "projects" || parts[2] != "locations" || parts[3] != "global" { return false }
+    if parts[4] != "workloadIdentityPools" || parts[6] != "providers" { return false }
+    let project = parts[1]
+    if project.is_empty() || project.len() > 20 { return false }
+    for i in 0..project.len() {
+        if !(project.byte(i) >= '0' && project.byte(i) <= '9') { return false }
+    }
+    valid_pool_id(parts[5]) && valid_pool_id(parts[7])
+}
+
+priv fn valid_scope(scope: str) -> bool {
+    let prefix = "https://www.googleapis.com/auth/"
+    if scope.len() > 2048 || !scope.starts_with(prefix) { return false }
+    let rest = scope[prefix.len()..scope.len()]
+    if rest.is_empty() { return false }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b < 33 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn valid_sa_email(email: str) -> bool {
+    let parts: Vec<str> = email.split("@")
+    if parts.len() != 2 { return false }
+    let local = parts[0]
+    let domain = parts[1]
+    if local.is_empty() || local.len() > 64 || domain.len() <= 21 || domain.len() > 255 { return false }
+    if !domain.ends_with(".gserviceaccount.com") { return false }
+    if local.starts_with(".") || local.ends_with(".") || local.contains("..") { return false }
+    for i in 0..local.len() {
+        let b = local.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-') { return false }
+    }
+    for i in 0..domain.len() {
+        let b = domain.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-') { return false }
+    }
+    true
+}
+
+priv fn valid_workspace_email(email: str) -> bool {
+    let parts: Vec<str> = email.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return false }
+    let domain = parts[1]
+    if !domain.contains(".") || domain.starts_with(".") || domain.ends_with(".") { return false }
+    for i in 0..email.len() {
+        let b = email.byte(i)
+        if b < 33 || b == 127 { return false }
+    }
+    true
+}
+
+/// An HTTPS public DNS origin without a path, query, fragment, port or userinfo.
+priv fn valid_target_origin(raw: str) -> bool {
+    if !raw.starts_with("https://") { return false }
+    let host = raw[8..raw.len()]
+    if host.is_empty() || !host.contains(".") || host.ends_with(".") || host.contains("---") { return false }
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") { return false }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b == '@' || b == ':' || b == '/' || b == '?' || b == '#' || b == '\\' { return false }
+    }
+    // Without colons an all-digit-and-dot host is an IPv4 literal.
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !((b >= '0' && b <= '9') || b == '.') { return true }
+    }
+    false
+}
+
+priv fn valid_uuid(value: str) -> bool {
+    if value.len() != 36 { return false }
+    for i in 0..36 {
+        let b = value.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+        } else if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// A provider's tagged identifier: its prefix and 1 to 128 letters, digits, `_` or `-`.
+priv fn valid_tagged(value: str, prefix: str) -> bool {
+    if !value.starts_with(prefix) { return false }
+    let rest = value[prefix.len()..value.len()]
+    if rest.is_empty() || rest.len() > 128 { return false }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+/// A federated AWS entry: its role, region and audience.
+priv fn check_aws(entry: std.json.Value, path: str) fails { AppError } {
+    check_fields(entry, path, ["binding", "provider", "role_arn", "region", "audience"])?
+    let role_arn = required_field(entry, path, "role_arn")?
+    if !valid_role_arn(role_arn) {
+        fail refused("\"${path}.role_arn\" must be a full IAM role ARN (arn:aws:iam::<12-digit-account-id>:role/<role-name>)")
+    }
+    let aws_region = required_field(entry, path, "region")?
+    if !valid_region(aws_region) { fail refused("\"${path}.region\" must be an AWS region such as \"us-east-1\"") }
+    let audience = field_or(entry, path, "audience", "sts.amazonaws.com")?
+    if !valid_audience(audience) { fail refused("\"${path}.audience\" must be 1 to 2048 printable ASCII bytes without whitespace") }
+}
+
+/// A federated Google entry: its pool, account, scopes and how they combine.
+priv fn check_gcp(entry: std.json.Value, path: str) fails { AppError } {
+    check_fields(entry, path, ["binding", "provider", "workload_identity_provider", "service_account", "scopes", "subject", "target_url", "audience"])?
+    let wip = required_field(entry, path, "workload_identity_provider")?
+    if !valid_wip(wip) { fail refused("\"${path}.workload_identity_provider\" must be projects/<numeric-project>/locations/global/workloadIdentityPools/<pool>/providers/<provider>") }
+    let service_account = maybe_field(entry, path, "service_account")?
+    if service_account is .Some(email) && !valid_sa_email(email) {
+        fail refused("\"${path}.service_account\" must be a service account email ending in .gserviceaccount.com")
+    }
+    let subject = maybe_field(entry, path, "subject")?
+    let target_url = maybe_field(entry, path, "target_url")?
+    let scopes: Vec<str> = match entry.get_view("scopes") {
+        .None => [],
+        .Some(.List { items }) => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                let scope = items[i].as_str() ?? fail refused("\"${path}.scopes\" must be an array of strings")
+                if !valid_scope(scope) { fail refused("\"${path}.scopes\" entries must start with https://www.googleapis.com/auth/ and hold no whitespace") }
+                out.push(scope.clone())
+            }
+            out
+        },
+        .Some(_) => fail refused("\"${path}.scopes\" must be an array of strings"),
+    }
+    if target_url is .Some(url) {
+        if !valid_target_origin(url) { fail refused("\"${path}.target_url\" must be an HTTPS public DNS origin without a path, query, fragment, port or userinfo") }
+        if service_account is .None { fail refused("\"${path}.target_url\" requires \"service_account\"") }
+        if !scopes.is_empty() { fail refused("\"${path}.target_url\" cannot be combined with \"scopes\"") }
+        if subject is .Some(_) { fail refused("\"${path}.target_url\" cannot be combined with \"subject\"") }
+    } else {
+        if subject is .Some(email) && service_account is .None { fail refused("\"${path}.subject\" requires \"service_account\"") }
+        if subject is .Some(email) && scopes.is_empty() { fail refused("\"${path}.subject\" requires explicit \"scopes\"") }
+        if subject is .Some(email) && !valid_workspace_email(email) { fail refused("\"${path}.subject\" must be a Google Workspace user email") }
+        if scopes.len() > 20 { fail refused("\"${path}.scopes\" holds at most 20 entries") }
+    }
+    let audience = field_or(entry, path, "audience", "https://iam.googleapis.com/${wip}")?
+    if !valid_audience(audience) { fail refused("\"${path}.audience\" must be 1 to 2048 printable ASCII bytes without whitespace") }
+}
+
+/// A federated Anthropic entry: its organization, rule and optional workspace or service account.
+priv fn check_anthropic(entry: std.json.Value, path: str) fails { AppError } {
+    check_fields(entry, path, ["binding", "provider", "organization_id", "federation_rule_id", "workspace_id", "service_account_id", "audience"])?
+    let organization_id = required_field(entry, path, "organization_id")?
+    if !valid_uuid(organization_id) { fail refused("\"${path}.organization_id\" must be a lowercase UUID") }
+    let rule = required_field(entry, path, "federation_rule_id")?
+    if !valid_tagged(rule, "fdrl_") { fail refused("\"${path}.federation_rule_id\" must start with \"fdrl_\"") }
+    if maybe_field(entry, path, "workspace_id")? is .Some(id) && !valid_tagged(id, "wrkspc_") {
+        fail refused("\"${path}.workspace_id\" must start with \"wrkspc_\"")
+    }
+    if maybe_field(entry, path, "service_account_id")? is .Some(id) && !valid_tagged(id, "svac_") {
+        fail refused("\"${path}.service_account_id\" must start with \"svac_\"")
+    }
+    let audience = field_or(entry, path, "audience", "https://api.anthropic.com")?
+    if !valid_audience(audience) { fail refused("\"${path}.audience\" must be 1 to 2048 printable ASCII bytes without whitespace") }
+}
+
+/// A federated OpenAI entry: its identity provider and service account.
+priv fn check_openai(entry: std.json.Value, path: str) fails { AppError } {
+    check_fields(entry, path, ["binding", "provider", "identity_provider_id", "service_account_id", "audience"])?
+    let idp = required_field(entry, path, "identity_provider_id")?
+    if !valid_openai_id(idp) { fail refused("\"${path}.identity_provider_id\" must be 1 to 256 printable ASCII bytes without whitespace") }
+    let sa = required_field(entry, path, "service_account_id")?
+    if !valid_openai_id(sa) { fail refused("\"${path}.service_account_id\" must be 1 to 256 printable ASCII bytes without whitespace") }
+    let audience = field_or(entry, path, "audience", "https://api.openai.com/v1")?
+    if !valid_audience(audience) { fail refused("\"${path}.audience\" must be 1 to 2048 printable ASCII bytes without whitespace") }
 }
 
 /// Resolve tail edges separately from bindings. A producer gets no right to call its consumers.

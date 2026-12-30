@@ -68,9 +68,6 @@ const _workflowId = (id: string): boolean => typeof id === "string" && /^[a-zA-Z
 const _workflowError = (reason: string): Error => new Error("WorkflowError: " + reason);
 const _missingInstance = (): Error => new Error("instance.not_found");
 
-class WrappedBinding {}
-Object.defineProperty(WrappedBinding.prototype, Symbol.toStringTag, { value: "WrappedBinding", configurable: true });
-
 const _workflowKey = {};
 class WorkflowImpl extends WrappedBinding {
   #cls: string;

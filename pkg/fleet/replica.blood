@@ -176,7 +176,7 @@ priv fn choose_pieces(found: [Piece]) -> Option<Vec<Piece>> {
 pub fn Fleet.copy_piece(f: Fleet, o: ObjectId, mine: Owned, p: Piece) needs { FleetServices } fails { BadChanges, bucket.Unavailable, std.sys.IoError } {
     let source = change_key(o, mine.base, p)
     let target = change_key(o, mine.epoch, p)
-    if (try f.bucket.copy_object(source, target)).is_ok() { return }
+    if (try f.bucket.copy_object(source, target, .None)).is_ok() { return }
     let path = f.change_path(o, mine.epoch, p)
     if !p.kept && !f.bucket.get_file(source, path)? { fail BadChanges { why: "a change disappeared during takeover" } }
     defer { if !p.kept { f.remove_file(path) } }

@@ -308,4 +308,150 @@ _SYSTEM.$R2 = class $R2 extends _BlobStore {
     this._sql("DELETE FROM uploads WHERE begun <= ?", Date.now() - _UPLOAD_MS);
     this._dropParts("upload NOT IN (SELECT id FROM uploads)");
   }
+
+  // The operator data plane: POST http://admin/r2/<action>. Reads and deletes take a JSON
+  // body; the put streams the request body as the object, so its key and metadata ride the
+  // query string instead. Only front writes these URLs, behind its bearer token.
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.host !== "admin" || !url.pathname.startsWith("/r2/")) return super.fetch(request);
+    try {
+      return await this._admin(url.pathname.slice("/r2/".length), request, url);
+    } catch (e) {
+      return _adminFail(e);
+    }
+  }
+
+  async _admin(op: string, request: Request, url: URL): Promise<Response> {
+    const name = typeof this.ctx.id === "string" ? this.ctx.id : this.ctx.id.name as string;
+    if (op === "put") {
+      const key = url.searchParams.get("key") ?? "";
+      _adminR2Key(key);
+      const { http, custom } = _adminR2Metadata(url.searchParams.get("httpMetadata"), url.searchParams.get("customMetadata"));
+      const result = await this.write(key, http, custom, null, null, null, _adminCapped(request.body));
+      return Response.json(result);
+    }
+    const input = await _adminBody(request, 64 << 20);
+    _adminScope(input, "bucket", this.ctx);
+    if (op === "get" || op === "head") {
+      const key = _adminR2Key(_adminString(input, "key"));
+      let range: R2Range | null = null;
+      if ("range" in input && input.range !== undefined && input.range !== null) {
+        const raw: unknown = input.range;
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error('"range" must be {offset, length} or {suffix}');
+        const fields: Record<string, unknown> = {};
+        for (const [fieldName, fieldValue] of Object.entries(raw)) fields[fieldName] = fieldValue;
+        const pick = (field: "suffix" | "length" | "offset"): number | undefined => {
+          const value: unknown = fields[field];
+          if (value === undefined) return undefined;
+          if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+            throw new Error(`"range.${field}" must be a non-negative number`);
+          }
+          return value;
+        };
+        range = { suffix: pick("suffix"), length: pick("length"), offset: pick("offset") };
+      }
+      if (op === "head") {
+        const object = await this.head(key, null);
+        if (object === null) return Response.json({ error: "not_found", bucket: name, key }, { status: 404 });
+        return Response.json(object);
+      }
+      const found = await this.read(key, null, range, null);
+      if (found === null) return Response.json({ error: "not_found", bucket: name, key }, { status: 404 });
+      const object = found.result;
+      const { offset, length } = _resolveRange(range, object.size);
+      const headers: Record<string, string> = { etag: object.etag, "content-length": String(length) };
+      if (object.http.contentType !== undefined) headers["content-type"] = object.http.contentType;
+      if (object.http.contentLanguage !== undefined) headers["content-language"] = object.http.contentLanguage;
+      if (object.http.contentDisposition !== undefined) headers["content-disposition"] = object.http.contentDisposition;
+      if (object.http.contentEncoding !== undefined) headers["content-encoding"] = object.http.contentEncoding;
+      if (object.http.cacheControl !== undefined) headers["cache-control"] = object.http.cacheControl;
+      headers["last-modified"] = object.uploaded.toUTCString();
+      if (range !== null) {
+        headers["content-range"] = `bytes ${offset}-${offset + length - 1}/${object.size}`;
+        return new Response(found.body, { status: 206, headers });
+      }
+      return new Response(found.body, { headers });
+    }
+    if (op === "delete") {
+      const keys = input.keys;
+      if (!Array.isArray(keys) || keys.length === 0) throw new Error('"keys" must be a non-empty array of strings');
+      for (const key of keys) await this.remove([_adminR2Key(key)]);
+      return Response.json({ deleted: keys.length });
+    }
+    if (op === "list") {
+      const text = (value: unknown, field: string): string => {
+        if (value === undefined || value === null) return "";
+        if (typeof value !== "string") throw new Error(`"${field}" must be a string`);
+        return value;
+      };
+      const limit: unknown = input.limit === undefined ? 1000 : input.limit;
+      if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 1000) {
+        throw new Error('"limit" must be a whole number from 1 to 1000');
+      }
+      return Response.json(await this.list(
+        text(input.prefix, "prefix"),
+        text(input.delimiter, "delimiter") === "" ? null : text(input.delimiter, "delimiter"),
+        limit,
+        text(input.cursor, "cursor") === "" ? null : text(input.cursor, "cursor"),
+        text(input.startAfter, "startAfter") === "" ? null : text(input.startAfter, "startAfter"),
+      ));
+    }
+    return _adminFail(null, "not_found");
+  }
+};
+
+// The largest object the data plane accepts in one put: R2's own single-upload ceiling.
+// The body streams to the store, so nothing this size ever sits whole in memory.
+const _ADMIN_R2_PUT_MAX = 5368709120;
+
+// An R2 key is a non-empty string of limited length, as the binding demands.
+const _adminR2Key = (key: unknown): string => {
+  if (typeof key !== "string" || key === "") throw new Error("a key must be a string that is not empty");
+  if (new TextEncoder().encode(key).length > 1024) throw new Error("R2 failed: 414 key length exceeds limit of 1024 bytes.");
+  return key;
+};
+
+// The put's metadata from the query string: JSON objects, custom values all strings.
+const _adminR2Metadata = (http: string | null, custom: string | null): { http: R2HttpMetadata; custom: Record<string, string> } => {
+  let parsedHttp: Record<string, unknown> = {};
+  if (http !== null) {
+    const decoded: unknown = JSON.parse(http);
+    if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) throw new Error("httpMetadata must be a JSON object");
+    for (const [fieldName, fieldValue] of Object.entries(decoded)) parsedHttp[fieldName] = fieldValue;
+  }
+  const httpOut: R2HttpMetadata = {};
+  for (const field of ["contentType", "contentLanguage", "contentDisposition", "contentEncoding", "cacheControl"] as const) {
+    const value: unknown = parsedHttp[field];
+    if (value === undefined) continue;
+    if (typeof value !== "string") throw new Error(`httpMetadata.${field} must be a string`);
+    httpOut[field] = value;
+  }
+  let parsedCustom: Record<string, unknown> = {};
+  if (custom !== null) {
+    const decoded: unknown = JSON.parse(custom);
+    if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) {
+      throw new Error("customMetadata must be a JSON object of strings");
+    }
+    for (const [fieldName, fieldValue] of Object.entries(decoded)) parsedCustom[fieldName] = fieldValue;
+  }
+  const customOut: Record<string, string> = {};
+  for (const [name, value] of Object.entries(parsedCustom)) {
+    if (typeof value !== "string") throw new Error("customMetadata values must be strings");
+    customOut[name] = value;
+  }
+  return { http: httpOut, custom: customOut };
+};
+
+// The request body, failing past the put ceiling instead of swelling the store.
+const _adminCapped = (body: ReadableStream | null): ReadableStream | null => {
+  if (body === null) return null;
+  let seen = 0;
+  return body.pipeThrough(new TransformStream({
+    transform(chunk: Uint8Array, controller: TransformStreamDefaultController): void {
+      seen += chunk.byteLength;
+      if (seen > _ADMIN_R2_PUT_MAX) throw Object.assign(new Error("the object is larger than the data-plane limit"), { status: 413 });
+      controller.enqueue(chunk);
+    },
+  }));
 };

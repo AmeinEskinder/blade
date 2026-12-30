@@ -14,7 +14,7 @@ Five kinds of process, all the same binary. They talk only through **links**: Un
 | `blade serve` | Starts and ends the others. Holds the TLS signing key and unwraps secret bindings | Everything the user can |
 | `front` | No program code. Serves HTTP, HTTPS and WebSockets, routes frames, watches the others | Its sockets. With a bucket, the network too, for the other nodes |
 | `cell` | Every VM of its shard | Its link, the app and its assets (read-only), its partitions' directories |
-| `egress` | Outbound `fetch`, sockets and Workers AI, when enabled | Its link, the network and the optional AI token |
+| `egress` | Outbound `fetch`, sockets and Workers AI, when enabled | Its link, the network and operator credentials for outbound calls |
 | `fleet` | Everything about the bucket, only when there is one | Its link, the data directory and the network |
 
 Each but the first runs in a jail that `bwrap` makes, as its only process: no files but the binary and what the table
@@ -119,6 +119,16 @@ In a Durable Object binding, `script_name` names the Worker that exports the cla
 itself. Two Workers cannot own classes of the same name. Neither the name on disk nor a request for the object
 says which Worker it belongs to.
 
+Before a local start, the keeper locks the data directory and every partition. It checks the Workers in a cell
+without data. `DATA/migrations.json` holds the tags already applied and a digest of each step. After checking
+all destinations it records the next step as pending, by syncing a file, renaming it and syncing its directory.
+A retry can then find a class under either name. It moves the directory, clears the snapshots in `_blade_meta`
+and changes the `CLASS/` prefix of alarm keys. A deletion removes the directory and its alarm keys.
+Only after all partitions have been synced does the tag join the list.
+
+`idFromName` hashes the first name of a class through all its moves. Its snapshot build includes the last
+move too, so even a transfer to identical code cannot restore the old VM.
+
 An unscoped id keeps its original encoding. A namespace scoped by `jurisdiction()` puts a tag in the last
 16 hex digits of each id, leaving the partition digit distributed across cells. The tag survives conversion
 to a string, RPC and a restart. The supported names are `eu`, `us`, `fedramp` and `fedramp-high`. These
@@ -203,6 +213,25 @@ timers carry that counter across turns. A new request has its own counter, even 
 `limits.subrequests` at `--max-subrequests`. Each outgoing call, including each hop to a bound service, costs one.
 The service receives a new invocation at the same entrypoint with the same props. Relative redirects use the
 previous URL. When a redirect preserves the body, only a buffered body can be sent again.
+
+## Bookmarks
+
+The root keeps a short LTX chain in `_blade_history`. Before a commit the pager names the pages
+the turn wrote, including the pages of facets. The store records those pages before it adds the row
+itself. The row and the change reach the WAL together. The same row goes to the bucket and the voters
+in the usual LTX file. A merge can discard the file of an individual commit without losing its point.
+
+Each row has a serial, a wall time in milliseconds and the exact bookmark issued for that object.
+The serial orders commits even in one millisecond. A time names the last commit at or before it.
+The first row holds the live pages. After 128 points or when space runs low, a new base replaces
+the chain. The budget is the smaller of 8 MiB and a quarter of the object limit. Both object and disk
+limits count the journal. A database over 32 MiB or a frame that does not fit can lose its history.
+
+Row zero names the point chosen for restore. Choosing one leaves a wakeup. The session can still read and write. On the next
+open, before loading a VM, the store checks and replays the frames into a private copy. It rebuilds
+the live trees to reclaim the space the journal used, drops the VM snapshot and carries the old points
+over for undo. One WAL commit replaces the database and clears the choice. This change, too, has to
+reach the disk or be confirmed by the fleet before the object can answer.
 
 ## Tail Workers
 
@@ -415,7 +444,16 @@ an app cannot name. They run in the same cells under the same limits, but from a
 
 One `$Cron` keeps the next run for all Workers. With each trigger it keeps which Worker to call, so two Workers
 can have the same trigger and one can retry while the other is done. A queue has at most one consumer among all
-Workers. Its `$Queue` calls that Worker, whoever sent the messages.
+Workers. Its `$Queue` keeps each message in SQLite until acknowledged. A lease gives one attempt a
+random id and a deadline. The turn records both, increments the attempt count and sets the alarm
+before sending the batch. The alarm can dispatch several batches to different cells. While a Worker
+runs, `$Queue` renews its batch's 30-second leases every 15 seconds. If the cell stops, the leases
+expire 30 seconds after the last renewal. Only the current lease can acknowledge or retry a message.
+
+For a pull consumer, front checks the bearer token and addresses the same object by queue name.
+It drops the request headers before forwarding the body. The client sets the lease duration.
+The alarm handles expiry even when nobody polls. It keeps an exhausted message until the dead letter
+queue has stored its copy. A crash between the two writes can give that queue a duplicate.
 
 All Workers may call `$Cache`. Each name has one object, shared by the app and its services, and `caches.default`
 has one of its own. SQLite indexes a response by URL with and without its query. Only the request headers named
@@ -496,6 +534,17 @@ operator endpoint flag, 64 in all. It closes the oldest idle one first. A connec
 30 seconds idle and one minute from lookup. Only a complete reply with no bytes left over permits
 reuse. If the peer has closed before the first byte of the next reply, `egress` tries once on a
 fresh connection. A live upload always starts on a fresh connection.
+For Hyperdrive, keeper takes database URLs out of the secret bindings and sends them to `egress`
+over the same private startup socket as client certificates. The cell gets the database name and kind.
+Each invocation has its own synthetic host, IP and password. A socket opened by address and one
+opened with `connect()` take the same path. The cell checks the ID against the sending Worker's
+grants. Egress dials only the configured origin. The URL and its password stay out of VM snapshots.
+
+For PostgreSQL, egress checks the synthetic password and conducts a separate startup with the origin.
+It counts queries and Sync messages through ReadyForQuery, including across split reads. A close in
+a transaction, with an answer due or partway through a message drops the socket. Only after
+`DISCARD ALL` succeeds and the backend reports idle may another client use it. The reactor keeps
+up to four idle connections per ID, 32 in all, for 30 seconds.
 
 For `mtls_certificates`, keeper checks both canonical paths and opened inodes and validates the
 client chain, key and clientAuth usage. A dedicated Unix socket delivers the PEM bytes to egress
@@ -579,11 +628,13 @@ it may already count before that, once enough nodes have it on disk. The fleet p
 
 | Key | |
 |---|---|
-| `app.json` | The format, SHA-256 of the deployed app and number of services |
+| `app.json` | The format, SHA-256 of the deployed and previous apps, number of services and revision |
 | `apps/SHA256.bundle` | That app and all its services |
+| `migrations.json` | Applied tags, their digests and any step in progress |
+| `retired/CLASS` | A disk returning with old votes may find that class gone |
 | `fleet.json` | The format, the current `secret`, and optionally `previous_secret` during rotation |
 | `journal-id` | The name of this fleet's directory under `peer-wal`, fixed across secret changes |
-| `nodes/NAME.json` | A node's lease, which it renews. Every start of a node makes a new name |
+| `nodes/NAME.json` | A node's lease and the digest of the app it runs. Every start makes a new name |
 | `drained/NAME` | Everything that name voted for has reached the bucket |
 | `cells/CLASS/ID/own.json` | The object's owner, its `epoch`, the epoch `base` that holds the database, its `voters` and whether it is `offered` to the next owner |
 | `cells/CLASS/ID/ltx/eEPOCH/FROM-TO.ltx` | The database, as the pages that changes `FROM` to `TO` left |
@@ -604,6 +655,26 @@ was to end. Of two cells that call each other the one that began first ends firs
 a waiting request gets its `own` first. Only the next cell's `ready` lets the change go on. If it cannot start,
 the cells tried go back to the previous app in reverse order. The fleet process keeps both directories until it
 hears how that ended, then looks for the next change.
+
+**A migration.** The deploy command conditionally replaces `app.json` with the target digest, a writer's
+name and a deadline. Nodes register their leases before reading that pointer. A node that sees the fence
+on joining withdraws its lease and waits. One already serving stops its cells, drains uploads and votes,
+then rejoins. The writer waits out the leases and checks the receipts of the last voters before moving a
+class. The same rule as for takeover tells it when every confirmed change is in the bucket.
+
+The fence also holds the old pointer and the ETag of `migrations.json`. While that ETag still matches,
+a refusal can restore the old app. The writer checks destinations, conditionally records the pending step
+and copies each key before deleting it. Both calls require the source ETag. It moves the `wake/` hints too.
+A repeat of the same deployment can replace an expired writer and finish what is left. Only the writer
+holding the current fence can publish the app. Nodes check its history against `migrations.json` before
+starting cells.
+
+At startup and once an hour the first live node in lease key order looks for bundles and receipts
+more than a day old. It keeps the current and previous bundles and every version a live lease names.
+It reserves a revision of `app.json` by ETag before deleting bundles. A deploy that read the earlier
+revision has to upload again. A receipt under `drained/` stays until the lease is gone and a full
+pass over `own.json` finds the name in no voter list. Collection leaves `migrations.json` and
+`retired/` alone.
 
 **A write.** The turn commits to SQLite, whose log then holds the changed pages. The cell writes them to an LTX file,
 keeps the turn's frames and sends `commit`. What it kept leaves when the fleet process says `durable`. There are two
@@ -671,11 +742,14 @@ finds it, passes the request on and tells the sender (`moved`). Links between no
 processes, once both ends have proven that they know the secret.
 
 **Sharing the work.** About once a second each node tells the others how many objects it owns and how many
-requests it has just seen. A node with at least two more objects than the lightest one can give it one. The front
+requests it has just seen. A node with at least two more objects than the lightest one gives it a quiet one.
+If the counts differ by at most one, the owner compares the last two seconds of traffic. At 32 requests a
+second or more, and over twice the other node's rate plus 16, it can send a busy object that accounts
+for at most half the work. An object that just arrived or refused a move stays put for ten seconds. The front
 holds requests as for a `locate`. The cell finishes the turn, hibernates the object and waits for the last upload.
 A busy object or one with a WebSocket stays where it is. The owner replaces `own.json` by its ETag, naming the
 recipient and the next epoch, and passes the waiting requests on. The recipient claims the offer once and brings
-the object back as above. The difference of one object when the number is odd never starts a move.
+the object back as above.
 
 **Alarms.** A hint is written before the change that sets an alarm, and deleted after the next one. Every node looks for
 hints that are due and asks the object, wherever it is, which loads it. The object's own database has the truth.
@@ -683,10 +757,13 @@ hints that are due and asks the object, wherever it is, which loads it. The obje
 **When something ends.** Without its fleet process a node owns nothing for certain, so the front process ends too.
 Without a cell, the objects of that cell are taken over again from the bucket.
 
-On a clean stop, `front` closes the listeners and client and node links. It refuses new requests and sends
-`hibernate` to every cell. Each cell saves its idle VMs as above while outstanding turns finish. It sends a
+On a clean stop, `front` closes the public and node listeners. It sends HTTP/2 clients `GOAWAY` with
+`NO_ERROR` and the last stream it accepted. Idle connections close once that frame is out. Earlier streams
+have up to nine seconds to finish, including their uploads and any replies waiting for window credit.
+Then `front` closes the remaining links to clients and nodes and sends `hibernate` to every cell.
+Each cell saves its idle VMs as above while outstanding turns finish. It sends a
 `commit` for each final change and waits for both `stored` and `durable`, even with peer confirmation.
-`front` allows ten seconds for this, within the 12-second shutdown limit. Once all cells answer, it closes
+`front` allows ten seconds in all, within the 12-second shutdown limit. Once all cells answer, it closes
 the link to `fleet`. Fleet finishes the uploads, drains the journal, writes `drained/NAME`, and deletes the lease.
 A forced stop or a VM that stays busy past the deadline can still lose unsaved memory.
 
@@ -720,7 +797,7 @@ refuses any other nonsense at the expense of that program alone.
 | `drained` | cell to front | Nothing is outstanding. It is ignored if a request is on its way |
 | `leave` | front to cell | End. Nothing more comes |
 | `applied`, `rejected` | front to fleet | All cells have started, on the new app or back on the last one |
-| `ping`, `pong` | front, then back | |
+| `ping`, `pong` | front, then back | To fleet, `turns` and a sample of counts by object in the payload |
 
 A process ends when its link closes. Without a bucket a cell first hibernates what it can.
 
@@ -862,7 +939,7 @@ An object is named by `cls` and `obj` here. For a database that is still coming,
 | `peer-prune` | fleet, fleet | object, `epoch`, `number`, `alarm` | The bucket has the file. Drop it |
 | `peer-query` | fleet, fleet | object, `epoch`, `ticket` | Stop voting in this epoch and send what remains |
 | `peer-have` | fleet, fleet | object, `epoch`, `ticket`, `number`, `alarm` | One file as for `peer-ltx`. A final frame gives the `count` instead |
-| `peer-load` | fleet, fleet | `objects`, `turns`, `moving` | Objects here, requests since last time and whether one is moving |
+| `peer-load` | fleet, fleet | `objects`, `turns`, `moving` | Objects here, requests per second and whether one is moving |
 | `quiesce` | fleet, front, cell | object, `epoch`, `port` | Hold new requests at this port and close the object |
 | `quiet`, `busy` | cell, front, fleet | object, `epoch`, `port` | Closed through `number`, or leave it here |
 | `handover` | fleet, front | object, `epoch`, `port`, `node`, `address` | Send what waited to the new owner |

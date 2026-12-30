@@ -360,3 +360,189 @@ test "cloning copies a subtree, deleting or shrinking it removes every page" {
         let _ = try std.sys.Fs.remove_tree(dir)
     }
 }
+test "SQL errors name the missing column, table and function with offsets" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let dir = "/tmp/blade-storage-errors-${std.sys.Clock.now()}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let store = match move (try Store.open("${dir}/obj.sqlite", .Some("obj"), false)) {
+            .Ok(s) => s,
+            .Err(_) => {
+                let _ = try std.sys.Fs.remove_tree(dir)
+                assert false
+                return
+            },
+        }
+        let _ = run_sql(mut store, "CREATE TABLE t(a INTEGER, b TEXT)")
+        assert said(mut store, "SELECT nonsense") == "no such column: nonsense at offset 7: SQLITE_ERROR"
+        assert said(mut store, "SELECT bogus FROM t") == "no such column: bogus at offset 7: SQLITE_ERROR"
+        assert said(mut store, "SELECT 1 FROM t WHERE nope = 1") == "no such column: nope at offset 22: SQLITE_ERROR"
+        assert said(mut store, "SELECT a FROM t ORDER BY bogus") == "no such column: bogus at offset 25: SQLITE_ERROR"
+        assert said(mut store, "SELECT * FROM nosuch") == "no such table: nosuch: SQLITE_ERROR"
+        assert said(mut store, "SELECT nosuchfn(1)") == "no such function: nosuchfn at offset 7: SQLITE_ERROR"
+        assert said(mut store, "SELECT nosuchfn(1, 2)") == "no such function: nosuchfn at offset 7: SQLITE_ERROR"
+        assert said(mut store, "") == "SQL code did not contain a statement."
+        assert said(mut store, "SELECT (1") == "incomplete input: SQLITE_ERROR"
+        assert said(mut store, "SELECT t.bogus FROM t") == "no such column: t.bogus at offset 7: SQLITE_ERROR"
+        assert said(mut store, "SELECT a.b.c FROM t") == "no such column: a.b.c at offset 7: SQLITE_ERROR"
+        assert said(mut store, "SELECT missing.col FROM t") == "no such column: missing.col at offset 7: SQLITE_ERROR"
+        assert said(mut store, "SELECT missing.* FROM t") == "no such table: missing: SQLITE_ERROR"
+        assert said(mut store, "SELECT bogus, a FROM t") == "no such column: bogus at offset 7: SQLITE_ERROR"
+        assert said(mut store, "SELECT a, bogus FROM t") == "no such column: bogus at offset 10: SQLITE_ERROR"
+        assert said(mut store, "SELECT nosuchfn()") == "no such function: nosuchfn at offset 7: SQLITE_ERROR"
+        assert said(mut store, "SELECT max(a), nosuchfn(b) FROM t") == "no such function: nosuchfn at offset 15: SQLITE_ERROR"
+        assert said(mut store, "WITH c AS (SELECT 1 AS one) SELECT bogus FROM c") == "no such column: bogus at offset 35: SQLITE_ERROR"
+        assert said(mut store, "SELECT * FROM t UNION SELECT * FROM nosuch2") == "no such table: nosuch2: SQLITE_ERROR"
+        assert said(mut store, "SELECT nosuch.* FROM t") == "no such table: nosuch: SQLITE_ERROR"
+        assert said(mut store, "SELECT * FROM nosuch1, nosuch2") == "no such table: nosuch1: SQLITE_ERROR"
+        assert said(mut store, "SELECT * FROM \"nosuch\"") == "no such table: nosuch: SQLITE_ERROR"
+        assert said(mut store, "DELETE FROM t WHERE bogus = 1") == "no such column: bogus at offset 20: SQLITE_ERROR"
+        assert said(mut store, "UPDATE t SET bogus = 1") == "no such column: bogus: SQLITE_ERROR"
+        assert said(mut store, "UPDATE t SET a = 1 WHERE bogus = 2") == "no such column: bogus at offset 25: SQLITE_ERROR"
+        assert said(mut store, "INSERT INTO t (a, bogus) VALUES (1, 2)") == "table t has no column named bogus: SQLITE_ERROR"
+        let _ = try store.commit()
+        Store.close(move store)
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+priv fn current(mut s: Store) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let answer = s.bookmark([.Str { value: "current" }], std.sys.Clock.wall().ns / 1_000_000)?
+    let value = std.json.Value.parse_bytes(answer) ?? .Null
+    value.as_str() ?? ""
+}
+
+priv fn schedule(mut s: Store, token: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let answer = s.bookmark([.Str { value: "restore" }, .Str { value: token.clone() }], 0)?
+    let value = std.json.Value.parse_bytes(answer) ?? .Null
+    value.as_str() ?? ""
+}
+
+test "a restore is a new commit, preserves the undo point and forgets the VM" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let dir = "/tmp/blade-pitr-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "${dir}/a.sqlite"
+        let s = Store.open(path, .None, false)?
+        let marks: Option<(str, str)> = try {
+            let first = current(mut s)?
+            assert said(mut s, "CREATE TABLE t(v); INSERT INTO t VALUES (17)").contains("\"w\":1")
+            assert set_alarm(mut s, 3000)
+            put_key(mut s)?
+            assert facet_sql(mut s, "CREATE TABLE f(v); INSERT INTO f VALUES (91)").contains("\"w\":1")
+            s.commit()?
+            let a = current(mut s)?
+            assert first < a
+            assert said(mut s, "DROP TABLE t").contains("\"d\":true")
+            let _ = s.call(.Kv, [.Str { value: "delete" }, .Str { value: "k" }])?
+            assert set_alarm(mut s, 6000)
+            assert facet_sql(mut s, "DELETE FROM f").contains("\"w\":1")
+            s.commit()?
+            let b = current(mut s)?
+            assert a < b
+            assert (try schedule(mut s, "${a}x")).is_err()
+            assert schedule(mut s, first)? == b
+            assert schedule(mut s, b)? == b && !s.restoring
+            assert schedule(mut s, first)? == b
+            assert schedule(mut s, a)? == b && s.restoring
+            assert s.alarm()? == .Some(6000)
+            assert (try s.save_snapshot("build", [1, 2])).is_err()
+            (a, b)
+        }
+        Store.close(move s)
+        let .Some((a, b)) = marks else { assert false; return }
+        let r = Store.open(path, .None, false)?
+        let checked: Option<()> = try {
+            assert r.restored && r.alarm()? == .Some(3000)
+            assert current(mut r)? > b
+            assert said(mut r, "SELECT v FROM t").contains("[[17]]")
+            assert facet_sql(mut r, "SELECT v FROM f").contains("[[91]]")
+            let value = r.call(.Kv, [.Str { value: "get" }, .Str { value: "k" }])?
+            assert std.text.from_utf8_lossy(value) == "\"1\""
+            r.commit()?
+            assert schedule(mut r, b)? > a
+        }
+        Store.close(move r)
+        assert checked.is_some()
+        let u = Store.open(path, .None, false)?
+        let undone: Option<()> = try {
+            assert u.restored && u.alarm()? == .Some(6000)
+            assert said(mut u, "SELECT v FROM t").contains("no such table")
+            assert facet_sql(mut u, "SELECT count(*) FROM f").contains("[[0]]")
+            let value = u.call(.Kv, [.Str { value: "get" }, .Str { value: "k" }])?
+            assert std.text.from_utf8_lossy(value) == "null"
+        }
+        Store.close(move u)
+        assert undone.is_some()
+    }
+}
+
+test "bookmark times pick the last commit in a millisecond and reject gaps and open savepoints" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let dir = "/tmp/blade-pitr-time-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let s = Store.open("${dir}/a.sqlite", .None, false)?
+        let done: Option<()> = try {
+            let first = current(mut s)?
+            let _ = s.call(.Savepoint, [.Str { value: "begin" }])?
+            assert (try current(mut s)).is_err()
+            s.rollback()
+            assert current(mut s)? == first
+            put_key(mut s)?
+            s.commit()?
+            let point = latest(mut s.db)?
+            let answer = s.bookmark([.Str { value: "time" }, std.json.Value.from_u64(point.ms.to_u64())], point.ms)?
+            assert std.text.from_utf8_lossy(answer) == std.json.encode<str>(point.token)
+            for ms in [0i64, point.ms + 1] {
+                assert (try s.bookmark([.Str { value: "time" }, std.json.Value.from_u64(ms.to_u64())], point.ms)).is_err()
+            }
+        }
+        Store.close(move s)
+        assert done.is_some()
+    }
+}
+
+test "the journal rolls over, rejects old and foreign points and keeps later deltas small" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let dir = "/tmp/blade-pitr-keep-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let other = Store.open("${dir}/other.sqlite", .None, false)?
+        let foreign = try current(mut other)
+        Store.close(move other)
+        let token = foreign?
+        let s = Store.open("${dir}/main.sqlite", .None, false)?
+        let done: Option<()> = try {
+            let first = current(mut s)?
+            assert (try schedule(mut s, token)).is_err()
+            for i in 1..=HISTORY_POINTS {
+                assert set_alarm(mut s, i.to_i64())
+                s.commit()?
+            }
+            assert (try schedule(mut s, first)).is_err()
+            let mark = current(mut s)?
+            assert first < mark
+            s.limit(1_048_576, std.u64.MAX)
+            assert said(mut s, "CREATE TABLE big(v); INSERT INTO big VALUES(randomblob(150000))").contains("\"w\":1")
+            s.commit()?
+            let big = current(mut s)?
+            put_key(mut s)?
+            s.commit()?
+            let sizes = s.db.query("SELECT length(delta) FROM _blade_history ORDER BY n DESC LIMIT 1")?
+            let size = cell_int(sizes, 0) ?? 0
+            assert size > 0 && size < 4096
+            assert schedule(mut s, big)? > big
+        }
+        Store.close(move s)
+        assert done.is_some()
+        let r = Store.open("${dir}/main.sqlite", .None, false)?
+        let restored: Option<()> = try {
+            assert r.restored && said(mut r, "SELECT length(v) FROM big").contains("[[150000]]")
+            let bytes = r.db.query("SELECT sum(length(delta)) FROM _blade_history")?
+            assert (cell_int(bytes, 0) ?? 0) < 262_144
+        }
+        Store.close(move r)
+        assert restored.is_some()
+    }
+}

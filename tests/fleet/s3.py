@@ -5,15 +5,15 @@ POST /_control takes {"delay_ms": N, "fail": N, "down": BOOL}: how long every re
 many of the next ones get a 503, and whether connections close without an answer. range_delay_ms
 and range_fail apply only to ranges. ignore_range answers the next N ranges with the whole file.
 write_delay_ms delays PUT and HEAD. reject_ltx refuses changes that begin while set, and the hints
-about alarms, which are written ahead of them. expire removes leases."""
+about alarms, which are written ahead of them. reject_wake refuses only hints. expire removes leases."""
 
 import hashlib, json, re, sys, time, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qsl, quote, unquote
 
-STORE, UPLOADS, COUNTS = {}, {}, {}
+STORE, UPLOADS, COUNTS, MODIFIED = {}, {}, {}, {}
 LTX = {"ranges": 0, "whole": 0, "bytes": 0}
-CONTROL = {"write_delay_ms": 0, "reject_ltx": False, "delay_ms": 0, "fail": 0, "down": False, "rewrite": {}, "range_delay_ms": 0, "range_fail": 0, "ignore_range": 0}
+CONTROL = {"write_delay_ms": 0, "reject_ltx": False, "reject_wake": False, "delay_ms": 0, "fail": 0, "down": False, "rewrite": {}, "range_delay_ms": 0, "range_fail": 0, "ignore_range": 0}
 LOCK, SEQ = threading.Lock(), [0]
 def etag(data): return '"%s"' % hashlib.md5(data).hexdigest()
 def err(code, msg): return "<Error><Code>%s</Code><Message>%s</Message></Error>" % (code, msg)
@@ -46,6 +46,7 @@ class H(BaseHTTPRequestHandler):
             delay, fail = CONTROL["delay_ms"], CONTROL["fail"] > 0
             if self.command in ("HEAD", "PUT"): delay += CONTROL["write_delay_ms"]
             reject = self.command == "PUT" and (self.path.endswith(".ltx") or "/wake/" in self.path) and CONTROL["reject_ltx"]
+            if self.command == "PUT" and "/wake/" in self.path and CONTROL["reject_wake"]: reject = True
             if reject: COUNTS["rejected"] = COUNTS.get("rejected", 0) + 1
             CONTROL["fail"] = max(0, CONTROL["fail"] - 1)
             COUNTS[self.command] = COUNTS.get(self.command, 0) + 1
@@ -83,11 +84,14 @@ class H(BaseHTTPRequestHandler):
         except ValueError:
             return self.send(400, "bad control")
         with LOCK:
-            for k in ("write_delay_ms", "reject_ltx", "delay_ms", "fail", "range_delay_ms", "range_fail", "ignore_range"):
+            for k in ("write_delay_ms", "reject_ltx", "reject_wake", "delay_ms", "fail", "range_delay_ms", "range_fail", "ignore_range"):
                 if k in cmd: CONTROL[k] = int(cmd[k])
             for name in cmd.get("expire", []):
                 for key in list(STORE):
                     if key.endswith(f"/nodes/{name}.json"): del STORE[key]
+            for key in cmd.get("age", []):
+                MODIFIED[key] = time.time() - 2 * 86400
+            if "page_size" in cmd: CONTROL["page_size"] = cmd["page_size"]
             if "down" in cmd:
                 CONTROL["down"] = bool(cmd["down"])
             if "rewrite" in cmd:
@@ -98,9 +102,15 @@ class H(BaseHTTPRequestHandler):
         copy = self.headers.get("x-amz-copy-source")
         if copy is not None:
             src = unquote(copy).lstrip("/").split("/", 1)
-            with LOCK: data = STORE.get(src[1]) if len(src) > 1 else None
+            match = self.headers.get("x-amz-copy-source-if-match")
+            with LOCK:
+                data = STORE.get(src[1]) if len(src) > 1 else None
+                refused = data is not None and match is not None and match != etag(data)
+                if data is not None and not refused:
+                    STORE[key] = data
+                    MODIFIED[key] = time.time()
             if data is None: return self.send(404, err("NoSuchKey", "missing"))
-            with LOCK: STORE[key] = data
+            if refused: return self.send(412, err("PreconditionFailed", "source changed"))
             return self.send(200, "<CopyObjectResult><ETag>%s</ETag></CopyObjectResult>" % etag(data))
         if "uploadId" in q and "partNumber" in q:
             with LOCK:
@@ -114,7 +124,9 @@ class H(BaseHTTPRequestHandler):
         with LOCK:
             current = STORE.get(key)
             refused = (new and current is not None) or (match is not None and (current is None or match != etag(current)))
-            if not refused: STORE[key] = body
+            if not refused:
+                STORE[key] = body
+                MODIFIED[key] = time.time()
         if refused: return self.send(412, err("PreconditionFailed", "the condition does not hold"))
         self.send(200, "", {"ETag": etag(body)})
 
@@ -160,7 +172,11 @@ class H(BaseHTTPRequestHandler):
             if "uploadId" in q:
                 UPLOADS.pop(q["uploadId"], None)
             else:
+                match = self.headers.get("If-Match")
+                if match is not None and key in STORE and match != etag(STORE[key]):
+                    return self.send(412, err("PreconditionFailed", "object changed"))
                 STORE.pop(key, None)
+                MODIFIED.pop(key, None)
         self.send(204, "")
 
     def list(self, q):
@@ -169,13 +185,15 @@ class H(BaseHTTPRequestHandler):
         try: maxn = min(int(q.get("max-keys", "1000")), 1000)
         except ValueError: maxn = 1000
         with LOCK:
-            names = sorted((k, len(v)) for k, v in STORE.items() if k.startswith(prefix) and k > start)
+            maxn = min(maxn, CONTROL.get("page_size", 1000))
+            names = sorted((k, len(v), MODIFIED[k]) for k, v in STORE.items() if k.startswith(prefix) and k > start)
         more, names = len(names) > maxn, names[:maxn]
         out = ['<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>',
                "<IsTruncated>%s</IsTruncated>" % ("true" if more else "false")]
-        for k, size in names:
+        for k, size, modified in names:
             shown = quote(k, safe="-_.~/") if urlenc else k.replace("&", "&amp;").replace("<", "&lt;")
-            out.append("<Contents><Key>%s</Key><Size>%d</Size></Contents>" % (shown, size))
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(modified))
+            out.append(f"<Contents><Key>{shown}</Key><Size>{size}</Size><LastModified>{stamp}</LastModified></Contents>")
         self.send(200, "".join(out) + "</ListBucketResult>")
 
     def post(self, key, q):
@@ -192,6 +210,7 @@ class H(BaseHTTPRequestHandler):
             data = b"".join(up[1][n] for n in nums)
             with LOCK:
                 STORE[key] = data
+                MODIFIED[key] = time.time()
             tag = '"%s-%d"' % (hashlib.md5(b"".join(hashlib.md5(up[1][n]).digest() for n in nums)).hexdigest(), len(nums))
             return self.send(200, "<CompleteMultipartUploadResult><ETag>%s</ETag></CompleteMultipartUploadResult>" % tag)
         return self.send(400, "no such post")

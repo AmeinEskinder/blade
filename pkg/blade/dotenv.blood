@@ -68,13 +68,23 @@ priv fn dotenv_file(path: str, what: str) -> Map<str, str> needs { std.sys.Fs } 
 }
 
 /// The operator's `--secrets` file holds for every node, with development values on top of it locally.
-priv fn startup_bindings(o: keeper.Options) -> str needs { std.sys.Fs } fails { keeper.StartError, std.sys.IoError } {
+priv fn startup_bindings(mut o: keeper.Options) needs { std.sys.Env, std.sys.Fs } fails { config.AppError, keeper.StartError, std.sys.IoError } {
     let values = Map.new<str, str>()
+    o.queue_token = std.sys.Env.var("BLADE_QUEUE_TOKEN") ?? ""
+    o.data_token = std.sys.Env.var("BLADE_DATA_TOKEN") ?? ""
+    o.artifacts_max_push = std.sys.Env.var("BLADE_ARTIFACTS_MAX_PUSH_BYTES") ?? ""
+    o.webhook_url = std.sys.Env.var("BLADE_ARTIFACTS_WEBHOOK_URL") ?? ""
+    o.webhook_secret = std.sys.Env.var("BLADE_ARTIFACTS_WEBHOOK_SECRET") ?? ""
     if o.secrets is .Some(file) {
         let given = keeper.protected_file(file, "--secrets", true, "")?
         defer given.zeroize()
         let text = std.text.from_utf8_slice(given.view_of()) ?? fail keeper.StartError { message: "Expected UTF-8 in --secrets" }
         let file_values = dotenv(text)
+        if file_values.remove("BLADE_QUEUE_TOKEN") is .Some(token) { o.queue_token = token }
+        if file_values.remove("BLADE_DATA_TOKEN") is .Some(token) { o.data_token = token }
+        if file_values.remove("BLADE_ARTIFACTS_MAX_PUSH_BYTES") is .Some(cap) { o.artifacts_max_push = cap }
+        if file_values.remove("BLADE_ARTIFACTS_WEBHOOK_URL") is .Some(url) { o.webhook_url = url }
+        if file_values.remove("BLADE_ARTIFACTS_WEBHOOK_SECRET") is .Some(secret) { o.webhook_secret = secret }
         for name in file_values.keys() {
             if file_values.lookup(name) is .Some(value) { values.insert(name.clone(), value) }
         }
@@ -90,7 +100,44 @@ priv fn startup_bindings(o: keeper.Options) -> str needs { std.sys.Fs } fails { 
             }
         }
     }
-    encode_bindings(values)?
+    let prefix = "BLADE_HYPERDRIVE_"
+    let local = "CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_"
+    for name in values.keys() {
+        if !name.starts_with(prefix) { continue }
+        let id = name[prefix.len()..name.len()].clone()
+        if o.hyperdrive.lookup(id).is_none() && values.lookup(name) is .Some(url) { o.hyperdrive.insert(id, url) }
+    }
+    if o.bucket is .None {
+        let apps: Vec<keeper.ServiceApp> = [o.app.clone()]
+        for service in o.services { apps.push(service.clone()) }
+        for app in apps {
+            let options = config.select_local(config.read_file(app.code.dir)?, app.environment)?
+            let .Some(.List { items }) = options.get_view("hyperdrive") else { continue }
+            for i in 0..items.len() {
+                let id = config.text_of(items[i], "id")
+                if o.hyperdrive.lookup(id).is_some() { continue }
+                let name = "${local}${config.text_of(items[i], "binding")}"
+                let url = std.sys.Env.var(name) ?? values.lookup(name) ?? config.text_of(items[i], "localConnectionString")
+                if !url.is_empty() { o.hyperdrive.insert(id, url) }
+            }
+        }
+    }
+    for name in values.keys() {
+        if name.starts_with(prefix) || name.starts_with(local) { let _ = values.remove(name) }
+    }
+    o.bindings = encode_bindings(values)?
+    let catalog = std.json.object()
+    for id in o.hyperdrive.keys() {
+        let url = o.hyperdrive.lookup(id) ?? ""
+        let bad = keeper.StartError { message: "Hyperdrive needs an ID and a PostgreSQL or MySQL URL" }
+        if id.trim().is_empty() || id.contains("\0") { fail bad }
+        let db = egress.database(url) ?? fail bad
+        let info = std.json.object()
+        info.push("mysql", .Bool { value: db.mysql })
+        info.push("name", .Str { value: db.name })
+        catalog.push(id.clone(), info.finish())
+    }
+    o.catalog = catalog.finish().encode()
 }
 
 priv fn encode_bindings(values: Map<str, str>) -> str fails { keeper.StartError } {

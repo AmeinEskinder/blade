@@ -113,7 +113,7 @@ pub fn Cell.replicate(mut c: Cell, at: u64) -> Option<u64> needs { std.sys.Clock
 }
 
 /// Waits until the disk has what the objects wrote, then lets out what they said meanwhile.
-pub fn Cell.flush(mut c: Cell) needs { CellServices } {
+pub fn Cell.flush(mut c: Cell) needs { handover.ThreadTime, CellServices } {
     let workers = c.workers()
     for serial in std.mem.replace(mut c.unflushed, []) {
         let at = c.by_serial(serial) ?? continue
@@ -127,7 +127,7 @@ pub fn Cell.flush(mut c: Cell) needs { CellServices } {
 }
 
 /// Sends what waited for the changes up to `durable`.
-priv fn Cell.let_out(mut c: Cell, at: u64, durable: u64) needs { std.sys.Clock, std.sys.Net } {
+priv fn Cell.let_out(mut c: Cell, at: u64, durable: u64) needs { handover.ThreadTime, CellServices } {
     while c.vms[at].gated.front() is .Some(g) && g.after <= durable {
         let .Some(Gated { sender, head, payload, .. }) = c.vms[at].gated.pop_front() else { break }
         let from = if c.vms[at].serial == sender { at } else { c.by_serial(sender) ?? continue }
@@ -155,7 +155,7 @@ pub fn Cell.capture(mut c: Cell, at: u64) -> bool needs { std.sys.Clock, std.sys
     let captured = std.sync.Shared.with_mutex<Host, Option<Option<i64>>>(c.host, |mut h: Host| -> Option<Option<i64>> {
         try {
             h.stores[at - workers].capture(to, number, now)?
-            h.stores[at - workers].alarm()?
+            h.stores[at - workers].wake_time()?
         }
     })
     match captured {
@@ -174,7 +174,7 @@ pub fn Cell.capture(mut c: Cell, at: u64) -> bool needs { std.sys.Clock, std.sys
 
 /// The bucket has the object's changes up to `number`, so the next one can follow. Once they count
 /// too, what waited for them goes out.
-pub fn Cell.settle(mut c: Cell, f: wire.Frame) needs { CellServices } {
+pub fn Cell.settle(mut c: Cell, f: wire.Frame) needs { handover.ThreadTime, CellServices } {
     let key = "${f.text("cls") ?? ""}/${f.text("obj") ?? ""}"
     let number = f.number("number") ?? 0
     let r = c.replicas.lookup(key) ?? return
@@ -257,7 +257,12 @@ priv fn Cell.place_of(c: Cell, key: str) -> Option<u64> {
 pub fn Cell.hibernate(mut c: Cell) -> bool needs { CellServices } {
     let at = c.workers()
     while at < c.vms.len() {
-        if c.is_idle(at) { c.close_object(at) } else { at += 1 }
+        // The front has disconnected the clients. Roll back a transaction still
+        // holding their answers before another timer can commit its writes.
+        if !c.vms[at].gated.is_empty() && c.store_pending(at) {
+            c.stop_vm(at, "Shutdown with an open storage transaction")
+            c.close_object(at)
+        } else if c.is_idle(at) { c.close_object(at) } else { at += 1 }
     }
     if c.vms.len() > c.workers() { return false }
     for r in c.replicas.values_view() {

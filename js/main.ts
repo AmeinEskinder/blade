@@ -17,15 +17,19 @@ interface ConfigBinding {
 /// A queue consumer from `wrangler.json`: which queue, and how it is delivered.
 interface ConsumerConfig {
   queue: string;
+  type?: "worker" | "http_pull";
+  visibility_timeout_ms?: number;
+  max_concurrency?: number;
   max_batch_size?: number;
   max_batch_timeout?: number;
   max_retries?: number;
   retry_delay?: number;
-  dead_letter_queue?: unknown;
+  dead_letter_queue?: string;
 }
 interface AppConfig {
   assets?: AssetOptions;
   bindings: ConfigBinding[];
+  released?: string[];
   date?: string;
   flags?: string[];
   capabilities?: { name: string; stub: Binding }[];
@@ -212,6 +216,9 @@ const _start = (modules: ModuleTable, main: string, config: AppConfig, to: strin
     for (const flow of workflows) {
       _workflowClass(flow);
       _workflows.set(flow.actor, flow);
+    }
+    for (const name of config.released ?? []) {
+      if (_app && Object.hasOwn(_app, name)) throw new Error("The source Worker still exports the transferred class " + name);
     }
     for (const name of classes) if (!_workflows.has(name)) _exportedClass(name);
     return _exports;
@@ -419,15 +426,8 @@ class DurableObjectState<Id extends DurableObjectId | string = DurableObjectId> 
   }
   getHibernatableWebSocketEventTimeout(): number | null { return _hibWsTimeout; }
 }
-Object.defineProperty(DurableObjectState.prototype, Symbol.toStringTag, { value: "DurableObjectState", writable: true, enumerable: false, configurable: true });
-for (const name of [
-  "abort", "acceptWebSocket", "blockConcurrencyWhile", "getHibernatableWebSocketEventTimeout",
-  "getTags", "getWebSocketAutoResponse", "getWebSocketAutoResponseTimestamp", "getWebSockets",
-  "setHibernatableWebSocketEventTimeout", "setWebSocketAutoResponse", "waitUntil",
-]) {
-  const desc = Object.getOwnPropertyDescriptor(DurableObjectState.prototype, name);
-  if (desc) Object.defineProperty(DurableObjectState.prototype, name, { ...desc, enumerable: true });
-}
+_bindingClass(DurableObjectState);
+_illegalConstructor(DurableObjectState);
 
 const _boot = async ({ cls, obj, name }: FrameHead): Promise<void> => {
   _self = (cls as string) + "/" + (obj as string);
