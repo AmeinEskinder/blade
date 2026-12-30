@@ -116,6 +116,9 @@ export function decryptPkcs8(data: Buffer, password: unknown): Buffer {
     const kdf = derivation.nested(), salt = kdf.read(4), countBytes = kdf.number();
     if (countBytes.length > 4) return invalid();
     const rounds = countBytes.reduce((n, byte) => n * 256 + byte, 0);
+    // Absent keyLength means "derive the cipher's size" (-1); an explicit 0 never
+    // matches and fails closed, like Node. SHA-384/512 PRFs verify here but stay
+    // out of the shared assertions: workerd rejects them.
     let keyLength = -1;
     if (kdf.peek() === 2) {
       const bytes = kdf.number();
