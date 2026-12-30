@@ -6,7 +6,64 @@ import { Buffer } from "node:buffer";
 const { CryptoKey } = globalThis;
 import { assert, check, eq, same, throws, throwsCode } from "./helpers.js";
 
+// Inserts an explicit PBKDF2 keyLength of 32 after the iteration count of an
+// AES-256-CBC PBES2 envelope (RFC 8018 A.4), recomputing every enclosing length.
+const spliceKeyLength = (envelope) => {
+  const tlv = (off) => {
+    let len = envelope[off + 1], head = 2;
+    if (len >= 128) {
+      const n = len - 128;
+      len = 0;
+      for (let i = 0; i < n; i++) len = 256 * len + envelope[off + 2 + i];
+      head = 2 + n;
+    }
+    return { tag: envelope[off], head, len, end: off + head + len };
+  };
+  const kids = (t) => {
+    const out = [];
+    for (let p = off(t); p < t.end;) { const k = tlv(p); out.push(k); p = k.end; }
+    return out;
+  };
+  const off = (t) => t.end - t.len;
+  const outer = tlv(0);
+  const params = kids(kids(outer)[0])[1];
+  const kdfParams = kids(kids(params)[0])[1];
+  const [salt, count] = kids(kdfParams);
+  check(salt.tag === 4 && salt.len === 16 && count.tag === 2);
+  const cut = count.end;
+  const lenBytes = (l) => l < 128 ? [l] : l < 256 ? [129, l] : [130, l >> 8, l & 255];
+  const build = (t) => {
+    const raw = envelope.subarray(t.end - t.len - t.head, t.end);
+    if (t.tag !== 48) return t.end === cut ? Buffer.concat([raw, Buffer.from([2, 1, 32])]) : raw;
+    const parts = kids(t).map(build);
+    const body = Buffer.concat(parts);
+    return Buffer.concat([Buffer.from([48, ...lenBytes(body.length)]), body]);
+  };
+  return build(outer);
+};
+
 export const checks = [
+  ["encrypted private keys, cipher names and PBES2 parameters", async () => {
+    const { privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+    // Cipher names are case-insensitive, as in Node.
+    for (const format of ["pem", "der"]) {
+      const key = privateKey.export({ format, type: "pkcs8", cipher: "AES-256-CBC", passphrase: "secret" });
+      const restored = crypto.createPrivateKey({ key, format, type: "pkcs8", passphrase: "secret" });
+      check(restored.asymmetricKeyType === "rsa");
+      await throws(() => crypto.createPrivateKey({ key, format, type: "pkcs8", passphrase: "wrong" }), Error);
+    }
+    // A passphrase without a cipher never exports an unencrypted key.
+    for (const format of ["pem", "der"]) {
+      await throws(() => privateKey.export({ format, type: "pkcs8", passphrase: "secret" }), Error);
+    }
+    await throws(() => privateKey.export({ format: "pem", type: "pkcs8", cipher: "", passphrase: "secret" }), Error);
+    // The optional PBKDF2 keyLength (RFC 8018 A.4) decrypts like its absence.
+    const sealed = privateKey.export({ format: "der", type: "pkcs8", cipher: "aes-256-cbc", passphrase: "secret" });
+    const keyed = spliceKeyLength(sealed);
+    const restored = crypto.createPrivateKey({ key: keyed, format: "der", type: "pkcs8", passphrase: "secret" });
+    check(restored.asymmetricKeyType === "rsa");
+    await throws(() => crypto.createPrivateKey({ key: keyed, format: "der", type: "pkcs8", passphrase: "wrong" }), Error);
+  }],
   ["encrypted private keys", async () => {
     const data = Buffer.from("encrypted key round trip");
     for (const [kind, opts, hash] of [

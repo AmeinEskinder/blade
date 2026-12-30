@@ -15,6 +15,7 @@ const curves: Record<Curve, string> = {
 const rsa = "2a864886f70d010101", pss = "2a864886f70d01010a", mgf = "2a864886f70d010108", ec = "2a8648ce3d0201";
 const pbes2 = "2a864886f70d01050d", pbkdf2 = "2a864886f70d01050c";
 const hmacSha1 = "2a864886f70d0207", hmacSha256 = "2a864886f70d0209";
+const hmacSha384 = "2a864886f70d020a", hmacSha512 = "2a864886f70d020b";
 const cbcCiphers: Record<string, { oid: string; size: number }> = {
   "aes-128-cbc": { oid: "608648016503040102", size: 16 },
   "aes-192-cbc": { oid: "608648016503040116", size: 24 },
@@ -82,9 +83,13 @@ function keyError(code: string, message: string): never {
   throw error;
 }
 
-export function encryptPkcs8(plain: Buffer, cipher: string, password: unknown, random: (size: number) => Buffer): Buffer {
-  const spec = cbcCiphers[cipher];
-  if (!spec) return invalid("Unsupported private key cipher");
+const cipherSpec = (cipher: unknown): { oid: string; size: number } => {
+  const spec = typeof cipher === "string" ? cbcCiphers[cipher.toLowerCase()] : undefined;
+  return spec ?? invalid("Unsupported private key cipher");
+};
+
+export function encryptPkcs8(plain: Buffer, cipher: unknown, password: unknown, random: (size: number) => Buffer): Buffer {
+  const spec = cipherSpec(cipher);
   if (password === undefined) return keyError("ERR_MISSING_PASSPHRASE", "Passphrase required for encrypted key");
   const salt = random(16), iv = random(16), rounds = 2048;
   const key = host(passphrase(password), "pbkdf2", "SHA-256", b64(salt), rounds, spec.size);
@@ -111,17 +116,25 @@ export function decryptPkcs8(data: Buffer, password: unknown): Buffer {
     const kdf = derivation.nested(), salt = kdf.read(4), countBytes = kdf.number();
     if (countBytes.length > 4) return invalid();
     const rounds = countBytes.reduce((n, byte) => n * 256 + byte, 0);
+    let keyLength = -1;
+    if (kdf.peek() === 2) {
+      const bytes = kdf.number();
+      if (bytes.length > 1) return invalid();
+      keyLength = bytes[0];
+    }
     let hash = "SHA-1";
     if (kdf.peek() === 48) {
       const prf = kdf.nested();
       const id = prf.id();
-      hash = id === hmacSha256 ? "SHA-256" : id === hmacSha1 ? "SHA-1" : invalid();
+      hash = id === hmacSha512 ? "SHA-512" : id === hmacSha384 ? "SHA-384" :
+        id === hmacSha256 ? "SHA-256" : id === hmacSha1 ? "SHA-1" : invalid();
       if (prf.peek() === 5 && prf.read(5).length) return invalid();
       prf.done();
     }
     kdf.done(); derivation.done();
     const encryption = params.nested(), cipher = encryption.id();
     const spec = Object.values(cbcCiphers).find((item) => item.oid === cipher) ?? invalid();
+    if (keyLength !== -1 && keyLength !== spec.size) return invalid();
     const iv = encryption.read(4);
     encryption.done(); params.done(); alg.done();
     const sealed = outer.read(4);
@@ -145,9 +158,8 @@ function legacyKey(password: unknown, iv: Buffer, size: number): Buffer {
   return Buffer.concat(parts).subarray(0, size);
 }
 
-export function encryptLegacy(plain: Buffer, cipher: string, password: unknown, random: (size: number) => Buffer): { raw: Buffer; iv: Buffer } {
-  const spec = cbcCiphers[cipher];
-  if (!spec) return invalid("Unsupported private key cipher");
+export function encryptLegacy(plain: Buffer, cipher: unknown, password: unknown, random: (size: number) => Buffer): { raw: Buffer; iv: Buffer } {
+  const spec = cipherSpec(cipher);
   if (password === undefined) return keyError("ERR_MISSING_PASSPHRASE", "Passphrase required for encrypted key");
   const iv = random(16);
   return { raw: host(plain, "sealCbc", b64(legacyKey(password, iv, spec.size)), b64(iv)), iv };
@@ -155,8 +167,8 @@ export function encryptLegacy(plain: Buffer, cipher: string, password: unknown, 
 
 export function decryptLegacy(sealed: Buffer, cipher: string, iv: Buffer, password: unknown): Buffer {
   if (password === undefined) return keyError("ERR_MISSING_PASSPHRASE", "Passphrase required for encrypted key");
-  const spec = cbcCiphers[cipher.toLowerCase()];
-  if (!spec || iv.length !== 16) return invalid("Unsupported private key cipher");
+  const spec = cipherSpec(cipher);
+  if (iv.length !== 16) return invalid("Unsupported private key cipher");
   try { return host(sealed, "openCbc", b64(legacyKey(password, iv, spec.size)), b64(iv)); }
   catch { return keyError("ERR_OSSL_BAD_DECRYPT", "bad decrypt"); }
 }
@@ -371,7 +383,12 @@ export const pemTypes: Record<string, string> = {
   "PUBLIC KEY": "spki", "PRIVATE KEY": "pkcs8", "ENCRYPTED PRIVATE KEY": "pkcs8", "EC PRIVATE KEY": "sec1", "RSA PUBLIC KEY": "pkcs1", "RSA PRIVATE KEY": "pkcs1",
 };
 export function encode(key: Key, options: Encoding, random?: (size: number) => Buffer): string | Buffer | Record<string, string> {
-  if (options.format === "jwk") return jwk(key);
+  if (options.format === "jwk") {
+    if (options.cipher !== undefined || options.passphrase !== undefined) {
+      return keyError("ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS", "The selected key encoding jwk does not support encryption.");
+    }
+    return jwk(key);
+  }
   const type = options.type ?? (key.secret ? "pkcs8" : "spki");
   let raw: Buffer;
   if ("curve" in key) {
@@ -393,7 +410,8 @@ export function encode(key: Key, options: Encoding, random?: (size: number) => B
   else if (type === "sec1" && key.secret && key.kind === "ec") label = "EC PRIVATE KEY";
   else return invalid();
   let legacyHeader = "";
-  if (options.cipher) {
+  // Encryption options on a public key are ignored, as in Node.
+  if ((options.cipher || options.passphrase !== undefined) && key.secret) {
     const bytes = random ?? invalid("Randomness unavailable");
     if (type === "pkcs8") {
       raw = encryptPkcs8(raw, options.cipher, options.passphrase, bytes);
@@ -401,7 +419,7 @@ export function encode(key: Key, options: Encoding, random?: (size: number) => B
     } else if (options.format !== "der" && (type === "pkcs1" || type === "sec1")) {
       const sealed = encryptLegacy(raw, options.cipher, options.passphrase, bytes);
       raw = sealed.raw;
-      legacyHeader = "Proc-Type: 4,ENCRYPTED\nDEK-Info: " + options.cipher.toUpperCase() + "," + sealed.iv.toString("hex").toUpperCase() + "\n\n";
+      legacyHeader = "Proc-Type: 4,ENCRYPTED\nDEK-Info: " + String(options.cipher).toUpperCase() + "," + sealed.iv.toString("hex").toUpperCase() + "\n\n";
     } else return invalid("Unsupported encrypted key type");
   }
   if (options.format === "der") return raw;
