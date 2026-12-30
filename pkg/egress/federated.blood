@@ -268,8 +268,11 @@ priv fn Egress.respond_federated(e: Egress, f: Fetch, mut s: http.HttpStream, re
     if !has_body { return e.send(head, []) }
     e.serving.with(|mut serving: Map<u64, u64>| { serving.insert(id, me) })
     e.send(head, [])
-    let _ = e.stream_body(id, mut s, move decoding, e.notes[me])
+    // `stream_body` reports but never ends: only the caller knows whether the
+    // socket may be reused, so a finished federated body ends here like `respond` ends its own.
+    let done = e.stream_body(id, mut s, move decoding, e.notes[me])
     e.serving.with(|mut serving: Map<u64, u64>| { let _ = serving.remove(id) })
+    if done { e.send("{\"t\":\"end\",\"sid\":${id}}", []) }
 }
 
 /// Fetches with a federated binding: authorizes the request, exchanges (or
