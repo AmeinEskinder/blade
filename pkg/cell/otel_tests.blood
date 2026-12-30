@@ -15,6 +15,13 @@ test "traceparent accepts W3C version zero and rejects zero IDs and malformed he
     assert !valid_tracestate("vendor=value,vendor=duplicate")
 }
 
+test "duplicate trace headers never select a value" {
+    let dupe = wire.Frame { head: std.json.Value.parse(r#"{"headers":[["traceparent",""],["traceparent","00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"]]}"#) ?? std.json.object().finish(), payload: [] }
+    assert trace_header(dupe, "traceparent") == ""
+    let twice = wire.Frame { head: std.json.Value.parse(r#"{"headers":[["tracestate","vendor=value"],["tracestate","vendor=value"]]}"#) ?? std.json.object().finish(), payload: [] }
+    assert trace_header(twice, "tracestate") == ""
+}
+
 test "head sampling has deterministic endpoints and a stable midpoint" {
     assert !otel_sample("00000000000000000000000000000001", 0.0)
     assert otel_sample("ffffffffffffffffffffffffffffffff", 1.0)

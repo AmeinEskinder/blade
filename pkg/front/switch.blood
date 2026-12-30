@@ -306,7 +306,7 @@ priv fn Switch.destination(mut s: Switch, from: u64, f: wire.Frame, now_ms: u64)
     if s.hibernating || (s.stopping && from >= s.cells) { return .Err(STOPPED) }
     let .Some(to) = f.head.get_view("to") else { return .Err(wire.NO_OBJECT) }
     if (f.text("kind") ?? "").starts_with("otel-") {
-        if from >= s.cells || (f.number("id") ?? 0) >> 32 != 0 { return .Err(wire.NO_OBJECT) }
+        if from >= s.cells || (f.number("id") ?? 0) >> 32 != 0 || f.text("to") != .Some("net") { return .Err(wire.NO_OBJECT) }
     }
     // Tail requests are made only by the cell itself, under serial zero. A VM's link
     // number always includes its nonzero serial, even if it calls the host directly.

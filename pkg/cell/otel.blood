@@ -42,11 +42,13 @@ priv fn trace_header(f: wire.Frame, name: str) -> str {
     if f.text(name) is .Some(value) { return value }
     let .Some(headers) = f.head.get_view("headers") else { return "" }
     let found = ""
+    let seen = false
     for i in 0..headers.len() {
         let .Some(pair) = headers.at_view(i) else { continue }
         let .Some(key) = pair.at_view(0) else { continue }
         if std.text.eq_ignore_ascii_case(key.as_str() ?? "", name) {
-            if !found.is_empty() { return "" }
+            if seen { return "" }
+            seen = true
             found = match pair.at_view(1) { .Some(v) => v.as_str() ?? "", .None => "" }
         }
     }
