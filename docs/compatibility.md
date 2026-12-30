@@ -81,6 +81,7 @@ order: 2
   every reconnect. The client handles custom events, multiline data, `retry` and `Last-Event-ID`. Credentials
   must be omitted or false. `EventSource.from(stream)` reads an existing stream without reconnecting.
   Call `close()` to stop early. An open source closes when the response stream and `waitUntil` work finish.
+  One event buffers at most 16 MiB; a longer line or event closes the source with an error.
 - **User Timing.** With Node compatibility from 2026-03-17 or `enable_global_performance_classes`, use
   `performance.mark()`, `measure()`, the entry queries and the clear methods. The last 1,024 entries are
   retained per VM. Automatic timestamps use the same turn clock as `Date.now()`. Performance observers

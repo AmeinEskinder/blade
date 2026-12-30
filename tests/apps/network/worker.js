@@ -179,6 +179,29 @@ async function sourceTests(origin, denied, test) {
       source.onerror = reject;
     });
   });
+  await test("an overlong line closes the source instead of growing", async () => {
+    // Streamed in small pieces, so only the parser ever holds the whole line.
+    const text = new TextEncoder();
+    let sent = 0;
+    const big = new ReadableStream({
+      start(controller) { controller.enqueue(text.encode("data: ")); },
+      pull(controller) {
+        if (sent++ < 17 * 1024) controller.enqueue(new Uint8Array(1024).fill(120));
+        else {
+          controller.enqueue(text.encode("\n\n"));
+          controller.close();
+        }
+      },
+    });
+    const source = EventSource.from(big);
+    const outcome = await new Promise(resolve => {
+      const timeout = setTimeout(() => resolve(["timeout", source.readyState]), 15000);
+      source.onmessage = () => { clearTimeout(timeout); resolve(["message", source.readyState]); };
+      source.onerror = event => { clearTimeout(timeout); resolve(["error", source.readyState, event instanceof ErrorEvent]); };
+    });
+    source.close();
+    equal(outcome, ["error", EventSource.CLOSED, true]);
+  });
 }
 
 export default {
